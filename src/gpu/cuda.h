@@ -198,4 +198,12 @@ void* alloc_mapped(size_t bytes, dptr* dev, bool write_combined = false);
 // Busy-waits until *p == value (pause instruction, no sleep). Returns the number of polls; dies after timeout_s.
 // For flags written by a kernel into host-mapped memory (small.h signal_host).
 u64 spin_u32(const volatile u32* p, u32 value, double timeout_s = 10.0);
+
+// CUDA Graphs (stream capture -> instantiate -> launch on current stream).
+typedef void* GraphExec;   // CUgraphExec
+bool      graph_available();
+void      graph_begin_capture(Stream s);
+GraphExec graph_end_capture(Stream s);   // ends capture, instantiates (flags=0), destroys CUgraph
+void      graph_launch(GraphExec exec);  // launches on current_stream() (Stream 0) and increments launch_count
+void      graph_destroy(GraphExec exec);
 } // namespace nc::gpu

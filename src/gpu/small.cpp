@@ -153,8 +153,9 @@ extern "C" __global__ void __launch_bounds__(1024) addn(const float* a, const fl
 const char* MOES_SRC = R"KS(
 #define WARPSUM(t) for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
 struct Wts { float w[32]; };
-extern "C" __global__ void __launch_bounds__(1024) moes(const float* yg, const float* yc, unsigned mask, Wts wt, int k, const float* g, float* z,
-                                                        float* y, int n, float eps) {
+struct DynMoe { unsigned mask; float w[32]; };
+__device__ __forceinline__ void moes_body(const float* yg, const float* yc, unsigned mask, const float* w, int k, const float* g, float* z,
+                                          float* y, int n, float eps) {
     __shared__ float red[32];
     __shared__ float tot;
     const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5, nw = T >> 5;
@@ -165,7 +166,7 @@ extern "C" __global__ void __launch_bounds__(1024) moes(const float* yg, const f
             float t = 0.0f;
             for (int i = 0; i < k; ++i) {
                 const float* src = ((mask >> i) & 1u) ? yg : yc;
-                t = __fadd_rn(t, __fmul_rn(wt.w[i], src[(size_t)i * n + c]));
+                t = __fadd_rn(t, __fmul_rn(w[i], src[(size_t)i * n + c]));
             }
             v[kk] = t;
             if (z) z[c] = t;
@@ -189,6 +190,14 @@ extern "C" __global__ void __launch_bounds__(1024) moes(const float* yg, const f
         if (c < n) y[c] = v[kk] * kk2 * q[kk];
     }
 }
+extern "C" __global__ void __launch_bounds__(1024) moes(const float* yg, const float* yc, unsigned mask, Wts wt, int k, const float* g, float* z,
+                                                        float* y, int n, float eps) {
+    moes_body(yg, yc, mask, wt.w, k, g, z, y, n, eps);
+}
+extern "C" __global__ void __launch_bounds__(1024) moes_dyn(const float* yg, const float* yc, const DynMoe* dm, int k, const float* g, float* z,
+                                                            float* y, int n, float eps) {
+    moes_body(yg, yc, dm->mask, dm->w, k, g, z, y, n, eps);
+}
 )KS";
 
 const char* HOST_SRC = R"KS(
@@ -199,6 +208,24 @@ extern "C" __global__ void tohost(const float* __restrict__ src, float* dst, uns
     if (threadIdx.x == 0) *(volatile unsigned*)flag = seq;
 }
 extern "C" __global__ void tohost4(const float* __restrict__ src, float* dst, unsigned* flag, int n, unsigned seq) {
+    const int n4 = n >> 2;
+    const float4* s4 = (const float4*)src;
+    float4* d4 = (float4*)dst;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    for (int i = (n4 << 2) + threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*)flag = seq;
+}
+extern "C" __global__ void tohost_dyn(const float* __restrict__ src, float* dst, unsigned* flag, int n, const unsigned* seq_ptr) {
+    const unsigned seq = *(const volatile unsigned*)seq_ptr;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*)flag = seq;
+}
+extern "C" __global__ void tohost4_dyn(const float* __restrict__ src, float* dst, unsigned* flag, int n, const unsigned* seq_ptr) {
+    const unsigned seq = *(const volatile unsigned*)seq_ptr;
     const int n4 = n >> 2;
     const float4* s4 = (const float4*)src;
     float4* d4 = (float4*)dst;
@@ -233,8 +260,8 @@ extern "C" __global__ void __launch_bounds__(256) cmax(const float* __restrict__
     __syncthreads();
     if (tid == 0) { float t = red[0]; for (int w = 1; w < 8; ++w) t = fmaxf(t, red[w]); pmax[blockIdx.x] = t; }
 }
-extern "C" __global__ void __launch_bounds__(256) ccomp(const float* __restrict__ x, int n, const float* __restrict__ pmax, int G, float delta,
-                                                        unsigned* __restrict__ cnt, uint2* __restrict__ stage, unsigned* __restrict__ out) {
+__device__ __forceinline__ void ccomp_body(const float* __restrict__ x, int n, const float* __restrict__ pmax, int G, float delta,
+                                           unsigned* __restrict__ cnt, uint2* __restrict__ stage, unsigned* __restrict__ out) {
     __shared__ float red[8];
     __shared__ unsigned wc[8];
     __shared__ float sR;
@@ -272,6 +299,15 @@ extern "C" __global__ void __launch_bounds__(256) ccomp(const float* __restrict_
     }
     if (tid == 0) cnt[blockIdx.x] = run;
 }
+extern "C" __global__ void __launch_bounds__(256) ccomp(const float* __restrict__ x, int n, const float* __restrict__ pmax, int G, float delta,
+                                                        unsigned* __restrict__ cnt, uint2* __restrict__ stage, unsigned* __restrict__ out) {
+    ccomp_body(x, n, pmax, G, delta, cnt, stage, out);
+}
+extern "C" __global__ void __launch_bounds__(256) ccomp_dyn(const float* __restrict__ x, int n, const float* __restrict__ pmax, int G,
+                                                            const float* __restrict__ delta_ptr,
+                                                            unsigned* __restrict__ cnt, uint2* __restrict__ stage, unsigned* __restrict__ out) {
+    ccomp_body(x, n, pmax, G, *delta_ptr, cnt, stage, out);
+}
 extern "C" __global__ void __launch_bounds__(256) cgather(const unsigned* __restrict__ cnt, int G, const uint2* __restrict__ stage,
                                                           unsigned* __restrict__ out, int cap) {
     __shared__ unsigned s1[8], s2[8];
@@ -308,7 +344,7 @@ int func_max_threads(Fn f) {
 
 struct KeyFn { int a, b, c, d; Fn f; int maxt; };
 std::vector<KeyFn> g_resn, g_addn;
-Fn g_tohost = nullptr, g_tohost4 = nullptr, g_sighost = nullptr;
+Fn g_tohost = nullptr, g_tohost4 = nullptr, g_tohost_dyn = nullptr, g_tohost4_dyn = nullptr, g_sighost = nullptr;
 
 static inline const KeyFn* find_fn(const std::vector<KeyFn>& cache, int a, int b, int c, int d) {
     for (const KeyFn& k : cache) if (k.a == a && k.b == b && k.c == c && k.d == d) return &k;
@@ -399,7 +435,7 @@ void add_rmsnorm(dptr a, dptr b, dptr gain, dptr z_out, dptr y, int B, int n, f3
     launch(k.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
 }
 
-static std::vector<KeyFn> g_moes;
+static std::vector<KeyFn> g_moes, g_moes_dyn;
 void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps) {
     if (n < 1 || n > kMaxWidth) die("moe_sum_rmsnorm: n = %d outside 1..%d", n, kMaxWidth);
     if (k < 0 || k > 32) die("moe_sum_rmsnorm: k = %d outside 0..32", k);
@@ -425,6 +461,20 @@ void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr g
     launch(kf.f, 1, 1, 1, (u32)T, 1, 1, 0, args);
 }
 
+void moe_sum_rmsnorm_dyn(dptr yg, dptr yc, dptr dyn_moe_dev, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps) {
+    if (n < 1 || n > kMaxWidth) die("moe_sum_rmsnorm_dyn: n = %d outside 1..%d", n, kMaxWidth);
+    if (k < 0 || k > 32) die("moe_sum_rmsnorm_dyn: k = %d outside 0..32", k);
+    if (!dyn_moe_dev || !y) die("moe_sum_rmsnorm_dyn: null pointer");
+    const int T = nominal_threads(n);
+    const int per = (n + T - 1) / T;
+    const KeyFn* kfp = find_fn(g_moes_dyn, per, 0, 0, 0);
+    if (!kfp) kfp = &get_fn(g_moes_dyn, MOES_SRC, "moes_dyn", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_moes_dyn_p%d", per));
+    const KeyFn& kf = *kfp;
+    if (kf.maxt < T) die("moe_sum_rmsnorm_dyn: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
+    void* args[] = {&yg, &yc, &dyn_moe_dev, &k, &gain, &z_out, &y, &n, &eps};
+    launch(kf.f, 1, 1, 1, (u32)T, 1, 1, 0, args);
+}
+
 void streams_init_read(dptr S, dptr e, int B, int H, const Read* reads, int n_reads, f32 eps) {
     resn_impl("streams_init_read", true, S, e, B, H, 0, 0, nullptr, nullptr, reads, n_reads, eps);
 }
@@ -438,6 +488,8 @@ static void host_init() {
     Module* m = compile("small_host", HOST_SRC);
     g_tohost = function(m, "tohost");
     g_tohost4 = function(m, "tohost4");
+    g_tohost_dyn = function(m, "tohost_dyn");
+    g_tohost4_dyn = function(m, "tohost4_dyn");
     g_sighost = function(m, "sighost");
 }
 
@@ -449,6 +501,14 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq) {
     launch1(aligned ? g_tohost4 : g_tohost, 1, 1024, src, dst_dev, flag_dev, n, seq);
 }
 
+void to_host_dyn(dptr src, dptr dst_dev, int n, dptr flag_dev, dptr seq_dev) {
+    if (n < 1 || n > kMaxToHost) die("to_host_dyn: n = %d outside 1..%d", n, kMaxToHost);
+    if (!src || !dst_dev || !flag_dev || !seq_dev) die("to_host_dyn: null pointer");
+    host_init();
+    const bool aligned = ((src | dst_dev) & 15) == 0 && n >= 4;
+    launch1(aligned ? g_tohost4_dyn : g_tohost_dyn, 1, 1024, src, dst_dev, flag_dev, n, seq_dev);
+}
+
 void signal_host(dptr flag_dev, u32 seq) {
     if (!flag_dev) die("signal_host: null pointer");
     host_init();
@@ -458,7 +518,7 @@ void signal_host(dptr flag_dev, u32 seq) {
 // ---- GPU candidate selection for sampling
 static const int kCandChunk = 2048;
 static const int kCandMaxN = 1 << 24;
-static Fn g_cmax = nullptr, g_ccomp = nullptr, g_cgather = nullptr;
+static Fn g_cmax = nullptr, g_ccomp = nullptr, g_ccomp_dyn = nullptr, g_cgather = nullptr;
 static int cand_blocks(int n) { return (n + kCandChunk - 1) / kCandChunk; }
 size_t cand_scratch_bytes(int n) {
     const size_t G = (size_t)cand_blocks(n);
@@ -474,12 +534,31 @@ void logits_cand(dptr x, int n, f32 delta, dptr scratch, dptr out, int cap) {
         Module* m = compile("small_cand", CAND_SRC);
         g_cmax = function(m, "cmax");
         g_ccomp = function(m, "ccomp");
+        g_ccomp_dyn = function(m, "ccomp_dyn");
         g_cgather = function(m, "cgather");
     }
     int G = cand_blocks(n);
     dptr pmax = scratch, cnt = scratch + (dptr)G * 4, stage = scratch + (dptr)(((size_t)G * 8 + 15) & ~(size_t)15);
     launch1(g_cmax, (u32)G, 256, x, n, pmax);
     launch1(g_ccomp, (u32)G, 256, x, n, pmax, G, delta, cnt, stage, out);
+    launch1(g_cgather, (u32)G, 256, cnt, G, stage, out, cap);
+}
+
+void logits_cand_dyn(dptr x, int n, dptr delta_dev, dptr scratch, dptr out, int cap) {
+    if (n < 1 || n > kCandMaxN) die("logits_cand_dyn: n = %d outside 1..%d", n, kCandMaxN);
+    if (!x || !delta_dev || !scratch || !out) die("logits_cand_dyn: null pointer");
+    if (cap < 0) die("logits_cand_dyn: cap = %d", cap);
+    if (!g_cmax) {
+        Module* m = compile("small_cand", CAND_SRC);
+        g_cmax = function(m, "cmax");
+        g_ccomp = function(m, "ccomp");
+        g_ccomp_dyn = function(m, "ccomp_dyn");
+        g_cgather = function(m, "cgather");
+    }
+    int G = cand_blocks(n);
+    dptr pmax = scratch, cnt = scratch + (dptr)G * 4, stage = scratch + (dptr)(((size_t)G * 8 + 15) & ~(size_t)15);
+    launch1(g_cmax, (u32)G, 256, x, n, pmax);
+    launch1(g_ccomp_dyn, (u32)G, 256, x, n, pmax, G, delta_dev, cnt, stage, out);
     launch1(g_cgather, (u32)G, 256, cnt, G, stage, out, cap);
 }
 

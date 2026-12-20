@@ -246,24 +246,50 @@ __device__ __forceinline__ void append_row(const float* __restrict__ qkv, const 
 }
 
 // Block i appends row i. hist != 0: it also clears the three selection histograms of batch row i.
+__device__ __forceinline__ void attn_append_body(const float* __restrict__ qkv, const float* __restrict__ ikw,
+                                                 cache_t* __restrict__ K, cache_t* __restrict__ V, cache_t* __restrict__ IK,
+                                                 const float* __restrict__ knw, const float* __restrict__ knb,
+                                                 unsigned* __restrict__ hist, int pos0, float eps) {
+    __shared__ float red[NWARP];
+    if (hist) for (int x = threadIdx.x; x < 3 * NB; x += AT) hist[(size_t)blockIdx.x * 3 * NB + x] = 0u;
+    append_row(qkv, ikw, K, V, IK, knw, knb, pos0, blockIdx.x, eps, red);
+}
 extern "C" __global__ void attn_append(const float* __restrict__ qkv, const float* __restrict__ ikw,
                                        cache_t* __restrict__ K, cache_t* __restrict__ V, cache_t* __restrict__ IK,
                                        const float* __restrict__ knw, const float* __restrict__ knb,
                                        unsigned* __restrict__ hist, int pos0, float eps) {
-    __shared__ float red[NWARP];
-    if (hist) for (int x = threadIdx.x; x < 3 * NB; x += AT) hist[(size_t)blockIdx.x * 3 * NB + x] = 0u;
-    append_row(qkv, ikw, K, V, IK, knw, knb, pos0, blockIdx.x, eps, red);
+    attn_append_body(qkv, ikw, K, V, IK, knw, knb, hist, pos0, eps);
+}
+__device__ __forceinline__ void calc_jn(int pos0, int use_topk, int& J, int& nblk) {
+    const int Llast = pos0 + 1;
+    const int nmax = use_topk ? TOPK : Llast;
+    int j = ((nmax + NBLK_TGT - 1) / NBLK_TGT + 7) / 8 * 8;
+    if (j < 8) j = 8;
+    if (j > JMAX) j = JMAX;
+    J = j;
+    nblk = (nmax + j - 1) / j;
+}
+__device__ __forceinline__ int calc_sj(int pos0) {
+    const int Llast = pos0 + 1;
+    int sj = ((Llast + SBMAX - 1) / SBMAX + 7) / 8 * 8;
+    return sj < 8 ? 8 : sj;
+}
+extern "C" __global__ void attn_append_dyn(const float* __restrict__ qkv, const float* __restrict__ ikw,
+                                           cache_t* __restrict__ K, cache_t* __restrict__ V, cache_t* __restrict__ IK,
+                                           const float* __restrict__ knw, const float* __restrict__ knb,
+                                           unsigned* __restrict__ hist, const int* __restrict__ pos0_ptr, float eps) {
+    attn_append_body(qkv, ikw, K, V, IK, knw, knb, hist, *pos0_ptr, eps);
 }
 
 // Block (c, i): c < nblk -> partial attention of batch row i over the rows [c*J, c*J+J) of its context (through the
 // index list `sel` if given). c == nblk -> append row i to the caches (fp32 caches only).
 // A context row r is read from the cache if r < pos_cache, else from qkv row (r - pos_cache) (fp32 caches only: FP8
 // rows always come from the cache, which attn_append has filled before).
-extern "C" __global__ void attn_part(const float* __restrict__ qkv, const float* __restrict__ ikw,
-                                     cache_t* __restrict__ K, cache_t* __restrict__ V, cache_t* __restrict__ IK,
-                                     const float* __restrict__ knw, const float* __restrict__ knb,
-                                     const int* __restrict__ sel, float* __restrict__ part,
-                                     int pos0, int pos_cache, int J, int nblk, float eps)
+__device__ __forceinline__ void attn_part_body(const float* __restrict__ qkv, const float* __restrict__ ikw,
+                                               cache_t* __restrict__ K, cache_t* __restrict__ V, cache_t* __restrict__ IK,
+                                               const float* __restrict__ knw, const float* __restrict__ knb,
+                                               const int* __restrict__ sel, float* __restrict__ part,
+                                               int pos0, int pos_cache, int J, int nblk, float eps)
 {
     const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     __shared__ float sRed[NWARP];
@@ -352,9 +378,26 @@ extern "C" __global__ void attn_part(const float* __restrict__ qkv, const float*
         for (int h = 0; h < NH; h++) P[2 * NH + h * HD + d] = acc[h];
     }
 }
+extern "C" __global__ void attn_part(const float* __restrict__ qkv, const float* __restrict__ ikw,
+                                     cache_t* __restrict__ K, cache_t* __restrict__ V, cache_t* __restrict__ IK,
+                                     const float* __restrict__ knw, const float* __restrict__ knb,
+                                     const int* __restrict__ sel, float* __restrict__ part,
+                                     int pos0, int pos_cache, int J, int nblk, float eps) {
+    attn_part_body(qkv, ikw, K, V, IK, knw, knb, sel, part, pos0, pos_cache, J, nblk, eps);
+}
+extern "C" __global__ void attn_part_dyn(const float* __restrict__ qkv, const float* __restrict__ ikw,
+                                         cache_t* __restrict__ K, cache_t* __restrict__ V, cache_t* __restrict__ IK,
+                                         const float* __restrict__ knw, const float* __restrict__ knb,
+                                         const int* __restrict__ sel, float* __restrict__ part,
+                                         const int* __restrict__ pos0_ptr, int use_topk, float eps) {
+    const int pos0 = *pos0_ptr;
+    int J = 8, nblk = 1;
+    calc_jn(pos0, use_topk, J, nblk);
+    attn_part_body(qkv, ikw, K, V, IK, knw, knb, sel, part, pos0, 0x7fffffff, J, nblk, eps);
+}
 
 // Block (h, i): combine the ceil(n/J) partial records of head h of batch row i into the softmax-weighted sum.
-extern "C" __global__ void attn_comb(const float* __restrict__ part, float* __restrict__ o, int pos0, int J, int use_topk)
+__device__ __forceinline__ void attn_comb_body(const float* __restrict__ part, float* __restrict__ o, int pos0, int J, int use_topk)
 {
     const int h = blockIdx.x, i = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int L = pos0 + i + 1;
@@ -388,6 +431,15 @@ extern "C" __global__ void attn_comb(const float* __restrict__ part, float* __re
         o[(size_t)i * NH * HD + h * HD + d] = acc * inv;
     }
 }
+extern "C" __global__ void attn_comb(const float* __restrict__ part, float* __restrict__ o, int pos0, int J, int use_topk) {
+    attn_comb_body(part, o, pos0, J, use_topk);
+}
+extern "C" __global__ void attn_comb_dyn(const float* __restrict__ part, float* __restrict__ o, const int* __restrict__ pos0_ptr, int use_topk) {
+    const int pos0 = *pos0_ptr;
+    int J = 8, nblk = 1;
+    calc_jn(pos0, use_topk, J, nblk);
+    attn_comb_body(part, o, pos0, J, use_topk);
+}
 
 // order-preserving map float bits -> unsigned (larger float = larger key); -0 is mapped like +0 and a NaN (either
 // sign) like -inf: a NaN score ranks last, ties with -inf resolved toward the lower position, exactly as ref/ncref.py
@@ -402,9 +454,9 @@ __device__ __forceinline__ unsigned fkey(unsigned u) {
 // Indexer scores of batch row i (only if its context exceeds TOPK) for the candidates [c*SJ, c*SJ+SJ) < L:
 //   score[j] = sum_g (w_g / sqrt(ID*IH)) * relu(iq_g . IK_j)
 // hist != 0: the block also adds its candidates to the level-1 histogram of row i (top 11 bits of the key).
-extern "C" __global__ void attn_score(const float* __restrict__ iq, const float* __restrict__ ikw,
-                                      const cache_t* __restrict__ IK, float* __restrict__ score,
-                                      unsigned* __restrict__ hist, int pos0, int maxctx, int SJ)
+__device__ __forceinline__ void attn_score_body(const float* __restrict__ iq, const float* __restrict__ ikw,
+                                                const cache_t* __restrict__ IK, float* __restrict__ score,
+                                                unsigned* __restrict__ hist, int pos0, int maxctx, int SJ)
 {
     const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int L = pos0 + i + 1;
@@ -530,11 +582,22 @@ extern "C" __global__ void attn_score(const float* __restrict__ iq, const float*
         for (int b = t; b < NB; b += AT) { const unsigned v = sHist[b]; if (v) atomicAdd(&H[b], v); }
     }
 }
+extern "C" __global__ void attn_score(const float* __restrict__ iq, const float* __restrict__ ikw,
+                                      const cache_t* __restrict__ IK, float* __restrict__ score,
+                                      unsigned* __restrict__ hist, int pos0, int maxctx, int SJ) {
+    attn_score_body(iq, ikw, IK, score, hist, pos0, maxctx, SJ);
+}
+extern "C" __global__ void attn_score_dyn(const float* __restrict__ iq, const float* __restrict__ ikw,
+                                          const cache_t* __restrict__ IK, float* __restrict__ score,
+                                          unsigned* __restrict__ hist, const int* __restrict__ pos0_ptr, int maxctx) {
+    const int pos0 = *pos0_ptr;
+    attn_score_body(iq, ikw, IK, score, hist, pos0, maxctx, calc_sj(pos0));
+}
 
 // Block i: the TOPK candidates of [0, L) with the highest score, ties -> lower index, written in ascending order.
 // Rows whose context is <= TOPK get the identity list. MSB-first radix select (4 passes of 8 bits) for the key of the
 // TOPK-th largest score, then two counting passes + prefix sums for a deterministic, ordered compaction.
-extern "C" __global__ void attn_select(const float* __restrict__ score, int* __restrict__ sel, int pos0, int maxctx)
+__device__ __forceinline__ void attn_select_body(const float* __restrict__ score, int* __restrict__ sel, int pos0, int maxctx)
 {
     const int i = blockIdx.x, t = threadIdx.x;
     const int L = pos0 + i + 1;
@@ -599,6 +662,12 @@ extern "C" __global__ void attn_select(const float* __restrict__ score, int* __r
         if (take) out[w++] = j;
     }
 }
+extern "C" __global__ void attn_select(const float* __restrict__ score, int* __restrict__ sel, int pos0, int maxctx) {
+    attn_select_body(score, sel, pos0, maxctx);
+}
+extern "C" __global__ void attn_select_dyn(const float* __restrict__ score, int* __restrict__ sel, const int* __restrict__ pos0_ptr, int maxctx) {
+    attn_select_body(score, sel, *pos0_ptr, maxctx);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Large-context selection: the same result as attn_select, computed by the whole grid (c, i) that scored the
@@ -628,8 +697,8 @@ __device__ __forceinline__ void hfind(const unsigned* __restrict__ H, unsigned r
 }
 
 // level 2 or 3 of the histogram refinement
-extern "C" __global__ void attn_sel_hist(const float* __restrict__ score, unsigned* __restrict__ hist, unsigned* __restrict__ st,
-                                         int pos0, int maxctx, int SJ, int level)
+__device__ __forceinline__ void attn_sel_hist_body(const float* __restrict__ score, unsigned* __restrict__ hist, unsigned* __restrict__ st,
+                                                   int pos0, int maxctx, int SJ, int level)
 {
     const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x;
     const int L = pos0 + i + 1;
@@ -666,9 +735,18 @@ extern "C" __global__ void attn_sel_hist(const float* __restrict__ score, unsign
     unsigned* Ho = H + (size_t)(level - 1) * NB;
     for (int b = t; b < NB; b += AT) { const unsigned v = sH[b]; if (v) atomicAdd(&Ho[b], v); }
 }
+extern "C" __global__ void attn_sel_hist(const float* __restrict__ score, unsigned* __restrict__ hist, unsigned* __restrict__ st,
+                                         int pos0, int maxctx, int SJ, int level) {
+    attn_sel_hist_body(score, hist, st, pos0, maxctx, SJ, level);
+}
+extern "C" __global__ void attn_sel_hist_dyn(const float* __restrict__ score, unsigned* __restrict__ hist, unsigned* __restrict__ st,
+                                             const int* __restrict__ pos0_ptr, int maxctx, int level) {
+    const int pos0 = *pos0_ptr;
+    attn_sel_hist_body(score, hist, st, pos0, maxctx, calc_sj(pos0), level);
+}
 
-extern "C" __global__ void attn_sel_count(const float* __restrict__ score, const unsigned* __restrict__ hist, unsigned* __restrict__ st,
-                                          int* __restrict__ cntbuf, int pos0, int maxctx, int SJ)
+__device__ __forceinline__ void attn_sel_count_body(const float* __restrict__ score, const unsigned* __restrict__ hist, unsigned* __restrict__ st,
+                                                    int* __restrict__ cntbuf, int pos0, int maxctx, int SJ)
 {
     const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x;
     const int L = pos0 + i + 1;
@@ -698,9 +776,18 @@ extern "C" __global__ void attn_sel_count(const float* __restrict__ score, const
         cntbuf[((size_t)i * SBMAX + c) * 2 + 1] = eq;
     }
 }
+extern "C" __global__ void attn_sel_count(const float* __restrict__ score, const unsigned* __restrict__ hist, unsigned* __restrict__ st,
+                                          int* __restrict__ cntbuf, int pos0, int maxctx, int SJ) {
+    attn_sel_count_body(score, hist, st, cntbuf, pos0, maxctx, SJ);
+}
+extern "C" __global__ void attn_sel_count_dyn(const float* __restrict__ score, const unsigned* __restrict__ hist, unsigned* __restrict__ st,
+                                              int* __restrict__ cntbuf, const int* __restrict__ pos0_ptr, int maxctx) {
+    const int pos0 = *pos0_ptr;
+    attn_sel_count_body(score, hist, st, cntbuf, pos0, maxctx, calc_sj(pos0));
+}
 
-extern "C" __global__ void attn_sel_write(const float* __restrict__ score, const unsigned* __restrict__ st,
-                                          const int* __restrict__ cntbuf, int* __restrict__ sel, int pos0, int maxctx, int SJ)
+__device__ __forceinline__ void attn_sel_write_body(const float* __restrict__ score, const unsigned* __restrict__ st,
+                                                    const int* __restrict__ cntbuf, int* __restrict__ sel, int pos0, int maxctx, int SJ)
 {
     const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x;
     const int L = pos0 + i + 1;
@@ -743,6 +830,15 @@ extern "C" __global__ void attn_sel_write(const float* __restrict__ score, const
         if (take) out[w++] = j0 + jj;
     }
 }
+extern "C" __global__ void attn_sel_write(const float* __restrict__ score, const unsigned* __restrict__ st,
+                                          const int* __restrict__ cntbuf, int* __restrict__ sel, int pos0, int maxctx, int SJ) {
+    attn_sel_write_body(score, st, cntbuf, sel, pos0, maxctx, SJ);
+}
+extern "C" __global__ void attn_sel_write_dyn(const float* __restrict__ score, const unsigned* __restrict__ st,
+                                              const int* __restrict__ cntbuf, int* __restrict__ sel, const int* __restrict__ pos0_ptr, int maxctx) {
+    const int pos0 = *pos0_ptr;
+    attn_sel_write_body(score, st, cntbuf, sel, pos0, maxctx, calc_sj(pos0));
+}
 )CUDA";
 
 // ---------------------------------------------------------------------------------------------- host side
@@ -759,6 +855,8 @@ static const size_t CHUNK_DEFAULT = 2u << 20;   // default growth step of one ca
 struct AttShared {
     Fn part = nullptr, comb = nullptr, append = nullptr, score = nullptr, select = nullptr;
     Fn sel_hist = nullptr, sel_count = nullptr, sel_write = nullptr;
+    Fn part_dyn = nullptr, comb_dyn = nullptr, append_dyn = nullptr, score_dyn = nullptr, select_dyn = nullptr;
+    Fn sel_hist_dyn = nullptr, sel_count_dyn = nullptr, sel_write_dyn = nullptr;
     int jmax = 0, nblkmax = 0;
     dptr dpart = 0, dscore = 0, dsel = 0, dhist = 0, dst = 0, dcnt = 0;
     int refs = 0;
@@ -877,7 +975,7 @@ static AttShared* get_shared(const AttDims& d, int max_ctx, const AttOpts& o) {
         strf("NH=%d", d.heads), strf("HD=%d", d.head_dim), strf("ID=%d", d.idx_dim), strf("IH=%d", d.idx_heads),
         strf("TOPK=%d", d.idx_topk), strf("AT=%d", ATT_THREADS), strf("ST=%d", SEL_THREADS),
         strf("JMAX=%d", jmax), strf("NBLKMAX=%d", nblkmax), strf("QSH=%d", qsh),
-        strf("FP8=%d", o.fp8 ? 1 : 0), strf("FP8Q=%d", o.fp8_query ? 1 : 0), strf("SBMAX=%d", SBMAX)};
+        strf("FP8=%d", o.fp8 ? 1 : 0), strf("FP8Q=%d", o.fp8_query ? 1 : 0), strf("SBMAX=%d", SBMAX), strf("NBLK_TGT=%d", NBLK_TARGET)};
     std::string key = strf("ctx=%d;", max_ctx);
     for (auto& s : defs) key += s + ";";
     auto& map = shared_map();
@@ -895,6 +993,14 @@ static AttShared* get_shared(const AttDims& d, int max_ctx, const AttOpts& o) {
     s->sel_hist = function(m, "attn_sel_hist");
     s->sel_count = function(m, "attn_sel_count");
     s->sel_write = function(m, "attn_sel_write");
+    s->part_dyn = function(m, "attn_part_dyn");
+    s->comb_dyn = function(m, "attn_comb_dyn");
+    s->append_dyn = function(m, "attn_append_dyn");
+    s->score_dyn = function(m, "attn_score_dyn");
+    s->select_dyn = function(m, "attn_select_dyn");
+    s->sel_hist_dyn = function(m, "attn_sel_hist_dyn");
+    s->sel_count_dyn = function(m, "attn_sel_count_dyn");
+    s->sel_write_dyn = function(m, "attn_sel_write_dyn");
     s->jmax = jmax;
     s->nblkmax = nblkmax;
     s->defs = defs;
@@ -1084,6 +1190,56 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
         launch(s->comb, (u32)d.heads, (u32)B, 1, ATT_THREADS, 1, 1, 0, cargs);
     }
     a->len = pos0 + B;
+}
+
+int attn_big_from(const AttCore* a) { return a->big_from; }
+
+void attn_advance_len(AttCore* a, int pos0, int B) {
+    if (B < 1 || B > NC_MAX_B) die("attn_advance_len: B=%d outside 1..%d", B, NC_MAX_B);
+    if (pos0 < 0 || pos0 > a->len) die("attn_advance_len: pos0=%d but the cache holds %d rows", pos0, a->len);
+    if (pos0 + B > a->max_ctx) die("attn_advance_len: context %d exceeds max_ctx=%d", pos0 + B, a->max_ctx);
+    a->len = pos0 + B;
+}
+
+void attn_step_dyn(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, dptr pos0_dev, bool sparse, bool big) {
+    const AttDims& d = a->d;
+    AttShared* s = a->sh;
+    if (!qkv || !ikw || !o || !pos0_dev) die("attn_step_dyn: null device pointer");
+    f32 eps = d.idx_eps;
+    dptr nohist = 0;
+    if (!sparse) {
+        dptr sel = 0;
+        launch1(s->append_dyn, 1u, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, nohist, pos0_dev, eps);
+        int use_topk = 0;
+        void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0_dev, &use_topk, &eps};
+        launch(s->part_dyn, (u32)s->nblkmax, 1, 1, ATT_THREADS, 1, 1, 0, args);
+        void* cargs[] = {&s->dpart, &o, &pos0_dev, &use_topk};
+        launch(s->comb_dyn, (u32)d.heads, 1, 1, ATT_THREADS, 1, 1, 0, cargs);
+    } else {
+        if (!iq) die("attn_step_dyn: sparse regime needs iq != 0");
+        dptr hist = big ? s->dhist : 0;
+        launch1(s->append_dyn, 1u, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, hist, pos0_dev, eps);
+        int maxctx = a->max_ctx;
+        void* sargs[] = {&iq, &ikw, &a->IK, &s->dscore, &hist, &pos0_dev, &maxctx};
+        launch(s->score_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, sargs);
+        if (!big) {
+            launch1(s->select_dyn, 1u, (u32)SEL_THREADS, s->dscore, s->dsel, pos0_dev, maxctx);
+        } else {
+            for (int level = 2; level <= 3; level++) {
+                void* hargs[] = {&s->dscore, &s->dhist, &s->dst, &pos0_dev, &maxctx, &level};
+                launch(s->sel_hist_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, hargs);
+            }
+            void* kargs[] = {&s->dscore, &s->dhist, &s->dst, &s->dcnt, &pos0_dev, &maxctx};
+            launch(s->sel_count_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, kargs);
+            void* wargs[] = {&s->dscore, &s->dst, &s->dcnt, &s->dsel, &pos0_dev, &maxctx};
+            launch(s->sel_write_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, wargs);
+        }
+        int use_topk = 1;
+        void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &s->dsel, &s->dpart, &pos0_dev, &use_topk, &eps};
+        launch(s->part_dyn, (u32)s->nblkmax, 1, 1, ATT_THREADS, 1, 1, 0, args);
+        void* cargs[] = {&s->dpart, &o, &pos0_dev, &use_topk};
+        launch(s->comb_dyn, (u32)d.heads, 1, 1, ATT_THREADS, 1, 1, 0, cargs);
+    }
 }
 
 void attn_reset(AttCore* a) {

@@ -1839,21 +1839,93 @@ static void test_session(const std::string& root) {
     DeleteFileA(tmp.c_str());
 }
 
+static void test_cuda_graph(const std::string& root) {
+    if (!gpu::graph_available()) { printf("cuda_graph: unavailable on this driver, SKIPPED\n"); return; }
+    for (const char* model : {"te_a", "te_k"}) {
+        Checkpoint ck = Checkpoint::open(root + "\\build\\" + model);
+        const ModelConfig& c = ck.cfg;
+        std::vector<int> ids;
+        for (int t = 0; t < 24; t++) ids.push_back((t * 37 + 13) % c.vocab);
+        for (int la : {0, 4}) {
+            auto opts = [&](bool cg) {
+                EngineOptions eo;
+                eo.verbose = false;
+                eo.vram_slots = c.n_moe * c.n_experts;
+                eo.max_ctx = 64;
+                eo.sched = 1;
+                eo.fuse = true;
+                eo.fuse_db = true;
+                eo.rank_sum = true;
+                eo.cuda_graph = cg;
+                eo.lookahead = la;
+                eo.lookahead_depth = la ? 2 : 1;
+                return eo;
+            };
+            Engine e0(ck, opts(false)), e1(ck, opts(true));
+            DirectOptions d;
+            d.rule = GpuRule::EVEN;
+            DirectProvider p0(ck, d, e0.slab()), p1(ck, d, e1.slab());
+            e0.set_provider(&p0);
+            e1.set_provider(&p1);
+            int bad = 0, rows = 0;
+            for (int rep = 0; rep < 2; rep++) {
+                if (rep == 1) { e0.reset(); e1.reset(); }
+                for (size_t t = 0; t < ids.size(); t++) {
+                    const bool want = (t % 3 != 1) || t + 1 == ids.size();
+                    const bool use_cand = want && (t % 6 == 0);
+                    const f32* l0 = nullptr;
+                    const f32* l1 = nullptr;
+                    if (!want) {
+                        e0.step(ids[t], false);
+                        e1.step(ids[t], false);
+                    } else if (use_cand) {
+                        e0.step_cands(ids[t], -5.0f);
+                        e1.step_cands(ids[t], -5.0f);
+                        l0 = e0.fetch_logits();
+                        l1 = e1.fetch_logits();
+                    } else {
+                        l0 = e0.step(ids[t], true);
+                        l1 = e1.step(ids[t], true);
+                    }
+                    if (want) {
+                        rows++;
+                        if (!l0 || !l1 || memcmp(l0, l1, (size_t)c.vocab * 4) != 0) bad++;
+                    }
+                }
+            }
+            e0.set_provider(nullptr);
+            e1.set_provider(nullptr);
+            check(bad == 0 && rows > 0, "cuda_graph %s la=%d: %d of %d rows differ bit-for-bit (launches off=%.1f on=%.1f)",
+                  model, la, bad, rows, (double)e0.stats().launches / std::max<u64>(1, e0.stats().tokens),
+                  (double)e1.stats().launches / std::max<u64>(1, e1.stats().tokens));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool no_python = false, sched_only = false, rank_only = false, session_only = false;
+    bool no_python = false, sched_only = false, rank_only = false, session_only = false, graph_only = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-python")) no_python = true;
         else if (!strcmp(argv[i], "--sched-only")) sched_only = true;
      // only the schedule tests (needs build\te_a, te_k from a full run)
         else if (!strcmp(argv[i], "--rank-only")) rank_only = true;      // only the rank-order test (needs build\te_a, te_k)
         else if (!strcmp(argv[i], "--session-only")) session_only = true;   // only the session test (needs build\te_a, te_k)
+        else if (!strcmp(argv[i], "--graph-only")) graph_only = true;
         else { printf("unknown option %s\n", argv[i]); return 2; }
     }
     const char* root_e = getenv("NC_ROOT");
     const char* py_e = getenv("NC_PY");
     if (!root_e) die("NC_ROOT is not set (dot-source env.ps1)");
     std::string root = root_e, py = py_e && !no_python ? py_e : "";
+    if (graph_only) {
+        gpu::init();
+        test_cuda_graph(root);
+        gpu::sync();
+        printf("%d checks, %d failed\n", g_checks, g_fails);
+        printf("ALL: %s\n", g_fails ? "FAIL" : "PASS");
+        return g_fails ? 1 : 0;
+    }
     if (session_only) {
         gpu::init();
         test_session(root);
@@ -1894,6 +1966,7 @@ int main(int argc, char** argv) {
         test_schedules(root);
         test_sched_lag(root);
         test_rank_order(root);
+        test_cuda_graph(root);
         test_session(root);
         test_lookahead(root);
         test_wrong_model(root);

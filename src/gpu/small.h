@@ -37,6 +37,8 @@ void add_rmsnorm(dptr a, dptr b, dptr gain, dptr z_out, dptr y, int B, int n, f3
 // yc may be the device address of host-mapped memory (the CPU experts' rows, written by ExpertProvider::finish_y).
 // z_out optional (tracing). 0 <= k <= 32 (k = 0: z = 0), 1 <= n <= 65536.
 void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps);
+struct DynMoe { u32 mask; f32 w[32]; };
+void moe_sum_rmsnorm_dyn(dptr yg, dptr yc, dptr dyn_moe_dev, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps);
 
 // Start of a token. Replaces   streams_init(S, e, B, H) ; residual(S, B, H, 0, 0, 0, 0, reads, n_reads, eps)
 // by one launch: S[b][s][c] = e[b][c] for s = 0..2, then the n_reads (0..4) reads of linear.h's residual() taken from
@@ -59,6 +61,7 @@ void residual_n(dptr S, int B, int H, dptr u, dptr u2, const f32* w, const f32* 
 // 1 <= n <= 2^20 floats (one block of 1024 threads loops over them: meant for a few thousand floats; the bound keeps
 // the single launch in the millisecond range, far below the display watchdog).
 void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq);
+void to_host_dyn(dptr src, dptr dst_dev, int n, dptr flag_dev, dptr seq_dev);
 
 // Writes seq to the host-mapped flag after everything queued before it on the stream (a 1-thread kernel with
 // __threadfence_system()): a host-pollable completion marker that needs no driver call to observe.
@@ -76,5 +79,6 @@ void signal_host(dptr flag_dev, u32 seq);
 size_t cand_scratch_bytes(int n);
 size_t cand_out_bytes(int cap);
 void logits_cand(dptr x, int n, f32 delta, dptr scratch, dptr out, int cap);
+void logits_cand_dyn(dptr x, int n, dptr delta_dev, dptr scratch, dptr out, int cap);
 
 } // namespace nc::gpu

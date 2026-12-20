@@ -9,6 +9,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 
@@ -256,6 +257,22 @@ struct Engine::Impl {
     std::vector<f32> h_yc;
     std::vector<int> g_ranks;
     bool has_moe = false;                          // a MoE block is among the blocks run (an in-step sync point exists)
+    // segmented CUDA Graphs (Phase 2.1, EngineOptions::cuda_graph)
+    std::vector<int> moe_blocks;
+    u8* dyn_h = nullptr; dptr dyn_d = 0;
+    size_t dyn_seq_off = 0, dyn_delta_off = 0, dyn_moe_off = 0;
+    gpu::Stream cap_stream = nullptr;
+    struct GraphSlot { gpu::GraphExec exec = nullptr; bool warmed = false; };
+    std::vector<std::array<GraphSlot, 6>> seg_graphs;
+    std::array<GraphSlot, 18> epi_graphs{};
+    i32* dyn_pos0_h(size_t seg) const { return (i32*)(dyn_h + seg * sizeof(i32)); }
+    dptr dyn_pos0_d(size_t seg) const { return dyn_d + (dptr)(seg * sizeof(i32)); }
+    u32* dyn_seq_h(size_t i) const { return (u32*)(dyn_h + dyn_seq_off + i * sizeof(u32)); }
+    dptr dyn_seq_d(size_t i) const { return dyn_d + (dptr)(dyn_seq_off + i * sizeof(u32)); }
+    f32* dyn_delta_h() const { return (f32*)(dyn_h + dyn_delta_off); }
+    dptr dyn_delta_d() const { return dyn_d + (dptr)dyn_delta_off; }
+    gpu::DynMoe* dyn_moe_h(size_t i) const { return (gpu::DynMoe*)(dyn_h + dyn_moe_off + i * 256); }
+    dptr dyn_moe_d(size_t i) const { return dyn_d + (dptr)(dyn_moe_off + i * 256); }
     // GPU candidates for sampling
     dptr cand_scr = 0, cand_out = 0;
     std::vector<u32> h_cand;
@@ -539,7 +556,8 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     m.h_ids.resize((size_t)std::max(c.top_k, 1));
     m.h_w.resize((size_t)std::max(c.top_k, 1));
     // schedule D: host-mapped buffers (small; page-locked, cached for the host)
-    for (int b = 0; b < n_run_; b++) m.has_moe |= m.blk[(size_t)b].spec.ffn == 'E';
+    for (int b = 0; b < n_run_; b++)
+        if (m.blk[(size_t)b].spec.ffn == 'E') { m.has_moe = true; m.moe_blocks.push_back(b); }
     if (opt_.sched != 0 && opt_.sched != 1) die("engine: sched = %d (0 = old, 1 = D)", opt_.sched);
     {
         m.gd_h = (f32*)gpu::alloc_mapped(gd_floats * sizeof(f32), &m.gd_d);
@@ -550,6 +568,17 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.emb_h = (f32*)gpu::alloc_mapped(H * sizeof(f32), &m.emb_d);
         m.yc_h = (f32*)gpu::alloc_mapped((size_t)std::max(c.n_moe, 1) * kl * sizeof(f32), &m.yc_d);
         memset(m.yc_h, 0, (size_t)std::max(c.n_moe, 1) * kl * sizeof(f32));
+        if (m.has_moe) {
+            const size_t M = m.moe_blocks.size();
+            auto al64 = [](size_t v) { return (v + 63) & ~(size_t)63; };
+            m.dyn_seq_off = al64((M + 1) * sizeof(i32));
+            m.dyn_delta_off = al64(m.dyn_seq_off + M * sizeof(u32));
+            m.dyn_moe_off = al64(m.dyn_delta_off + sizeof(f32));
+            const size_t dyn_bytes = m.dyn_moe_off + M * 256;
+            m.dyn_h = (u8*)gpu::alloc_mapped(dyn_bytes, &m.dyn_d);
+            memset(m.dyn_h, 0, dyn_bytes);
+            m.seg_graphs.resize(M);
+        }
     }
     // GPU candidates for sampling
     if (opt_.cand_cap < 1) die("engine: cand_cap = %d", opt_.cand_cap);
@@ -625,7 +654,13 @@ Engine::~Engine() {
     for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
                    m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd})
         if (p) gpu::release(p);
-    for (void* p : {(void*)m.gd_h, (void*)m.flag_h, (void*)m.zc_h, (void*)m.emb_h, (void*)m.yc_h})      // after gpu::sync() above
+    for (auto& arr : m.seg_graphs)
+        for (auto& gs : arr)
+            if (gs.exec) { gpu::graph_destroy(gs.exec); gs.exec = nullptr; }
+    for (auto& gs : m.epi_graphs)
+        if (gs.exec) { gpu::graph_destroy(gs.exec); gs.exec = nullptr; }
+    if (m.cap_stream) { gpu::stream_destroy(m.cap_stream); m.cap_stream = nullptr; }
+    for (void* p : {(void*)m.gd_h, (void*)m.flag_h, (void*)m.zc_h, (void*)m.emb_h, (void*)m.yc_h, (void*)m.dyn_h})      // after gpu::sync() above
         if (p) gpu::free_pinned(p);
     delete m_;
 }
@@ -814,12 +849,16 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
     lap(PH_EMBED);
     gpu::Read rd[4];
     int nr = next_reads(-1, want_logits, rd);
-    if (fz) gpu::streams_init_read(m.S, emb, B, H, rd, nr, eps);
-    else {
-        gpu::streams_init(m.S, emb, B, H);
-        gpu::residual(m.S, B, H, 0, 0, nullptr, nullptr, rd, nr, eps);
+    const bool need_eager_init = !(opt_.cuda_graph && gpu::graph_available() && sD && rk && fz && !trace && !opt_.time_attn &&
+                                   m.has_moe && m.moe_blocks.size() >= 2 && m.dyn_h != nullptr);
+    if (need_eager_init) {
+        if (fz) gpu::streams_init_read(m.S, emb, B, H, rd, nr, eps);
+        else {
+            gpu::streams_init(m.S, emb, B, H);
+            gpu::residual(m.S, B, H, 0, 0, nullptr, nullptr, rd, nr, eps);
+        }
+        if (trace) tr("emb", emb, (size_t)H);
     }
-    if (trace) tr("emb", emb, (size_t)H);
 
     // ---- pieces of a block, shared by both orders
     // the mixer of block b: m.x -> m.u
@@ -976,6 +1015,259 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
         }
         lap(PH_LOOKAHEAD);
     };
+
+    if (!need_eager_init) {
+        const size_t M = m.moe_blocks.size();
+        const int L = c.latent, K = c.top_k;
+        const size_t kl = (size_t)K * (size_t)L;
+        int big_from = 1;
+        for (const Blk& bk : m.blk)
+            if (bk.att) { big_from = gpu::attn_big_from(bk.att); break; }
+        const bool sparse = pos_ + 1 > c.idx_topk;
+        const bool big = sparse && (pos_ + 1 >= big_from);
+        const int att_mode = !sparse ? 0 : (big ? 2 : 1);
+        const int seg_var = (la_on ? 3 : 0) + att_mode;
+        const int logit_mode = !want_logits ? 0 : (cand_mode ? 2 : 1);
+        const int epi_var = seg_var * 3 + logit_mode;
+
+        auto queue_mixer_dyn = [&](int b, dptr pos0_dev) {
+            Blk& k = m.blk[(size_t)b];
+            if (k.spec.mixer == 'M') {
+                if (k.db_fused) {
+                    gpu::mv(k.wqkvg, m.x, m.qkvg, B);
+                    gpu::gdp_step(k.gdp, m.qkvg, m.qkvg + (dptr)gpu::gdp_dims(k.gdp).qkvg_cols() * sizeof(f32), m.y, B);
+                } else {
+                    gpu::mv(k.wqkvg, m.x, m.qkvg, B);
+                    gpu::mv(k.wdb, m.x, m.db, B);
+                    gpu::gdp_step(k.gdp, m.qkvg, m.db, m.y, B);
+                }
+                gpu::mv(k.wo, m.y, m.u, B);
+            } else {
+                gpu::mv(k.wqkv, m.x, m.qkv, B);
+                gpu::mv(k.idx_wkw, m.x, m.ikw, B);
+                if (sparse) {
+                    gpu::layernorm(m.x, gpu::attn_qn_w(k.att), gpu::attn_qn_b(k.att), m.xn, B, H, c.idx_eps);
+                    gpu::mv(k.idx_wq, m.xn, m.iq, B);
+                }
+                gpu::attn_step_dyn(k.att, m.qkv, m.ikw, sparse ? m.iq : 0, m.o, pos0_dev, sparse, big);
+                gpu::mv(k.wo, m.o, m.u, B);
+            }
+        };
+        auto write_read_g = [&](dptr u, dptr u2, const f32* w, const f32* rho, const gpu::Read* r, int n) {
+            gpu::residual_n(m.S, B, H, u, u2, w, rho, r, n, eps);
+        };
+        auto queue_non_moe = [&](int b, dptr pos0_dev, bool wl) {
+            Blk& k = m.blk[(size_t)b];
+            queue_mixer_dyn(b, pos0_dev);
+            gpu::Read rloc[4];
+            if (k.spec.ffn == 0) {
+                const int nloc = next_reads(b, wl, rloc);
+                write_read_g(m.u, 0, k.c_mix.w, k.c_mix.rho, rloc, nloc);
+            } else {
+                gpu::Read rf;
+                memcpy(rf.r, k.c_ffn.r, sizeof(rf.r));
+                rf.gain = k.g_ffn;
+                rf.out = m.f;
+                write_read_g(m.u, 0, k.c_mix.w, k.c_mix.rho, &rf, 1);
+                const int nloc = next_reads(b, wl, rloc);
+                gpu::ffn(k.w1, k.w2, m.f, m.ftmp, m.u2, B, c.act_clamp);
+                write_read_g(m.u2, 0, k.c_ffn.w, k.c_ffn.rho, rloc, nloc);
+            }
+        };
+        auto queue_router_g = [&](int b) -> size_t {
+            Blk& k = m.blk[(size_t)b];
+            const int E = c.n_experts;
+            gpu::mv(k.gate_down, m.xs, m.gd, B);
+            int nla = 0;
+            if (la_on && k.la_tgt[0] >= 0) {
+                gpu::Read lr[2];
+                for (; nla < opt_.lookahead_depth && k.la_tgt[nla] >= 0; nla++) {
+                    const Blk& t = m.blk[(size_t)k.la_tgt[nla]];
+                    memcpy(lr[nla].r, t.r_sc, sizeof(lr[nla].r));
+                    lr[nla].gain = t.g_sc;
+                    lr[nla].out = m.xla[nla];
+                }
+                if (m.la_folded != b) gpu::residual(m.S, B, H, 0, 0, nullptr, nullptr, lr, nla, eps);
+                for (int i = 0; i < nla; i++)
+                    gpu::mv(m.blk[(size_t)k.la_tgt[i]].gate, m.xla[i], m.gd + (dptr)(m.la_off + (size_t)i * (size_t)E) * sizeof(f32), B);
+            }
+            return nla ? m.la_off + (size_t)nla * (size_t)E : (size_t)(E + L);
+        };
+        auto queue_moe_pre_sync = [&](int b, dptr pos0_dev, dptr seq_dev) {
+            Blk& k = m.blk[(size_t)b];
+            const size_t n_rd = queue_router_g(b);
+            gpu::to_host_dyn(m.gd, m.gd_d, (int)n_rd, m.flag_d, seq_dev);
+            queue_mixer_dyn(b, pos0_dev);
+            gpu::Read rf;
+            memcpy(rf.r, k.c_ffn.r, sizeof(rf.r));
+            rf.gain = k.g_ffn;
+            rf.out = m.f;
+            write_read_g(m.u, 0, k.c_mix.w, k.c_mix.rho, &rf, 1);
+            gpu::ffn(k.sw1, k.sw2, m.f, m.ftmp, m.u2, B, c.act_clamp);
+        };
+        auto run_seg = [&](Impl::GraphSlot& gs, auto&& fn) {
+            if (gs.exec) {
+                gpu::graph_launch(gs.exec);
+            } else if (!gs.warmed) {
+                fn();
+                gs.warmed = true;
+            } else {
+                if (!m.cap_stream) m.cap_stream = gpu::stream_create(true);
+                {
+                    gpu::StreamScope sc(m.cap_stream);
+                    gpu::graph_begin_capture(m.cap_stream);
+                    fn();
+                    gs.exec = gpu::graph_end_capture(m.cap_stream);
+                }
+                gpu::graph_launch(gs.exec);
+            }
+        };
+        auto finish_moe_host = [&](size_t i, u32 seq) {
+            const int b = m.moe_blocks[i];
+            Blk& k = m.blk[(size_t)b];
+            lap(PH_QUEUE);
+            gpu::flush();
+            wait_flag(m.flag_h, seq);
+            const f32* gd_src = m.gd_h;
+            lap(PH_SYNC_A);
+            int n_gpu = 0;
+            bool cpu = false;
+            route(b, gd_src, &n_gpu, &cpu);
+            lap(PH_ROUTE);
+            f32* yrow = m.yc_h + (size_t)k.spec.moe_ord * kl;
+            if (cpu && opt_.cpu_early) prov_->start_cpu(gd_src + c.n_experts, yrow);
+            queue_experts(n_gpu);
+            if (cpu && opt_.flush) gpu::flush();
+            if (la_on) lookahead_host(b, gd_src);
+            if (cpu) {
+                lap(PH_QUEUE);
+                prov_->finish_y(gd_src + c.n_experts, yrow);
+                lap(PH_FINISH);
+            }
+        };
+
+        // Segment 0 (Prologue)
+        {
+            const int b0 = m.moe_blocks[0];
+            *m.dyn_pos0_h(0) = pos_;
+            const u32 seq = ++m.seq;
+            *m.dyn_seq_h(0) = seq;
+            const dptr p0d = m.dyn_pos0_d(0), seqd = m.dyn_seq_d(0);
+            run_seg(m.seg_graphs[0][(size_t)seg_var], [&] {
+                m.la_folded = -1;
+                gpu::Read r0[4];
+                const int nr0 = next_reads(-1, false, r0);
+                gpu::streams_init_read(m.S, emb, B, H, r0, nr0, eps);
+                for (int bb = 0; bb < b0; bb++) queue_non_moe(bb, p0d, false);
+                queue_moe_pre_sync(b0, p0d, seqd);
+            });
+            finish_moe_host(0, seq);
+        }
+
+        // Segments 1..M-1 (Inter-MoE)
+        for (size_t i = 1; i < M; i++) {
+            const int bp = m.moe_blocks[i - 1], b = m.moe_blocks[i];
+            const Blk& kp = m.blk[(size_t)bp];
+            gpu::DynMoe* dm = m.dyn_moe_h(i - 1);
+            dm->mask = gmask;
+            for (int q = 0; q < K; q++) dm->w[q] = m.h_w[(size_t)q];
+            *m.dyn_pos0_h(i) = pos_;
+            const u32 seq = ++m.seq;
+            *m.dyn_seq_h(i) = seq;
+            const dptr p0d = m.dyn_pos0_d(i), seqd = m.dyn_seq_d(i), dmd = m.dyn_moe_d(i - 1);
+            const dptr yrow_d = m.yc_d + (dptr)((size_t)kp.spec.moe_ord * kl * sizeof(f32));
+            run_seg(m.seg_graphs[i][(size_t)seg_var], [&] {
+                m.la_folded = -1;
+                gpu::moe_sum_rmsnorm_dyn(m.yg, yrow_d, dmd, K, kp.lnorm, 0, m.zn, L, eps);
+                gpu::mv(kp.up, m.zn, m.routed, B);
+                gpu::Read rp[4];
+                const int nrp = next_reads(bp, false, rp);
+                write_read_g(m.routed, m.u2, kp.c_ffn.w, kp.c_ffn.rho, rp, nrp);
+                for (int bb = bp + 1; bb < b; bb++) queue_non_moe(bb, p0d, false);
+                queue_moe_pre_sync(b, p0d, seqd);
+            });
+            finish_moe_host(i, seq);
+        }
+
+        // Segment M (Epilogue)
+        {
+            const int bp = m.moe_blocks[M - 1];
+            const Blk& kp = m.blk[(size_t)bp];
+            gpu::DynMoe* dm = m.dyn_moe_h(M - 1);
+            dm->mask = gmask;
+            for (int q = 0; q < K; q++) dm->w[q] = m.h_w[(size_t)q];
+            *m.dyn_pos0_h(M) = pos_;
+            if (want_logits && cand_mode) *m.dyn_delta_h() = cand_delta;
+            const dptr p0d = m.dyn_pos0_d(M), dmd = m.dyn_moe_d(M - 1), deltad = m.dyn_delta_d();
+            const dptr yrow_d = m.yc_d + (dptr)((size_t)kp.spec.moe_ord * kl * sizeof(f32));
+            run_seg(m.epi_graphs[(size_t)epi_var], [&] {
+                m.la_folded = -1;
+                gpu::moe_sum_rmsnorm_dyn(m.yg, yrow_d, dmd, K, kp.lnorm, 0, m.zn, L, eps);
+                gpu::mv(kp.up, m.zn, m.routed, B);
+                gpu::Read rp[4];
+                const int nrp = next_reads(bp, want_logits, rp);
+                write_read_g(m.routed, m.u2, kp.c_ffn.w, kp.c_ffn.rho, rp, nrp);
+                for (int bb = bp + 1; bb < n_run_; bb++) queue_non_moe(bb, p0d, want_logits);
+                if (want_logits) {
+                    gpu::mv(m.out, m.h, m.logits, B);
+                    if (cand_mode) gpu::logits_cand_dyn(m.logits, c.vocab, deltad, m.cand_scr, m.cand_out, opt_.cand_cap);
+                }
+            });
+        }
+        for (Blk& bk : m.blk)
+            if (bk.att) gpu::attn_advance_len(bk.att, pos_, 1);
+
+        const f32* result = nullptr;
+        if (want_logits) {
+            if (cand_mode) {
+                lap(PH_QUEUE);
+                const int first = std::min(opt_.cand_cap, 254);
+                gpu::download(m.h_cand.data(), m.cand_out, gpu::cand_out_bytes(first));
+                const u32 total = m.h_cand[0];
+                f32 mx;
+                memcpy(&mx, &m.h_cand[1], 4);
+                stats_.cand_steps++;
+                logits_state_ = 2;
+                if (total <= (u32)opt_.cand_cap) {
+                    if (total > (u32)first)
+                        gpu::download(m.h_cand.data() + 4 + 2 * (size_t)first, m.cand_out + 16 + 8 * (dptr)first, 8 * ((size_t)total - (size_t)first));
+                    for (u32 i = 0; i < total; i++) {
+                        m.cand_id[i] = (int)m.h_cand[4 + 2 * (size_t)i];
+                        memcpy(&m.cand_val[i], &m.h_cand[5 + 2 * (size_t)i], 4);
+                    }
+                    cands_.n = (int)total;
+                    cands_.max = mx;
+                    cands_.id = m.cand_id.data();
+                    cands_.val = m.cand_val.data();
+                    stats_.cand_total += total;
+                    stats_.cand_fit++;
+                } else {
+                    cands_ = LogitCands();
+                    cands_.n = -1;
+                }
+                lap(PH_LOGITS);
+            } else {
+                lap(PH_QUEUE);
+                gpu::download(m.h_logits.data(), m.logits, (size_t)c.vocab * sizeof(f32));
+                lap(PH_LOGITS);
+                result = m.h_logits.data();
+                logits_state_ = 1;
+            }
+            stats_.logit_steps++;
+        } else {
+            if (opt_.flush) gpu_flush();
+            lap(PH_QUEUE);
+        }
+        stats_.launches += gpu::launch_count() - launches0;
+        if (prov_) {
+            prov_->end_token();
+            lap(PH_END);
+        }
+        stats_.tokens++;
+        pos_ += B;
+        if (logits_state_ == 2 && cands_.n < 0) return nullptr;
+        return result;
+    }
 
     for (int b = 0; b < n_run_; b++) {
         Blk& k = m.blk[(size_t)b];

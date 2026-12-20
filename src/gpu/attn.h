@@ -128,6 +128,10 @@ dptr attn_qn_w(AttCore*);  dptr attn_qn_b(AttCore*);                      // dev
 // its context of L = pos0 + i + 1 rows: all of them if L <= idx_topk, else the idx_topk rows with the highest indexer
 // score sum_g ikw[idx_dim+g]/sqrt(idx_dim*idx_heads) * relu(iq_g . IK_j)  (spec 04). 1 <= B <= NC_MAX_B.
 void attn_step(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0);
+// Dynamic-pos0 B=1 entry point for CUDA Graph capture (no arr_grow, no attn_len mutation).
+int  attn_big_from(const AttCore*);
+void attn_step_dyn(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, dptr pos0_dev, bool sparse, bool big);
+void attn_advance_len(AttCore*, int pos0, int B);
 // Empty caches. With AttOpts::grow: releases every chunk but the first of each array (this waits for the queued
 // kernels, i.e. it syncs, when there is something to release).
 void attn_reset(AttCore*);

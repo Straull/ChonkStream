@@ -52,8 +52,17 @@ CU_FN(CUresult, cuMemcpyDtoDAsync_v2, dptr, dptr, size_t, CUstream);
 CU_FN(CUresult, cuMemsetD8Async, dptr, unsigned char, size_t, CUstream);
 CU_FN(CUresult, cuMemHostAlloc, void**, size_t, unsigned);
 CU_FN(CUresult, cuMemHostGetDevicePointer_v2, dptr*, void*, unsigned);
+// CUDA Graphs (optional; bound in init())
+CU_FN(CUresult, cuStreamBeginCapture_v2, CUstream, unsigned);
+CU_FN(CUresult, cuStreamEndCapture, CUstream, void**);
+CU_FN(CUresult, cuGraphInstantiateWithFlags, void**, void*, unsigned long long);
+CU_FN(CUresult, cuGraphLaunch, void*, CUstream);
+CU_FN(CUresult, cuGraphExecDestroy, void*);
+CU_FN(CUresult, cuGraphDestroy, void*);
 static thread_local CUstream g_cur = nullptr;     // the calling thread's current stream (cuda.h); 0 = default stream
+static thread_local bool g_capturing = false;
 static bool g_async_ok = false;                    // every symbol above was found
+static bool g_graph_ok = false;
 
 #define RT_FN(ret, name, ...) static ret(*name)(__VA_ARGS__) = nullptr
 RT_FN(int, nvrtcCreateProgram, nvrtcProgram*, const char*, const char*, int, const char* const*, const char* const*);
@@ -107,6 +116,14 @@ void init(const char* nvrtc_dll) {
         ok &= opt("cuMemsetD8Async", cuMemsetD8Async); ok &= opt("cuMemHostAlloc", cuMemHostAlloc);
         ok &= opt("cuMemHostGetDevicePointer_v2", cuMemHostGetDevicePointer_v2);
         g_async_ok = ok;
+        bool gok = ok;
+        gok &= opt("cuStreamBeginCapture_v2", cuStreamBeginCapture_v2);
+        gok &= opt("cuStreamEndCapture", cuStreamEndCapture);
+        gok &= opt("cuGraphInstantiateWithFlags", cuGraphInstantiateWithFlags);
+        gok &= opt("cuGraphLaunch", cuGraphLaunch);
+        gok &= opt("cuGraphExecDestroy", cuGraphExecDestroy);
+        gok &= opt("cuGraphDestroy", cuGraphDestroy);
+        g_graph_ok = gok;
     }
 
     std::string path = (nvrtc_dll && *nvrtc_dll) ? nvrtc_dll : "";
@@ -236,7 +253,7 @@ static u64 g_launches = 0;          // kernel launches of the process, for the e
 u64 launch_count() { return g_launches; }
 
 void launch(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
-    g_launches++;
+    if (!g_capturing) g_launches++;
     CUresult r = cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared_bytes, g_cur, args, nullptr);
     if (r) ck(r, "cuLaunchKernel");
 }
@@ -451,6 +468,39 @@ u64 spin_u32(const volatile u32* p, u32 value, double timeout_s) {
         if ((n & 4095) == 0 && t.sec() > timeout_s) die("spin_u32: flag is %u, expected %u after %.1f s", *p, value, timeout_s);
         _mm_pause();
     }
+}
+
+bool graph_available() { return g_graph_ok; }
+
+void graph_begin_capture(Stream s) {
+    NC_CHECK(g_init, "gpu::init() not called");
+    if (!g_graph_ok) die("graph_begin_capture: the CUDA driver does not export the Graph API");
+    if (!s) die("graph_begin_capture: cannot capture on the default stream (0)");
+    g_capturing = true;
+    CUresult r = cuStreamBeginCapture_v2(s, 1u /*CU_STREAM_CAPTURE_MODE_THREAD_LOCAL*/);
+    if (r) { g_capturing = false; ck(r, "cuStreamBeginCapture_v2"); }
+}
+
+GraphExec graph_end_capture(Stream s) {
+    void* gr = nullptr;
+    CUresult r = cuStreamEndCapture(s, &gr);
+    g_capturing = false;
+    if (r) ck(r, "cuStreamEndCapture");
+    void* ex = nullptr;
+    r = cuGraphInstantiateWithFlags(&ex, gr, 0ull);
+    cuGraphDestroy(gr);
+    if (r) ck(r, "cuGraphInstantiateWithFlags");
+    return ex;
+}
+
+void graph_launch(GraphExec exec) {
+    if (!exec) die("graph_launch: null executable graph");
+    g_launches++;
+    CK(cuGraphLaunch(exec, g_cur));
+}
+
+void graph_destroy(GraphExec exec) {
+    if (exec) CK(cuGraphExecDestroy(exec));
 }
 
 } // namespace nc::gpu
