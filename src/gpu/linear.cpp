@@ -797,8 +797,7 @@ void check_mat(const Mat& W, const char* who) {
     if (W.kind == MatKind::FP8 && !W.s) die("%s: FP8 matrix without scale bytes", who);
 }
 
-void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp, const char* who) {
-    check_mat(W, who);
+void mv_impl_pk(const Mat& W, const P12Info* pk, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp, const char* who) {
     if (B < 1 || B > kMaxB) die("%s: B = %d outside 1..%d", who, B, kMaxB);
     if (!x || !y) die("%s: null device pointer (x = 0x%llx, y = 0x%llx)", who, x, y);
     if (x & 15) die("%s: x = 0x%llx is not 16-byte aligned", who, x);
@@ -807,7 +806,6 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
     if (g.R < 1 || (g.RU != 1 && g.RU != 2)) die("%s: bad launch geometry R = %d, RU = %d", who, g.R, g.RU);
     int nbt = W.cols / 32, rows = W.rows, ru = g.RU;
     if (g.R % ru) ru = 1;
-    const P12Info* pk = p12_find(W, who);
     if (pk) {   // packed-12: same segment / geometry logic, other kernel and arguments
         const int variant = act ? 0 : linear_tune.p12_variant;     // benchmark-only alternatives (linear.h)
         if (variant < 0 || variant > 3) die("%s: linear_tune.p12_variant = %d", who, variant);
@@ -860,6 +858,11 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
         void* args[] = {&w, &s, &xs, &y, &rows, &nb, &nbt, &R, &accum, &clamp};
         launch(j == nseg - 1 ? last->f : plain.f, grid, 1, 1, T, 1, 1, shmem, args);
     }
+}
+
+void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp, const char* who) {
+    check_mat(W, who);
+    mv_impl_pk(W, p12_find(W, who), x, y, B, g, act, clamp, who);
 }
 
 } // namespace
@@ -975,7 +978,9 @@ MvInfo mv_info(MatKind kind, int B, int RU, bool fused_act) {
 
 void mv(const Mat& W, dptr x, dptr y, int B) {
     check_mat(W, "mv");                      // before mv_geom, which needs a valid shape
-    mv_impl(W, x, y, B, auto_geom(W, B, "mv"), false, 0.0f, "mv");
+    const P12Info* pk = p12_find(W, "mv");
+    const MvGeom g = pk ? mv_geom_p12(W.rows, W.cols, B) : mv_geom(W.kind, W.rows, W.cols, B);
+    mv_impl_pk(W, pk, x, y, B, g, false, 0.0f, "mv");
 }
 
 // ---- packed-12 public API
@@ -1041,8 +1046,12 @@ void ffn(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 clam
     if (!(clamp > 0.0f)) die("ffn: clamp = %g must be positive", (double)clamp);
     check_mat(W1, "ffn(W1)");                // before mv_geom, which needs a valid shape
     check_mat(W2, "ffn(W2)");
-    mv_impl(W1, x, tmp, B, auto_geom(W1, B, "ffn(W1)"), true, clamp, "ffn(W1)");
-    mv_impl(W2, tmp, y, B, auto_geom(W2, B, "ffn(W2)"), false, 0.0f, "ffn(W2)");
+    const P12Info* pk1 = p12_find(W1, "ffn(W1)");
+    const P12Info* pk2 = p12_find(W2, "ffn(W2)");
+    const MvGeom g1 = pk1 ? mv_geom_p12(W1.rows, W1.cols, B) : mv_geom(W1.kind, W1.rows, W1.cols, B);
+    const MvGeom g2 = pk2 ? mv_geom_p12(W2.rows, W2.cols, B) : mv_geom(W2.kind, W2.rows, W2.cols, B);
+    mv_impl_pk(W1, pk1, x, tmp, B, g1, true, clamp, "ffn(W1)");
+    mv_impl_pk(W2, pk2, tmp, y, B, g2, false, 0.0f, "ffn(W2)");
 }
 
 void residual(dptr S, int B, int H, dptr u, dptr u2, const f32* w, const f32* rho, const Read* reads, int n_reads, f32 eps) {

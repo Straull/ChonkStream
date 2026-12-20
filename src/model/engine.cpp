@@ -70,26 +70,43 @@ static void wait_flag(const volatile u32* flag, u32 seq) {
 // ------------------------------------------------------------------------------------------------ routing
 void route_topk(const f32* logits, const f32* bias, int n, int k, f32 routed_scale, bool score_space, int* ids, f32* w, f32* keys_out) {
     if (k < 1 || k > n) die("route_topk: k = %d outside 1..%d", k, n);
-    thread_local std::vector<f32> key;
-    key.resize((size_t)n);
+    thread_local std::vector<f32> sig, key;
+    thread_local std::vector<int> top_id;
+    thread_local std::vector<f32> top_val;
+    if (score_space) sig.resize((size_t)n);
+    if (keys_out) key.resize((size_t)n);
+    top_id.resize((size_t)k);
+    top_val.resize((size_t)k);
+    int cnt = 0;
     for (int e = 0; e < n; e++) {
-        f32 v = (score_space ? sigmoidf(logits[e]) : logits[e]) + (bias ? bias[e] : 0.0f);
+        f32 v;
+        if (score_space) {
+            const f32 s = sigmoidf(logits[e]);
+            sig[(size_t)e] = s;
+            v = s + (bias ? bias[e] : 0.0f);
+        } else {
+            v = logits[e] + (bias ? bias[e] : 0.0f);
+        }
         if (v != v) v = INFINITY;
-        key[(size_t)e] = v;
+        if (keys_out) key[(size_t)e] = v;
+        if (cnt == k && !(v > top_val[(size_t)(k - 1)])) continue;      // strict '>': lower index wins ties
+        int pos = cnt < k ? cnt++ : k - 1;
+        while (pos > 0 && v > top_val[(size_t)(pos - 1)]) {
+            top_val[(size_t)pos] = top_val[(size_t)(pos - 1)];
+            top_id[(size_t)pos] = top_id[(size_t)(pos - 1)];
+            pos--;
+        }
+        top_val[(size_t)pos] = v;
+        top_id[(size_t)pos] = e;
     }
     if (keys_out) memcpy(keys_out, key.data(), (size_t)n * sizeof(f32));
-    // k passes of "largest remaining key, first index on ties" (n = 512, k = 10: a few microseconds)
-    thread_local std::vector<u8> taken;
-    taken.assign((size_t)n, 0);
-    for (int i = 0; i < k; i++) {
-        int best = -1;
-        for (int e = 0; e < n; e++)
-            if (!taken[(size_t)e] && (best < 0 || key[(size_t)e] > key[(size_t)best])) best = e;
-        taken[(size_t)best] = 1;
-        ids[i] = best;
-    }
     f32 sum = 0.0f;
-    for (int i = 0; i < k; i++) { w[i] = sigmoidf(logits[ids[i]]); sum = sum + w[i]; }
+    for (int i = 0; i < k; i++) {
+        const int id = top_id[(size_t)i];
+        ids[i] = id;
+        w[i] = score_space ? sig[(size_t)id] : sigmoidf(logits[id]);
+        sum = sum + w[i];
+    }
     for (int i = 0; i < k; i++) w[i] = (w[i] / sum) * routed_scale;
 }
 
@@ -875,13 +892,13 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
         *nla_out = nla;
         return nla ? m.la_off + (size_t)nla * (size_t)E : (size_t)(E + L);
     };
-    // routing of MoE block b from m.h_gd, provider.begin; returns n_gpu, sets *cpu
-    auto route = [&](int b, int* n_gpu_out, bool* cpu_out) {
+    // routing of MoE block b from gd_src, provider.begin; returns n_gpu, sets *cpu
+    auto route = [&](int b, const f32* gd_src, int* n_gpu_out, bool* cpu_out) {
         Blk& k = m.blk[(size_t)b];
         const int E = c.n_experts, K = c.top_k, L = c.latent;
-        route_topk(m.h_gd.data(), k.rbias.empty() ? nullptr : k.rbias.data(), E, K, c.routed_scale, c.bias_in_score_space, m.h_ids.data(),
+        route_topk(gd_src, k.rbias.empty() ? nullptr : k.rbias.data(), E, K, c.routed_scale, c.bias_in_score_space, m.h_ids.data(),
                    m.h_w.data());
-        if (hook_) hook_(b, m.h_gd.data(), m.h_ids.data(), m.h_w.data());
+        if (hook_) hook_(b, gd_src, m.h_ids.data(), m.h_w.data());
         gmask = 0;
         if (rk) {
             prov_->begin_ranked(k.spec.moe_ord, m.h_ids.data(), K, m.g_slots, m.g_ranks);
@@ -901,8 +918,8 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
         stats_.cpu_pairs += (u64)(K - n_gpu);
         if (cpu) stats_.cpu_blocks++;
         if (trace) {
-            trace_.f[pre(b, "logits")].assign(m.h_gd.begin(), m.h_gd.begin() + E);
-            trace_.f[pre(b, "r")].assign(m.h_gd.begin() + E, m.h_gd.begin() + E + L);
+            trace_.f[pre(b, "logits")].assign(gd_src, gd_src + E);
+            trace_.f[pre(b, "r")].assign(gd_src + E, gd_src + E + L);
             trace_.i[pre(b, "ids")].assign(m.h_ids.begin(), m.h_ids.begin() + K);
             trace_.f[pre(b, "w")].assign(m.h_w.begin(), m.h_w.begin() + K);
         }
@@ -916,32 +933,34 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
         else gpu::experts_run(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.zg, B, &n_gpu, m.g_slots.data(), m.g_weights.data(), c.act_clamp);
     };
     // the lookahead's host part for MoE block b: recall of the earlier predictions for b, predictions for b's targets
-    auto lookahead_host = [&](int b) {
+    auto lookahead_host = [&](int b, const f32* gd_src) {
         Blk& k = m.blk[(size_t)b];
         lap(PH_QUEUE);
         const int E = c.n_experts, K = c.top_k;
         // recall of the predictions that earlier blocks made for THIS block (h_ids = what was really routed)
-        for (int d = 0; d < opt_.lookahead_depth; d++) {
-            if (m.la_stamp[d][(size_t)b] != m.stamp) continue;
-            const f32* pk = m.la_key[d].data() + (size_t)b * (size_t)E;
-            LookStats& ls = stats_.la[d][(size_t)b];
-            const int pd = d == 0 ? opt_.lookahead : opt_.lookahead2;
-            for (int i = 0; i < K; i++) {
-                const int id = m.h_ids[(size_t)i];
-                const f32 v = pk[id];
-                int rank = 0;
-                for (int e = 0; e < E; e++) rank += pk[e] > v;
-                for (int e = 0; e < id; e++) rank += pk[e] == v;
-                ls.n++;
-                ls.hit_p += rank < pd;
-                for (int t = 0; t < LA_NT; t++) ls.hit[t] += rank < LA_T[t];
+        if (opt_.la_stats) {
+            for (int d = 0; d < opt_.lookahead_depth; d++) {
+                if (m.la_stamp[d][(size_t)b] != m.stamp) continue;
+                const f32* pk = m.la_key[d].data() + (size_t)b * (size_t)E;
+                LookStats& ls = stats_.la[d][(size_t)b];
+                const int pd = d == 0 ? opt_.lookahead : opt_.lookahead2;
+                for (int i = 0; i < K; i++) {
+                    const int id = m.h_ids[(size_t)i];
+                    const f32 v = pk[id];
+                    int rank = 0;
+                    for (int e = 0; e < E; e++) rank += pk[e] > v;
+                    for (int e = 0; e < id; e++) rank += pk[e] == v;
+                    ls.n++;
+                    ls.hit_p += rank < pd;
+                    for (int t = 0; t < LA_NT; t++) ls.hit[t] += rank < LA_T[t];
+                }
             }
         }
         // predictions for the next MoE block(s): keys exactly like the real routing, top-P to the provider
         for (int d = 0; d < opt_.lookahead_depth && k.la_tgt[d] >= 0; d++) {
             const int tb = k.la_tgt[d];
             const Blk& t = m.blk[(size_t)tb];
-            const f32* lg = m.h_gd.data() + m.la_off + (size_t)d * (size_t)E;
+            const f32* lg = gd_src + m.la_off + (size_t)d * (size_t)E;
             f32* pk = m.la_key[d].data() + (size_t)tb * (size_t)E;
             const f32* bias = t.rbias.empty() ? nullptr : t.rbias.data();
             for (int e = 0; e < E; e++) {
@@ -949,7 +968,7 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
                 if (v != v) v = INFINITY;
                 pk[e] = v;
             }
-            m.la_stamp[d][(size_t)tb] = m.stamp;
+            if (opt_.la_stats) m.la_stamp[d][(size_t)tb] = m.stamp;
             const int pd = d == 0 ? opt_.lookahead : opt_.lookahead2;
             top_p_ids(pk, E, pd, m.la_ids.data(), m.la_tmp);
             prov_->prefetch(t.spec.moe_ord, m.la_ids.data(), pd);
@@ -984,15 +1003,15 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
             lap(PH_QUEUE);
             gpu::flush();                                          // mandatory before the spin (WDDM batches the launches)
             wait_flag(m.flag_h, seq);
-            memcpy(m.h_gd.data(), m.gd_h, n_rd * sizeof(f32));
+            const f32* gd_src = m.gd_h;
             lap(PH_SYNC_A);
             int n_gpu = 0;
             bool cpu = false;
-            route(b, &n_gpu, &cpu);
+            route(b, gd_src, &n_gpu, &cpu);
             lap(PH_ROUTE);
             queue_experts(n_gpu);
             if (cpu && opt_.flush) gpu::flush();                  // the experts run while the host evaluates the CPU ones
-            if (la_on) lookahead_host(b);
+            if (la_on) lookahead_host(b, gd_src);
             f32* zrow = m.zc_h + (size_t)k.spec.moe_ord * (size_t)L;
             const dptr zrow_d = m.zc_d + (dptr)((size_t)k.spec.moe_ord * (size_t)L * sizeof(f32));
             const size_t kl = (size_t)c.top_k * (size_t)L;
@@ -1000,8 +1019,8 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
             const dptr yrow_d = m.yc_d + (dptr)((size_t)k.spec.moe_ord * kl * sizeof(f32));
             if (cpu) {
                 lap(PH_QUEUE);
-                if (rk) prov_->finish_y(m.h_gd.data() + c.n_experts, yrow);     // CPU experts' rows, in place in mapped memory
-                else prov_->finish(m.h_gd.data() + c.n_experts, zrow);   // CPU experts overlap with the queued GPU work
+                if (rk) prov_->finish_y(gd_src + c.n_experts, yrow);     // CPU experts' rows, in place in mapped memory
+                else prov_->finish(gd_src + c.n_experts, zrow);   // CPU experts overlap with the queued GPU work
                 lap(PH_FINISH);
             }
             if (rk) gpu::moe_sum_rmsnorm(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps);
@@ -1019,7 +1038,7 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
             lap(PH_QUEUE);
             gpu::download(m.h_gd.data(), m.gd, n_rd * sizeof(f32));
             lap(PH_SYNC_A);
-            route(b, &n_gpu, &cpu);
+            route(b, m.h_gd.data(), &n_gpu, &cpu);
             lap(PH_ROUTE);
             queue_experts(n_gpu);
         }
@@ -1045,7 +1064,7 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
                 gpu::ffn(k.sw1, k.sw2, m.f, m.ftmp, m.u2, B, c.act_clamp);       // shared expert, queued
                 dptr z = m.zg;
                 if (cpu && opt_.flush) gpu_flush();                                // let the queued GPU work start now
-                if (la_on) lookahead_host(b);
+                if (la_on) lookahead_host(b, m.h_gd.data());
                 if (cpu) {
                     lap(PH_QUEUE);
                     if (rk) prov_->finish_y(m.h_gd.data() + c.n_experts, m.h_yc.data());

@@ -74,6 +74,7 @@ struct EngineOptions {
     int lookahead = 0;         // P for the next MoE block (1 MoE block ahead); 0 = off; at most n_experts
     int lookahead_depth = 1;   // 1 or 2: also predict the MoE block after the next one
     int lookahead2 = -1;       // P for the second MoE block ahead (depth 2); -1 = same as lookahead
+    bool la_stats = true;      // accumulate lookahead recall counters (O(K*E) per MoE block); off in run/serve
     // ---- self-test of the CHECKER only (never set in production): one deliberately wrong constant in block
     // fault_block, applied once at load (no cost in step()). `nc check` / tests/t_engine.cpp must then report the
     // first divergence at that block and at the stated key:

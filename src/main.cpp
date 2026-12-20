@@ -113,7 +113,7 @@ static const char* const USAGE =
     "                          default 12; reads from the shards are never split)\n"
     "            --lookahead P (routing lookahead: predict the next MoE block's routing at every MoE block and prefetch its top-P\n"
     "                          experts from the SSD; 0 = off; default 6)  --lookahead-depth 1|2 (2: also predict the block after the next;\n"
-    "                          default 1)  --lookahead-p2 P (P of the second block ahead, default = P)\n"
+    "                          default 1)  --lookahead-p2 P (P of the second block ahead, default = P)  --la-stats on|off (recall counters)\n"
     "                          --lookahead-min X (the lookahead pauses while fewer than X experts per token are loaded from the SSD,\n"
     "                          moving average, and resumes above X + 2; default 5; 0 = never pause)\n"
     "                          measurement knobs: --pf-inflight N (speculative reads in flight, default 1)  --pf-queue N (predictions\n"
@@ -198,7 +198,7 @@ static Args parse_args() {
                                                  "vram-gb", "ram-gb", "usage", "rebalance", "reserve-gb", "route-log", "half-life",
                                                  "kv", "iq", "kv-chunk-mb", "kv-reserve", "headroom-mb", "handover-mb", "slab-chunk",
                                                  "vram-reserve-mb", "tol-logits", "prompt-file", "ids-file", "from",
-                                                 "lookahead", "lookahead-depth", "lookahead-p2", "lookahead-min", "pf-inflight", "pf-queue",
+                                                 "lookahead", "lookahead-depth", "lookahead-p2", "lookahead-min", "la-stats", "pf-inflight", "pf-queue",
                                                  "pack12", "rebalance-every", "promote-ratio", "promote-margin", "demote", "first-placement",
                                                  "rebalance-starved", "starved-loads", "sched", "fuse", "fuse-db", "gpu-sample",
                                                  "rank-sum", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
@@ -467,6 +467,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         g_gpu_sample = onoff("gpu-sample", true);
         eo.rank_sum = onoff("rank-sum", true);
         eo.regrow = onoff("regrow", true);
+        eo.la_stats = onoff("la-stats", a.cmd == "bench");
     }
     {
         // layer-major ingestion: auto for run / chat / bench / serve, token steps elsewhere unless --ingest is given

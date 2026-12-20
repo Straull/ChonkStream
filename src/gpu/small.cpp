@@ -198,6 +198,16 @@ extern "C" __global__ void tohost(const float* __restrict__ src, float* dst, uns
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*)flag = seq;
 }
+extern "C" __global__ void tohost4(const float* __restrict__ src, float* dst, unsigned* flag, int n, unsigned seq) {
+    const int n4 = n >> 2;
+    const float4* s4 = (const float4*)src;
+    float4* d4 = (float4*)dst;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    for (int i = (n4 << 2) + threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*)flag = seq;
+}
 extern "C" __global__ void sighost(unsigned* flag, unsigned seq) {
     __threadfence_system();
     *(volatile unsigned*)flag = seq;
@@ -298,10 +308,15 @@ int func_max_threads(Fn f) {
 
 struct KeyFn { int a, b, c, d; Fn f; int maxt; };
 std::vector<KeyFn> g_resn, g_addn;
-Fn g_tohost = nullptr, g_sighost = nullptr;
+Fn g_tohost = nullptr, g_tohost4 = nullptr, g_sighost = nullptr;
+
+static inline const KeyFn* find_fn(const std::vector<KeyFn>& cache, int a, int b, int c, int d) {
+    for (const KeyFn& k : cache) if (k.a == a && k.b == b && k.c == c && k.d == d) return &k;
+    return nullptr;
+}
 
 const KeyFn& get_fn(std::vector<KeyFn>& cache, const char* src, const char* entry, int a, int b, int c, int d, std::vector<std::string> defs, const std::string& name) {
-    for (const KeyFn& k : cache) if (k.a == a && k.b == b && k.c == c && k.d == d) return k;
+    if (const KeyFn* hit = find_fn(cache, a, b, c, d)) return *hit;
     Module* m = compile(name.c_str(), src, defs);
     Fn f = function(m, entry);
     cache.push_back({a, b, c, d, f, func_max_threads(f)});
@@ -344,9 +359,12 @@ void resn_impl(const char* who, bool init, dptr S, dptr e, int B, int H, dptr u,
     if (overlaps(S, 3 * row, u, row) || overlaps(S, 3 * row, u2, row)) die("%s: an update vector overlaps the streams", who);
     const int T = nominal_threads(H);
     const int per = (H + T - 1) / T;
-    const KeyFn& k = get_fn(g_resn, RESN_SRC, "resn", init ? 1 : 0, nu, n_reads, per,
-                            {strf("INIT=%d", init ? 1 : 0), strf("NU=%d", nu), strf("NR=%d", n_reads), strf("PER=%d", per)},
-                            strf("small_resn_i%d_u%d_r%d_p%d", init ? 1 : 0, nu, n_reads, per));
+    const int init_i = init ? 1 : 0;
+    const KeyFn* kp = find_fn(g_resn, init_i, nu, n_reads, per);
+    if (!kp) kp = &get_fn(g_resn, RESN_SRC, "resn", init_i, nu, n_reads, per,
+                          {strf("INIT=%d", init_i), strf("NU=%d", nu), strf("NR=%d", n_reads), strf("PER=%d", per)},
+                          strf("small_resn_i%d_u%d_r%d_p%d", init_i, nu, n_reads, per));
+    const KeyFn& k = *kp;
     if (k.maxt < T) die("%s: the fused kernel cannot launch %d threads (limit %d) for width %d", who, T, k.maxt, H);
     struct Rd { f32 a[4][3]; dptr o[4]; dptr g[4]; } rd;
     memset(&rd, 0, sizeof rd);
@@ -373,7 +391,9 @@ void add_rmsnorm(dptr a, dptr b, dptr gain, dptr z_out, dptr y, int B, int n, f3
     if (overlaps(y, row, z_out, row)) die("add_rmsnorm: y overlaps z_out");
     const int T = nominal_threads(n);
     const int per = (n + T - 1) / T;
-    const KeyFn& k = get_fn(g_addn, ADDN_SRC, "addn", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_addn_p%d", per));
+    const KeyFn* kp = find_fn(g_addn, per, 0, 0, 0);
+    if (!kp) kp = &get_fn(g_addn, ADDN_SRC, "addn", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_addn_p%d", per));
+    const KeyFn& k = *kp;
     if (k.maxt < T) die("add_rmsnorm: the fused kernel cannot launch %d threads (limit %d) for width %d", T, k.maxt, n);
     void* args[] = {&a, &b, &gain, &z_out, &y, &n, &eps};
     launch(k.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
@@ -394,7 +414,9 @@ void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr g
     if (overlaps(y, row, z_out, row)) die("moe_sum_rmsnorm: y overlaps z_out");
     const int T = nominal_threads(n);
     const int per = (n + T - 1) / T;
-    const KeyFn& kf = get_fn(g_moes, MOES_SRC, "moes", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_moes_p%d", per));
+    const KeyFn* kfp = find_fn(g_moes, per, 0, 0, 0);
+    if (!kfp) kfp = &get_fn(g_moes, MOES_SRC, "moes", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_moes_p%d", per));
+    const KeyFn& kf = *kfp;
     if (kf.maxt < T) die("moe_sum_rmsnorm: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
     struct Wts { f32 w[32]; } wt;
     memset(&wt, 0, sizeof wt);
@@ -415,6 +437,7 @@ static void host_init() {
     if (g_tohost) return;
     Module* m = compile("small_host", HOST_SRC);
     g_tohost = function(m, "tohost");
+    g_tohost4 = function(m, "tohost4");
     g_sighost = function(m, "sighost");
 }
 
@@ -422,7 +445,8 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq) {
     if (n < 1 || n > kMaxToHost) die("to_host: n = %d outside 1..%d", n, kMaxToHost);
     if (!src || !dst_dev || !flag_dev) die("to_host: null pointer");
     host_init();
-    launch1(g_tohost, 1, 1024, src, dst_dev, flag_dev, n, seq);
+    const bool aligned = ((src | dst_dev) & 15) == 0 && n >= 4;
+    launch1(aligned ? g_tohost4 : g_tohost, 1, 1024, src, dst_dev, flag_dev, n, seq);
 }
 
 void signal_host(dptr flag_dev, u32 seq) {
