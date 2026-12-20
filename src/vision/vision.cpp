@@ -516,7 +516,9 @@ EncodedImage VisionEncoder::encode(const PreprocessedImage& img, const std::func
 
         // Bidirectional Flash-style attention, chunked over Q for WDDM watchdog safety
         {
-            const int q_chunk = 2048;
+            // a launch costs q_chunk * N (query, key) pairs per head: 2048 rows of a 1540 x 1540 image (N = 12100) are
+            // 6 times the pairs of a 1024 x 768 one. At most 2^23 pairs per head and launch (the GPU drives the display).
+            const int q_chunk = std::max(128, std::min(2048, (int)((((size_t)1 << 23) / (size_t)N) & ~(size_t)3)));
             for (int qs = 0; qs < N; qs += q_chunk) {
                 int qc = std::min(q_chunk, N - qs);
                 dptr aq = d_Q, ak = d_K, av = d_V, ao = d_O;
