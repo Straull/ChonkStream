@@ -1,0 +1,29 @@
+# Line endings are stored as LF in the repository and checked out as LF on every machine. Most files already use LF;
+# a few sources use CRLF or a mix and are normalised by the first commit (content unchanged otherwise).
+* text=auto eol=lf
+*.ps1  text eol=lf
+*.cpp  text eol=lf
+*.h    text eol=lf
+*.py   text eol=lf
+*.md   text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.svg  text eol=lf
+
+# batch files: cmd.exe needs CRLF line endings (start.bat)
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+# binary images (the demo recording): never normalised, never diffed as text
+*.gif  binary
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.webp binary
+*.ico  binary
+
+# texts and token ids that the fidelity benchmark checks by SHA-256: stored and checked out byte for byte
+bench/fidelity/texts/** -text
+
+tests/t_tok_gold.h       linguist-generated
+src/tok/unicode_tables.h linguist-generated

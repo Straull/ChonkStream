@@ -1,0 +1,235 @@
+checkpoint: <model folder>
+  consolidated-00001-of-00004.safetensors: header 2132120 bytes, metadata=None
+  consolidated-00002-of-00004.safetensors: header 2489560 bytes, metadata=None
+  consolidated-00003-of-00004.safetensors: header 1880672 bytes, metadata=None
+  consolidated-00004-of-00004.safetensors: header 228448 bytes, metadata=None
+tensors: 60861
+dtype histogram (count, GB): BF16: 1328 / 13.494, F32: 141 / 0.163, U8: 59392 / 49.627
+
+=== pattern-aggregated inventory (pattern | count | GB | dtypes | shapes | layer indices) ===
+layers.<i>.attention.decay.A_log | 32 | 0.0000 | {'BF16': 32} | [24]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.decay.dt_bias | 32 | 0.0000 | {'BF16': 32} | [24]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.indexer.k_norm.bias | 8 | 0.0000 | {'BF16': 8} | [128]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.indexer.k_norm.weight | 8 | 0.0000 | {'BF16': 8} | [128]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.indexer.q_input_norm.bias | 8 | 0.0000 | {'BF16': 8} | [3072]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.indexer.q_input_norm.weight | 8 | 0.0000 | {'BF16': 8} | [3072]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.indexer.weights_proj.weight | 8 | 0.0002 | {'BF16': 8} | [4, 3072]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.indexer.wk.weight | 8 | 0.0063 | {'BF16': 8} | [128, 3072]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.indexer.wq_b.qscale_weight | 8 | 0.0016 | {'F32': 8} | [512, 96]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.indexer.wq_b.weight | 8 | 0.0252 | {'BF16': 8} | [512, 3072]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.k_conv1d.weight | 32 | 0.0024 | {'BF16': 32} | [9216, 4]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.o_norm.weight | 32 | 0.0001 | {'BF16': 32} | [1536]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.q_conv1d.weight | 32 | 0.0008 | {'BF16': 32} | [3072, 4]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.v_conv1d.weight | 32 | 0.0012 | {'BF16': 32} | [4608, 4]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.w_beta.weight | 32 | 0.0142 | {'BF16': 32} | [72, 3072]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.w_decay.weight | 32 | 0.0047 | {'BF16': 32} | [24, 3072]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.wk.qscale_weight | 8 | 0.0008 | {'F32': 8} | [256, 96]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.wk.weight | 40 | 1.8245 | {'BF16': 40} | [9216, 3072]x32, [256, 3072]x8 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.attention.wo.qscale_weight | 8 | 0.0126 | {'F32': 8} | [3072, 128]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.wo.weight | 40 | 0.5033 | {'BF16': 40} | [3072, 1536]x32, [3072, 4096]x8 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.attention.wo_gate.weight | 32 | 0.3020 | {'BF16': 32} | [1536, 3072]x32 | idx(32): [0, 2, 4, 7, 9, 11, 14, 16, 18, 20, 23, 25, 27, 29, 32, 34, 36, 38, 41, 43, 45, 47, 50, 52, 54, 56, 59, 61, 63, 66, 68, 70]
+layers.<i>.attention.wq.qscale_weight | 8 | 0.0126 | {'F32': 8} | [4096, 96]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.wq.weight | 40 | 0.8053 | {'BF16': 40} | [3072, 3072]x32, [4096, 3072]x8 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.attention.wv.qscale_weight | 8 | 0.0008 | {'F32': 8} | [256, 96]x8 | idx(8): [5, 12, 21, 30, 39, 48, 57, 64]
+layers.<i>.attention.wv.weight | 40 | 0.9186 | {'BF16': 40} | [4608, 3072]x32, [256, 3072]x8 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.attention_connection.reader.read_logit | 40 | 0.0000 | {'BF16': 40} | [3]x40 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.attention_connection.writer.discount.retention_logit | 40 | 0.0000 | {'BF16': 40} | [3]x40 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.attention_connection.writer.write_logit | 40 | 0.0000 | {'BF16': 40} | [3]x40 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.attention_norm.weight | 40 | 0.0002 | {'BF16': 40} | [3072]x40 | idx(40): [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 18, 20, 21, 23, 25, 27, 29, 30, 32, 34, 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 70]
+layers.<i>.experts.<e>.w1.weight | 14336 | 22.5486 | {'U8': 14336} | [4096, 384]x14336 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.experts.<e>.w1.weight_scale | 14336 | 1.4093 | {'U8': 14336} | [4096, 24]x14336 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.experts.<e>.w2.weight | 14336 | 22.5486 | {'U8': 14336} | [768, 2048]x14336 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.experts.<e>.w2.weight_scale | 14336 | 1.4093 | {'U8': 14336} | [768, 128]x14336 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.ffn.ffn.w1.qscale_weight | 4 | 0.0189 | {'F32': 4} | [12288, 96]x4 | idx(4): [1, 3, 69, 71]
+layers.<i>.ffn.ffn.w1.weight | 4 | 0.3020 | {'BF16': 4} | [12288, 3072]x4 | idx(4): [1, 3, 69, 71]
+layers.<i>.ffn.ffn.w2.qscale_weight | 4 | 0.0189 | {'F32': 4} | [3072, 384]x4 | idx(4): [1, 3, 69, 71]
+layers.<i>.ffn.ffn.w2.weight | 4 | 0.3020 | {'BF16': 4} | [3072, 12288]x4 | idx(4): [1, 3, 69, 71]
+layers.<i>.ffn_connection.reader.read_logit | 32 | 0.0000 | {'BF16': 32} | [3]x32 | idx(32): [1, 3, 5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66, 69, 71]
+layers.<i>.ffn_connection.writer.discount.retention_logit | 32 | 0.0000 | {'BF16': 32} | [3]x32 | idx(32): [1, 3, 5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66, 69, 71]
+layers.<i>.ffn_connection.writer.write_logit | 32 | 0.0000 | {'BF16': 32} | [3]x32 | idx(32): [1, 3, 5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66, 69, 71]
+layers.<i>.ffn_norm.weight | 32 | 0.0002 | {'BF16': 32} | [3072]x32 | idx(32): [1, 3, 5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66, 69, 71]
+layers.<i>.gate.weight | 28 | 0.0881 | {'BF16': 28} | [512, 3072]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.routed_expert_down_proj.weight | 28 | 0.1321 | {'BF16': 28} | [768, 3072]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.routed_expert_norm.weight | 28 | 0.0000 | {'BF16': 28} | [768]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.routed_expert_up_proj.weight | 28 | 0.1321 | {'BF16': 28} | [3072, 768]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.router_biases | 28 | 0.0001 | {'F32': 28} | [512]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.shared_experts.w1.qscale_weight | 28 | 0.0440 | {'F32': 28} | [4096, 96]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.shared_experts.w1.weight | 28 | 0.7046 | {'BF16': 28} | [4096, 3072]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.shared_experts.w2.qscale_weight | 28 | 0.0440 | {'F32': 28} | [3072, 128]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.shared_experts.w2.weight | 28 | 0.7046 | {'BF16': 28} | [3072, 4096]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.shortcut_moe_pre_norm.weight | 28 | 0.0002 | {'BF16': 28} | [3072]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+layers.<i>.shortcut_moe_reader.read_logit | 28 | 0.0000 | {'BF16': 28} | [3]x28 | idx(28): [5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66]
+mtp_layers.<i>.attention.indexer.k_norm.bias | 1 | 0.0000 | {'BF16': 1} | [128]x1
+mtp_layers.<i>.attention.indexer.k_norm.weight | 1 | 0.0000 | {'BF16': 1} | [128]x1
+mtp_layers.<i>.attention.indexer.q_input_norm.bias | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+mtp_layers.<i>.attention.indexer.q_input_norm.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+mtp_layers.<i>.attention.indexer.weights_proj.weight | 1 | 0.0000 | {'BF16': 1} | [4, 3072]x1
+mtp_layers.<i>.attention.indexer.wk.weight | 1 | 0.0008 | {'BF16': 1} | [128, 3072]x1
+mtp_layers.<i>.attention.indexer.wq_b.qscale_weight | 1 | 0.0002 | {'F32': 1} | [512, 96]x1
+mtp_layers.<i>.attention.indexer.wq_b.weight | 1 | 0.0031 | {'BF16': 1} | [512, 3072]x1
+mtp_layers.<i>.attention.wk.qscale_weight | 1 | 0.0001 | {'F32': 1} | [256, 96]x1
+mtp_layers.<i>.attention.wk.weight | 1 | 0.0016 | {'BF16': 1} | [256, 3072]x1
+mtp_layers.<i>.attention.wo.qscale_weight | 1 | 0.0016 | {'F32': 1} | [3072, 128]x1
+mtp_layers.<i>.attention.wo.weight | 1 | 0.0252 | {'BF16': 1} | [3072, 4096]x1
+mtp_layers.<i>.attention.wq.qscale_weight | 1 | 0.0016 | {'F32': 1} | [4096, 96]x1
+mtp_layers.<i>.attention.wq.weight | 1 | 0.0252 | {'BF16': 1} | [4096, 3072]x1
+mtp_layers.<i>.attention.wv.qscale_weight | 1 | 0.0001 | {'F32': 1} | [256, 96]x1
+mtp_layers.<i>.attention.wv.weight | 1 | 0.0016 | {'BF16': 1} | [256, 3072]x1
+mtp_layers.<i>.attention_norm.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+mtp_layers.<i>.experts.<e>.w1.weight | 512 | 0.8053 | {'U8': 512} | [4096, 384]x512
+mtp_layers.<i>.experts.<e>.w1.weight_scale | 512 | 0.0503 | {'U8': 512} | [4096, 24]x512
+mtp_layers.<i>.experts.<e>.w2.weight | 512 | 0.8053 | {'U8': 512} | [768, 2048]x512
+mtp_layers.<i>.experts.<e>.w2.weight_scale | 512 | 0.0503 | {'U8': 512} | [768, 128]x512
+mtp_layers.<i>.ffn_norm.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+mtp_layers.<i>.gate.weight | 1 | 0.0031 | {'BF16': 1} | [512, 3072]x1
+mtp_layers.<i>.routed_expert_down_proj.weight | 1 | 0.0047 | {'BF16': 1} | [768, 3072]x1
+mtp_layers.<i>.routed_expert_norm.weight | 1 | 0.0000 | {'BF16': 1} | [768]x1
+mtp_layers.<i>.routed_expert_up_proj.weight | 1 | 0.0047 | {'BF16': 1} | [3072, 768]x1
+mtp_layers.<i>.router_biases | 1 | 0.0000 | {'F32': 1} | [512]x1
+mtp_layers.<i>.shared_experts.w1.qscale_weight | 1 | 0.0016 | {'F32': 1} | [4096, 96]x1
+mtp_layers.<i>.shared_experts.w1.weight | 1 | 0.0252 | {'BF16': 1} | [4096, 3072]x1
+mtp_layers.<i>.shared_experts.w2.qscale_weight | 1 | 0.0016 | {'F32': 1} | [3072, 128]x1
+mtp_layers.<i>.shared_experts.w2.weight | 1 | 0.0252 | {'BF16': 1} | [3072, 4096]x1
+mtp_layers.<i>.shortcut_moe_pre_norm.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+mtp_linear.qscale_weight | 1 | 0.0024 | {'F32': 1} | [3072, 192]x1
+mtp_linear.weight | 1 | 0.0377 | {'BF16': 1} | [3072, 6144]x1
+mtp_norm.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+mtp_norm_e.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+mtp_norm_h.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+norm.weight | 1 | 0.0000 | {'BF16': 1} | [3072]x1
+output.weight | 1 | 1.6106 | {'BF16': 1} | [262144, 3072]x1
+patch_merger.merging_layer.weight | 1 | 0.0336 | {'BF16': 1} | [2048, 8192]x1
+pre_mm_projector_norm.weight | 1 | 0.0000 | {'BF16': 1} | [2048]x1
+tok_embeddings.weight | 1 | 1.6106 | {'BF16': 1} | [262144, 3072]x1
+vision_encoder.ln_pre.weight | 1 | 0.0000 | {'BF16': 1} | [2048]x1
+vision_encoder.patch_conv.weight | 1 | 0.0024 | {'BF16': 1} | [2048, 3, 14, 14]x1
+vision_encoder.transformer.<n>.attention.wk.weight | 30 | 0.2517 | {'BF16': 30} | [2048, 2048]x30
+vision_encoder.transformer.<n>.attention.wo.weight | 30 | 0.2517 | {'BF16': 30} | [2048, 2048]x30
+vision_encoder.transformer.<n>.attention.wq.weight | 30 | 0.2517 | {'BF16': 30} | [2048, 2048]x30
+vision_encoder.transformer.<n>.attention.wv.weight | 30 | 0.2517 | {'BF16': 30} | [2048, 2048]x30
+vision_encoder.transformer.<n>.attention_norm.weight | 30 | 0.0001 | {'BF16': 30} | [2048]x30
+vision_encoder.transformer.<n>.feed_forward.w1.weight | 30 | 0.7550 | {'BF16': 30} | [6144, 2048]x30
+vision_encoder.transformer.<n>.feed_forward.w2.weight | 30 | 0.7550 | {'BF16': 30} | [2048, 6144]x30
+vision_encoder.transformer.<n>.feed_forward.w3.weight | 30 | 0.7550 | {'BF16': 30} | [6144, 2048]x30
+vision_encoder.transformer.<n>.ffn_norm.weight | 30 | 0.0001 | {'BF16': 30} | [2048]x30
+vision_language_adapter.w_in.weight | 1 | 0.0126 | {'BF16': 1} | [3072, 2048]x1
+vision_language_adapter.w_out.weight | 1 | 0.0189 | {'BF16': 1} | [3072, 3072]x1
+wide_residual_readout.read_logit | 1 | 0.0000 | {'BF16': 1} | [3]x1
+
+=== targeted checks ===
+layer indices present: min=0 max=71 count=44
+layer indices with NO tensors: [6, 8, 10, 13, 15, 17, 19, 22, 24, 26, 28, 31, 33, 35, 37, 40, 42, 44, 46, 49, 51, 53, 55, 58, 60, 62, 65, 67]
+layers.0: 17 tensors; distinct leaves: ['attention.decay.A_log', 'attention.decay.dt_bias', 'attention.k_conv1d.weight', 'attention.o_norm.weight', 'attention.q_conv1d.weight', 'attention.v_conv1d.weight', 'attention.w_beta.weight', 'attention.w_decay.weight', 'attention.wk.weight', 'attention.wo.weight', 'attention.wo_gate.weight', 'attention.wq.weight', 'attention.wv.weight', 'attention_connection.reader.read_logit', 'attention_connection.writer.discount.retention_logit', 'attention_connection.writer.write_logit', 'attention_norm.weight']
+layers.1: 8 tensors; distinct leaves: ['ffn.ffn.w1.qscale_weight', 'ffn.ffn.w1.weight', 'ffn.ffn.w2.qscale_weight', 'ffn.ffn.w2.weight', 'ffn_connection.reader.read_logit', 'ffn_connection.writer.discount.retention_logit', 'ffn_connection.writer.write_logit', 'ffn_norm.weight']
+layers.4: 17 tensors; distinct leaves: ['attention.decay.A_log', 'attention.decay.dt_bias', 'attention.k_conv1d.weight', 'attention.o_norm.weight', 'attention.q_conv1d.weight', 'attention.v_conv1d.weight', 'attention.w_beta.weight', 'attention.w_decay.weight', 'attention.wk.weight', 'attention.wo.weight', 'attention.wo_gate.weight', 'attention.wq.weight', 'attention.wv.weight', 'attention_connection.reader.read_logit', 'attention_connection.writer.discount.retention_logit', 'attention_connection.writer.write_logit', 'attention_norm.weight']
+layers.5: 2083 tensors; distinct leaves: ['attention.indexer.k_norm.bias', 'attention.indexer.k_norm.weight', 'attention.indexer.q_input_norm.bias', 'attention.indexer.q_input_norm.weight', 'attention.indexer.weights_proj.weight', 'attention.indexer.wk.weight', 'attention.indexer.wq_b.qscale_weight', 'attention.indexer.wq_b.weight', 'attention.wk.qscale_weight', 'attention.wk.weight', 'attention.wo.qscale_weight', 'attention.wo.weight', 'attention.wq.qscale_weight', 'attention.wq.weight', 'attention.wv.qscale_weight', 'attention.wv.weight', 'attention_connection.reader.read_logit', 'attention_connection.writer.discount.retention_logit', 'attention_connection.writer.write_logit', 'attention_norm.weight', 'experts.<e>.w1.weight', 'experts.<e>.w1.weight_scale', 'experts.<e>.w2.weight', 'experts.<e>.w2.weight_scale', 'ffn_connection.reader.read_logit', 'ffn_connection.writer.discount.retention_logit', 'ffn_connection.writer.write_logit', 'ffn_norm.weight', 'gate.weight', 'routed_expert_down_proj.weight', 'routed_expert_norm.weight', 'routed_expert_up_proj.weight', 'router_biases', 'shared_experts.w1.qscale_weight', 'shared_experts.w1.weight', 'shared_experts.w2.qscale_weight', 'shared_experts.w2.weight', 'shortcut_moe_pre_norm.weight', 'shortcut_moe_reader.read_logit']
+layers.6: 0 tensors; distinct leaves: []
+layers.7: 2080 tensors; distinct leaves: ['attention.decay.A_log', 'attention.decay.dt_bias', 'attention.k_conv1d.weight', 'attention.o_norm.weight', 'attention.q_conv1d.weight', 'attention.v_conv1d.weight', 'attention.w_beta.weight', 'attention.w_decay.weight', 'attention.wk.weight', 'attention.wo.weight', 'attention.wo_gate.weight', 'attention.wq.weight', 'attention.wv.weight', 'attention_connection.reader.read_logit', 'attention_connection.writer.discount.retention_logit', 'attention_connection.writer.write_logit', 'attention_norm.weight', 'experts.<e>.w1.weight', 'experts.<e>.w1.weight_scale', 'experts.<e>.w2.weight', 'experts.<e>.w2.weight_scale', 'ffn_connection.reader.read_logit', 'ffn_connection.writer.discount.retention_logit', 'ffn_connection.writer.write_logit', 'ffn_norm.weight', 'gate.weight', 'routed_expert_down_proj.weight', 'routed_expert_norm.weight', 'routed_expert_up_proj.weight', 'router_biases', 'shared_experts.w1.qscale_weight', 'shared_experts.w1.weight', 'shared_experts.w2.qscale_weight', 'shared_experts.w2.weight', 'shortcut_moe_pre_norm.weight', 'shortcut_moe_reader.read_logit']
+layers.8: 0 tensors; distinct leaves: []
+layers.12: 2083 tensors; distinct leaves: ['attention.indexer.k_norm.bias', 'attention.indexer.k_norm.weight', 'attention.indexer.q_input_norm.bias', 'attention.indexer.q_input_norm.weight', 'attention.indexer.weights_proj.weight', 'attention.indexer.wk.weight', 'attention.indexer.wq_b.qscale_weight', 'attention.indexer.wq_b.weight', 'attention.wk.qscale_weight', 'attention.wk.weight', 'attention.wo.qscale_weight', 'attention.wo.weight', 'attention.wq.qscale_weight', 'attention.wq.weight', 'attention.wv.qscale_weight', 'attention.wv.weight', 'attention_connection.reader.read_logit', 'attention_connection.writer.discount.retention_logit', 'attention_connection.writer.write_logit', 'attention_norm.weight', 'experts.<e>.w1.weight', 'experts.<e>.w1.weight_scale', 'experts.<e>.w2.weight', 'experts.<e>.w2.weight_scale', 'ffn_connection.reader.read_logit', 'ffn_connection.writer.discount.retention_logit', 'ffn_connection.writer.write_logit', 'ffn_norm.weight', 'gate.weight', 'routed_expert_down_proj.weight', 'routed_expert_norm.weight', 'routed_expert_up_proj.weight', 'router_biases', 'shared_experts.w1.qscale_weight', 'shared_experts.w1.weight', 'shared_experts.w2.qscale_weight', 'shared_experts.w2.weight', 'shortcut_moe_pre_norm.weight', 'shortcut_moe_reader.read_logit']
+layers.13: 0 tensors; distinct leaves: []
+layers.71: 8 tensors; distinct leaves: ['ffn.ffn.w1.qscale_weight', 'ffn.ffn.w1.weight', 'ffn.ffn.w2.qscale_weight', 'ffn.ffn.w2.weight', 'ffn_connection.reader.read_logit', 'ffn_connection.writer.discount.retention_logit', 'ffn_connection.writer.write_logit', 'ffn_norm.weight']
+
+weights WITH a qscale_weight companion (pattern -> count):
+  layers.<i>.attention.indexer.wq_b.weight: 8
+  layers.<i>.attention.wk.weight: 8
+  layers.<i>.attention.wo.weight: 8
+  layers.<i>.attention.wq.weight: 8
+  layers.<i>.attention.wv.weight: 8
+  layers.<i>.experts.<e>.w1.weight  [weight_scale]: 14336
+  layers.<i>.experts.<e>.w2.weight  [weight_scale]: 14336
+  layers.<i>.ffn.ffn.w1.weight: 4
+  layers.<i>.ffn.ffn.w2.weight: 4
+  layers.<i>.shared_experts.w1.weight: 28
+  layers.<i>.shared_experts.w2.weight: 28
+  mtp_layers.<i>.attention.indexer.wq_b.weight: 1
+  mtp_layers.<i>.attention.wk.weight: 1
+  mtp_layers.<i>.attention.wo.weight: 1
+  mtp_layers.<i>.attention.wq.weight: 1
+  mtp_layers.<i>.attention.wv.weight: 1
+  mtp_layers.<i>.experts.<e>.w1.weight  [weight_scale]: 512
+  mtp_layers.<i>.experts.<e>.w2.weight  [weight_scale]: 512
+  mtp_layers.<i>.shared_experts.w1.weight: 1
+  mtp_layers.<i>.shared_experts.w2.weight: 1
+  mtp_linear.weight: 1
+2-D+ weights WITHOUT any scale companion (pattern -> count):
+  layers.<i>.attention.indexer.weights_proj.weight: 8
+  layers.<i>.attention.indexer.wk.weight: 8
+  layers.<i>.attention.k_conv1d.weight: 32
+  layers.<i>.attention.q_conv1d.weight: 32
+  layers.<i>.attention.v_conv1d.weight: 32
+  layers.<i>.attention.w_beta.weight: 32
+  layers.<i>.attention.w_decay.weight: 32
+  layers.<i>.attention.wk.weight: 32
+  layers.<i>.attention.wo.weight: 32
+  layers.<i>.attention.wo_gate.weight: 32
+  layers.<i>.attention.wq.weight: 32
+  layers.<i>.attention.wv.weight: 32
+  layers.<i>.gate.weight: 28
+  layers.<i>.routed_expert_down_proj.weight: 28
+  layers.<i>.routed_expert_up_proj.weight: 28
+  mtp_layers.<i>.attention.indexer.weights_proj.weight: 1
+  mtp_layers.<i>.attention.indexer.wk.weight: 1
+  mtp_layers.<i>.gate.weight: 1
+  mtp_layers.<i>.routed_expert_down_proj.weight: 1
+  mtp_layers.<i>.routed_expert_up_proj.weight: 1
+  output.weight: 1
+  patch_merger.merging_layer.weight: 1
+  tok_embeddings.weight: 1
+  vision_encoder.patch_conv.weight: 1
+  vision_encoder.transformer.<n>.attention.wk.weight: 30
+  vision_encoder.transformer.<n>.attention.wo.weight: 30
+  vision_encoder.transformer.<n>.attention.wq.weight: 30
+  vision_encoder.transformer.<n>.attention.wv.weight: 30
+  vision_encoder.transformer.<n>.feed_forward.w1.weight: 30
+  vision_encoder.transformer.<n>.feed_forward.w2.weight: 30
+  vision_encoder.transformer.<n>.feed_forward.w3.weight: 30
+  vision_language_adapter.w_in.weight: 1
+  vision_language_adapter.w_out.weight: 1
+other companion kinds: Counter({'weight_scale': 29696, 'qscale_weight': 112})
+
+top-level (non layers.*) tensors:
+  mtp_linear.qscale_weight F32 [3072, 192] consolidated-00001-of-00004.safetensors [160884736,163244032)
+  mtp_linear.weight BF16 [3072, 6144] consolidated-00001-of-00004.safetensors [4333335178,4371083914)
+  mtp_norm.weight BF16 [3072] consolidated-00004-of-00004.safetensors [12596736,12602880)
+  mtp_norm_e.weight BF16 [3072] consolidated-00004-of-00004.safetensors [12602880,12609024)
+  mtp_norm_h.weight BF16 [3072] consolidated-00004-of-00004.safetensors [12609024,12615168)
+  norm.weight BF16 [3072] consolidated-00004-of-00004.safetensors [12615168,12621312)
+  output.weight BF16 [262144, 3072] consolidated-00004-of-00004.safetensors [12621312,1623234048)
+  tok_embeddings.weight BF16 [262144, 3072] consolidated-00003-of-00004.safetensors [1370283804,2980896540)
+  wide_residual_readout.read_logit BF16 [3] consolidated-00004-of-00004.safetensors [1623234048,1623234054)
+vision / multimodal tensors: 276, GB 3.339
+
+expert storage per MoE layer index (count of experts.*.w1.weight):
+  layers.5:512, layers.7:512, layers.9:512, layers.12:512, layers.14:512, layers.16:512, layers.18:512, layers.21:512, layers.23:512, layers.25:512, layers.27:512, layers.30:512, layers.32:512, layers.34:512, layers.36:512, layers.39:512, layers.41:512, layers.43:512, layers.45:512, layers.48:512, layers.50:512, layers.52:512, layers.54:512, layers.57:512, layers.59:512, layers.61:512, layers.64:512, layers.66:512, mtp_layers.0:512
+
+on-disk placement of a few experts (name dtype shape shard begin end):
+  layers.5.experts.0.w1.weight U8 [4096, 384] consolidated-00002-of-00004.safetensors [14842231314,14843804178)
+  layers.5.experts.0.w1.weight_scale U8 [4096, 24] consolidated-00002-of-00004.safetensors [14843804178,14843902482)
+  layers.5.experts.0.w2.weight U8 [768, 2048] consolidated-00002-of-00004.safetensors [14843902482,14845475346)
+  layers.5.experts.0.w2.weight_scale U8 [768, 128] consolidated-00002-of-00004.safetensors [14845475346,14845573650)
+  layers.5.experts.1.w1.weight U8 [4096, 384] consolidated-00002-of-00004.safetensors [14845573650,14847146514)
+  layers.5.experts.1.w1.weight_scale U8 [4096, 24] consolidated-00002-of-00004.safetensors [14847146514,14847244818)
+  layers.5.experts.1.w2.weight U8 [768, 2048] consolidated-00002-of-00004.safetensors [14847244818,14848817682)
+  layers.5.experts.1.w2.weight_scale U8 [768, 128] consolidated-00002-of-00004.safetensors [14848817682,14848915986)
+  layers.64.experts.511.w1.weight U8 [4096, 384] consolidated-00003-of-00004.safetensors [14665805596,14667378460)
+  layers.64.experts.511.w1.weight_scale U8 [4096, 24] consolidated-00003-of-00004.safetensors [14667378460,14667476764)
+  layers.64.experts.511.w2.weight U8 [768, 2048] consolidated-00003-of-00004.safetensors [14667476764,14669049628)
+  layers.64.experts.511.w2.weight_scale U8 [768, 128] consolidated-00003-of-00004.safetensors [14669049628,14669147932)
+  mtp_layers.0.experts.0.w1.weight U8 [4096, 384] consolidated-00003-of-00004.safetensors [19976777500,19978350364)
+  mtp_layers.0.experts.0.w1.weight_scale U8 [4096, 24] consolidated-00003-of-00004.safetensors [19978350364,19978448668)
+  mtp_layers.0.experts.0.w2.weight U8 [768, 2048] consolidated-00003-of-00004.safetensors [19978448668,19980021532)
+  mtp_layers.0.experts.0.w2.weight_scale U8 [768, 128] consolidated-00003-of-00004.safetensors [19980021532,19980119836)
+
+bytes by top-level group (GB):
+  routed experts: 49.627
+  trunk (non-expert): 6.929
+  top-level:vision_encoder: 3.274
+  top-level:tok_embeddings: 1.611
+  top-level:output: 1.611
+  mtp (non-expert): 0.167
+  top-level:patch_merger: 0.034
+  top-level:vision_language_adapter: 0.031
+  top-level:norm: 0.000
+  top-level:pre_mm_projector_norm: 0.000
+  top-level:wide_residual_readout: 0.000

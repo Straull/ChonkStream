@@ -1,0 +1,25 @@
+{
+  "comment": "A multi-turn conversation written for this suite (original text, MIT). The suite turns it into token ids in the engine's own chat format (bench/chatids.py): BOS, model settings, then [INST] user [/INST] assistant </s> ... and a final user turn, which the model answers.",
+  "messages": [
+    {
+      "role": "user",
+      "content": "I just got a small balcony that faces east, about three metres by one. I'd love to grow a few vegetables this spring. Where do I even start?"
+    },
+    {
+      "role": "assistant",
+      "content": "An east-facing balcony is a good start: it gets gentle morning sun and is sheltered from the hottest part of the afternoon. Begin by checking two things. First, how many hours of direct sun reach the floor of the balcony, not just the railing; four to five hours is enough for leafy greens and herbs. Second, how much weight the balcony can take, because wet soil is heavy. Then pick three or four crops that like partial sun, such as lettuce, spinach, chives and radishes, and grow them in deep containers with drainage holes."
+    },
+    {
+      "role": "user",
+      "content": "The sun hits the floor from about 7 to 11. My neighbour says tomatoes are easy, though. Should I try them anyway?"
+    },
+    {
+      "role": "assistant",
+      "content": "Four hours of morning sun is on the low side for tomatoes, which fruit best with six to eight. You can still try one plant, but choose a small cherry or balcony variety, give it a container of at least twenty litres, and place it where the light lasts longest, usually the corner nearest the open side. Expect a smaller harvest than your neighbour's, and keep the lettuce and herbs as the reliable part of the plan."
+    },
+    {
+      "role": "user",
+      "content": "Okay, that makes sense. Can you give me a simple week-by-week plan for March and April, assuming I start from nothing? I also travel for four days in mid-April, so tell me how to handle watering while I'm away."
+    }
+  ]
+}

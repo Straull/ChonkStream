@@ -1,0 +1,234 @@
+// api.h — OpenAI-compatible HTTP API ("nc serve") on top of an abstract Generator. Link with http.cpp,
+// src/load/json.cpp and -lws2_32. No dependency on the engine: the engine implements Generator (see the end of
+// this comment) and main.cpp runs ApiServer::run() on the thread that owns the engine.
+//
+// Endpoints
+//   GET  /                     one self-contained chat page (inline HTML/JS/CSS, streaming, no external resource), or
+//                              ApiOptions::page_html (nc serve --page FILE) with the same headers and content policy
+//   GET  /health               {"status":"ok","model":...,"busy":bool,"queued":n[,"engine":{...}]}          (no key needed)
+//                              "engine": ApiOptions::health_extra, when set and not empty
+//   GET  /v1/models            {"object":"list","data":[{"id":...,"object":"model","created":...,"owned_by":"nc"}]}
+//   GET  /v1/models/<id>       the model object, 404 for another id
+//   POST /v1/chat/completions  OpenAI chat completions, stream false (JSON) or true (server-sent events)
+//   HEAD on every GET route (headers only), OPTIONS on every route (204 + Allow). Anything else: 404 / 405 (JSON).
+//
+// Request body of /v1/chat/completions (Content-Type application/json, UTF-8; anything not listed is ignored):
+//   messages            required, non-empty array of {role, content}. role: "system" (or "developer", same thing),
+//                       "user", "assistant". content: string, null, or an array of {"type":"text","text":...} parts
+//                       (joined with "\n"; any other part type -> 400). An assistant message may carry its earlier
+//                       reasoning in "reasoning_content" (or "reasoning"): it is replayed as [THINK]...[/THINK], which
+//                       keeps the conversation a token prefix of the engine state (see "state reuse" below).
+//                       role "tool"/"function" and "tool_calls" -> 400 (not supported yet).
+//   max_tokens | max_completion_tokens   integer >= 1; default GeneratorInfo::default_max_tokens; clamped to
+//                       ApiOptions::max_tokens_cap (0 = the context length)
+//   temperature [0,2], top_p (0,1], seed (integer, any int64), stream (bool), stream_options.include_usage (bool)
+//   reasoning_effort    extension: "low" | "high" | "max" (default GeneratorInfo::default_effort)
+//   top_k (integer >= 0), min_p [0,1)    extensions (same meaning as the CLI sampler)
+//   accepted only with their neutral value (else 400): n = 1, stop = null/""/[], presence_penalty = frequency_penalty
+//   = 0, logprobs = false, tools = null/[], response_format = {"type":"text"}, logit_bias = {}.
+// Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
+// wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local),
+// 404, 405, 413 (body > http.max_body_bytes), 415 (not application/json), 503 (queue full, Retry-After: 1).
+// The JSON body is validated by json_validate() (strict RFC 8259, raw strings must be valid UTF-8, no duplicate
+// keys, depth <= 64, <= 200000 values) BEFORE it is given to nc::Json, whose errors are fatal.
+//
+// Response (stream false):
+//   {"id":"chatcmpl-...","object":"chat.completion","created":unix,"model":id,"choices":[{"index":0,
+//    "message":{"role":"assistant","content":"...","reasoning_content":"..."(only if any)},"finish_reason":"stop"|"length"}],
+//    "usage":{"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,"prompt_tokens_details":{"cached_tokens":k},
+//             "completion_tokens_details":{"reasoning_tokens":r}[,"engine":{...}]}}   (engine: Usage::engine_json, when set)
+// Response (stream true): 200 text/event-stream, chunked; events "data: <json>\n\n":
+//   {"object":"chat.completion.chunk",...,"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+//   then deltas {"content":"..."} or {"reasoning_content":"..."}, then {"delta":{},"finish_reason":"stop"|"length"},
+//   then (stream_options.include_usage) a chunk with "choices":[] and "usage", then "data: [DONE]".
+//   The headers are sent when the generator produces its first event, so an error raised before any text (e.g. a
+//   prompt longer than the context) is still a plain HTTP error; an error after text is sent as
+//   data: {"error":{...}} followed by data: [DONE].
+// Every delta is valid UTF-8: the sink holds back a multi-byte character split across calls and replaces invalid
+// bytes by U+FFFD (Utf8Stream), whatever the generator sends. A character left incomplete on one channel when the
+// other channel speaks (or at the end) becomes U+FFFD at that point: deltas keep the order of production.
+//
+// Scheduling: generation is strictly one request at a time, on the thread that calls ApiServer::run() (the engine is
+// not thread-safe). Further chat requests wait in a FIFO of ApiOptions::max_queue entries; when it is full the request
+// gets 503 at once. The I/O thread of a waiting or running request watches its client: when the client disconnects
+// (or a send fails), the job is removed from the queue, or TokenSink::cancelled() becomes true for the generator.
+//
+// State reuse (the generator's decision, documented here because the server relies on it): the server passes the
+// whole message list of every request. The engine generator renders it to token ids (build_prompt) and compares them
+// with the ids its sequence state holds: the previous prompt + the generated tokens it fed back. The last sampled
+// token (the EOS, or the token at the length limit) is never fed, so it is not part of the state: it comes back as
+// part of the next prompt. If the held ids are a proper prefix of the new ids, only the suffix is fed
+// (usage.prompt_tokens_details.cached_tokens = the prefix length); otherwise the engine resets and feeds everything.
+// The GDP state cannot be rolled back, so a partial match (e.g. an edited earlier message, a different effort or
+// system prompt, a client that drops the reasoning of earlier turns) costs a full prefill — never a wrong answer.
+// Re-tokenising the text of a generated answer does not always give back the sampled ids; the generator should
+// therefore also recognise, at the level of the messages, "the previous conversation + the answer it produced + one
+// user message" and continue from its state (see EngineGenerator in src/main.cpp).
+//
+// ------------------------------------------------------------------------------------------------ engine side
+// class EngineGenerator : public nc::Generator {          // lives in main.cpp (or src/model), sketch:
+//   GeneratorInfo info() const override { return {model_id, max_ctx, 1024, "high", 1.0f, 1.0f, 0.005f}; }
+//   std::string check(const ChatRequest& r) const override { return chat_error(r.messages, r.reasoning_effort); }
+//   void chat(const ChatRequest& r, TokenSink& sink) override {
+//     ids = build_prompt(tok, r.messages, r.reasoning_effort);
+//     if (ids.size() >= max_ctx) return sink.error(400, "...", "context_length_exceeded");
+//     reuse = held ids are a proper prefix of ids ? held.size() : (eng.reset(), 0);   feed ids[reuse..], appending
+//             each fed id to held (logits only for the last)
+//     OutputParser p(tok); Sampler s({temperature, min_p, top_k, top_p, has_seed ? seed : clock});
+//     loop: if (sink.cancelled()) break; tok = s.sample(...); p.feed(tok, &d): REASONING -> sink.reasoning,
+//           CONTENT -> sink.content; EOS -> Stop; n == max_tokens or context full -> Length; else eng.step(tok, true)
+//     held = every id fed so far (the last sampled token is not fed: the next prompt contains it)
+//     sink.finish(reason, {prompt, generated, reuse, reasoning_tokens});
+//   }
+// };
+#pragma once
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../tok/chat.h"       // nc::ChatMessage (header only: no link dependency on the tokenizer)
+#include "http.h"
+
+namespace nc {
+
+// ------------------------------------------------------------------------------------------------ generator API
+enum class FinishReason { Stop, Length };      // "stop" (EOS) | "length" (max_tokens or context full)
+
+struct Usage {
+    int prompt_tokens = 0;        // tokens of the rendered prompt (all of them, reused or not)
+    int completion_tokens = 0;    // generated tokens (reasoning included)
+    int cached_tokens = 0;        // prompt tokens that were already in the engine state (not recomputed)
+    int reasoning_tokens = 0;     // generated tokens inside [THINK]...[/THINK]
+    std::string engine_json;      // "" = none; else a JSON object text built by the generator (numbers only), sent as
+                                  // usage.engine after the standard fields (JSON answer and final usage chunk)
+};
+
+struct ChatRequest {
+    std::vector<ChatMessage> messages;   // roles "system" (first message only), "user", "assistant" — validated in
+                                         // shape by the server; alternation rules are Generator::check's job
+    std::string reasoning_effort;        // "low" | "high" | "max"
+    int max_tokens = 0;                  // >= 1 (already defaulted and clamped)
+    float temperature = 1.0f;            // [0, 2]; 0 = greedy
+    float top_p = 1.0f;                  // (0, 1]
+    float min_p = 0.0f;                  // [0, 1)
+    int top_k = 0;                       // 0 = off
+    bool has_seed = false;
+    unsigned long long seed = 0;
+    bool stream = false;                 // informative only (the sink is the same)
+    std::string id;                      // "chatcmpl-..." (for logs)
+};
+
+// Receives the output of one generation. All calls come from the generation thread.
+class TokenSink {
+  public:
+    virtual ~TokenSink() = default;
+    // True once the client is gone or the server stops: return from chat() promptly (check at least once per token).
+    // Calling finish() after a cancellation is allowed and ignored.
+    virtual bool cancelled() const = 0;
+    virtual void content(std::string_view utf8) = 0;     // answer text delta (may split UTF-8 characters: handled)
+    virtual void reasoning(std::string_view utf8) = 0;   // [THINK] text delta
+    // Exactly one of finish() / error() ends a generation; later calls are ignored.
+    virtual void finish(FinishReason why, const Usage& usage) = 0;
+    // status: 400 for a request the model cannot serve (code e.g. "context_length_exceeded"), 500 for a failure.
+    virtual void error(int status, const std::string& message, const std::string& code = "") = 0;
+};
+
+struct GeneratorInfo {
+    std::string model_id = "nc";
+    int context_length = 4096;
+    int default_max_tokens = 1024;
+    std::string default_effort = "high";
+    float default_temperature = 1.0f, default_top_p = 1.0f, default_min_p = 0.0f;
+};
+
+class Generator {
+  public:
+    virtual ~Generator() = default;
+    // Called from I/O threads at any time: must return constant data (no engine access).
+    virtual GeneratorInfo info() const = 0;
+    // Called from I/O threads, concurrently with chat(), before a request is queued: "" if the request can be
+    // served, otherwise the reason (-> 400). Must not touch the engine (e.g. return chat_error(messages, effort)).
+    virtual std::string check(const ChatRequest&) const { return ""; }
+    // Called on the thread running ApiServer::run(), one request at a time. Must end with sink.finish() or
+    // sink.error() unless sink.cancelled() (a missing end becomes a 500 for the client). Exceptions are caught and
+    // become a 500; die() ends the process.
+    virtual void chat(const ChatRequest& req, TokenSink& sink) = 0;
+};
+
+// ------------------------------------------------------------------------------------------------ server
+struct ApiOptions {
+    http::Options http;                  // bind (default 127.0.0.1), port, limits, timeouts; io_threads is raised to at
+                                         // least max_queue + 4 (each waiting chat request holds an I/O thread)
+    std::string api_key;                 // "" = none; else "Authorization: Bearer <key>" on /v1/* (constant-time compare)
+    int max_queue = 4;                   // chat requests waiting behind the running one (0 = no waiting: busy -> 503)
+    int max_tokens_cap = 0;              // 0 = GeneratorInfo::context_length
+    bool serve_page = true;              // GET /
+    std::string page_html;               // GET / body; "" = the built-in page (chat_page_html()); same headers either way
+    // "" = none; else a JSON object text sent as the "engine" member of /health. Called on I/O threads, concurrently
+    // with the generator: it must only read data that is safe to read from any thread (atomics).
+    std::function<std::string()> health_extra;
+    // DNS-rebinding guard: with a loopback bind address, requests whose Host is not localhost / 127.0.0.1 / [::1] /
+    // the bind address itself (any port) get 403. Off automatically for any other bind address.
+    bool check_host = true;
+    std::function<void(const std::string&)> log;     // one line per chat request (and server events); may be empty
+};
+
+// Every chat request ends in exactly one of: completed (the generator finished; also if the client vanished during
+// the very last send), cancelled (the client left, or the server stopped, before the end), rejected_busy (503, queue
+// full), errors (4xx before queueing, or an error raised by the generator).
+struct ApiStats {
+    unsigned long long chat_requests = 0, completed = 0, cancelled = 0, rejected_busy = 0, errors = 0;
+    int queued = 0;
+    bool busy = false;
+    http::Stats http;
+};
+
+class ApiServer {
+  public:
+    ApiServer(Generator& gen, const ApiOptions& opt);
+    ~ApiServer();                        // stop(); destroy only after run() has returned
+    ApiServer(const ApiServer&) = delete;
+    ApiServer& operator=(const ApiServer&) = delete;
+
+    std::string start();                 // binds and starts the I/O threads; "" or an error message
+    void run();                          // generation loop on the CALLING thread, until stop()
+    // Thread-safe, idempotent (also from a console control handler): queued requests get 503, the running one is
+    // cancelled, the I/O threads are joined; run() returns once the generator has returned.
+    void stop();
+    int port() const;
+    ApiStats stats() const;
+
+    struct Impl;
+  private:
+    std::unique_ptr<Impl> m_;
+};
+
+// ------------------------------------------------------------------------------------------------ helpers (tested)
+// Incremental UTF-8 sanitiser: push() returns the longest complete, valid prefix of everything pushed so far
+// (invalid sequences replaced by U+FFFD per maximal subpart, Unicode 15 §3.9), holding back an incomplete trailing
+// sequence; flush() returns the held-back bytes as U+FFFD (or "").
+class Utf8Stream {
+  public:
+    std::string push(std::string_view bytes);
+    std::string flush();
+    size_t pending() const { return held_.size(); }
+  private:
+    std::string held_;
+};
+// whole-string version (= push + flush). renamed from utf8_sanitize: src/tok/tekken.h declares an nc::utf8_sanitize
+// of its own, and nc.exe links both modules.
+std::string api_utf8_sanitize(std::string_view bytes);
+bool utf8_valid(std::string_view bytes);
+// Appends `s` as a JSON string literal (with quotes). Invalid UTF-8 becomes U+FFFD; control characters, '"', '\\',
+// U+2028 and U+2029 are escaped; '<' '>' '&' are escaped too, so that the output is safe inside HTML <script>.
+void json_quote(std::string& out, std::string_view s);
+// Strict validation of a JSON text before nc::Json::parse (which dies on errors): "" if valid, otherwise a message
+// with the byte offset.
+std::string json_validate(std::string_view text, int max_depth = 64, size_t max_values = 200000);
+// The chat page served at GET / (for tests).
+const char* chat_page_html();
+
+} // namespace nc

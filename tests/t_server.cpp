@@ -1,0 +1,2484 @@
+// t_server.cpp — self-checking test of src/server (http.* + api.*). In-process server on an ephemeral port with a
+// MOCK generator, driven through raw sockets. No GPU. Prints "ALL: PASS" and returns 0 on success.
+//
+// The test opens about 12000 loopback connections. Its clients reset their connections instead of closing them
+// normally, because a normal close leaves the client's port in TIME_WAIT for up to two minutes and Windows has only
+// 16384 dynamic ports; about 2500 connections per run (the half-close fuzz) still end in TIME_WAIT. Do not run it
+// more than four or five times within two minutes (the whole machine would be unable to open connections for a
+// while); a connect that fails for lack of ports is retried and reported.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <thread>
+
+#include "load/json.h"
+#include "server/api.h"
+
+using namespace nc;
+using Clock = std::chrono::steady_clock;
+
+static int g_fail = 0, g_checks = 0;
+#define CHECK(c, ...)                                                                    \
+    do {                                                                                 \
+        g_checks++;                                                                      \
+        if (!(c)) {                                                                      \
+            g_fail++;                                                                    \
+            printf("  FAIL %s:%d: %s | ", __FILE__, __LINE__, #c);                       \
+            printf(__VA_ARGS__);                                                         \
+            printf("\n");                                                                \
+            fflush(stdout);                                                              \
+        }                                                                                \
+    } while (0)
+
+static double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+static void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+static u64 fnv(std::string_view s) {
+    u64 h = 0xCBF29CE484222325ull;
+    for (char c : s) h = (h ^ (u8)c) * 0x100000001B3ull;
+    return h;
+}
+
+// Deterministic hostile byte pieces for the "rnd:<seed>:<n>" mock mode: (is_reasoning, bytes). The channel changes
+// now and then; the bytes are rich in UTF-8 boundary values and are cut at arbitrary places.
+static std::vector<std::pair<bool, std::string>> rnd_pieces(unsigned long long seed, int n) {
+    std::mt19937_64 rng(seed);
+    static const unsigned char pool[] = {0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED,
+                                         0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF, 0x0A, 0x22, 0x5C, 0x3C};
+    static const char* good[] = {"\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80", "\xE2\x80\xA8", "\xEF\xBF\xBD", "\xED\x9F\xBF", "\xF4\x8F\xBF\xBF"};
+    std::vector<std::pair<bool, std::string>> v;
+    bool reasoning = false;
+    std::string carry;
+    for (int i = 0; i < n; i++) {
+        if (rng() % 6 == 0) reasoning = !reasoning;
+        std::string b = carry;
+        carry.clear();
+        int k = 1 + (int)(rng() % 5);
+        for (int j = 0; j < k; j++) {
+            unsigned x = (unsigned)(rng() % 4);
+            if (x == 0) b.push_back((char)pool[rng() % sizeof pool]);
+            else if (x == 1) b.push_back((char)('a' + rng() % 26));
+            else b += good[rng() % 7];
+        }
+        // cut the piece at an arbitrary byte: the rest starts the next piece (possibly on the other channel)
+        if (b.size() > 1 && rng() % 2) {
+            size_t cut = 1 + rng() % (b.size() - 1);
+            carry = b.substr(cut);
+            b.resize(cut);
+        }
+        v.push_back({reasoning, b});
+    }
+    if (!carry.empty()) v.push_back({reasoning, carry});
+    return v;
+}
+
+// ================================================================================================ mock generator
+struct Mock : Generator {
+    std::atomic<int> calls{0}, cancels{0}, finished{0}, emitted_last{0};
+    std::atomic<long long> cancel_seen_ms{0};          // steady-clock ms when the last cancellation was observed
+    bool demo = false;
+    std::mutex m;
+    std::vector<std::string> order;                   // last user content of every chat() call, in run order
+    ChatRequest last;
+
+    GeneratorInfo info() const override {
+        GeneratorInfo g;
+        g.model_id = "mock-1";
+        g.context_length = 4096;
+        g.default_max_tokens = 16;
+        g.default_effort = "high";
+        g.default_temperature = 0.7f;
+        return g;
+    }
+    std::string check(const ChatRequest& r) const override {
+        if (r.messages.back().role != "user") return "the last message must come from the user";
+        return "";
+    }
+    static long long now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
+    void chat(const ChatRequest& r, TokenSink& s) override {
+        calls++;
+        const std::string u = r.messages.back().content;
+        {
+            std::lock_guard<std::mutex> g(m);
+            order.push_back(u.substr(0, 64));
+            last = r;
+        }
+        Usage us;
+        us.prompt_tokens = 0;
+        for (auto& x : r.messages) us.prompt_tokens += (int)x.content.size();
+        us.cached_tokens = 3;
+        auto starts = [&](const char* p) { return u.compare(0, strlen(p), p) == 0; };
+        if (demo) {          // --demo: something readable for a browser session
+            std::string think = "The user wrote " + std::to_string(u.size()) + " bytes in a conversation of " + std::to_string(r.messages.size()) +
+                                " messages (effort " + r.reasoning_effort + ", temperature " + strf("%.2f", r.temperature) + ").";
+            std::string ans = "Mock answer \xE2\x80\x94 you said: \xC2\xAB" + u + "\xC2\xBB. Accents: \xC3\xA9\xC3\xA8 \xE2\x82\xAC \xF0\x9F\x98\x80. <b>not bold</b>";
+            int n = 0;
+            for (size_t i = 0; i < think.size() && n < r.max_tokens; i += 4, n++) {
+                if (s.cancelled()) { cancels++; return; }
+                sleep_ms(15);
+                s.reasoning(think.substr(i, 4));
+            }
+            for (size_t i = 0; i < ans.size() && n < r.max_tokens; i += 3, n++) {     // splits UTF-8 on purpose
+                if (s.cancelled()) { cancels++; return; }
+                sleep_ms(25);
+                s.content(ans.substr(i, 3));
+            }
+            us.completion_tokens = n;
+            us.reasoning_tokens = (int)(think.size() + 3) / 4;
+            s.finish(n >= r.max_tokens ? FinishReason::Length : FinishReason::Stop, us);
+            return;
+        }
+        if (starts("utf8split")) {
+            for (const char* piece : {"a\xC3", "\xA9" "b", "\xE2\x82", "\xAC", "\xF0\x9F", "\x98", "\x80", "z"}) s.content(piece);
+            us.completion_tokens = 8;
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("badutf8")) {
+            s.content("x\xFFy");
+            s.content("\xC3");
+            us.completion_tokens = 2;
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("reason")) {
+            s.reasoning("think ");
+            s.reasoning("more");
+            s.content("answer");
+            us.completion_tokens = 3;
+            us.reasoning_tokens = 2;
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("error-early")) {
+            s.error(400, "prompt too long for the context", "context_length_exceeded");
+        } else if (starts("error-late")) {
+            s.content("part");
+            s.error(500, "boom", "");
+        } else if (starts("throw")) {
+            throw std::runtime_error("mock exception");
+        } else if (starts("nofinish")) {
+            s.content("x");
+        } else if (starts("echo-len")) {
+            s.content(strf("%zu:%016llx", u.size(), (unsigned long long)fnv(u)));
+            us.completion_tokens = 1;
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("big")) {
+            // 1 KiB per token, no delay: a response far larger than the socket buffers
+            std::string piece(1024, 'x');
+            for (int n = 0; n < r.max_tokens; n++) {
+                if (s.cancelled()) { cancels++; cancel_seen_ms = now_ms(); return; }
+                s.content(piece);
+            }
+            us.completion_tokens = r.max_tokens;
+            finished++;
+            s.finish(FinishReason::Length, us);
+        } else if (starts("rnd:")) {
+            unsigned long long seed = 0;
+            int n = 0;
+            sscanf(u.c_str() + 4, "%llu:%d", &seed, &n);
+            for (auto& pc : rnd_pieces(seed, n)) {
+                if (pc.first) s.reasoning(pc.second);
+                else s.content(pc.second);
+            }
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("chanflip")) {
+            // a character left incomplete on the reasoning channel when the content starts (and the reverse)
+            s.reasoning("r\xE2\x82");
+            s.content("c\xF0\x9F");
+            s.reasoning("R");
+            s.content("C");
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("params")) {
+            s.content(strf("T=%.3f P=%.3f M=%.3f K=%d S=%d:%llu N=%d E=%s", r.temperature, r.top_p, r.min_p, r.top_k, (int)r.has_seed,
+                           r.seed, r.max_tokens, r.reasoning_effort.c_str()));
+            s.finish(FinishReason::Stop, us);
+        } else {
+            // "gen:<delay ms>[:<eos after>]" or anything else (delay 0): tokens "t0 ", "t1 ", ...
+            int delay = 0, eos = -1;
+            if (starts("gen:")) sscanf(u.c_str() + 4, "%d:%d", &delay, &eos);
+            int n = 0;
+            for (; n < r.max_tokens; n++) {
+                if (s.cancelled()) {
+                    cancels++;
+                    cancel_seen_ms = now_ms();
+                    emitted_last = n;
+                    return;
+                }
+                if (delay) sleep_ms(delay);
+                s.content("t" + std::to_string(n) + " ");
+                if (n + 1 == eos) { n++; break; }
+            }
+            emitted_last = n;
+            us.completion_tokens = n;
+            if (starts("engine")) us.engine_json = "{\"prompt_ms\":1}";     // engine statistics (usage.engine)
+            finished++;
+            s.finish(n == eos ? FinishReason::Stop : FinishReason::Length, us);
+        }
+    }
+};
+static std::string expected_tokens(int n) {
+    std::string s;
+    for (int i = 0; i < n; i++) s += "t" + std::to_string(i) + " ";
+    return s;
+}
+
+// ================================================================================================ raw client
+struct Resp {
+    bool ok = false;           // a complete response was parsed
+    int status = 0;
+    std::map<std::string, std::string> h;
+    std::string body;
+    bool chunked = false;
+    std::vector<std::string> chunks;
+    std::string hdr(const std::string& k) const { auto it = h.find(k); return it == h.end() ? "" : it->second; }
+};
+
+static std::atomic<int> g_connect_failed{0}, g_connect_error{0}, g_connect_retries{0};
+static std::atomic<bool> g_refusal_expected{false};      // set while a test connects to a server that is stopping
+
+struct Cli {
+    SOCKET s = INVALID_SOCKET;
+    std::string buf;
+    int port = 0;
+    bool closed = false;
+    explicit Cli(int p) : port(p) {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((u_short)p);
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int rc = connect(s, (sockaddr*)&a, sizeof a);
+        for (int i = 0; rc != 0 && i < 100 && (WSAGetLastError() == WSAEADDRINUSE || WSAGetLastError() == WSAENOBUFS); i++) {
+            g_connect_retries++;         // no dynamic port free: wait for some to leave TIME_WAIT
+            closesocket(s);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            rc = connect(s, (sockaddr*)&a, sizeof a);
+        }
+        if (rc != 0) {
+            int err = WSAGetLastError();
+            if (!(err == WSAECONNREFUSED && g_refusal_expected)) {
+                g_connect_error = err;
+                g_connect_failed++;
+            }
+            closesocket(s);
+            s = INVALID_SOCKET;
+        }
+        BOOL nd = TRUE;
+        if (s != INVALID_SOCKET) setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof nd);
+    }
+    // The destructor resets the connection: a normal close by the client leaves its port in TIME_WAIT, and the
+    // thousands of connections of this test would use up the machine's dynamic ports (16384) for a while. The
+    // tests that are about a normal close call close() themselves.
+    ~Cli() { abort_conn(); }
+    void close() { if (s != INVALID_SOCKET) { closesocket(s); s = INVALID_SOCKET; } }      // FIN
+    void abort_conn() {          // RST
+        if (s == INVALID_SOCKET) return;
+        linger l{1, 0};
+        setsockopt(s, SOL_SOCKET, SO_LINGER, (const char*)&l, sizeof l);
+        close();
+    }
+    bool send_all(std::string_view d) {
+        while (!d.empty()) {
+            int r = ::send(s, d.data(), (int)std::min<size_t>(d.size(), 1 << 20), 0);
+            if (r <= 0) return false;
+            d.remove_prefix((size_t)r);
+        }
+        return true;
+    }
+    // reads more bytes; false on timeout or close
+    bool more(Clock::time_point deadline) {
+        for (;;) {
+            double left = std::chrono::duration<double, std::milli>(deadline - Clock::now()).count();
+            if (left <= 0) return false;
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(s, &rd);
+            timeval tv{0, (long)std::min(left, 100.0) * 1000};
+            int r = select(0, &rd, nullptr, nullptr, &tv);
+            if (r < 0) { closed = true; return false; }
+            if (r == 0) continue;
+            char b[65536];
+            int k = recv(s, b, sizeof b, 0);
+            if (k <= 0) { closed = true; return false; }
+            buf.append(b, (size_t)k);
+            return true;
+        }
+    }
+    // true if the server closed the connection within ms (data that arrives is discarded)
+    bool wait_closed(int ms) {
+        auto dl = Clock::now() + std::chrono::milliseconds(ms);
+        while (!closed) {
+            if (!more(dl)) break;
+            buf.clear();
+        }
+        return closed;
+    }
+    bool line(std::string& out, Clock::time_point dl) {
+        for (;;) {
+            size_t nl = buf.find("\r\n");
+            if (nl != std::string::npos) { out = buf.substr(0, nl); buf.erase(0, nl + 2); return true; }
+            if (!more(dl)) return false;
+        }
+    }
+    bool need(size_t n, Clock::time_point dl) {
+        while (buf.size() < n)
+            if (!more(dl)) return false;
+        return true;
+    }
+    // reads one response (skips 1xx interim responses unless keep_interim)
+    Resp read(int timeout_ms = 5000, bool head = false, std::function<bool(const std::string&)> on_chunk = nullptr, bool keep_interim = false) {
+        Resp r;
+        auto dl = Clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            std::string ln;
+            if (!line(ln, dl)) return r;
+            if (ln.size() < 12 || ln.compare(0, 9, "HTTP/1.1 ") != 0) return r;
+            r.status = atoi(ln.c_str() + 9);
+            r.h.clear();
+            for (;;) {
+                if (!line(ln, dl)) return r;
+                if (ln.empty()) break;
+                size_t c = ln.find(':');
+                if (c == std::string::npos) return r;
+                std::string k = http::to_lower(ln.substr(0, c)), v = ln.substr(c + 1);
+                while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+                r.h[k] = v;
+            }
+            if (r.status >= 100 && r.status < 200 && !keep_interim) continue;
+            break;
+        }
+        if (head || r.status == 204 || r.status < 200) { r.ok = true; return r; }
+        if (http::iequals(r.hdr("transfer-encoding"), "chunked")) {
+            r.chunked = true;
+            for (;;) {
+                std::string ln;
+                if (!line(ln, dl)) return r;
+                size_t n = strtoull(ln.c_str(), nullptr, 16);
+                if (n == 0) {
+                    if (!line(ln, dl)) return r;    // empty trailer line
+                    break;
+                }
+                if (!need(n + 2, dl)) return r;
+                std::string c = buf.substr(0, n);
+                buf.erase(0, n + 2);
+                r.body += c;
+                r.chunks.push_back(c);
+                if (on_chunk && !on_chunk(c)) return r;
+            }
+            r.ok = true;
+            return r;
+        }
+        if (r.h.count("content-length")) {
+            size_t n = strtoull(r.hdr("content-length").c_str(), nullptr, 10);
+            if (!need(n, dl)) return r;
+            r.body = buf.substr(0, n);
+            buf.erase(0, n);
+            r.ok = true;
+            return r;
+        }
+        while (more(dl)) {}
+        r.body = buf;
+        buf.clear();
+        r.ok = closed;
+        return r;
+    }
+};
+
+static std::string req(int port, const std::string& method, const std::string& path, const std::string& body = "",
+                       const std::string& extra = "", const char* ct = "application/json") {
+    std::string r = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n";
+    if (ct && (method == "POST" || !body.empty())) r += std::string("Content-Type: ") + ct + "\r\n";
+    if (method == "POST" || !body.empty()) r += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    r += extra + "\r\n" + body;
+    return r;
+}
+static std::string chat_body(const std::string& user, bool stream, int max_tokens = -1, const std::string& more = "") {
+    std::string b = "{\"model\":\"mock-1\",\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":";
+    json_quote(b, user);
+    b += "}]";
+    if (stream) b += ",\"stream\":true";
+    if (max_tokens > 0) b += ",\"max_tokens\":" + std::to_string(max_tokens);
+    b += more + "}";
+    return b;
+}
+static Resp roundtrip(int port, const std::string& raw, int timeout_ms = 5000, bool head = false) {
+    Cli c(port);
+    if (!c.send_all(raw)) return Resp();
+    return c.read(timeout_ms, head);
+}
+// parse a JSON body safely (validated first: nc::Json dies on errors)
+static bool parse_json(const std::string& s, Json& out) {
+    if (!json_validate(s).empty()) return false;
+    out = Json::parse(s.data(), s.size());
+    return true;
+}
+struct Sse {
+    bool ok = true, done = false;
+    std::vector<Json> events;
+    std::string content, reasoning, finish, error;
+    bool usage = false;
+    bool reasoning_after_content = false;
+    std::string why;
+};
+static Sse parse_sse(const std::string& body) {
+    Sse r;
+    size_t p = 0;
+    while (p < body.size()) {
+        size_t e = body.find("\n\n", p);
+        if (e == std::string::npos) { r.ok = false; r.why = "unterminated event"; break; }
+        std::string ev = body.substr(p, e - p);
+        p = e + 2;
+        if (ev.compare(0, 6, "data: ") != 0) { r.ok = false; r.why = "event without data: " + ev.substr(0, 40); break; }
+        std::string d = ev.substr(6);
+        if (r.done) { r.ok = false; r.why = "data after [DONE]"; break; }
+        if (d == "[DONE]") { r.done = true; continue; }
+        Json j;
+        if (!parse_json(d, j)) { r.ok = false; r.why = "bad JSON: " + d.substr(0, 80); break; }
+        if (const Json* er = j.find("error")) { r.error = er->at("message").as_string(); r.events.push_back(std::move(j)); continue; }
+        if (j.find("usage") && !j.at("usage").is_null()) r.usage = true;
+        const Json& ch = j.at("choices");
+        if (ch.size() > 0) {
+            const Json& c0 = ch.at(0);
+            const Json& d0 = c0.at("delta");
+            if (const Json* c = d0.find("content")) {
+                if (!utf8_valid(c->as_string())) { r.ok = false; r.why = "delta not valid UTF-8"; }
+                r.content += c->as_string();
+            }
+            if (const Json* c = d0.find("reasoning_content")) {
+                if (!utf8_valid(c->as_string())) { r.ok = false; r.why = "reasoning delta not valid UTF-8"; }
+                r.reasoning += c->as_string();
+                if (!r.content.empty()) r.reasoning_after_content = true;
+            }
+            if (!c0.at("finish_reason").is_null()) r.finish = c0.at("finish_reason").as_string();
+        }
+        r.events.push_back(std::move(j));
+    }
+    return r;
+}
+
+// ================================================================================================ fixtures
+struct Fixture {
+    Mock mock;
+    std::unique_ptr<ApiServer> srv;
+    std::thread runner;
+    int port = 0;
+    std::vector<std::string> logs;
+    std::mutex lm;
+    explicit Fixture(ApiOptions o) {
+        o.http.port = 0;
+        o.log = [this](const std::string& s) { std::lock_guard<std::mutex> g(lm); logs.push_back(s); };
+        srv.reset(new ApiServer(mock, o));
+        std::string e = srv->start();
+        if (!e.empty()) { printf("FATAL: cannot start the server: %s\n", e.c_str()); exit(1); }
+        port = srv->port();
+        runner = std::thread([this] { srv->run(); });
+    }
+    double stop() {
+        auto t = Clock::now();
+        srv->stop();
+        if (runner.joinable()) runner.join();
+        return ms_since(t);
+    }
+    ~Fixture() { stop(); }
+};
+static ApiOptions test_options() {
+    ApiOptions o;
+    o.http.io_threads = 8;
+    o.http.header_timeout_ms = 800;
+    o.http.idle_timeout_ms = 1000;
+    o.http.body_timeout_ms = 1500;
+    o.http.max_body_bytes = 2u << 20;
+    o.max_queue = 2;
+    return o;
+}
+static bool wait_until(std::function<bool()> f, int ms) {
+    auto dl = Clock::now() + std::chrono::milliseconds(ms);
+    while (Clock::now() < dl) {
+        if (f()) return true;
+        sleep_ms(5);
+    }
+    return f();
+}
+
+// ================================================================================================ unit tests
+// Reference UTF-8 sanitiser written from the definition (independent of api.cpp's table): a byte string b is a valid
+// prefix of a sequence of length L if the code points whose encoding starts with b intersect the valid scalar values
+// of length L (no overlong form, no surrogate, <= U+10FFFF). Maximal subpart: the longest valid prefix (>= 1 byte)
+// becomes one U+FFFD.
+static int lead_len(u8 c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0; }
+static bool valid_prefix(const u8* b, int k, int L) {
+    if (L == 1) return k == 1;
+    for (int i = 1; i < k; i++)
+        if ((b[i] & 0xC0) != 0x80) return false;
+    u32 lo = b[0] & (0x7F >> L), hi = lo;
+    for (int i = 1; i < L; i++) {
+        u32 x = i < k ? (u32)(b[i] & 0x3F) : 0, y = i < k ? (u32)(b[i] & 0x3F) : 0x3F;
+        lo = (lo << 6) | x;
+        hi = (hi << 6) | y;
+    }
+    static const u32 mn[5] = {0, 0, 0x80, 0x800, 0x10000}, mx[5] = {0, 0, 0x7FF, 0xFFFF, 0x10FFFF};
+    u32 a = std::max(lo, mn[L]), z = std::min(hi, mx[L]);
+    if (a > z) return false;
+    // remove the surrogates [D800, DFFF]
+    if (a >= 0xD800 && z <= 0xDFFF) return false;
+    return true;
+}
+static std::string ref_sanitize(std::string_view s) {
+    std::string o;
+    const u8* p = (const u8*)s.data();
+    size_t n = s.size(), i = 0;
+    while (i < n) {
+        int L = lead_len(p[i]);
+        if (L == 0) { o += "\xEF\xBF\xBD"; i++; continue; }
+        int k = 0;
+        for (int t = 1; t <= L && i + (size_t)t <= n; t++)
+            if (valid_prefix(p + i, t, L)) k = t;
+            else break;
+        if (k == L) { o.append((const char*)p + i, (size_t)L); i += (size_t)L; continue; }
+        o += "\xEF\xBF\xBD";
+        i += (size_t)std::max(k, 1);
+    }
+    return o;
+}
+
+static void test_utf8() {
+    printf("[utf8] sanitiser vs reference, streaming splits\n");
+    // exhaustive 1- and 2-byte strings
+    int bad = 0;
+    for (int a = 0; a < 256; a++)
+        for (int b = -1; b < 256; b++) {
+            std::string s(1, (char)a);
+            if (b >= 0) s.push_back((char)b);
+            if (api_utf8_sanitize(s) != ref_sanitize(s)) bad++;
+        }
+    CHECK(bad == 0, "%d mismatches on 1-2 byte strings", bad);
+    // random strings rich in boundary bytes
+    std::mt19937_64 rng(1234);
+    const u8 pool[] = {0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF,
+                       0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF};
+    int bad2 = 0, bad_stream = 0, bad_valid = 0;
+    for (int it = 0; it < 200000; it++) {
+        int n = 1 + (int)(rng() % 12);
+        std::string s;
+        for (int i = 0; i < n; i++) s.push_back((char)(rng() % 3 ? pool[rng() % sizeof pool] : (u8)rng()));
+        std::string ref = ref_sanitize(s);
+        if (api_utf8_sanitize(s) != ref) bad2++;
+        Utf8Stream u;
+        std::string cat;
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t k = 1 + rng() % 4;
+            std::string part = u.push(std::string_view(s).substr(i, k));
+            if (!utf8_valid(part)) bad_valid++;
+            cat += part;
+            i += k;
+        }
+        cat += u.flush();
+        if (cat != ref) bad_stream++;
+        if (!utf8_valid(ref)) bad_valid++;
+    }
+    CHECK(bad2 == 0, "%d random mismatches", bad2);
+    CHECK(bad_stream == 0, "%d streaming mismatches", bad_stream);
+    CHECK(bad_valid == 0, "%d outputs not valid UTF-8", bad_valid);
+    CHECK(utf8_valid("a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"), "valid string rejected");
+    CHECK(!utf8_valid("\xED\xA0\x80") && !utf8_valid("\xC0\x80") && !utf8_valid("\xF4\x90\x80\x80") && !utf8_valid("\xE2\x82"),
+          "invalid strings accepted");
+}
+
+static void test_json_quote() {
+    printf("[json] quoting round trip through nc::Json\n");
+    std::mt19937_64 rng(99);
+    int bad = 0, raw = 0;
+    for (int it = 0; it < 20000; it++) {
+        int n = (int)(rng() % 20);
+        std::string s;
+        for (int i = 0; i < n; i++) {
+            int k = (int)(rng() % 6);
+            if (k == 0) s.push_back((char)(rng() % 0x20));
+            else if (k == 1) s += "\"\\<>&/";
+            else if (k == 2) s += "\xE2\x80\xA8\xE2\x80\xA9\xC3\xA9";
+            else if (k == 3) s.push_back((char)(u8)rng());
+            else s.push_back((char)('a' + rng() % 26));
+        }
+        std::string q;
+        json_quote(q, s);
+        for (char c : q)
+            if ((u8)c < 0x20 || c == '<' || c == '>' || c == '&') raw++;
+        if (q.find("\xE2\x80\xA8") != std::string::npos) raw++;
+        std::string doc = "[" + q + "]";
+        if (!json_validate(doc).empty()) { bad++; continue; }
+        Json j = Json::parse(doc.data(), doc.size());
+        if (j.at(0).as_string() != api_utf8_sanitize(s)) bad++;
+    }
+    CHECK(bad == 0, "%d round-trip mismatches", bad);
+    CHECK(raw == 0, "%d raw control / HTML characters in quoted output", raw);
+}
+
+static void test_json_validate() {
+    printf("[json] validator: accepted texts must parse with nc::Json; hostile texts rejected\n");
+    struct C { const char* t; bool ok; } cases[] = {
+        {"{}", true}, {"[]", true}, {" {\"a\" : [1, -2.5e+3, true, false, null, \"x\\u00e9\\ud83d\\ude00\"]} ", true},
+        {"\xEF\xBB\xBF{}", true}, {"{\"a\":1,}", false}, {"[1,]", false}, {"{\"a\":1", false}, {"{\"a\" 1}", false},
+        {"01", false}, {"1.", false}, {"-", false}, {"1e", false}, {"tru", false}, {"nul", false}, {"\"\\x\"", false},
+        {"\"\\u12\"", false}, {"\"a\nb\"", false}, {"{\"a\":1,\"a\":2}", false}, {"{\"a\":1,\"\\u0061\":2}", false},
+        {"\"\xC3\"", false}, {"\"\xED\xA0\x80\"", false}, {"\"\xFF\"", false}, {"[1] x", false}, {"", false}, {"  ", false},
+        {"\"\\ud800\"", true}, {"\"\\ud800\\u0041\"", true}, {"\"\\ud800\\uZZZZ\"", false}, {"123456789012345678901234567890", true},
+        {"1e999", true}, {"{\"\\ud800\":1,\"\\ufffd\":2}", false},
+    };
+    for (auto& c : cases) {
+        std::string e = json_validate(c.t);
+        CHECK(e.empty() == c.ok, "'%s' -> %s", c.t, e.empty() ? "accepted" : e.c_str());
+        if (e.empty()) Json::parse(c.t, strlen(c.t));      // dies (test failure) if the validator was too lenient
+    }
+    std::string deep(100000, '[');
+    CHECK(!json_validate(deep).empty(), "deep nesting accepted");
+    std::string many = "[";
+    for (int i = 0; i < 300000; i++) many += "0,";
+    many += "0]";
+    CHECK(!json_validate(many).empty(), "300001 values accepted");
+    // random mutations: anything accepted must be parsed by nc::Json without dying
+    std::mt19937_64 rng(7);
+    std::string base = "{\"messages\":[{\"role\":\"user\",\"content\":\"h\\u00e9llo \\\"q\\\"\"}],\"a\":[1,2.5,-3e2,true,false,null],\"b\":{}}";
+    const char alpha[] = "{}[]\",:\\u0123456789eE+-.tfnrl \x80\xC3\xA9";
+    int accepted = 0;
+    for (int it = 0; it < 30000; it++) {
+        std::string s = base;
+        int k = 1 + (int)(rng() % 4);
+        for (int m = 0; m < k; m++) {
+            size_t pos = rng() % (s.size() + 1);
+            int op = (int)(rng() % 3);
+            if (op == 0 && pos < s.size()) s.erase(pos, 1);
+            else if (op == 1) s.insert(pos, 1, alpha[rng() % (sizeof alpha - 1)]);
+            else if (pos < s.size()) s[pos] = alpha[rng() % (sizeof alpha - 1)];
+        }
+        if (json_validate(s).empty()) {
+            accepted++;
+            Json::parse(s.data(), s.size());
+        }
+    }
+    printf("  %d of 30000 mutated texts were valid and parsed by nc::Json\n", accepted);
+}
+
+// ================================================================================================ server tests
+// --page (ApiOptions::page_html), usage.engine (Usage::engine_json) and /health "engine" (ApiOptions::health_extra):
+// with none of them set, every answer is byte-identical to the server without these options.
+static void test_page_and_stats() {
+    printf("[api] page_html, usage.engine, health_extra\n");
+    static const char* const kHdrs[] = {"content-type", "cache-control", "x-content-type-options", "x-frame-options", "referrer-policy",
+                                        "content-security-policy"};
+    const std::string usage_today = "{\"prompt_tokens\":13,\"completion_tokens\":5,\"total_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":3},"
+                                    "\"completion_tokens_details\":{\"reasoning_tokens\":0}}";
+    std::map<std::string, std::string> built_in;
+    {   // nothing set: the built-in page, /health and usage as before
+        Fixture f(test_options());
+        const int P = f.port;
+        Resp r = roundtrip(P, req(P, "GET", "/"));
+        CHECK(r.ok && r.status == 200 && r.body == chat_page_html(), "built-in page: %d, %zu bytes", r.status, r.body.size());
+        for (const char* k : kHdrs) built_in[k] = r.hdr(k);
+        CHECK(built_in["content-security-policy"].find("default-src 'none'") != std::string::npos, "built-in CSP: %s", built_in["content-security-policy"].c_str());
+        r = roundtrip(P, req(P, "GET", "/health"));
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0}", "health unchanged: %s", r.body.c_str());
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 5)));
+        const size_t at = r.body.find("\"usage\":");
+        CHECK(r.status == 200 && at != std::string::npos && r.body.substr(at + 8) == usage_today + "}", "usage unchanged: %s", r.body.c_str());
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", true, 5, ",\"stream_options\":{\"include_usage\":true}")));
+        CHECK(r.status == 200 && r.body.find("\"usage\":" + usage_today + "}") != std::string::npos, "stream usage unchanged: %s", r.body.c_str());
+        // a generator that sets engine_json: usage.engine in the JSON answer and in the final usage chunk, still valid JSON
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("engine", false, 4)));
+        Json j;
+        CHECK(r.status == 200 && json_validate(r.body).empty() && parse_json(r.body, j) && j.at("usage").at("engine").at("prompt_ms").as_i64() == 1 &&
+                  j.at("usage").at("completion_tokens").as_i64() == 4 && r.body.find("\"engine\":{\"prompt_ms\":1}}}") != std::string::npos,
+              "usage.engine (JSON): %s", r.body.c_str());
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("engine", true, 4, ",\"stream_options\":{\"include_usage\":true}")));
+        Sse s = parse_sse(r.body);
+        bool last_ok = false;
+        if (s.ok && !s.events.empty()) {
+            const Json& e = s.events.back();
+            last_ok = e.at("choices").size() == 0 && e.at("usage").at("engine").at("prompt_ms").as_i64() == 1;
+        }
+        CHECK(r.status == 200 && s.ok && s.done && s.usage && last_ok && r.body.find("\"engine\":{\"prompt_ms\":1}") != std::string::npos,
+              "usage.engine (stream): %s", r.body.c_str());
+    }
+    {   // page_html and health_extra set
+        ApiOptions o = test_options();
+        o.page_html = "<!DOCTYPE html><p>x";
+        o.health_extra = [] { return std::string("{\"x\":1}"); };
+        Fixture f(o);
+        const int P = f.port;
+        Resp r = roundtrip(P, req(P, "GET", "/"));
+        CHECK(r.ok && r.status == 200 && r.body == "<!DOCTYPE html><p>x", "page_html: %d '%s'", r.status, r.body.c_str());
+        for (const char* k : kHdrs) CHECK(r.hdr(k) == built_in[k], "header %s: '%s' against '%s'", k, r.hdr(k).c_str(), built_in[k].c_str());
+        r = roundtrip(P, req(P, "HEAD", "/"), 5000, true);
+        CHECK(r.status == 200 && r.body.empty() && r.hdr("content-security-policy") == built_in["content-security-policy"], "HEAD / with page_html: %d",
+              r.status);
+        r = roundtrip(P, req(P, "GET", "/health"));
+        Json j;
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"engine\":{\"x\":1}}" &&
+                  parse_json(r.body, j) && j.at("engine").at("x").as_i64() == 1,
+              "health_extra: %s", r.body.c_str());
+    }
+    {   // health_extra returning "": no member
+        ApiOptions o = test_options();
+        o.health_extra = [] { return std::string(); };
+        Fixture f(o);
+        Resp r = roundtrip(f.port, req(f.port, "GET", "/health"));
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0}", "health_extra empty: %s", r.body.c_str());
+    }
+}
+
+static void test_basic(Fixture& f) {
+    printf("[api] health, models, page, non-streaming and streaming chat\n");
+    int P = f.port;
+    Resp r = roundtrip(P, req(P, "GET", "/health"));
+    Json j;
+    CHECK(r.ok && r.status == 200 && parse_json(r.body, j) && j.at("status").as_string() == "ok", "health: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "GET", "/v1/models"));
+    CHECK(r.ok && r.status == 200 && parse_json(r.body, j) && j.at("data").at(0).at("id").as_string() == "mock-1", "models: %s", r.body.c_str());
+    r = roundtrip(P, req(P, "GET", "/v1/models/mock-1"));
+    CHECK(r.status == 200, "model by id: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/v1/models/other"));
+    CHECK(r.status == 404, "unknown model id: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/"));
+    CHECK(r.ok && r.status == 200 && r.hdr("content-type").find("text/html") == 0 && r.body.find("/v1/chat/completions") != std::string::npos &&
+              r.body.find("http://") == std::string::npos && r.body.find("https://") == std::string::npos &&
+              r.hdr("content-security-policy").find("default-src 'none'") != std::string::npos,
+          "page: %d, %zu bytes", r.status, r.body.size());
+
+    // non-streaming
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 5)));
+    CHECK(r.ok && r.status == 200 && r.hdr("content-type") == "application/json", "chat: %d %s", r.status, r.body.c_str());
+    if (parse_json(r.body, j)) {
+        CHECK(j.at("object").as_string() == "chat.completion" && j.at("id").as_string().compare(0, 9, "chatcmpl-") == 0 &&
+                  j.at("model").as_string() == "mock-1",
+              "envelope %s", r.body.c_str());
+        const Json& c0 = j.at("choices").at(0);
+        CHECK(c0.at("message").at("role").as_string() == "assistant" && c0.at("message").at("content").as_string() == expected_tokens(5),
+              "content %s", r.body.c_str());
+        CHECK(c0.at("finish_reason").as_string() == "length", "finish %s", r.body.c_str());
+        CHECK(!c0.at("message").has("reasoning_content"), "no reasoning expected");
+        const Json& u = j.at("usage");
+        CHECK(u.at("completion_tokens").as_i64() == 5 && u.at("prompt_tokens").as_i64() == 13 && u.at("total_tokens").as_i64() == 18 &&
+                  u.at("prompt_tokens_details").at("cached_tokens").as_i64() == 3,
+              "usage %s", r.body.c_str());
+    } else CHECK(false, "chat body not JSON: %s", r.body.c_str());
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        const ChatRequest& q = f.mock.last;
+        CHECK(q.messages.size() == 2 && q.messages[0].role == "system" && q.messages[0].content == "be brief" && q.messages[1].content == "hello" &&
+                  q.max_tokens == 5 && q.reasoning_effort == "high" && std::fabs(q.temperature - 0.7f) < 1e-6 && !q.has_seed,
+              "request as seen by the generator");
+    }
+    // EOS before max_tokens -> "stop"
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:0:3", false, 10)));
+    CHECK(parse_json(r.body, j) && j.at("choices").at(0).at("finish_reason").as_string() == "stop" &&
+              j.at("choices").at(0).at("message").at("content").as_string() == expected_tokens(3),
+          "eos: %s", r.body.c_str());
+    // default max_tokens (16) and its clamp by the context (4096)
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("x", false)));
+    CHECK(parse_json(r.body, j) && j.at("usage").at("completion_tokens").as_i64() == 16, "default max_tokens: %s", r.body.c_str());
+    // parameters
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions",
+                         chat_body("params", false, 1000000, ",\"temperature\":0,\"top_p\":0.5,\"min_p\":0.1,\"top_k\":40,\"seed\":-1,"
+                                                             "\"reasoning_effort\":\"max\",\"n\":1,\"stop\":null,\"presence_penalty\":0,"
+                                                             "\"tools\":[],\"response_format\":{\"type\":\"text\"},\"user\":\"u\",\"metadata\":{}")));
+    CHECK(parse_json(r.body, j) && j.at("choices").at(0).at("message").at("content").as_string() ==
+                                       "T=0.000 P=0.500 M=0.100 K=40 S=1:18446744073709551615 N=4096 E=max",
+          "params: %s", r.body.c_str());
+    // content parts, developer role, assistant reasoning replay
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions",
+                         "{\"messages\":[{\"role\":\"developer\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]},"
+                         "{\"role\":\"user\",\"content\":\"q1\"},{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"r1\"},"
+                         "{\"role\":\"user\",\"content\":\"q2\"}]}"));
+    CHECK(r.status == 200, "parts: %d %s", r.status, r.body.c_str());
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        const ChatRequest& q = f.mock.last;
+        CHECK(q.messages.size() == 4 && q.messages[0].role == "system" && q.messages[0].content == "a\nb" && q.messages[2].content.empty() &&
+                  q.messages[2].reasoning == "r1",
+              "parts as seen by the generator");
+    }
+    // reasoning
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("reason", false)));
+    CHECK(parse_json(r.body, j) && j.at("choices").at(0).at("message").at("reasoning_content").as_string() == "think more" &&
+              j.at("choices").at(0).at("message").at("content").as_string() == "answer" &&
+              j.at("usage").at("completion_tokens_details").at("reasoning_tokens").as_i64() == 2,
+          "reasoning: %s", r.body.c_str());
+
+    // streaming
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:2", true, 12, ",\"stream_options\":{\"include_usage\":true}")));
+    CHECK(r.ok && r.status == 200 && r.chunked && r.hdr("content-type").find("text/event-stream") == 0 && r.hdr("cache-control") == "no-cache",
+          "stream head: %d chunked=%d %s", r.status, (int)r.chunked, r.hdr("content-type").c_str());
+    Sse s = parse_sse(r.body);
+    CHECK(s.ok && s.done && s.content == expected_tokens(12) && s.finish == "length" && s.usage && s.error.empty(), "sse: ok=%d done=%d '%s' %s %s",
+          (int)s.ok, (int)s.done, s.content.c_str(), s.finish.c_str(), s.why.c_str());
+    if (!s.events.empty()) {
+        const Json& d0 = s.events[0].at("choices").at(0).at("delta");
+        CHECK(d0.at("role").as_string() == "assistant" && s.events[0].at("object").as_string() == "chat.completion.chunk", "first chunk");
+        CHECK(s.events.back().at("choices").size() == 0 && s.events.back().at("usage").at("completion_tokens").as_i64() == 12, "usage chunk");
+    }
+    CHECK(r.chunks.size() >= 6, "the stream arrived in %zu chunks (expected incremental delivery)", r.chunks.size());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("reason", true)));
+    s = parse_sse(r.body);
+    CHECK(s.ok && s.done && s.reasoning == "think more" && s.content == "answer" && s.finish == "stop" && !s.usage, "stream reasoning");
+    // UTF-8 split across deltas, invalid bytes from the generator
+    for (bool st : {false, true}) {
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("utf8split", st)));
+        std::string got;
+        if (st) { s = parse_sse(r.body); got = s.content; CHECK(s.ok, "utf8 sse: %s", s.why.c_str()); }
+        else if (parse_json(r.body, j)) got = j.at("choices").at(0).at("message").at("content").as_string();
+        CHECK(got == "a\xC3\xA9" "b\xE2\x82\xAC\xF0\x9F\x98\x80z", "utf8split stream=%d: '%s'", (int)st, got.c_str());
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("badutf8", st)));
+        if (st) { s = parse_sse(r.body); got = s.content; CHECK(s.ok, "badutf8 sse: %s", s.why.c_str()); }
+        else if (parse_json(r.body, j)) got = j.at("choices").at(0).at("message").at("content").as_string();
+        CHECK(got == "x\xEF\xBF\xBDy\xEF\xBF\xBD", "badutf8 stream=%d: '%s'", (int)st, got.c_str());
+    }
+    // generator errors
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("error-early", true)));
+    CHECK(r.status == 400 && parse_json(r.body, j) && j.at("error").at("code").as_string() == "context_length_exceeded", "error-early: %d %s",
+          r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("error-late", true)));
+    s = parse_sse(r.body);
+    CHECK(r.status == 200 && s.ok && s.done && s.content == "part" && s.error == "boom", "error-late stream: %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("error-late", false)));
+    CHECK(r.status == 500 && parse_json(r.body, j) && j.at("error").at("message").as_string() == "boom", "error-late json: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("throw", false)));
+    CHECK(r.status == 500 && r.body.find("mock exception") != std::string::npos, "throw: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("nofinish", false)));
+    CHECK(r.status == 500 && r.body.find("without finishing") != std::string::npos, "nofinish: %d %s", r.status, r.body.c_str());
+    // Generator::check
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"}]}"));
+    CHECK(r.status == 400 && r.body.find("last message") != std::string::npos, "check(): %d %s", r.status, r.body.c_str());
+    // the server is still healthy after the failures
+    r = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(r.status == 200 && r.body.find("\"busy\":false") != std::string::npos, "health after errors: %s", r.body.c_str());
+}
+
+static void test_keepalive(Fixture& f) {
+    printf("[http] keep-alive, pipelining, HEAD, OPTIONS, routes, Expect, chunked request\n");
+    int P = f.port;
+    Cli c(P);
+    for (int i = 0; i < 3; i++) {
+        c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("k", i == 1, 2)));
+        Resp r = c.read();
+        CHECK(r.ok && r.status == 200 && r.hdr("connection") == "keep-alive", "keep-alive request %d: %d", i, r.status);
+    }
+    // pipelined: three requests in one write
+    c.send_all(req(P, "GET", "/health") + req(P, "POST", "/v1/chat/completions", chat_body("p", false, 3)) + req(P, "GET", "/v1/models"));
+    Resp a = c.read(), b = c.read(), d = c.read();
+    CHECK(a.status == 200 && a.body.find("\"status\"") != std::string::npos && b.status == 200 && b.body.find("t2 ") != std::string::npos &&
+              d.status == 200 && d.body.find("\"list\"") != std::string::npos,
+          "pipelined: %d %d %d", a.status, b.status, d.status);
+    // HEAD: headers only, same connection usable afterwards
+    c.send_all(req(P, "HEAD", "/health"));
+    Resp h = c.read(5000, true);
+    CHECK(h.ok && h.status == 200 && atoi(h.hdr("content-length").c_str()) > 0, "HEAD: %d len=%s", h.status, h.hdr("content-length").c_str());
+    c.send_all(req(P, "HEAD", "/"));
+    h = c.read(5000, true);
+    CHECK(h.status == 200 && atoi(h.hdr("content-length").c_str()) == (int)strlen(chat_page_html()), "HEAD /: %s", h.hdr("content-length").c_str());
+    c.send_all(req(P, "GET", "/health"));
+    h = c.read();
+    CHECK(h.ok && h.status == 200 && h.body.find("\"ok\"") != std::string::npos, "GET after HEAD (no stray body bytes): %d '%s'", h.status, h.body.c_str());
+    c.send_all(req(P, "OPTIONS", "/v1/chat/completions"));
+    h = c.read();
+    CHECK(h.status == 204 && h.hdr("allow").find("POST") != std::string::npos && h.body.empty(), "OPTIONS: %d allow=%s", h.status, h.hdr("allow").c_str());
+    c.send_all("OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    h = c.read();
+    CHECK(h.status == 204, "OPTIONS *: %d", h.status);
+    c.send_all(req(P, "GET", "/nope"));
+    h = c.read();
+    Json j;
+    CHECK(h.status == 404 && parse_json(h.body, j) && j.has("error"), "404: %d %s", h.status, h.body.c_str());
+    c.send_all(req(P, "GET", "/v1/chat/completions"));
+    h = c.read();
+    CHECK(h.status == 405 && h.hdr("allow").find("POST") != std::string::npos, "405: %d", h.status);
+    c.send_all(req(P, "DELETE", "/health"));
+    h = c.read();
+    CHECK(h.status == 405, "DELETE: %d", h.status);
+    c.send_all(req(P, "GET", "/etc/passwd") + req(P, "GET", "/../../x") + req(P, "GET", "/index.html"));
+    for (int i = 0; i < 3; i++) { h = c.read(); CHECK(h.status == 404, "no file serving: %d", h.status); }
+    // still the same connection
+    c.send_all(req(P, "GET", "/health"));
+    h = c.read();
+    CHECK(h.status == 200 && !c.closed, "connection survived %d", h.status);
+    // Expect: 100-continue
+    {
+        Cli e(P);
+        std::string body = chat_body("e", false, 2);
+        e.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\n\r\n");
+        Resp i = e.read(3000, false, nullptr, true);
+        CHECK(i.status == 100, "100 Continue: %d", i.status);
+        e.send_all(body);
+        Resp r = e.read();
+        CHECK(r.status == 200, "after 100: %d", r.status);
+    }
+    // chunked request body (with extension and trailer), HTTP/1.0
+    {
+        std::string body = chat_body("chunky", false, 2);
+        std::string raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for (size_t i = 0; i < body.size(); i += 7) {
+            std::string part = body.substr(i, 7);
+            raw += strf("%zx;ext=1\r\n", part.size()) + part + "\r\n";
+        }
+        raw += "0\r\nX-Trailer: 1\r\n\r\n";
+        Resp r = roundtrip(P, raw);
+        CHECK(r.status == 200 && r.body.find("t1 ") != std::string::npos, "chunked body: %d %s", r.status, r.body.c_str());
+        {
+            std::lock_guard<std::mutex> g(f.mock.m);
+            CHECK(f.mock.last.messages.back().content == "chunky", "chunked body content");
+        }
+        r = roundtrip(P, "GET /health HTTP/1.0\r\n\r\n");
+        CHECK(r.status == 200 && r.hdr("connection") == "close", "HTTP/1.0: %d %s", r.status, r.hdr("connection").c_str());
+    }
+}
+
+static void test_errors(Fixture& f) {
+    printf("[api] malformed input: JSON, content type, UTF-8, fields, protocol errors, limits\n");
+    int P = f.port;
+    auto post = [&](const std::string& body, const char* ct = "application/json") { return roundtrip(P, req(P, "POST", "/v1/chat/completions", body, "", ct)); };
+    struct Bad { std::string body; int status; const char* needle; } bads[] = {
+        {"", 400, "malformed JSON"},
+        {"{", 400, "malformed JSON"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],}", 400, "malformed JSON"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"messages\":[]}", 400, "duplicate"},
+        {"[1,2]", 400, "JSON object"},
+        {"{}", 400, "messages"},
+        {"{\"messages\":[]}", 400, "messages"},
+        {"{\"messages\":\"hi\"}", 400, "messages"},
+        {"{\"messages\":[1]}", 400, "messages[0]"},
+        {"{\"messages\":[{\"content\":\"x\"}]}", 400, "role"},
+        {"{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}", 400, "not supported"},
+        {"{\"messages\":[{\"role\":\"user\"}]}", 400, "content is required"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":5}]}", 400, "content"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}", 400, "only text"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"system\",\"content\":\"b\"}]}", 400, "first message"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"a\",\"reasoning_content\":\"r\"}]}", 400, "assistant"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":3}", 400, "temperature"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":\"hot\"}", 400, "temperature"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"temperature\":1e999}", 400, "temperature"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"top_p\":0}", 400, "top_p"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":0}", 400, "max_tokens"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2.5}", 400, "max_tokens"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"seed\":1.5}", 400, "seed"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":\"yes\"}", 400, "stream"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":\"medium\"}", 400, "reasoning_effort"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":2}", 400, "n = 1"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[\"\\n\"]}", 400, "stop"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{}]}", 400, "tools"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"logprobs\":true}", 400, "logprobs"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"response_format\":{\"type\":\"json_object\"}}", 400, "response_format"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\xFF\"}]}", 400, "UTF-8"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\xC0\x80\"}]}", 400, "UTF-8"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\xED\xA0\x80\"}]}", 400, "UTF-8"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\xE2\x82\"}]}", 400, "UTF-8"},
+        {std::string(5000, '[') , 400, "too deep"},
+    };
+    for (auto& b : bads) {
+        Resp r = post(b.body);
+        Json j;
+        bool js = parse_json(r.body, j) && j.has("error") && j.at("error").at("message").is_string();
+        CHECK(r.ok && r.status == b.status && js && r.body.find(b.needle) != std::string::npos, "body '%.60s' -> %d %s", b.body.c_str(), r.status,
+              r.body.c_str());
+    }
+    // escaped lone surrogate: accepted (becomes U+FFFD like nc::Json)
+    Resp r = post("{\"messages\":[{\"role\":\"user\",\"content\":\"\\ud800\"}],\"max_tokens\":1}");
+    CHECK(r.status == 200, "lone surrogate escape: %d", r.status);
+    // content type
+    r = post(chat_body("x", false), "text/plain");
+    CHECK(r.status == 415, "text/plain: %d", r.status);
+    r = post(chat_body("x", false), nullptr);
+    CHECK(r.status == 415, "no content type: %d", r.status);
+    r = post(chat_body("x", false), "application/json; charset=latin-1");
+    CHECK(r.status == 415, "latin-1: %d", r.status);
+    r = post(chat_body("x", false, 1), "Application/JSON ; charset=\"UTF-8\"");
+    CHECK(r.status == 200, "case-insensitive media type: %d %s", r.status, r.body.c_str());
+    // protocol errors: each must get a 4xx/5xx and a close
+    struct Raw { std::string raw; int status; } raws[] = {
+        {"HELLO\r\n\r\n", 400},
+        {"GET /health HTTP/1.1\r\n\r\n", 400},                                        // no Host
+        {"GET /health HTTP/2.0\r\nHost: x\r\n\r\n", 505},
+        {"GET /health HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n", 400},
+        {"GET  /health HTTP/1.1\r\nHost: localhost\r\n\r\n", 400},
+        {"GET http://localhost/health HTTP/1.1\r\nHost: localhost\r\n\r\n", 400},
+        {"GET /health HTTP/1.1\r\nHost: localhost\r\nBad Header: x\r\n\r\n", 400},
+        {"GET /health HTTP/1.1\r\nHost: localhost\r\n folded\r\n\r\n", 400},
+        {"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400},
+        {"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n12345", 400},
+        {"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n", 400},
+        {"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n", 501},
+        {"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 400},
+        {"GET /health HTTP/1.1\r\nHost: localhost\r\nX: " + std::string(20000, 'a') + "\r\n\r\n", 431},
+        {"GET /" + std::string(9000, 'a') + " HTTP/1.1\r\nHost: localhost\r\n\r\n", 414},
+        {"GET /health HTTP/1.1\r\nHost: evil.example.com\r\n\r\n", 403},
+        {"GET /health HTTP/1.1\r\nHost: localhost:abc\r\n\r\n", 403},
+    };
+    for (auto& x : raws) {
+        Cli c(P);
+        c.send_all(x.raw);
+        Resp rr = c.read(3000);
+        bool closed = rr.status == 403 ? true : c.wait_closed(3000);
+        CHECK(rr.ok && rr.status == x.status && closed, "raw '%.40s' -> %d (closed %d)", x.raw.c_str(), rr.status, (int)closed);
+    }
+    {
+        std::string many = "GET /health HTTP/1.1\r\nHost: localhost\r\n";
+        for (int i = 0; i < 150; i++) many += "X-" + std::to_string(i) + ": 1\r\n";
+        Resp rr = roundtrip(P, many + "\r\n");
+        CHECK(rr.status == 431, "150 header fields: %d", rr.status);
+    }
+    // oversized bodies (limit 2 MB in this fixture)
+    {
+        Cli c(P);
+        c.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 3000000\r\n\r\n");
+        Resp rr = c.read(3000);
+        CHECK(rr.status == 413, "oversized Content-Length: %d", rr.status);
+    }
+    {
+        Cli c(P);
+        c.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+        std::string piece(256 * 1024, 'a');
+        std::string ch = strf("%zx\r\n", piece.size()) + piece + "\r\n";
+        bool rejected = false;
+        for (int i = 0; i < 20 && !rejected; i++) {
+            if (!c.send_all(ch)) break;
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(c.s, &rd);
+            timeval tv{0, 1000};
+            if (select(0, &rd, nullptr, nullptr, &tv) > 0) rejected = true;
+        }
+        Resp rr = c.read(3000);
+        CHECK(rr.status == 413, "oversized chunked body: %d", rr.status);
+    }
+    r = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(r.status == 200, "alive after protocol errors");
+}
+
+static void test_big_prompt(Fixture& f) {
+    printf("[api] 1 MB prompt\n");
+    int P = f.port;
+    std::string u = "echo-len ";
+    std::mt19937 rng(5);
+    const char* pieces[] = {"abc ", "\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80", "\"q\"", "\\", "\n", "\t", "<>&"};
+    while (u.size() < (1u << 20)) u += pieces[rng() % 9];
+    u.resize(1u << 20);
+    u = api_utf8_sanitize(u);          // the cut may have split a character
+    while (u.size() > (1u << 20)) u.pop_back();
+    if (!utf8_valid(u)) u.pop_back();
+    if (!utf8_valid(u)) u.pop_back();
+    if (!utf8_valid(u)) u.pop_back();
+    std::string body = chat_body(u, false);
+    auto t = Clock::now();
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", body), 15000);
+    double ms = ms_since(t);
+    Json j;
+    std::string want = strf("%zu:%016llx", u.size(), (unsigned long long)fnv(u));
+    CHECK(r.status == 200 && parse_json(r.body, j) && j.at("choices").at(0).at("message").at("content").as_string() == want, "1 MB prompt: %d %s",
+          r.status, r.body.substr(0, 200).c_str());
+    printf("  prompt of %zu bytes (JSON body %zu bytes) answered in %.1f ms\n", u.size(), body.size(), ms);
+}
+
+static void test_queue_and_cancel(Fixture& f) {
+    printf("[api] concurrency: queue, 503, disconnects (streaming, non-streaming, queued)\n");
+    int P = f.port;
+    Mock& m = f.mock;
+    {
+        std::lock_guard<std::mutex> g(m.m);
+        m.order.clear();
+    }
+    // A: streaming, 30 tokens x 30 ms
+    Cli A(P);
+    A.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:30", true, 30)));
+    std::string a_body;
+    Resp ra;
+    std::thread ta([&] { ra = A.read(10000); });
+    CHECK(wait_until([&] { return roundtrip(P, req(P, "GET", "/health")).body.find("\"busy\":true") != std::string::npos; }, 3000), "A running");
+    // B, C queued
+    Cli B(P), C(P);
+    B.send_all(req(P, "POST", "/v1/chat/completions", chat_body("B-job", false, 3)));
+    CHECK(wait_until([&] { return f.srv->stats().queued == 1; }, 2000), "B queued");
+    C.send_all(req(P, "POST", "/v1/chat/completions", chat_body("C-job", false, 3)));
+    CHECK(wait_until([&] { return f.srv->stats().queued == 2; }, 2000), "C queued");
+    Resp hq = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(hq.body.find("\"queued\":2") != std::string::npos, "health shows the queue: %s", hq.body.c_str());
+    // D: queue full -> 503 at once
+    auto t = Clock::now();
+    Resp rd = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("D-job", false, 3)));
+    double d_ms = ms_since(t);
+    CHECK(rd.status == 503 && rd.hdr("retry-after") == "1" && rd.body.find("busy") != std::string::npos && d_ms < 500, "D: %d in %.0f ms", rd.status,
+          d_ms);
+    Resp rb = B.read(10000), rc = C.read(10000);
+    ta.join();
+    Sse sa = parse_sse(ra.body);
+    CHECK(ra.status == 200 && sa.ok && sa.done && sa.content == expected_tokens(30), "A content");
+    CHECK(rb.status == 200 && rb.body.find("t2 ") != std::string::npos && rc.status == 200, "B %d C %d", rb.status, rc.status);
+    {
+        std::lock_guard<std::mutex> g(m.m);
+        bool ok = m.order.size() == 3 && m.order[0] == "gen:30" && m.order[1] == "B-job" && m.order[2] == "C-job";
+        CHECK(ok, "FIFO order (%zu runs)", m.order.size());
+    }
+
+    // streaming disconnect mid-generation
+    int c0 = m.cancels;
+    {
+        Cli E(P);
+        E.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", true, 1000)));
+        int events = 0;
+        E.read(10000, false, [&](const std::string& c) {
+            for (size_t p = c.find("data: "); p != std::string::npos; p = c.find("data: ", p + 1)) events++;
+            return events < 5;
+        });
+        CHECK(events >= 5, "E received %d events before closing", events);
+        auto tc = Clock::now();
+        long long t_close = std::chrono::duration_cast<std::chrono::milliseconds>(tc.time_since_epoch()).count();
+        E.close();
+        bool seen = wait_until([&] { return m.cancels > c0; }, 3000);
+        CHECK(seen && m.emitted_last < 100, "the generator was told to stop (cancels %d, emitted %d)", m.cancels.load(), m.emitted_last.load());
+        printf("  streaming client closed: generator cancelled %lld ms later after %d tokens\n", (long long)(m.cancel_seen_ms - t_close),
+               m.emitted_last.load());
+    }
+    // non-streaming disconnect (abortive close)
+    c0 = m.cancels;
+    {
+        Cli H(P);
+        H.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 1000)));
+        CHECK(wait_until([&] { return f.srv->stats().busy; }, 2000), "H running");
+        sleep_ms(200);
+        long long t_close = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+        H.abort_conn();
+        bool seen = wait_until([&] { return m.cancels > c0; }, 3000);
+        CHECK(seen, "non-streaming disconnect cancelled the generator");
+        printf("  non-streaming client reset: generator cancelled %lld ms later\n", (long long)(m.cancel_seen_ms - t_close));
+    }
+    // disconnect while queued: the job must never run
+    CHECK(wait_until([&] { return !f.srv->stats().busy; }, 3000), "idle again");
+    {
+        Cli F(P);
+        F.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 25)));
+        CHECK(wait_until([&] { return f.srv->stats().busy; }, 2000), "F running");
+        {
+            Cli G(P);
+            G.send_all(req(P, "POST", "/v1/chat/completions", chat_body("G-queued-then-gone", false, 3)));
+            CHECK(wait_until([&] { return f.srv->stats().queued == 1; }, 2000), "G queued");
+            G.close();
+            CHECK(wait_until([&] { return f.srv->stats().queued == 0; }, 2000), "G removed from the queue at once");
+        }
+        Resp rf = F.read(10000);
+        CHECK(rf.status == 200, "F completed: %d", rf.status);
+        sleep_ms(100);
+        std::lock_guard<std::mutex> g(m.m);
+        bool ran = std::find(m.order.begin(), m.order.end(), "G-queued-then-gone") != m.order.end();
+        CHECK(!ran, "the abandoned queued request was not generated");
+    }
+    // many concurrent short clients: every one gets 200 or 503, nothing hangs
+    {
+        std::vector<std::thread> th;
+        std::atomic<int> ok{0}, busy{0}, other{0};
+        for (int i = 0; i < 12; i++)
+            th.emplace_back([&, i] {
+                Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:5", i % 2 == 0, 4)), 10000);
+                if (r.status == 200) ok++;
+                else if (r.status == 503) busy++;
+                else other++;
+            });
+        for (auto& t2 : th) t2.join();
+        CHECK(other == 0 && ok >= 3 && ok + busy == 12, "12 concurrent clients: %d ok, %d busy, %d other", ok.load(), busy.load(), other.load());
+        printf("  12 concurrent clients: %d served, %d got 503\n", ok.load(), busy.load());
+    }
+}
+
+static void test_timeouts(Fixture& f) {
+    printf("[http] slow-loris head, slow body, idle keep-alive\n");
+    int P = f.port;
+    {
+        Cli c(P);
+        auto t = Clock::now();
+        std::string head = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Slow: ";
+        c.send_all(head);
+        bool closed = false;
+        for (int i = 0; i < 40 && !closed; i++) {        // one byte every 100 ms, forever
+            if (!c.send_all("a")) break;
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(c.s, &rd);
+            timeval tv{0, 100000};
+            if (select(0, &rd, nullptr, nullptr, &tv) > 0) closed = true;
+        }
+        Resp r = c.read(2000);
+        double ms = ms_since(t);
+        CHECK(r.status == 408 && ms < 2500, "slow-loris: %d after %.0f ms", r.status, ms);
+        printf("  slow-loris head cut after %.0f ms (header timeout 800 ms)\n", ms);
+    }
+    {
+        Cli c(P);
+        auto t = Clock::now();
+        c.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"mess");
+        Resp r = c.read(4000);
+        double ms = ms_since(t);
+        CHECK(r.status == 408 && ms > 1300 && ms < 3000, "slow body: %d after %.0f ms", r.status, ms);
+    }
+    {
+        Cli c(P);
+        auto t = Clock::now();
+        Resp r = c.read(4000);          // never send anything
+        double ms = ms_since(t);
+        CHECK(r.status == 408 && ms < 2000, "silent connection: %d after %.0f ms", r.status, ms);
+    }
+    {
+        Cli c(P);
+        c.send_all(req(P, "GET", "/health"));
+        Resp r = c.read();
+        auto t = Clock::now();
+        bool closed = c.wait_closed(4000);
+        double ms = ms_since(t);
+        CHECK(r.status == 200 && closed && ms > 800 && ms < 2500, "idle keep-alive closed after %.0f ms (idle timeout 1000)", ms);
+    }
+}
+
+static void test_fuzz(Fixture& f) {
+    printf("[api] hostile input: 3000 mutated requests\n");
+    int P = f.port;
+    std::mt19937_64 rng(4242);
+    std::string base = chat_body("fz", false, 2, ",\"temperature\":0.5,\"stream_options\":{\"include_usage\":false}");
+    const char alpha[] = "{}[]\",:\\u0123456789eE+-.tfnrl \x80\xC3\xA9\xFF\x00";
+    std::map<int, int> seen;
+    int incomplete = 0;
+    std::unique_ptr<Cli> c(new Cli(P));
+    for (int it = 0; it < 3000; it++) {
+        std::string s = base;
+        int k = 1 + (int)(rng() % 5);
+        for (int m = 0; m < k; m++) {
+            size_t pos = rng() % (s.size() + 1);
+            int op = (int)(rng() % 3);
+            if (op == 0 && pos < s.size()) s.erase(pos, 1);
+            else if (op == 1) s.insert(pos, 1, alpha[rng() % (sizeof alpha - 1)]);
+            else if (pos < s.size()) s[pos] = alpha[rng() % (sizeof alpha - 1)];
+        }
+        bool stream = s.find("\"stream\"") != std::string::npos;
+        if (!c->send_all(req(P, "POST", "/v1/chat/completions", s))) { c.reset(new Cli(P)); c->send_all(req(P, "POST", "/v1/chat/completions", s)); }
+        Resp r = c->read(5000);
+        if (!r.ok) incomplete++;
+        seen[r.status]++;
+        if (r.status != 200 || stream || c->closed || r.hdr("connection") == "close") c.reset(new Cli(P));
+    }
+    std::string hist;
+    for (auto& [k, v] : seen) hist += strf(" %d:%d", k, v);
+    printf("  statuses:%s\n", hist.c_str());
+    CHECK(incomplete == 0, "%d incomplete responses", incomplete);
+    for (auto& [k, v] : seen) CHECK(k == 200 || k == 400, "unexpected status %d (%d times)", k, v);
+    Resp r = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(r.status == 200, "alive after fuzzing");
+}
+
+static void test_api_key() {
+    printf("[api] bearer API key\n");
+    ApiOptions o = test_options();
+    o.api_key = "s3cret-key";
+    Fixture f(o);
+    int P = f.port;
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("k", false, 1)));
+    CHECK(r.status == 401 && r.hdr("www-authenticate") == "Bearer", "no key: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("k", false, 1), "Authorization: Bearer wrong\r\n"));
+    CHECK(r.status == 401, "wrong key: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("k", false, 1), "Authorization: Bearer s3cret-key2\r\n"));
+    CHECK(r.status == 401, "longer key: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("k", false, 1), "Authorization: Bearer s3cret-key\r\n"));
+    CHECK(r.status == 200, "right key: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/v1/models", "", "Authorization: bearer s3cret-key\r\n"));
+    CHECK(r.status == 200, "scheme is case-insensitive: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/v1/models"));
+    CHECK(r.status == 401, "models without key: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(r.status == 200, "health without key: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/"));
+    CHECK(r.status == 200, "page without key: %d", r.status);
+    CHECK(f.mock.calls == 1, "only the authorised request reached the generator (%d)", f.mock.calls.load());
+}
+
+static void test_shutdown() {
+    printf("[http] shutdown with active clients, start/stop cycles (handles, sockets)\n");
+    double worst = 0;
+    DWORD h0 = 0, h1 = 0;
+    for (int cycle = 0; cycle < 6; cycle++) {
+        if (cycle == 1) GetProcessHandleCount(GetCurrentProcess(), &h0);
+        ApiOptions o = test_options();
+        Fixture f(o);
+        int P = f.port;
+        // a streaming client, a queued one, an idle keep-alive one, a half-sent head
+        Cli s(P), q(P), idle(P), half(P);
+        s.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", true, 1000)));
+        wait_until([&] { return f.srv->stats().busy; }, 2000);
+        q.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:0", false, 3)));
+        idle.send_all(req(P, "GET", "/health"));
+        idle.read();
+        half.send_all("GET /health HTTP/1.1\r\nHo");
+        wait_until([&] { return f.srv->stats().queued == 1; }, 2000);
+        sleep_ms(100);
+        double ms = f.stop();
+        worst = std::max(worst, ms);
+        CHECK(ms < 2000, "stop took %.0f ms", ms);
+        CHECK(f.srv->stats().http.open_connections == 0, "open connections after stop: %d", f.srv->stats().http.open_connections);
+        Resp rq = q.read(2000);
+        CHECK(rq.status == 503 || !rq.ok, "queued request at shutdown: %d", rq.status);
+        CHECK(s.wait_closed(2000) && idle.wait_closed(2000) && half.wait_closed(2000), "clients see the close");
+    }
+    GetProcessHandleCount(GetCurrentProcess(), &h1);
+    CHECK(h1 <= h0 + 4, "handle count %lu -> %lu over 5 start/stop cycles", (unsigned long)h0, (unsigned long)h1);
+    printf("  slowest stop: %.0f ms; process handles %lu -> %lu over 5 cycles\n", worst, (unsigned long)h0, (unsigned long)h1);
+    // a port in use is reported, not fatal
+    {
+        ApiOptions o = test_options();
+        Fixture f(o);
+        Mock m2;
+        ApiOptions o2 = test_options();
+        o2.http.port = f.port;
+        ApiServer s2(m2, o2);
+        std::string e = s2.start();
+        CHECK(!e.empty(), "second bind on the same port must fail");
+        printf("  port in use: \"%s\"\n", e.c_str());
+        ApiOptions o3 = test_options();
+        o3.http.bind = "not-an-ip";
+        ApiServer s3(m2, o3);
+        CHECK(!s3.start().empty(), "invalid bind address must fail");
+    }
+}
+
+static void test_throughput(Fixture& f) {
+    printf("[api] streaming throughput through the server (generator without delay)\n");
+    int P = f.port;
+    const int N = 4000;
+    auto t = Clock::now();
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:0", true, N)), 20000);
+    double ms = ms_since(t);
+    Sse s = parse_sse(r.body);
+    CHECK(s.ok && s.done && s.content == expected_tokens(N), "throughput stream content");
+    printf("  %d tokens streamed in %.1f ms (%.1f us per token, %zu SSE events, %zu chunks)\n", N, ms, ms * 1000 / N, s.events.size(), r.chunks.size());
+}
+
+// ================================================================================================ adversarial tests
+// Adversarial tests. The references used here are independent of the code under test:
+//   * UTF-8: the decoder state machine of the WHATWG Encoding Standard (api.cpp uses a per-lead-byte range table);
+//   * HTTP framing: requests are GENERATED from a description that says what they mean, so the expected responses
+//     never come from parsing the bytes the server parses.
+
+// WHATWG "UTF-8 decoder": invalid input -> one U+FFFD per maximal subpart, the offending byte is reprocessed.
+static std::string whatwg_utf8(std::string_view s) {
+    std::string out, cur;
+    int needed = 0;
+    u8 lower = 0x80, upper = 0xBF;
+    size_t i = 0;
+    while (i < s.size()) {
+        u8 b = (u8)s[i];
+        if (needed == 0) {
+            i++;
+            if (b <= 0x7F) out.push_back((char)b);
+            else if (b >= 0xC2 && b <= 0xDF) { needed = 1; cur.assign(1, (char)b); }
+            else if (b >= 0xE0 && b <= 0xEF) {
+                if (b == 0xE0) lower = 0xA0;
+                if (b == 0xED) upper = 0x9F;
+                needed = 2;
+                cur.assign(1, (char)b);
+            } else if (b >= 0xF0 && b <= 0xF4) {
+                if (b == 0xF0) lower = 0x90;
+                if (b == 0xF4) upper = 0x8F;
+                needed = 3;
+                cur.assign(1, (char)b);
+            } else out += "\xEF\xBF\xBD";
+            continue;
+        }
+        if (b < lower || b > upper) {       // not consumed: reprocessed as the start of something else
+            needed = 0;
+            lower = 0x80;
+            upper = 0xBF;
+            out += "\xEF\xBF\xBD";
+            continue;
+        }
+        lower = 0x80;
+        upper = 0xBF;
+        cur.push_back((char)b);
+        i++;
+        if (--needed == 0) out += cur;
+    }
+    if (needed) out += "\xEF\xBF\xBD";
+    return out;
+}
+
+static void test_adv_utf8(Fixture& f) {
+    printf("[adv] UTF-8: hostile byte pieces cut anywhere, two channels, WHATWG decoder as reference\n");
+    int P = f.port;
+    // unit level first: the sanitiser against the WHATWG decoder on every 1-3 byte string over a boundary alphabet
+    {
+        const u8 al[] = {0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE,
+                         0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xF8, 0xFF};
+        const int A = (int)sizeof al;
+        int bad = 0, n = 0;
+        for (int a = 0; a < A; a++)
+            for (int b = -1; b < A; b++)
+                for (int c = -1; c < A; c++)
+                    for (int d = -1; d < A; d++) {
+                        if ((b < 0 && c >= 0) || (c < 0 && d >= 0)) continue;
+                        std::string s(1, (char)al[a]);
+                        if (b >= 0) s.push_back((char)al[b]);
+                        if (c >= 0) s.push_back((char)al[c]);
+                        if (d >= 0) s.push_back((char)al[d]);
+                        n++;
+                        std::string w = whatwg_utf8(s);
+                        if (api_utf8_sanitize(s) != w) bad++;
+                        // every split into two pushes gives the same text, and each part is valid on its own
+                        for (size_t k = 1; k < s.size(); k++) {
+                            Utf8Stream u;
+                            std::string p1 = u.push(std::string_view(s).substr(0, k)), p2 = u.push(std::string_view(s).substr(k)), p3 = u.flush();
+                            if (p1 + p2 + p3 != w || !utf8_valid(p1) || !utf8_valid(p2) || !utf8_valid(p3)) bad++;
+                        }
+                        std::string q;
+                        json_quote(q, s);
+                        if (!utf8_valid(q)) bad++;
+                    }
+        CHECK(bad == 0, "%d mismatches against the WHATWG decoder over %d strings", bad, n);
+    }
+    int bad = 0, shown = 0;
+    size_t total = 0;
+    for (unsigned long long seed = 1; seed <= 80; seed++) {
+        int n = 20 + (int)(seed * 37 % 300);
+        auto pieces = rnd_pieces(seed, n);
+        // expected: every maximal run of pieces on one channel is decoded on its own (an incomplete character at the
+        // end of a run cannot be completed by text of the other channel, so it must not wait for it)
+        std::string want_c, want_r, run;
+        bool cur = false;
+        auto flush = [&] { (cur ? want_r : want_c) += whatwg_utf8(run); run.clear(); };
+        for (auto& pc : pieces) {
+            if (pc.first != cur) { flush(); cur = pc.first; }
+            run += pc.second;
+            total += pc.second.size();
+        }
+        flush();
+        for (bool st : {true, false}) {
+            Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body(strf("rnd:%llu:%d", seed, n), st)));
+            std::string got_c, got_r, why;
+            bool ok = r.ok && r.status == 200 && utf8_valid(r.body);
+            if (!ok) why = strf("status %d, body valid UTF-8: %d", r.status, (int)utf8_valid(r.body));
+            if (st) {
+                Sse s = parse_sse(r.body);
+                if (!(s.ok && s.done)) { ok = false; why = "sse: " + s.why; }
+                got_c = s.content;
+                got_r = s.reasoning;
+            } else {
+                Json j;
+                if (parse_json(r.body, j)) {
+                    const Json& m = j.at("choices").at(0).at("message");
+                    got_c = m.at("content").as_string();
+                    if (const Json* rc = m.find("reasoning_content")) got_r = rc->as_string();
+                } else { ok = false; why = "body not JSON"; }
+            }
+            if (ok && got_c != want_c) { ok = false; why = "content differs"; }
+            if (ok && got_r != want_r) { ok = false; why = "reasoning differs"; }
+            if (!ok) {
+                bad++;
+                if (shown++ < 3) printf("    seed %llu stream=%d: %s\n", seed, (int)st, why.c_str());
+            }
+        }
+    }
+    CHECK(bad == 0, "%d of 160 hostile streams differ from the reference", bad);
+    printf("  160 responses, %zu hostile bytes per mode, all deltas valid UTF-8 and equal to the reference\n", total);
+}
+
+// ---------------------------------------------------------------------------------------------- HTTP framing
+struct AdvReq {
+    std::string raw;
+    int status = 0, alt = 0;     // expected status (alt: a second acceptable one, 0 = none)
+    bool head = false;
+    bool fatal = false;          // a protocol error: the server must answer and close, nothing after it is processed
+    std::string what;
+};
+
+static std::string adv_chunked(const std::string& body, std::mt19937_64& rng, const std::string& eol) {
+    std::string o;
+    size_t i = 0;
+    while (i < body.size()) {
+        size_t k = std::min<size_t>(1 + rng() % 40, body.size() - i);
+        std::string hx = strf(rng() % 2 ? "%zx" : "%zX", k);
+        if (rng() % 2) hx = (rng() % 2 ? "0" : "00") + hx;                                           // leading zeros
+        o += hx;
+        if (rng() % 3 == 0) o += ";ext=1";
+        if (rng() % 5 == 0) o += " ;a";
+        o += eol;
+        o.append(body, i, k);
+        o += eol;
+        i += k;
+    }
+    o += rng() % 2 ? "0" : "000";
+    o += eol;
+    if (rng() % 3 == 0) o += "X-Trailer: v" + eol;
+    o += eol;
+    return o;
+}
+
+// One request. `last`: carries "Connection: close". `allow_bad`: may be one of the protocol errors.
+static AdvReq adv_make(std::mt19937_64& rng, int P, bool last, bool allow_bad) {
+    // bytes that look like a complete request: as a body they must be skipped, never answered
+    static const std::string smuggle = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    AdvReq q;
+    std::string method, path, body, version = "HTTP/1.1";
+    int route = (int)(rng() % 6);
+    switch (route) {
+    case 0: method = "GET"; path = "/health"; q.status = 200; break;
+    case 1: method = "GET"; path = "/v1/models"; q.status = 200; break;
+    case 2: method = "POST"; path = "/v1/chat/completions"; q.status = 200; body = chat_body("sm", false, 1); break;
+    case 3: method = "GET"; path = "/nope?x=1"; q.status = 404; break;
+    case 4: method = "POST"; path = "/health"; q.status = 405; body = smuggle; break;
+    default: method = "HEAD"; path = "/health"; q.status = 200; q.head = true; break;
+    }
+    if (body.empty() && rng() % 3 == 0) body = rng() % 2 ? smuggle : smuggle + "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}";
+    const std::string eol = rng() % 5 == 0 ? "\n" : "\r\n";
+    std::vector<std::string> hs;
+    hs.push_back("Host: localhost:" + std::to_string(P));
+    if (route == 2) hs.push_back(rng() % 2 ? "Content-Type: application/json" : "content-type: application/json; charset=utf-8");
+    if (last) hs.push_back(rng() % 2 ? "Connection: close" : "Connection: foo, Close");
+    if (rng() % 2) hs.push_back("X-Pad: " + std::string(rng() % 60, 'p'));
+    std::string payload;
+    int mal = allow_bad ? 1 + (int)(rng() % 22) : 0;
+    q.what = strf("%s %s mal=%d eol=%s", method.c_str(), path.c_str(), mal, eol == "\n" ? "LF" : "CRLF");
+    if (mal == 0) {
+        int framing = body.empty() ? 0 : 1 + (int)(rng() % 2);
+        if (framing == 1) {
+            hs.push_back((rng() % 2 ? "Content-Length: " : "content-length:") + std::to_string(body.size()));
+            if (rng() % 4 == 0) hs.push_back("Content-Length:  " + std::to_string(body.size()) + " ");      // repeated, equal: allowed
+            payload = body;
+        } else if (framing == 2) {
+            hs.push_back(rng() % 2 ? "Transfer-Encoding: chunked" : "transfer-encoding: \t CHUNKED ");
+            payload = adv_chunked(body, rng, eol);
+        }
+        q.what += strf(" framing=%d", framing);
+    } else {
+        q.fatal = true;
+        q.status = 400;
+        const std::string junk = "hello" + smuggle;
+        payload = junk;
+        switch (mal) {
+        case 1: hs.push_back("Content-Length: 5"); hs.push_back("Transfer-Encoding: chunked"); payload = "0\r\n\r\n" + smuggle; break;
+        case 2: hs.push_back("Transfer-Encoding: chunked"); hs.push_back("Content-Length: 5"); payload = "5\r\nhello\r\n0\r\n\r\n" + smuggle; break;
+        case 3: hs.push_back("Content-Length: 5"); hs.push_back("Content-Length: 6"); break;
+        case 4: hs.push_back("Content-Length: +5"); break;
+        case 5: hs.push_back("Content-Length: 5, 5"); break;
+        case 6: hs.push_back("Content-Length: 0x5"); break;
+        case 7: hs.push_back("Content-Length:"); break;
+        case 8: hs.push_back("Content-Length: 5 5"); break;
+        case 9: hs.push_back("Content-Length: 99999999999999999999999"); break;
+        case 10: hs.push_back("Content-Length: 3000000"); q.status = 413; break;                // limit 2 MiB in the fixture
+        case 11: hs.push_back("Transfer-Encoding: gzip"); q.status = 501; break;
+        case 12: hs.push_back("Transfer-Encoding: gzip, chunked"); q.status = 501; q.alt = 400; payload = "0\r\n\r\n" + smuggle; break;
+        case 13: hs.push_back("Transfer-Encoding: chunked"); hs.push_back("Transfer-Encoding: chunked"); q.status = 501; q.alt = 400;
+                 payload = "0\r\n\r\n" + smuggle; break;
+        case 14: hs.push_back("Content-Length : 5"); break;
+        case 15: hs.push_back("X-A: 1" + eol + " Content-Length: 5"); break;                      // obs-fold
+        case 16: hs.erase(hs.begin()); payload.clear(); break;                                    // no Host
+        case 17: hs.push_back("Transfer-Encoding: chunked"); payload = "zz\r\nhello\r\n0\r\n\r\n" + smuggle; break;
+        case 18: hs.push_back("Transfer-Encoding: chunked"); payload = "3\r\nabcX\r\n0\r\n\r\n" + smuggle; break;
+        case 19: hs.push_back(std::string("X-A: a\rContent-Length: 5")); break;                   // bare CR
+        case 20: hs.push_back(std::string("X-A\0B: 1", 8)); payload.clear(); break;               // NUL in a field name
+        case 21: version = "HTTP/1.0"; hs.push_back("Transfer-Encoding: chunked"); payload = "0\r\n\r\n" + smuggle; break;
+        default: version = "HTTP/2.0"; q.status = 505; payload.clear(); break;
+        }
+    }
+    // the header fields in a random order (Host anywhere)
+    std::shuffle(hs.begin(), hs.end(), rng);
+    q.raw = method + " " + path + " " + version + eol;
+    for (auto& h : hs) q.raw += h + eol;
+    q.raw += eol + payload;
+    return q;
+}
+
+static void test_adv_framing(Fixture& f) {
+    printf("[adv] HTTP framing: generated pipelines, bodies that look like requests, 22 kinds of protocol error\n");
+    int P = f.port;
+    std::mt19937_64 rng(20261218);
+    int seqs = 0, reqs = 0, fatal = 0, bad = 0, shown = 0;
+    std::map<int, int> hist;
+    for (int it = 0; it < 500; it++) {
+        int n = 1 + (int)(rng() % 4);
+        bool with_bad = rng() % 100 < 45;
+        int bad_at = with_bad ? (int)(rng() % n) : -1;
+        std::vector<AdvReq> seq;
+        for (int i = 0; i < n; i++) seq.push_back(adv_make(rng, P, i == n - 1, i == bad_at));
+        size_t expect = with_bad ? (size_t)bad_at + 1 : (size_t)n;
+        std::string raw;
+        for (auto& q : seq) raw += q.raw;
+        Cli c(P);
+        // one write, or cut at up to three arbitrary bytes
+        int cuts = (int)(rng() % 4);
+        size_t at = 0;
+        bool sent = true;
+        for (int k = 0; k < cuts && at < raw.size(); k++) {
+            size_t len = 1 + rng() % (raw.size() - at);
+            sent = sent && c.send_all(std::string_view(raw).substr(at, len));
+            at += len;
+            if (rng() % 2) sleep_ms(1);
+        }
+        if (at < raw.size()) c.send_all(std::string_view(raw).substr(at));     // may fail if the server already closed: fine
+        std::string why;
+        for (size_t i = 0; i < expect && why.empty(); i++) {
+            Resp r = c.read(4000, seq[i].head);
+            hist[r.status]++;
+            if (!r.ok) why = strf("response %zu incomplete (status %d)", i, r.status);
+            else if (r.status != seq[i].status && r.status != seq[i].alt) why = strf("response %zu: status %d, expected %d", i, r.status, seq[i].status);
+            else if (seq[i].fatal && r.hdr("connection") != "close") why = strf("response %zu: protocol error without Connection: close", i);
+            reqs++;
+        }
+        // nothing else may be answered, and the connection must close (error, or Connection: close on the last one)
+        if (why.empty()) {
+            auto dl = Clock::now() + std::chrono::milliseconds(4000);
+            while (!c.closed && c.more(dl)) {}
+            if (!c.closed) why = "connection not closed";
+            else if (!c.buf.empty()) why = strf("%zu unexpected bytes after the last expected response: %.60s", c.buf.size(), c.buf.c_str());
+        }
+        seqs++;
+        if (with_bad) fatal++;
+        if (!why.empty()) {
+            bad++;
+            if (shown++ < 5) {
+                printf("    sequence %d: %s\n", it, why.c_str());
+                for (auto& q : seq) printf("      %s -> %d%s\n", q.what.c_str(), q.status, q.fatal ? " (fatal)" : "");
+            }
+        }
+    }
+    std::string h;
+    for (auto& [k, v] : hist) h += strf(" %d:%d", k, v);
+    CHECK(bad == 0, "%d of %d pipelines answered differently from their description", bad, seqs);
+    printf("  %d pipelines (%d with a protocol error), %d responses:%s\n", seqs, fatal, reqs, h.c_str());
+    Resp r = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(r.status == 200, "alive after the framing tests");
+}
+
+// Everything a closed connection delivered must be a sequence of well-formed responses. A response to HEAD has a
+// Content-Length and no body (the next response, or the end, follows the header block); a stream may be cut short
+// by the close (the client had half-closed, which the server takes as a disconnect).
+static bool adv_parse_responses(const std::string& b, std::map<int, int>& hist) {
+    size_t p = 0;
+    while (p < b.size()) {
+        if (b.compare(p, 9, "HTTP/1.1 ") != 0) return false;
+        size_t e = b.find("\r\n\r\n", p);
+        if (e == std::string::npos) return false;
+        int status = atoi(b.c_str() + p + 9);
+        std::string head = http::to_lower(b.substr(p, e - p)) + "\r\n";
+        p = e + 4;
+        hist[status]++;
+        if (status == 204 || status < 200) continue;
+        if (head.find("\r\ntransfer-encoding: chunked\r\n") != std::string::npos) {
+            for (;;) {
+                size_t le = b.find("\r\n", p);
+                if (le == std::string::npos) return true;              // cut short by the close
+                size_t n = strtoull(b.c_str() + p, nullptr, 16);
+                p = le + 2;
+                if (n == 0) {
+                    if (b.compare(p, 2, "\r\n") != 0) return p >= b.size();
+                    p += 2;
+                    break;
+                }
+                if (p + n + 2 > b.size()) return true;                  // cut short by the close
+                if (b.compare(p + n, 2, "\r\n") != 0) return false;
+                p += n + 2;
+            }
+            continue;
+        }
+        size_t cl = head.find("\r\ncontent-length: ");
+        if (cl == std::string::npos) return false;                      // every response is framed
+        size_t n = strtoull(head.c_str() + cl + 18, nullptr, 10);
+        if (p == b.size() || b.compare(p, 9, "HTTP/1.1 ") == 0) continue;      // answer to a HEAD
+        if (p + n > b.size()) return false;
+        p += n;
+    }
+    return true;
+}
+
+// random byte damage on whole raw requests (head included); the client then half-closes, so the server sees the end
+static void test_adv_rawfuzz(Fixture& f) {
+    printf("[adv] raw fuzz: damaged request heads and bodies, client half-close\n");
+    int P = f.port;
+    std::mt19937_64 rng(555);
+    std::string chunked = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+    {
+        std::string b = chat_body("fz", false, 1);
+        chunked += strf("%zx\r\n", b.size()) + b + "\r\n0\r\n\r\n";
+    }
+    const std::string bases[] = {
+        req(P, "GET", "/health"),
+        req(P, "POST", "/v1/chat/completions", chat_body("fz", false, 1)),
+        req(P, "POST", "/v1/chat/completions", chat_body("fz", true, 2)),
+        chunked,
+        req(P, "HEAD", "/") + req(P, "OPTIONS", "/v1/models") + req(P, "GET", "/v1/models"),
+    };
+    const char alpha[] = "\r\n\r\n :;,/0123456789abcdefxHTP.\t\x00\x80\xFF\x7F-+";
+    int hung = 0, malformed = 0, n = 0;
+    std::map<int, int> hist;
+    double worst = 0;
+    for (int it = 0; it < 2500; it++) {
+        std::string s = bases[rng() % 5];
+        int k = 1 + (int)(rng() % 4);
+        for (int m = 0; m < k; m++) {
+            size_t pos = rng() % (s.size() + 1);
+            int op = (int)(rng() % 4);
+            if (op == 0 && pos < s.size()) s.erase(pos, 1 + rng() % 3);
+            else if (op == 1) s.insert(pos, 1, alpha[rng() % (sizeof alpha - 1)]);
+            else if (op == 2 && pos < s.size()) s[pos] = alpha[rng() % (sizeof alpha - 1)];
+            else if (pos < s.size()) s.insert(pos, s.substr(pos, 1 + rng() % 30));      // duplicate a run (e.g. a header line)
+        }
+        Cli c(P);
+        auto t = Clock::now();
+        c.send_all(s);
+        shutdown(c.s, SD_SEND);
+        // zero or more complete responses, then the close
+        auto dl = Clock::now() + std::chrono::milliseconds(5000);
+        while (!c.closed && c.more(dl)) {}
+        if (!c.closed) { hung++; continue; }
+        worst = std::max(worst, ms_since(t));
+        if (!adv_parse_responses(c.buf, hist)) {
+            malformed++;
+            if (malformed <= 3) printf("    not HTTP: %.80s\n", c.buf.c_str());
+        }
+        n++;
+    }
+    std::string h;
+    for (auto& [k, v] : hist) h += strf(" %d:%d", k, v);
+    CHECK(hung == 0, "%d connections were not closed within 5 s after the client's half-close", hung);
+    CHECK(malformed == 0, "%d connections received bytes that are not an HTTP response", malformed);
+    for (auto& [k, v] : hist)
+        CHECK(k == 200 || k == 204 || (k >= 400 && k <= 431) || k == 501 || k == 503 || k == 505, "unexpected status %d (%d times)", k, v);
+    printf("  %d damaged requests:%s; slowest close %.0f ms\n", n, h.c_str(), worst);
+    CHECK(wait_until([&] { ApiStats st = f.srv->stats(); return !st.busy && st.queued == 0 && st.http.open_connections == 0; }, 5000),
+          "the server settles (busy %d, queued %d, open %d)", (int)f.srv->stats().busy, f.srv->stats().queued, f.srv->stats().http.open_connections);
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:0:2", false, 5)));
+    CHECK(r.status == 200 && r.body.find("t0 t1 ") != std::string::npos, "a normal request after the fuzz: %d", r.status);
+}
+
+// a body made of tiny chunks: the cost per chunk must not depend on what is already buffered
+static void test_adv_tiny_chunks(Fixture& f) {
+    printf("[adv] chunked request body in 1-byte chunks\n");
+    int P = f.port;
+    std::string u = "echo-len ";
+    while (u.size() < 300000) u += "abcdefghij";
+    std::string body = chat_body(u, false);
+    std::string raw = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+    raw.reserve(body.size() * 6 + 256);
+    for (char ch : body) { raw += "1\r\n"; raw.push_back(ch); raw += "\r\n"; }
+    raw += "0\r\n\r\n";
+    auto t = Clock::now();
+    Resp r = roundtrip(P, raw, 20000);
+    double ms = ms_since(t);
+    std::string want = strf("%zu:%016llx", u.size(), (unsigned long long)fnv(u));
+    CHECK(r.status == 200 && r.body.find(want) != std::string::npos, "1-byte chunks: %d %.80s", r.status, r.body.c_str());
+    CHECK(ms < 1000, "%zu one-byte chunks took %.0f ms", body.size(), ms);
+    printf("  %zu chunks of 1 byte (%zu bytes on the wire) in %.0f ms\n", body.size(), raw.size(), ms);
+}
+
+static void test_adv_params(Fixture& f) {
+    printf("[adv] numeric ranges after the conversion to float, cross-origin, half-close\n");
+    int P = f.port;
+    auto post = [&](const std::string& more) {
+        return roundtrip(P, req(P, "POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"params\"}]" + more + "}"));
+    };
+    // the documented ranges are top_p (0, 1] and min_p [0, 1): they must hold for the float the generator receives
+    Resp r = post(",\"top_p\":1e-300");
+    CHECK(r.status == 400 || r.body.find("P=0.000") == std::string::npos, "top_p 1e-300 reached the generator as 0: %d %s", r.status, r.body.c_str());
+    r = post(",\"top_p\":1e-60");
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        CHECK(r.status == 400 || f.mock.last.top_p > 0.0f, "top_p 1e-60 reached the generator as %g", (double)f.mock.last.top_p);
+    }
+    r = post(",\"min_p\":0.99999999999");
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        CHECK(r.status == 400 || f.mock.last.min_p < 1.0f, "min_p 0.99999999999 reached the generator as %g", (double)f.mock.last.min_p);
+    }
+    r = post(",\"temperature\":2.0000000001");
+    CHECK(r.status == 400, "temperature just above 2: %d", r.status);
+    r = post(",\"top_p\":1,\"min_p\":0,\"temperature\":2,\"seed\":9223372036854775807,\"top_k\":0");
+    CHECK(r.status == 200, "boundary values accepted: %d %s", r.status, r.body.c_str());
+    r = post(",\"seed\":9223372036854775808");
+    CHECK(r.status == 400, "seed beyond int64: %d", r.status);
+    r = post(",\"max_tokens\":99999999999999999999");
+    CHECK(r.status == 400, "max_tokens beyond int64: %d", r.status);
+    // no response may grant cross-origin access (a browser page from another site must not be able to use the API)
+    for (const std::string& raw : {req(P, "OPTIONS", "/v1/chat/completions", "", "Origin: http://evil.example\r\nAccess-Control-Request-Method: POST\r\n"),
+                                   req(P, "GET", "/v1/models", "", "Origin: http://evil.example\r\n"),
+                                   req(P, "POST", "/v1/chat/completions", chat_body("x", false, 1), "Origin: http://evil.example\r\n")}) {
+        Resp x = roundtrip(P, raw);
+        bool cors = false;
+        for (auto& [k, v] : x.h) cors = cors || k.compare(0, 15, "access-control-") == 0;
+        CHECK(x.ok && !cors, "cross-origin headers in a response (%d)", x.status);
+    }
+    // a "simple" cross-origin POST (no preflight) cannot carry application/json
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("x", false, 1), "Origin: http://evil.example\r\n", "text/plain"));
+    CHECK(r.status == 415, "text/plain POST: %d", r.status);
+    // a client that half-closes after a GET still gets its answer
+    {
+        Cli c(P);
+        c.send_all(req(P, "GET", "/health"));
+        shutdown(c.s, SD_SEND);
+        Resp x = c.read(3000);
+        CHECK(x.ok && x.status == 200, "GET then half-close: %d", x.status);
+    }
+}
+
+// cancellation racing with completion: clients leave at a random moment around the end of their generation
+static void test_adv_cancel_race() {
+    printf("[adv] disconnects racing with the end of the generation\n");
+    ApiOptions o = test_options();
+    Fixture f(o);
+    int P = f.port;
+    Mock& m = f.mock;
+    std::mt19937 rng(77);
+    const int N = 240;
+    for (int it = 0; it < N; it++) {
+        bool stream = rng() & 1;
+        int k = 1 + (int)(rng() % 5);
+        Cli c(P);
+        c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:2:" + std::to_string(k), stream, 50)));
+        // leave somewhere between "just queued" and "just after the last token"
+        int wait_us = (int)(rng() % (unsigned)(k * 2600 + 4000));
+        auto dl = Clock::now() + std::chrono::microseconds(wait_us);
+        while (Clock::now() < dl) std::this_thread::yield();
+        switch (rng() % 3) {
+        case 0: c.close(); break;
+        case 1: c.abort_conn(); break;
+        default: shutdown(c.s, SD_SEND); break;      // half-close; the socket itself is closed by ~Cli just after
+        }
+        if (it % 3 == 2) sleep_ms(1);                // sometimes let the queue fill, sometimes drain
+    }
+    bool settled = wait_until([&] { ApiStats st = f.srv->stats(); return !st.busy && st.queued == 0 && st.http.open_connections == 0; }, 8000);
+    ApiStats st = f.srv->stats();
+    CHECK(settled, "settled: busy %d, queued %d, open connections %d", (int)st.busy, st.queued, st.http.open_connections);
+    CHECK(m.calls == m.finished + m.cancels, "every generation either finished or saw the cancellation: %d calls, %d finished, %d cancelled",
+          m.calls.load(), m.finished.load(), m.cancels.load());
+    // (a reset can destroy a request before the server has read it: N is an upper bound of what arrived)
+    CHECK(st.chat_requests <= (unsigned long long)N && st.chat_requests >= (unsigned long long)N * 3 / 4 && st.chat_requests == st.http.requests &&
+              st.completed + st.cancelled + st.rejected_busy + st.errors == st.chat_requests,
+          "each request is counted once: %llu requests (%llu seen by the HTTP layer, %d sent) = %llu completed + %llu cancelled + %llu busy + %llu errors",
+          st.chat_requests, (unsigned long long)st.http.requests, N, st.completed, st.cancelled, st.rejected_busy, st.errors);
+    printf("  %d requests: %llu completed, %llu cancelled, %llu refused (queue full); generator ran %d, finished %d, cancelled %d\n", N, st.completed,
+           st.cancelled, st.rejected_busy, m.calls.load(), m.finished.load(), m.cancels.load());
+    // nothing of an abandoned request leaks into the next one
+    for (bool s : {false, true}) {
+        Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:1:4", s, 50)));
+        std::string got;
+        Json j;
+        if (s) got = parse_sse(r.body).content;
+        else if (parse_json(r.body, j)) got = j.at("choices").at(0).at("message").at("content").as_string();
+        CHECK(r.status == 200 && got == expected_tokens(4), "request after the race (stream %d): %d '%s'", (int)s, r.status, got.c_str());
+    }
+}
+
+// a non-streaming client that pipelined something and then left: the generation must still be cancelled
+static void test_adv_pipelined_disconnect() {
+    printf("[adv] disconnect of a client that has pipelined input pending\n");
+    ApiOptions o = test_options();
+    Fixture f(o);
+    int P = f.port;
+    Mock& m = f.mock;
+    for (int mode = 0; mode < 3; mode++) {
+        int c0 = m.cancels;
+        Cli c(P);
+        // the chat request, then input that the server cannot process before the answer: a stray CRLF (old browsers)
+        // or a whole second request
+        std::string extra = mode == 0 ? "\r\n" : req(P, "GET", "/health");
+        c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 400)) + extra);
+        CHECK(wait_until([&] { return f.srv->stats().busy; }, 2000), "running");
+        sleep_ms(150);
+        auto t = Clock::now();
+        if (mode == 2) c.abort_conn();
+        else c.close();
+        bool seen = wait_until([&] { return m.cancels > c0; }, 3000);
+        CHECK(seen, "mode %d: generation cancelled after the client left (pipelined input pending)", mode);
+        if (seen) printf("  mode %d (%s): cancelled after %.0f ms\n", mode, mode == 0 ? "stray CRLF, close" : mode == 1 ? "second request, close" : "second request, reset", ms_since(t));
+        CHECK(wait_until([&] { return !f.srv->stats().busy; }, 9000), "idle again");
+    }
+    // pipelined input that stays is still served, in order, after the generation
+    {
+        Cli c(P);
+        c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:5", false, 20)) + req(P, "GET", "/health") + req(P, "GET", "/v1/models"));
+        Resp a = c.read(5000), b = c.read(5000), d = c.read(5000);
+        CHECK(a.status == 200 && a.body.find("t19 ") != std::string::npos && b.status == 200 && b.body.find("\"status\"") != std::string::npos &&
+                  d.status == 200 && d.body.find("\"list\"") != std::string::npos,
+              "pipelined requests behind a generation: %d %d %d", a.status, b.status, d.status);
+    }
+    // a flood of pipelined input during a generation is not buffered without bound
+    {
+        Cli c(P);
+        c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:10", false, 60)));
+        std::string flood;
+        for (int i = 0; i < 4000; i++) flood += req(P, "GET", "/nope");
+        bool sent = c.send_all(flood);
+        Resp a = c.read(8000);
+        CHECK(sent && a.status == 200, "generation with %zu bytes of pipelined input pending: %d", flood.size(), a.status);
+    }
+}
+
+// a streaming client that stops reading: the response does not fit in the socket buffers, the I/O thread blocks in
+// send(). stop() must not wait for the send timeout.
+static void test_adv_stalled_reader() {
+    printf("[adv] shutdown and cancellation with a client that does not read\n");
+    for (int mode = 0; mode < 2; mode++) {
+        ApiOptions o = test_options();
+        o.http.send_timeout_ms = mode == 0 ? 20000 : 700;
+        Fixture f(o);
+        int P = f.port;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        int rb = 4096;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&rb, sizeof rb);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((u_short)P);
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        CHECK(connect(s, (sockaddr*)&a, sizeof a) == 0, "connect");
+        std::string rq = req(P, "POST", "/v1/chat/completions", chat_body("big", true, 4096));      // 4 MiB of text
+        send(s, rq.data(), (int)rq.size(), 0);
+        CHECK(wait_until([&] { return f.mock.finished >= 1; }, 5000), "the generator is not slowed down by the stalled client");
+        sleep_ms(300);                                 // the I/O thread is now blocked in send()
+        if (mode == 0) {
+            double ms = f.stop();
+            CHECK(ms < 1500, "stop() with a blocked send took %.0f ms (send timeout 20 s)", ms);
+            printf("  stop() with an I/O thread blocked in send(): %.0f ms\n", ms);
+        } else {
+            // the send timeout turns the stalled client into a disconnected one; the server stays usable meanwhile
+            Resp h = roundtrip(P, req(P, "GET", "/health"));
+            CHECK(h.status == 200, "health while a client stalls: %d", h.status);
+            auto t = Clock::now();
+            bool freed = wait_until([&] { return f.srv->stats().http.open_connections == 0; }, 5000);
+            CHECK(freed, "stalled connection dropped after the send timeout (open %d)", f.srv->stats().http.open_connections);
+            printf("  stalled reader dropped %.0f ms after the probe (send timeout 700 ms)\n", ms_since(t));
+        }
+        closesocket(s);
+    }
+}
+
+static void test_adv_bind_and_restart() {
+    printf("[adv] bind address, Host check, restart, concurrent stop\n");
+    CHECK(ApiOptions().http.bind == "127.0.0.1" && http::Options().bind == "127.0.0.1", "default bind address");
+    CHECK(http::is_loopback_address("127.0.0.1") && http::is_loopback_address("127.9.9.9") && http::is_loopback_address("::1") &&
+              !http::is_loopback_address("0.0.0.0") && !http::is_loopback_address("::") && !http::is_loopback_address("192.168.1.10") &&
+              !http::is_loopback_address("localhost") && !http::is_loopback_address("::ffff:192.168.1.10"),
+          "is_loopback_address");
+    {
+        Fixture f(test_options());
+        // the default listener must not be reachable through any other address of this machine
+        char name[256] = "";
+        gethostname(name, sizeof name);
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        int tried = 0, reached = 0;
+        if (getaddrinfo(name, nullptr, &hints, &res) == 0) {
+            for (addrinfo* p = res; p; p = p->ai_next) {
+                sockaddr_in a = *(sockaddr_in*)p->ai_addr;
+                if ((ntohl(a.sin_addr.s_addr) >> 24) == 127) continue;
+                a.sin_port = htons((u_short)f.port);
+                SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                u_long nb = 1;
+                ioctlsocket(s, FIONBIO, &nb);
+                connect(s, (sockaddr*)&a, sizeof a);
+                fd_set wr, ex;
+                FD_ZERO(&wr);
+                FD_ZERO(&ex);
+                FD_SET(s, &wr);
+                FD_SET(s, &ex);
+                timeval tv{1, 500000};
+                int r = select(0, nullptr, &wr, &ex, &tv);
+                tried++;
+                if (r > 0 && FD_ISSET(s, &wr)) reached++;
+                closesocket(s);
+            }
+            freeaddrinfo(res);
+        }
+        CHECK(reached == 0, "the default listener answers on %d non-loopback address(es)", reached);
+        printf("  default bind: %d non-loopback address(es) of this machine tried, %d reached the server\n", tried, reached);
+    }
+    // other loopback binds: the Host check must accept the address the server was told to listen on
+    for (const char* bind : {"127.0.0.2", "::1"}) {
+        ApiOptions o = test_options();
+        o.http.bind = bind;
+        o.http.port = 0;
+        Mock m;
+        ApiServer srv(m, o);
+        std::string e = srv.start();
+        if (!e.empty()) { printf("  bind %s not available here (%s): skipped\n", bind, e.c_str()); continue; }
+        std::thread runner([&] { srv.run(); });
+        bool v6 = strchr(bind, ':') != nullptr;
+        SOCKET s = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        int rc;
+        if (v6) {
+            sockaddr_in6 a{};
+            a.sin6_family = AF_INET6;
+            a.sin6_port = htons((u_short)srv.port());
+            inet_pton(AF_INET6, bind, &a.sin6_addr);
+            rc = connect(s, (sockaddr*)&a, sizeof a);
+        } else {
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_port = htons((u_short)srv.port());
+            inet_pton(AF_INET, bind, &a.sin_addr);
+            rc = connect(s, (sockaddr*)&a, sizeof a);
+        }
+        CHECK(rc == 0, "connect to %s", bind);
+        std::string host = v6 ? std::string("[") + bind + "]" : std::string(bind);
+        std::string rq = "GET /health HTTP/1.1\r\nHost: " + host + ":" + std::to_string(srv.port()) + "\r\nConnection: close\r\n\r\n";
+        send(s, rq.data(), (int)rq.size(), 0);
+        std::string got;
+        char buf[4096];
+        for (;;) {
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(s, &rd);
+            timeval tv{3, 0};
+            if (select(0, &rd, nullptr, nullptr, &tv) <= 0) break;
+            int k = recv(s, buf, sizeof buf, 0);
+            if (k <= 0) break;
+            got.append(buf, (size_t)k);
+        }
+        closesocket(s);
+        CHECK(got.compare(0, 12, "HTTP/1.1 200") == 0, "bind %s, Host %s: %.20s", bind, host.c_str(), got.c_str());
+        srv.stop();
+        runner.join();
+    }
+    // stop() from several threads at once while requests are in flight, then the same object starts again
+    {
+        ApiOptions o = test_options();
+        Mock m;
+        o.http.port = 0;
+        ApiServer srv(m, o);
+        for (int round = 0; round < 3; round++) {
+            std::string e = srv.start();
+            CHECK(e.empty(), "start, round %d: %s", round, e.c_str());
+            int P = srv.port();
+            std::thread runner([&] { srv.run(); });
+            Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:0:3", false, 9)));
+            CHECK(r.status == 200 && r.body.find("t2 ") != std::string::npos, "request in round %d: %d", round, r.status);
+            std::atomic<bool> go{true};
+            g_refusal_expected = true;       // the load threads keep connecting while and after the server stops
+            std::vector<std::thread> load;
+            for (int i = 0; i < 4; i++)
+                load.emplace_back([&, i] {
+                    while (go) roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:3", i % 2 == 0, 8)), 2000);
+                });
+            sleep_ms(120);
+            auto t = Clock::now();
+            std::thread s1([&] { srv.stop(); }), s2([&] { srv.stop(); }), s3([&] { srv.stop(); });
+            s1.join();
+            s2.join();
+            s3.join();
+            runner.join();
+            double ms = ms_since(t);
+            go = false;
+            for (auto& th : load) th.join();
+            g_refusal_expected = false;
+            CHECK(ms < 2000 && srv.stats().http.open_connections == 0 && !srv.stats().busy && srv.stats().queued == 0,
+                  "round %d: three concurrent stop() calls took %.0f ms, open %d", round, ms, srv.stats().http.open_connections);
+        }
+        // stop() before run(): run() returns at once
+        CHECK(srv.start().empty(), "start again");
+        srv.stop();
+        auto t = Clock::now();
+        srv.run();
+        CHECK(ms_since(t) < 200, "run() after stop() returns");
+    }
+}
+
+// silent connections must not take the server away from clients that do talk
+static void test_adv_silent_clients() {
+    printf("[adv] silent connections against the I/O pool\n");
+    ApiOptions o = test_options();
+    o.http.header_timeout_ms = 3000;      // long enough to see whether a talking client has to wait for it
+    Fixture f(o);
+    int P = f.port;
+    std::vector<std::unique_ptr<Cli>> silent;
+    for (int i = 0; i < 24; i++) silent.emplace_back(new Cli(P));      // more than the I/O threads
+    sleep_ms(200);
+    auto t = Clock::now();
+    Resp r = roundtrip(P, req(P, "GET", "/health"), 6000);
+    double ms = ms_since(t);
+    CHECK(r.status == 200 && ms < 1500, "a request behind 24 silent connections took %.0f ms (%d); header timeout 3000 ms", ms, r.status);
+    printf("  GET /health behind 24 silent connections: %.0f ms\n", ms);
+    // the silent ones are still cut in the end
+    auto t2 = Clock::now();
+    bool all = true;
+    for (auto& c : silent) all = all && c->wait_closed(8000);
+    CHECK(all, "silent connections closed by the server");
+    printf("  all silent connections closed %.0f ms later\n", ms_since(t2));
+}
+
+
+// ================================================================================================ second review
+// The HTTP layer alone, with a handler written for the test.
+static void test_rv_http_direct() {
+    printf("[rv] HTTP layer alone: handler failures, HTTP/1.0 streams, Connection options, 503 from the poll thread, wait_gone\n");
+    http::Options o;
+    o.port = 0;
+    o.io_threads = 1;
+    o.max_pending = 1;
+    o.header_timeout_ms = 2000;
+    o.idle_timeout_ms = 2000;
+    std::atomic<int> entered{0}, gone_seen{0};
+    std::atomic<double> gone_ms{0};
+    http::Server srv(o, [&](http::Request& rq, http::Exchange& ex) {
+        entered++;
+        if (rq.path == "/throw") throw std::runtime_error("x");
+        if (rq.path == "/none") return;
+        if (rq.path == "/cut") {
+            ex.begin_stream(200, "text/plain");
+            ex.send_chunk("partial");
+            return;
+        }
+        if (rq.path == "/stream") {
+            ex.begin_stream(200, "text/plain", {{"X-Ok", "1"}, {"X-Bad\r\nInjected", "1"}, {"X-Bad2", "a\r\nInjected: 1"}});
+            ex.send_chunk("abc");
+            ex.send_chunk("");
+            ex.send_chunk("def");
+            ex.end_stream();
+            return;
+        }
+        if (rq.path == "/block") {
+            auto t = Clock::now();
+            while (ms_since(t) < 600 && !ex.stopping()) sleep_ms(5);
+            ex.respond(200, "text/plain", "late");
+            return;
+        }
+        if (rq.path == "/gone") {
+            auto t = Clock::now();
+            bool g = false;
+            while (ms_since(t) < 3000 && !ex.stopping() && !(g = ex.wait_gone(20))) {}
+            gone_ms = ms_since(t);
+            gone_seen = g ? 1 : -1;
+            ex.respond(200, "text/plain", "x");
+            return;
+        }
+        ex.respond(200, "text/plain", "ok:" + rq.method + ":" + rq.body);
+    });
+    std::string e = srv.start();
+    CHECK(e.empty(), "start: %s", e.c_str());
+    int P = srv.port();
+    auto get = [&](const std::string& path, const char* ver = "HTTP/1.1", const std::string& extra = "") {
+        return "GET " + path + " " + ver + "\r\nHost: localhost\r\n" + extra + "\r\n";
+    };
+    Json j;
+    // handler failures
+    {
+        Cli c(P);
+        c.send_all(get("/throw"));
+        Resp r = c.read();
+        CHECK(r.ok && r.status == 500 && parse_json(r.body, j) && r.hdr("connection") == "close" && c.wait_closed(2000), "handler exception: %d", r.status);
+        Resp n = roundtrip(P, get("/none"));
+        CHECK(n.ok && n.status == 500 && parse_json(n.body, j), "handler without response: %d", n.status);
+    }
+    // a stream the handler did not end: the client must see a truncated response (no terminating chunk) and a close
+    {
+        Cli c(P);
+        c.send_all(get("/cut"));
+        Resp r = c.read(3000);
+        CHECK(!r.ok && r.status == 200 && r.body == "partial" && c.closed, "unterminated stream: ok=%d '%s' closed=%d", (int)r.ok, r.body.c_str(), (int)c.closed);
+    }
+    // streams: HTTP/1.1 chunked, HTTP/1.0 raw + close, HEAD; header injection through extra headers is impossible
+    {
+        Resp r = roundtrip(P, get("/stream"));
+        CHECK(r.ok && r.chunked && r.body == "abcdef" && r.chunks.size() == 2 && r.hdr("x-ok") == "1" && !r.h.count("injected") && !r.h.count("x-bad2"),
+              "HTTP/1.1 stream: '%s' in %zu chunks", r.body.c_str(), r.chunks.size());
+        Cli c(P);
+        c.send_all(get("/stream", "HTTP/1.0"));
+        Resp r0 = c.read(3000);
+        CHECK(r0.status == 200 && !r0.h.count("transfer-encoding") && !r0.h.count("content-length") && r0.hdr("connection") == "close" &&
+                  r0.body == "abcdef" && c.closed,
+              "HTTP/1.0 stream must not be chunked: te='%s' body='%s' closed=%d", r0.hdr("transfer-encoding").c_str(), r0.body.c_str(), (int)c.closed);
+        Cli h(P);
+        h.send_all("HEAD /stream HTTP/1.1\r\nHost: localhost\r\n\r\n" + get("/x"));
+        Resp rh = h.read(3000, true), rx = h.read(3000);
+        CHECK(rh.ok && rh.status == 200 && rx.ok && rx.body == "ok:GET:", "HEAD of a stream sends no body: %d then '%s'", rh.status, rx.body.c_str());
+    }
+    // Connection options: "close" in any field wins; HTTP/1.0 keeps alive only on request
+    {
+        Cli c(P);
+        c.send_all(get("/a", "HTTP/1.1", "Connection: keep-alive\r\nConnection: close\r\n") + get("/never"));
+        Resp r = c.read();
+        auto dl = Clock::now() + std::chrono::milliseconds(2000);
+        while (!c.closed && c.more(dl)) {}
+        CHECK(r.ok && r.hdr("connection") == "close" && c.closed && c.buf.empty(), "second Connection field says close: '%s', %zu bytes after it",
+              r.hdr("connection").c_str(), c.buf.size());
+        Cli d(P);
+        d.send_all(get("/a", "HTTP/1.0", "Connection: keep-alive, close\r\n"));
+        r = d.read();
+        CHECK(r.ok && r.hdr("connection") == "close" && d.wait_closed(2000), "HTTP/1.0 keep-alive, close: '%s'", r.hdr("connection").c_str());
+        Cli k(P);
+        k.send_all("GET /a HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n");
+        r = k.read();
+        bool ka = r.ok && r.hdr("connection") == "keep-alive";
+        sleep_ms(50);
+        k.send_all("GET /b HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n");
+        Resp r2 = k.read();
+        CHECK(ka && r2.ok && r2.body == "ok:GET:", "HTTP/1.0 keep-alive on request: '%s' then %d", r.hdr("connection").c_str(), r2.status);
+    }
+    // one I/O thread, one waiting place: the third connection with a request gets a complete 503 from the poll thread
+    {
+        int e0 = entered;
+        Cli a(P), b(P), c(P);
+        a.send_all(get("/block"));
+        CHECK(wait_until([&] { return entered > e0; }, 2000), "A is being served");
+        b.send_all("POST /b HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi");
+        sleep_ms(100);
+        auto t = Clock::now();
+        c.send_all("POST /c HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc");
+        Resp rc = c.read(3000);
+        double ms = ms_since(t);
+        CHECK(rc.ok && rc.status == 503 && rc.hdr("retry-after") == "1" && parse_json(rc.body, j) && ms < 300 && c.wait_closed(2000),
+              "third connection: %d after %.0f ms", rc.status, ms);
+        Resp ra = a.read(3000), rb = b.read(3000);
+        CHECK(ra.ok && ra.body == "late" && rb.ok && rb.body == "ok:POST:hi", "A '%s', B '%s'", ra.body.c_str(), rb.body.c_str());
+        CHECK(srv.stats().rejected_busy == 1, "rejected_busy %llu", (unsigned long long)srv.stats().rejected_busy);
+    }
+    // wait_gone: close, reset, half-close, and a close hidden behind pipelined input
+    for (int mode = 0; mode < 4; mode++) {
+        gone_seen = 0;
+        Cli c(P);
+        c.send_all(get("/gone") + (mode == 3 ? get("/next") : std::string()));
+        sleep_ms(120);
+        if (mode == 0 || mode == 3) c.close();
+        else if (mode == 1) c.abort_conn();
+        else shutdown(c.s, SD_SEND);
+        bool seen = wait_until([&] { return gone_seen != 0; }, 4000);
+        CHECK(seen && gone_seen == 1 && gone_ms < 400, "wait_gone mode %d: seen %d after %.0f ms", mode, gone_seen.load(), gone_ms.load());
+    }
+    // stop() while the only I/O thread is inside a handler, with idle and silent connections around
+    {
+        Cli a(P), idle(P), silent(P);
+        idle.send_all(get("/x"));
+        idle.read();
+        int e0 = entered;
+        a.send_all(get("/block"));
+        wait_until([&] { return entered > e0; }, 2000);
+        auto t = Clock::now();
+        srv.stop();
+        double ms = ms_since(t);
+        CHECK(ms < 700 && srv.stats().open_connections == 0, "stop: %.0f ms, %d connections left", ms, srv.stats().open_connections);
+        CHECK(idle.wait_closed(2000) && silent.wait_closed(2000), "idle and silent connections closed by stop()");
+        srv.stop();        // idempotent
+        CHECK(srv.start().empty(), "restart");
+        Resp r = roundtrip(srv.port(), get("/again"));
+        CHECK(r.ok && r.body == "ok:GET:", "request after a restart: %d", r.status);
+        srv.stop();
+    }
+}
+
+static void test_rv_idle_connections() {
+    printf("[rv] connections without input hold no I/O thread: keep-alive latency, many idle clients, eviction, request cap\n");
+    {
+        ApiOptions o = test_options();
+        o.http.idle_timeout_ms = 4000;
+        o.http.header_timeout_ms = 6000;     // a new silent connection outlives an idle kept-alive one, as with the defaults
+        o.http.max_idle = 40;
+        Fixture f(o);
+        int P = f.port;
+        // 30 keep-alive clients (8 I/O threads), each served once, then idle
+        std::vector<std::unique_ptr<Cli>> idle;
+        int ok = 0;
+        for (int i = 0; i < 30; i++) {
+            idle.emplace_back(new Cli(P));
+            idle.back()->send_all(req(P, "GET", "/health"));
+            if (idle.back()->read().status == 200) ok++;
+        }
+        CHECK(ok == 30, "%d of 30 keep-alive clients served", ok);
+        auto t = Clock::now();
+        Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:0:2", false, 5)));
+        double ms = ms_since(t);
+        CHECK(r.status == 200 && ms < 300, "a chat request beside 30 idle connections: %d in %.1f ms", r.status, ms);
+        // none of them was closed to make room: all answer a second request
+        ok = 0;
+        for (auto& c : idle) {
+            c->send_all(req(P, "GET", "/v1/models"));
+            Resp x = c->read();
+            if (x.status == 200 && !c->closed) ok++;
+        }
+        CHECK(ok == 30, "%d of 30 idle connections still usable", ok);
+        // request/response ping-pong on one connection: every request goes poll thread -> I/O thread
+        {
+            Cli k(P);
+            const int N = 900;           // (a connection serves at most max_requests_per_conn = 1000 requests)
+            double worst = 0;
+            auto t0 = Clock::now();
+            int good = 0;
+            for (int i = 0; i < N; i++) {
+                auto ti = Clock::now();
+                k.send_all(req(P, "GET", "/health"));
+                Resp x = k.read();
+                worst = std::max(worst, ms_since(ti));
+                if (x.status == 200) good++;
+            }
+            double total = ms_since(t0);
+            CHECK(good == N && total / N < 2.0 && worst < 80, "keep-alive ping-pong: %d ok, %.3f ms per request, worst %.1f ms", good, total / N, worst);
+            printf("  %d requests on one kept-alive connection: %.0f us each, worst %.1f ms\n", N, total * 1000 / N, worst);
+        }
+        // more silent connections than max_idle (40): the oldest are closed, the server stays responsive
+        std::vector<std::unique_ptr<Cli>> silent;
+        for (int i = 0; i < 60; i++) silent.emplace_back(new Cli(P));
+        sleep_ms(200);
+        r = roundtrip(P, req(P, "GET", "/health"));
+        int open = f.srv->stats().http.open_connections, closed_idle = 0, closed_new = 0;
+        for (auto& c : idle) closed_idle += c->wait_closed(1) ? 1 : 0;
+        for (size_t i = 40; i < silent.size(); i++) closed_new += silent[i]->wait_closed(1) ? 1 : 0;
+        CHECK(r.status == 200 && open <= 41 && closed_idle == 30 && closed_new == 0,
+              "eviction: health %d, %d connections open (max_idle 40), %d of 30 old idle closed, %d of the 20 newest closed", r.status, open, closed_idle,
+              closed_new);
+        printf("  90 connections without input, max_idle 40: %d kept open, the 30 oldest (idle keep-alive) closed first\n", open);
+    }
+    {
+        ApiOptions o = test_options();
+        o.http.max_requests_per_conn = 5;
+        Fixture f(o);
+        int P = f.port;
+        Cli c(P);
+        std::string conn;
+        for (int i = 0; i < 5; i++) {
+            c.send_all(req(P, "GET", "/health"));
+            Resp x = c.read();
+            conn += x.hdr("connection") + " ";
+            sleep_ms(20);        // the connection goes back to the poll thread between requests
+        }
+        CHECK(conn == "keep-alive keep-alive keep-alive keep-alive close " && c.wait_closed(2000), "max_requests_per_conn across idle periods: %s", conn.c_str());
+    }
+}
+
+static void test_rv_api_details() {
+    printf("[rv] API: channel order, HTTP/1.0 SSE, accounting at shutdown\n");
+    ApiOptions o = test_options();
+    Fixture f(o);
+    int P = f.port;
+    // a character left incomplete on one channel is given up when the other channel speaks: order of production kept
+    {
+        Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("chanflip", true)));
+        Sse s = parse_sse(r.body);
+        std::vector<std::pair<char, std::string>> runs;      // consecutive deltas of one channel, joined
+        auto add = [&](char k, const std::string& t) {
+            if (t.empty()) return;
+            if (runs.empty() || runs.back().first != k) runs.push_back({k, ""});
+            runs.back().second += t;
+        };
+        for (auto& ev : s.events) {
+            const Json& ch = ev.at("choices");
+            if (ch.size() == 0) continue;
+            const Json& d = ch.at(0).at("delta");
+            if (const Json* x = d.find("reasoning_content")) add('r', x->as_string());
+            if (const Json* x = d.find("content")) add('c', x->as_string());
+        }
+        std::string seq;
+        for (auto& [k, t] : runs) seq += std::string(1, k) + "[" + t + "]";
+        CHECK(s.ok && s.done && seq == "r[r\xEF\xBF\xBD]c[c\xEF\xBF\xBD]r[R]c[C]", "stream order: %s", seq.c_str());
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("chanflip", false)));
+        Json j;
+        CHECK(parse_json(r.body, j) && j.at("choices").at(0).at("message").at("reasoning_content").as_string() == "r\xEF\xBF\xBDR" &&
+                  j.at("choices").at(0).at("message").at("content").as_string() == "c\xEF\xBF\xBD" "C",
+              "non-streaming: %s", r.body.c_str());
+    }
+    // an HTTP/1.0 client (e.g. behind a proxy with default settings) gets the events without the chunked coding
+    {
+        std::string body = chat_body("gen:1", true, 6);
+        Cli c(P);
+        c.send_all("POST /v1/chat/completions HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+        Resp r = c.read(5000);
+        Sse s = parse_sse(r.body);
+        CHECK(r.status == 200 && !r.h.count("transfer-encoding") && c.closed && s.ok && s.done && s.content == expected_tokens(6),
+              "HTTP/1.0 SSE: %d te='%s' ok=%d done=%d '%s' %s", r.status, r.hdr("transfer-encoding").c_str(), (int)s.ok, (int)s.done, s.content.c_str(),
+              s.why.c_str());
+    }
+    // every request is counted exactly once, also those cut by stop(): running stream, running-then-queued, queued
+    {
+        ApiStats s0 = f.srv->stats();
+        Cli a(P), b(P), c(P);
+        a.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", true, 1000)));
+        wait_until([&] { return f.srv->stats().busy; }, 2000);
+        b.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 1000)));
+        c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", true, 1000)));
+        CHECK(wait_until([&] { return f.srv->stats().queued == 2; }, 2000), "two queued");
+        sleep_ms(60);
+        double ms = f.stop();
+        ApiStats s1 = f.srv->stats();
+        unsigned long long n = s1.chat_requests - s0.chat_requests;
+        unsigned long long sum = (s1.completed - s0.completed) + (s1.cancelled - s0.cancelled) + (s1.rejected_busy - s0.rejected_busy) + (s1.errors - s0.errors);
+        CHECK(n == 3 && sum == 3 && ms < 1500 && !s1.busy && s1.queued == 0, "at shutdown: %llu requests, %llu accounted, stop %.0f ms", n, sum, ms);
+        Resp rb = b.read(2000);
+        CHECK(rb.status == 503 || !rb.ok, "queued request at shutdown: %d", rb.status);
+    }
+}
+
+static void test_adv_all() {
+    test_rv_http_direct();
+    test_rv_idle_connections();
+    test_rv_api_details();
+    {
+        Fixture f(test_options());
+        test_adv_utf8(f);
+        test_adv_framing(f);
+        test_adv_rawfuzz(f);
+        test_adv_tiny_chunks(f);
+        test_adv_params(f);
+    }
+    test_adv_cancel_race();
+    test_adv_pipelined_disconnect();
+    test_adv_stalled_reader();
+    test_adv_bind_and_restart();
+    test_adv_silent_clients();
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    WSADATA w;
+    WSAStartup(MAKEWORD(2, 2), &w);
+    if (argc >= 4 && std::string(argv[1]) == "--demo") {
+        // manual check in a browser: srv_t_server.exe --demo PORT SECONDS
+        Mock m;
+        m.demo = true;
+        ApiOptions o;
+        o.http.port = atoi(argv[2]);
+        o.log = [](const std::string& s) { printf("%s\n", s.c_str()); };
+        ApiServer srv(m, o);
+        std::string e = srv.start();
+        if (!e.empty()) { printf("cannot start: %s\n", e.c_str()); return 1; }
+        std::thread stopper([&] { sleep_ms(atoi(argv[3]) * 1000); srv.stop(); });
+        srv.run();
+        stopper.join();
+        return 0;
+    }
+    auto t0 = Clock::now();
+    test_utf8();
+    test_json_quote();
+    test_json_validate();
+    test_page_and_stats();
+    {
+        Fixture f(test_options());
+        printf("server on 127.0.0.1:%d\n", f.port);
+        test_basic(f);
+        test_keepalive(f);
+        test_errors(f);
+        test_big_prompt(f);
+        test_queue_and_cancel(f);
+        test_timeouts(f);
+        test_fuzz(f);
+        test_throughput(f);
+        ApiStats st = f.srv->stats();
+        printf("  stats: %llu chat requests, %llu completed, %llu cancelled, %llu rejected busy, %llu errors; http: %llu connections, %llu requests,"
+               " %llu protocol errors, %llu timeouts\n",
+               st.chat_requests, st.completed, st.cancelled, st.rejected_busy, st.errors, (unsigned long long)st.http.accepted,
+               (unsigned long long)st.http.requests, (unsigned long long)st.http.protocol_errors, (unsigned long long)st.http.timeouts);
+        std::lock_guard<std::mutex> g(f.lm);
+        CHECK(!f.logs.empty() && f.logs[0].find("listening on http://127.0.0.1:") == 0, "log lines (%zu)", f.logs.size());
+    }
+    test_api_key();
+    test_shutdown();
+    test_adv_all();
+    WSACleanup();
+    CHECK(g_connect_failed == 0, "%d connections of the test could not be opened (last error %d; 10048/10055 = the machine ran out of dynamic ports)",
+          g_connect_failed.load(), g_connect_error.load());
+    if (g_connect_retries) printf("  note: %d connects had to wait for a free dynamic port\n", g_connect_retries.load());
+    printf("%d checks, %d failed, %.1f s\n", g_checks, g_fail, ms_since(t0) / 1000);
+    printf(g_fail ? "ALL: FAIL\n" : "ALL: PASS\n");
+    return g_fail ? 1 : 0;
+}

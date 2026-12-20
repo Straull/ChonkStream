@@ -1,0 +1,266 @@
+// tprov.h — the tier manager as the engine's ExpertProvider (src/model/provider.h). Header-only adapter.
+//
+//     CpuExperts cpu(ck.cfg);
+//     TierOptions to;  to.ram_bytes = ...;  to.vram_slots = engine.slab() ? gpu::slab_slots(engine.slab()) : 0;
+//     to.usage_path = "usage.bin";  to.n_moe = ck.cfg.n_moe + (use_mtp ? 1 : 0);
+//     Tiers tiers(ck, engine.slab(), cpu, to);      // on the thread that owns the CUDA context
+//     tiers.load_initial();
+//     TierProvider prov(tiers);
+//     engine.set_provider(&prov);
+//     ... generate ...
+//     tiers.save_usage();
+//
+// The engine's calling pattern (begin; finish only if has_cpu_work() or no GPU pair came back; end_token once per
+// token) is exactly what Tiers accepts. end_token() runs the promotions RAM -> VRAM: by default Tiers::promote_async
+// every token (prepares `rebalance_moves` promotions — `rebalance_moves_starved` while many experts are being loaded
+// from the SSD, see TierProviderOptions — every `rebalance_every` tokens on an I/O thread and queues the VRAM
+// copies of the prepared ones on the engine's stream: no synchronisation, ~0.02 ms of host time per move), or with
+// rebalance_async = false the synchronous Tiers::rebalance (a move costs ~1 ms on the engine thread and synchronises
+// with the GPU). A call that finds nothing to move costs one scan of the slot tables (t_tier: RESULT rebalance_noop_us).
+#pragma once
+#include <thread>
+
+#include "../model/provider.h"
+#include "tier.h"
+
+namespace nc {
+
+struct TierProviderOptions {
+    int rebalance_moves = 1;      // promotions per rebalance call; 0 = never rebalance
+    int rebalance_every = 1;      // tokens between rebalance calls (>= 1)
+    // Adaptive rate (0 = off, the rate is rebalance_moves always): while the load average of the lookahead
+    // gate below (SSD loads per token, moving average) exceeds rebalance_starved_loads, a call prepares
+    // rebalance_moves_starved promotions instead of rebalance_moves. Why: measured on the four reference conversations
+    // (paired series), a high rate pays only when the RAM arena is starved. With a
+    // 17 GB arena (4-7 misses per token) 4 promotions per token are 2 % SLOWER than none (the GPU, not the CPU, is then
+    // what a MoE block waits for, and every copy of 3.3 MB is on the token's path) while 1-2 are 2 % faster; with a
+    // 6 GB arena (16-33 misses per token) 4 are 7 % faster than 2 and 22 % faster than none (the VRAM tier follows the
+    // conversation faster, and every promotion frees a RAM record). `nc` runs 2 / 4 above 20 loads per token.
+    int rebalance_moves_starved = 0;
+    double rebalance_starved_loads = 20.0;
+    bool rebalance_async = true;  // true: Tiers::promote_async (prepared during the token, copies queued on the engine's
+                                  // stream at its end: ~0.02 ms of host time per move); false: the synchronous
+                                  // Tiers::rebalance (~1 ms per move on the engine thread)
+    // ---- lookahead gate (ExpertProvider::wants_prefetch). The routing lookahead costs the engine a fixed ~0.5 ms per
+    // token (two more kernels per MoE block before sync point A, the host prediction) plus the speculative reads that
+    // turn out wrong, and it only pays while experts are being loaded from the SSD. Measured with P = 6 against the
+    // lookahead off (`nc bench --repeat`, later passes over the same sequence; loads = routed experts per token that
+    // were not resident):   0 loads -3.6..-4.4 % (every speculative read wasted),   4.2 loads -1.2 %,
+    // 12 loads +1.8 %,   15 loads +2.2 %;   fresh 500-token conversations: 6.7 loads +1.6 %, 17-27 loads +3.6..+4.5 %.
+    // The provider therefore watches the demand — loads per token (misses + prefetched experts that were used), as a
+    // moving average with weight 1/16 per token — and pauses the lookahead while the average is below
+    // lookahead_off_loads, resuming once it exceeds lookahead_on_loads. The demand is observable while paused (every
+    // load is then a miss) and does not depend on the lookahead. 0 / 0 = never paused.
+    double lookahead_off_loads = 5.0, lookahead_on_loads = 7.0;
+    // free VRAM slots (after the slab grew back) are refilled with the hottest non-VRAM experts: at most
+    // this many fills prepared per token (Tiers::refill_vram; RAM residents and SSD reads), 0 = never. Asynchronous
+    // promotions only (rebalance_async); with the synchronous rebalance the free slots are filled from RAM by its moves.
+    // 12 is not tuned: no paired run compares it with another value.
+    int refill_per_token = 12;
+    // the usage file is written every save_every tokens (atomically) besides the clean exit; 0 = never
+    // here. A failed periodic save is reported once and does not stop the generation (Tiers::save_usage(false)).
+    int save_every = 512;
+    // after a layer-major ingestion (ExpertProvider::ingest_end) the slab has grown back with EMPTY slots: they are
+    // refilled at once with the prompt's hottest experts (refill_vram + promote_async in a loop, on the engine thread)
+    // for at most this many milliseconds; 0 = only the per-token refill above (refill_per_token per token).
+    int ingest_refill_ms = 3000;
+    bool verbose = false;         // one line on stderr after the refill of an ingestion
+};
+
+class TierProvider : public ExpertProvider {
+  public:
+    explicit TierProvider(Tiers& t, const TierProviderOptions& o = TierProviderOptions()) : t_(t), o_(o) {
+        if (o_.rebalance_moves < 0 || o_.rebalance_every < 1)
+            die("TierProvider: rebalance_moves = %d (>= 0) / rebalance_every = %d (>= 1)", o_.rebalance_moves, o_.rebalance_every);
+        if (o_.rebalance_moves_starved < 0 || !(o_.rebalance_starved_loads >= 0))
+            die("TierProvider: rebalance_moves_starved = %d (>= 0) / rebalance_starved_loads = %g (>= 0)", o_.rebalance_moves_starved, o_.rebalance_starved_loads);
+        if (!(o_.lookahead_off_loads >= 0) || !(o_.lookahead_on_loads >= o_.lookahead_off_loads))
+            die("TierProvider: lookahead_off_loads = %g / lookahead_on_loads = %g (0 <= off <= on)", o_.lookahead_off_loads, o_.lookahead_on_loads);
+        ema_ = 2.0 * o_.lookahead_on_loads;       // start running: a new conversation loads a lot; a warm one pauses after ~20 tokens
+    }
+
+    void begin(int moe_ord, const int* ids, const f32* weights, int k, std::vector<int>& gpu_slots, std::vector<f32>& gpu_weights) override {
+        t_.begin(moe_ord, ids, weights, k, gpu_slots, gpu_weights);
+    }
+    void finish(const f32* r, f32* z_cpu) override { t_.finish(r, z_cpu); }
+    // rank-order interface (provider.h)
+    bool ranked() const override { return true; }
+    void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) override {
+        t_.begin_ranked(moe_ord, ids, k, gpu_slots, gpu_ranks);
+    }
+    void finish_y(const f32* r, f32* y) override { t_.finish_y(r, y); }
+    void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
+    bool has_cpu_work() const override { return t_.has_cpu_work(); }
+    bool wants_prefetch() const override { return want_; }
+    void end_token() override {
+        tokens_++;
+        // the rate of this call: the starved rate while the load average (of the tokens before this one) is high
+        const bool starved = o_.rebalance_moves_starved > 0 && ema_ > o_.rebalance_starved_loads;
+        const int moves = starved ? o_.rebalance_moves_starved : o_.rebalance_moves;
+        tokens_starved_ += starved;
+        const bool due = moves > 0 && tokens_ % (u64)o_.rebalance_every == 0;
+        if (o_.rebalance_async) {
+            // every token: completes / issues what earlier tokens prepared; prepares new moves on the due tokens
+            if (moves > 0 || t_.promote_outstanding() > 0) t_.promote_async(due ? moves : 0);
+        } else if (due) t_.rebalance(moves);
+        // free VRAM slots: start filling them (issued by the next token's promote_async).
+        // Only with asynchronous promotions. With rebalance_async = false the next token's Tiers::rebalance
+        // drains — i.e. CANCELS — every fill prepared here before it could be issued (refilling there would start up to
+        // refill_per_token SSD reads and conversions per token for nothing, for as long as a slot stayed free); the
+        // synchronous rebalance() itself fills free slots from RAM (one per move, no victim).
+        if (o_.refill_per_token > 0 && refill_due_ && o_.rebalance_async) {
+            if (t_.refill_vram(o_.refill_per_token) == 0 && t_.promote_outstanding() == 0) refill_due_ = false;
+        }
+        // not fatal: a statistics file that cannot be written must not stop a generation
+        if (o_.save_every > 0 && tokens_ % (u64)o_.save_every == 0) t_.save_usage(false);
+        // lookahead gate: demand of the token that just ended (see TierProviderOptions)
+        tokens_on_ += want_;                      // the answer the token that just ended was computed with
+        const Tiers::Stats s = t_.stats();
+        const u64 loads = s.misses + s.pf_used_inflight + s.pf_used_ready;
+        const double x = loads >= last_loads_ ? (double)(loads - last_loads_) : (double)loads;      // the counters were reset in between
+        last_loads_ = loads;
+        ema_ += (x - ema_) / 16.0;
+        if (want_ && ema_ < o_.lookahead_off_loads) { want_ = false; switches_++; }
+        else if (!want_ && ema_ > o_.lookahead_on_loads) { want_ = true; switches_++; }
+    }
+    double load_average() const { return ema_; }      // loads per token, moving average
+    std::string stats_line() const override {
+        const Tiers::Stats s = t_.stats();
+        const u64 pairs = s.hits_vram + s.hits_ram + s.misses + s.pf_used_inflight;
+        const double n = (double)pairs;
+        const double d = n > 0 ? 100.0 / n : 0.0;
+        std::string line =
+            strf("tiers: %llu routed pairs: VRAM %.1f%%, RAM %.1f%%, SSD miss %.2f%% (%llu misses, %.2f ms read + %.2f ms convert each); "
+                 "%llu evictions, %llu promotions; CPU evaluate %.1f ms, waiting for reads %.1f ms, rebalance %.1f ms",
+                 (unsigned long long)pairs, (double)s.hits_vram * d, (double)s.hits_ram * d, (double)s.misses * d,
+                 (unsigned long long)s.misses, s.misses ? s.ms_io / (double)s.misses : 0.0, s.misses ? s.ms_convert / (double)s.misses : 0.0,
+                 (unsigned long long)s.evictions, (unsigned long long)s.promotions, s.ms_eval, s.ms_wait, s.ms_rebalance);
+        // the source of the reads, and the misses that were alone on the SSD
+        line += strf("\nSSD reads: expert file %s; %llu reads from the file (misses, prefetches, fills), %llu re-read from the shards after a "
+                     "failed file read; %llu records verified (%.1f ms); %llu steps with misses, %llu misses alone in flight (%.2f ms read each), "
+                     "%llu read in pieces",
+                     t_.expfile_active() ? "in use" : "not in use", (unsigned long long)s.xf_reads, (unsigned long long)s.xf_fallbacks,
+                     (unsigned long long)s.xf_verified, s.ms_xf_verify, (unsigned long long)s.miss_steps, (unsigned long long)s.misses_alone,
+                     s.misses_alone ? s.ms_io_alone / (double)s.misses_alone : 0.0, (unsigned long long)s.split_reads);
+        if (s.promo_prepared || s.ms_promo > 0)
+            line += strf("\npromotions (asynchronous, %s): %llu prepared, %llu issued (%llu into free VRAM slots), %llu cancelled at issue, "
+                         "%llu issue calls found a preparation still running; victims %llu back to RAM, %llu to SSD, %llu routed while "
+                         "demoting (%.1f ms waited); promote_async %.1f ms", rate_text().c_str(), (unsigned long long)s.promo_prepared,
+                         (unsigned long long)s.promotions, (unsigned long long)s.promo_free, (unsigned long long)s.promo_cancelled,
+                         (unsigned long long)s.promo_late, (unsigned long long)s.demote_ram, (unsigned long long)s.demote_ssd,
+                         (unsigned long long)s.promo_settled, s.ms_promo_settle, s.ms_promo);
+        if (s.grow_calls || s.fills || s.fill_reads || s.fill_cancelled)
+            line += strf("\nslab grown back (Tiers::grow_vram): %llu calls, %llu slots (%d managed now); refill from the SSD: %llu reads, %llu uploaded, "
+                         "%llu dropped", (unsigned long long)s.grow_calls, (unsigned long long)s.grow_slots, t_.n_vram_slots(),
+                         (unsigned long long)s.fill_reads, (unsigned long long)s.fills, (unsigned long long)s.fill_cancelled);
+        if (s.vac_calls)
+            line += strf("\nVRAM hand-over (Tiers::shrink_vram): %llu calls, %llu slots given up (%d left); their experts: %llu to RAM (%llu RAM residents "
+                         "evicted for them), %llu to SSD; %.1f ms", (unsigned long long)s.vac_calls, (unsigned long long)s.vac_slots, t_.n_vram_slots(),
+                         (unsigned long long)s.vac_to_ram, (unsigned long long)s.vac_evictions, (unsigned long long)s.vac_to_ssd, s.ms_vacate);
+        if (s.pf_calls) {
+            const u64 used = s.pf_used_ready + s.pf_used_inflight + s.pf_used_later;
+            line += strf("\nprefetch: %llu ids offered in %llu calls: %llu not on SSD, %llu queued, of which %llu dropped (queue full), %llu cancelled "
+                         "before the read and %llu routed while still queued (real misses); %llu speculative reads (%.2f ms each): "
+                         "%llu used = %llu ready at begin + %llu in flight at begin (%.2f ms done, %.2f ms left to wait) + %llu by a later step; "
+                         "%llu evicted unused (wasted reads), %llu unused in RAM; in flight at begin: %.2f%% of the routed pairs; prefetch() %.1f ms",
+                         (unsigned long long)s.pf_ids, (unsigned long long)s.pf_calls, (unsigned long long)s.pf_resident, (unsigned long long)s.pf_queued,
+                         (unsigned long long)s.pf_dropped, (unsigned long long)s.pf_cancelled, (unsigned long long)s.pf_late, (unsigned long long)s.pf_reads,
+                         s.pf_reads ? s.ms_pf_io / (double)s.pf_reads : 0.0, (unsigned long long)used, (unsigned long long)s.pf_used_ready,
+                         (unsigned long long)s.pf_used_inflight, s.pf_used_inflight ? s.ms_pf_lead / (double)s.pf_used_inflight : 0.0,
+                         s.pf_used_inflight ? s.ms_pf_rest / (double)s.pf_used_inflight : 0.0, (unsigned long long)s.pf_used_later,
+                         (unsigned long long)s.pf_wasted, (unsigned long long)(s.pf_reads > used + s.pf_wasted ? s.pf_reads - used - s.pf_wasted : 0),
+                         (double)s.pf_used_inflight * d, s.ms_prefetch);
+            line += "\nprefetch by predicted rank, used/reads:";
+            for (int r = 0; r < Tiers::Stats::PF_RANKS; r++)
+                if (s.pf_rank_reads[r])
+                    line += strf(" %s%d %llu/%llu", r == Tiers::Stats::PF_RANKS - 1 ? ">=" : "", r, (unsigned long long)s.pf_rank_used[r],
+                                 (unsigned long long)s.pf_rank_reads[r]);
+        }
+        if (used_)                                 // only when the engine runs a lookahead at all
+            line += strf("\nlookahead gate: %.1f SSD loads per token (moving average), lookahead %s; wanted in %llu of %llu tokens since start, %llu switches "
+                         "(pauses below %.1f, resumes above %.1f loads per token)", ema_, want_ ? "running" : "paused", (unsigned long long)tokens_on_,
+                         (unsigned long long)tokens_, (unsigned long long)switches_, o_.lookahead_off_loads, o_.lookahead_on_loads);
+        return line;
+    }
+
+    // VRAM hand-over: the engine (Engine::set_vram_vacate) asks the provider to stop using slab slots >= keep before it
+    // releases them. Tiers::shrink_vram does the bookkeeping (see tier.h).
+    int vacate_vram(int keep) { return t_.shrink_vram(keep); }
+    // the slab grew back (Engine::set_vram_grow): the new slots are managed and refilled between the next tokens
+    int grow_vram(int n) { const int a = t_.grow_vram(n); if (a > 0) refill_due_ = true; return a; }
+    void sequence_reset() override { t_.conversation_end(); refill_due_ = true; }
+
+    // ---- layer-major ingestion (provider.h "LAYER-MAJOR INGESTION"): VRAM residents are read in place by the pass,
+    // RAM residents are converted back to canonical bytes on the pass's reader threads, the rest is read from the SSD.
+    void ingest_begin() override {
+        t_.promote_drain();
+        t_.prefetch_wait();
+        if (!t_.quiescent()) die("TierProvider::ingest_begin: the tier manager is not quiescent after promote_drain / prefetch_wait");
+    }
+    bool ingest_source() const override { return true; }
+    int ingest_slot(int moe_ord, int e) const override {
+        const int g = moe_ord * t_.experts_per_ordinal() + e;
+        if (g < 0 || g >= t_.n_managed()) return -1;
+        return t_.tier_of(g) == Tiers::VRAM ? t_.slot_of(g) : -1;
+    }
+    bool ingest_host(int moe_ord, int e) const override { return t_.ram_resident(moe_ord * t_.experts_per_ordinal() + e); }
+    void ingest_host_fill(int moe_ord, int e, u8* dst) const override { t_.ram_canonical(moe_ord * t_.experts_per_ordinal() + e, dst); }
+    int ingest_recent_tokens() const override { return (int)std::ceil(4.0 * t_.half_life_tokens()); }
+    void ingest_end(const u32* counts_old, int n_old, const u32* counts_recent, int n_recent) override {
+        // the prompt's routing: earlier tokens first (their heat decays by the recent part's length), then the recent ones,
+        // both in the CURRENT conversation (counted once with what begin() routes afterwards)
+        if (counts_old && n_old > 0) t_.add_counts(counts_old, n_old, true);
+        if (counts_recent && n_recent > 0) t_.add_counts(counts_recent, n_recent, true);
+        refill_due_ = true;
+        last_ingest_fills_ = 0;
+        last_ingest_refill_ms_ = 0;
+        if (o_.ingest_refill_ms <= 0 || !o_.rebalance_async || !counts_old) return;
+        Timer t;
+        int iters = 0, started_all = 0;
+        for (;;) {
+            // issue / complete what is ready first, then start new fills: a round that found every promotion job busy
+            // must not end the loop when those jobs complete in the same round
+            const int issued = t_.promote_async(0);
+            const int started = t_.refill_vram(64);
+            last_ingest_fills_ += issued;
+            started_all += started;
+            iters++;
+            if (started == 0 && t_.promote_outstanding() == 0) break;
+            if (t.ms() > o_.ingest_refill_ms) break;
+            if (started == 0 && issued == 0) std::this_thread::yield();      // (a 1 ms sleep is 1-16 ms on Windows)
+        }
+        last_ingest_refill_ms_ = t.ms();
+        if (o_.verbose) {
+            int in_vram = 0;
+            for (int g = 0; g < t_.n_managed(); g++) in_vram += t_.tier_of(g) == Tiers::VRAM;
+            fprintf(stderr, "tiers: after the ingestion: %d VRAM slots refilled with the prompt's hottest experts in %.1f ms (%d jobs started, %d rounds); "
+                            "%d of %d VRAM slots hold an expert\n", last_ingest_fills_, last_ingest_refill_ms_, started_all, iters, in_vram, t_.n_vram_slots());
+        }
+    }
+    int last_ingest_fills() const { return last_ingest_fills_; }
+    double last_ingest_refill_ms() const { return last_ingest_refill_ms_; }
+
+    Tiers& tiers() { return t_; }
+    u64 tokens() const { return tokens_; }
+    u64 tokens_starved() const { return tokens_starved_; }      // end_token() calls that used rebalance_moves_starved
+
+  private:
+    std::string rate_text() const {
+        if (o_.rebalance_moves_starved <= 0) return strf("%d per token", o_.rebalance_moves);
+        return strf("%d per token, %d while the load average exceeds %g SSD loads per token: %llu of %llu tokens since start", o_.rebalance_moves,
+                    o_.rebalance_moves_starved, o_.rebalance_starved_loads, (unsigned long long)tokens_starved_, (unsigned long long)tokens_);
+    }
+
+    Tiers& t_;
+    TierProviderOptions o_;
+    u64 tokens_ = 0, tokens_starved_ = 0;
+    // lookahead gate
+    bool want_ = true, used_ = false;
+    bool refill_due_ = true;           // free VRAM slots may exist: try refill_vram at the end of the tokens
+    double ema_ = 0;
+    u64 last_loads_ = 0, tokens_on_ = 0, switches_ = 0;
+    int last_ingest_fills_ = 0;         // VRAM slots filled by the refill after the last ingestion
+    double last_ingest_refill_ms_ = 0;
+};
+
+} // namespace nc

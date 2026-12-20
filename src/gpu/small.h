@@ -1,0 +1,80 @@
+// small.h — fused versions of the tiny kernel sequences the engine issues back to back (one launch instead of
+// several), plus the zero-copy readback kernel. Same numerics as the unfused kernels of src/gpu/linear.cpp: each
+// kernel reproduces the operation order, the NOMINAL thread geometry (T = min(1024 or linear_tune.resid_threads,
+// round32(width)); thread t owns channels t, t+T, ...) and the reduction tree of the kernel it replaces.
+// Numerics, precisely (tests/t_stream):
+//   * every fused kernel is bit-identical to a host reference written from the formulas (fp32, fma, the reduction
+//     tree for T threads), for widths 1..16384, B = 1..4, resid_threads 0 / 32 / 96 / 512;
+//   * it is BIT-IDENTICAL to the unfused linear.cpp sequence whenever linear.cpp launches its kernel with the nominal
+//     T: every tiny and Nano size (96, 768, 3072, ... up to 8192 checked). For very wide rows linear.cpp halves T
+//     because its kernel uses too many registers (measured: residual with 2 reads at width 16384 and 32768, rmsnorm at
+//     32768); the fused kernels are compiled with __launch_bounds__(1024) and keep the nominal T, so there the two
+//     differ by fp32 summation order only (worst relative difference 3.3e-7, checked < 4e-6). The stream writes
+//     (no reduction) are bit-identical at every width.
+//
+// Like linear.*, everything only QUEUES kernels on the calling thread's current stream (cuda.h), nothing waits.
+// Kernels are compiled by NVRTC on first use and cached. Not thread-safe (call from the thread that owns the context).
+#pragma once
+#include "cuda.h"
+#include "linear.h"     // gpu::Read, linear_tune
+
+namespace nc::gpu {
+
+// (i) MoE tail prologue. Replaces   axpy2(a, b, z, n*B) ; rmsnorm(z, gain, y, B, n, eps)   by one launch:
+//     z[b][c] = a[b][c] + b[b][c]          (a or b may be 0: then z = the other one, no addition)
+//     y[b][c] = z[b][c] / sqrt(mean_c(z[b]^2) + eps) * gain[c]          (gain 0: no gain)
+// z_out (optional, may be 0): receives z (for tracing). a / b may be device pointers of host-mapped memory
+// (alloc_mapped): the kernel then reads z_cpu straight from host memory (no upload command; see cuda.h for the
+// visibility rule). Aliasing: y and z_out must not overlap a, b, gain or each other (checked).
+// 1 <= B <= 4, 1 <= n <= 65536.
+void add_rmsnorm(dptr a, dptr b, dptr gain, dptr z_out, dptr y, int B, int n, f32 eps);
+
+// The routed sum in RANK order + the latent norm, one launch, B = 1:
+//     z[c] = +0 + w[0] * Y_0[c] + w[1] * Y_1[c] + ... + w[k-1] * Y_{k-1}[c]     (fp32, each product rounded, added in
+//            that order: ref/ncref.py's moe_routed and src/cpu/canon.h step 5; no contraction into fma)
+//     Y_i  = row i (n floats) of yg if bit i of gpu_mask is set, else row i of yc
+//     y[c] = z[c] / sqrt(mean(z^2) + eps) * gain[c]   — the reduction and expressions of add_rmsnorm, bit for bit
+// yc may be the device address of host-mapped memory (the CPU experts' rows, written by ExpertProvider::finish_y).
+// z_out optional (tracing). 0 <= k <= 32 (k = 0: z = 0), 1 <= n <= 65536.
+void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps);
+
+// Start of a token. Replaces   streams_init(S, e, B, H) ; residual(S, B, H, 0, 0, 0, 0, reads, n_reads, eps)
+// by one launch: S[b][s][c] = e[b][c] for s = 0..2, then the n_reads (0..4) reads of linear.h's residual() taken from
+// those streams. e must not overlap S; outputs must not overlap S, e, gains or each other.
+void streams_init_read(dptr S, dptr e, int B, int H, const Read* reads, int n_reads, f32 eps);
+
+// residual() of linear.h with up to FOUR reads in the same pass (linear.h: 0..2). Same write formula, same read
+// formula and reduction order for every read: read i of this call is bit-identical to the same read done by
+// linear.h's residual(). Use: the lookahead read xs' of the next MoE block(s) computed in the pass that already
+// produces x and xs (saves the separate read-only pass + its launch per MoE block). Same aliasing rules as residual().
+void residual_n(dptr S, int B, int H, dptr u, dptr u2, const f32* w, const f32* rho, const Read* reads, int n_reads, f32 eps);
+
+// Zero-copy readback: ONE kernel (one thread block) copies n floats from device memory src into host-mapped memory
+// (dst_dev = the device address of an alloc_mapped buffer), executes __threadfence_system() and then writes `seq`
+// to the host-mapped u32 at flag_dev. The host waits with spin_u32(flag_host, seq) and may then read the n floats.
+// Replaces cuMemcpyDtoH (+ the event / synchronisation) at sync point A. Use a new seq every call (e.g. a counter)
+// and set the host flag word to a value different from the first seq before the first call (alloc_mapped memory is
+// not zeroed: a stale word equal to seq would end the wait before the data is there). The queue must be flushed
+// (gpu::flush) before spinning: nothing is submitted otherwise (cuda.h).
+// 1 <= n <= 2^20 floats (one block of 1024 threads loops over them: meant for a few thousand floats; the bound keeps
+// the single launch in the millisecond range, far below the display watchdog).
+void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq);
+
+// Writes seq to the host-mapped flag after everything queued before it on the stream (a 1-thread kernel with
+// __threadfence_system()): a host-pollable completion marker that needs no driver call to observe.
+void signal_host(dptr flag_dev, u32 seq);
+
+// Candidate selection for sampling on the GPU : the sampler only needs the logits close to the maximum.
+// Queues 3 launches over x[0..n) (1 <= n <= 2^24, one thread block per 2048 values, every launch a few microseconds):
+//   M = the maximum of the non-NaN x (fmaxf; -inf when there is none; exact, order-independent);
+//   R = M + delta - 1e-4 * (1 + |M| + |delta|)          (fp32; delta <= 0 is given by the caller; the relative slack
+//        makes the set a SUPERSET of what a host test with the same delta keeps, whatever the rounding of either side)
+//   out (device, cand_out_bytes(cap) bytes): u32 header[4] = {count, bits of M, 0, 0}, then the first min(count, cap)
+//        pairs {u32 i, f32 x[i]} of every i with x[i] >= R (false for NaN), in ASCENDING i.
+// scratch: cand_scratch_bytes(n) bytes of device memory (any content). The host reads `out` after a synchronisation.
+// Exactness is the host's job (model/sampler.h Sampler::sample_cands re-applies the exact filter to the candidates).
+size_t cand_scratch_bytes(int n);
+size_t cand_out_bytes(int cap);
+void logits_cand(dptr x, int n, f32 delta, dptr scratch, dptr out, int cap);
+
+} // namespace nc::gpu

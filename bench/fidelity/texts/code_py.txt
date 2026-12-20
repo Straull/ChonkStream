@@ -1,0 +1,53 @@
+import heapq
+from collections import defaultdict
+
+
+class Graph:
+    """A small directed graph with non-negative edge weights."""
+
+    def __init__(self):
+        self.edges = defaultdict(list)
+
+    def add_edge(self, src, dst, weight):
+        if weight < 0:
+            raise ValueError("weights must be non-negative")
+        self.edges[src].append((dst, weight))
+
+    def shortest_paths(self, start):
+        """Dijkstra's algorithm: distance and predecessor of every reachable node."""
+        dist = {start: 0}
+        prev = {start: None}
+        queue = [(0, start)]
+        done = set()
+        while queue:
+            d, node = heapq.heappop(queue)
+            if node in done:
+                continue
+            done.add(node)
+            for nxt, w in self.edges[node]:
+                nd = d + w
+                if nxt not in dist or nd < dist[nxt]:
+                    dist[nxt] = nd
+                    prev[nxt] = node
+                    heapq.heappush(queue, (nd, nxt))
+        return dist, prev
+
+    def path(self, start, goal):
+        """The list of nodes on a shortest path from start to goal, or None."""
+        dist, prev = self.shortest_paths(start)
+        if goal not in dist:
+            return None
+        out = []
+        node = goal
+        while node is not None:
+            out.append(node)
+            node = prev[node]
+        return out[::-1]
+
+
+if __name__ == "__main__":
+    g = Graph()
+    for a, b, w in [("A", "B", 4), ("A", "C", 1), ("C", "B", 2), ("B", "D", 5), ("C", "D", 8)]:
+        g.add_edge(a, b, w)
+    print(g.path("A", "D"))          # ['A', 'C', 'B', 'D']
+    print(g.shortest_paths("A")[0])  # {'A': 0, 'B': 3, 'C': 1, 'D': 8}

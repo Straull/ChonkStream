@@ -1,0 +1,1 @@
+Explique à un élève de terminale comment un disque SSD conserve des données sans courant, puis pourquoi lire mille petits fichiers dispersés prend plus de temps que lire un seul gros fichier de même taille. Réponds en français, en quatre paragraphes courts, avec une comparaison de la vie quotidienne pour chaque idée.

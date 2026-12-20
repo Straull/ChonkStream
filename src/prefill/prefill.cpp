@@ -1,0 +1,1049 @@
+// prefill.cpp — see prefill.h and docs/PREFILL-DESIGN.md.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "prefill.h"
+
+#include <algorithm>
+#include <map>
+#include <thread>
+
+#include "../model/engine.h"     // nc::route_topk: the engine's own routing function
+#include "pf_io.h"
+
+namespace nc::prefill {
+
+using gpu::dptr;
+using gpu::Mat;
+
+const char* kind_name(int k) {
+    static const char* const n[K_COUNT] = {"embedding (host read + upload + streams init)", "dense products (GEMM)", "GDP cores (gdp_prefill)",
+                                           "attention cores (layernorm + attn_prefill)", "routed experts (pexp_run)",
+                                           "element-wise (residual reads / writes, norms)", "router download + host routing",
+                                           "waiting for expert reads / staging", "other"};
+    return k >= 0 && k < K_COUNT ? n[k] : "?";
+}
+
+int route_follow(const f32* logits, const f32* bias, int n_experts, int top_k, f32 routed_scale, bool score_space, const int* ref, int* ours,
+                 f32* w, f32 tol, double* gap_out) {
+    bool same = true;
+    for (int j = 0; j < top_k; j++) same = same && ref[j] == ours[j];
+    if (gap_out) *gap_out = 0;
+    if (same) return 0;
+    auto key = [&](int e) -> double {
+        if (e < 0 || e >= n_experts) return INFINITY;
+        f32 v = (score_space ? sigmoidf(logits[e]) : logits[e]) + (bias ? bias[e] : 0.0f);
+        return v != v ? (double)INFINITY : (double)v;
+    };
+    double gap = 0;
+    for (int j = 0; j < top_k; j++) {
+        const double a = key(ref[j]), b = key(ours[j]);
+        gap = std::max(gap, a == b ? 0.0 : std::fabs(a - b));
+    }
+    if (gap_out) *gap_out = gap;
+    if (!(gap <= (double)tol)) return 3;
+    bool same_set = true;
+    for (int j = 0; j < top_k && same_set; j++) {
+        bool found = false;
+        for (int i = 0; i < top_k; i++) found = found || ref[j] == ours[i];
+        same_set = found;
+    }
+    // reference ids in the reference's order, weights from OUR logits exactly as route_topk forms them
+    f32 sum = 0.0f;
+    for (int j = 0; j < top_k; j++) { ours[j] = ref[j]; w[j] = sigmoidf(logits[ref[j]]); sum = sum + w[j]; }
+    for (int j = 0; j < top_k; j++) w[j] = (w[j] / sum) * routed_scale;
+    return same_set ? 2 : 1;
+}
+
+// ------------------------------------------------------------------------------------------------ implementation
+namespace {
+inline dptr rowp(dptr base, size_t row, size_t cols) { return base + (dptr)(row * cols * sizeof(f32)); }
+inline size_t al256(size_t b) { return (b + 255) & ~(size_t)255; }
+// SSD reader geometry: 0 = the schedule's default (schedule 0: 8 records per request, 2 in flight, 8 buffers = 214 MB
+// pinned; schedule 1: 16 records, 4 in flight, 12 buffers = 642 MB pinned, measured best at 16K: docs/PREFILL-DESIGN.md 13)
+struct IoCfg { int run_records, inflight, buffers; };
+inline IoCfg io_cfg(const Options& o) {
+    const bool b = o.schedule >= 1;
+    return {o.io_run_records > 0 ? o.io_run_records : (b ? 16 : 8), o.io_inflight > 0 ? o.io_inflight : (b ? 4 : 2), o.io_buffers > 0 ? o.io_buffers : (b ? 12 : 8)};
+}
+}
+
+struct Prefill::Impl {
+    Prefill& P;
+    const ModelConfig& c;
+    const ModelRef& M;
+    const Options& o;
+    int H, E, K, L, F;
+    int nb;
+    // geometry of this run
+    int T = 0, m = 0, C = 0;
+    // device
+    std::vector<std::pair<dptr, size_t>> owned;
+    size_t owned_bytes = 0;
+    dptr S = 0, R = 0, Z = 0, FIN = 0, SEL = 0;
+    dptr aX = 0, aXS = 0, aU = 0, aF = 0, aU2 = 0, aRT = 0, aHH = 0, aXN = 0, aLG = 0, aZN = 0, aBIG = 0;
+    dptr dec = 0;
+    size_t dec_bytes = 0;
+    std::vector<std::pair<dptr, gpu::MatF32>> decoded;     // key: Mat::w
+    gpu::PexpBank* bank = nullptr;
+    std::vector<int> slot_block;
+    ExpertReader* reader = nullptr;
+    // host
+    std::vector<f32> lg_host;                              // [T][E]
+    std::vector<int> ids_host;                             // [T][K]
+    std::vector<f32> w_host;                               // [T][K]
+    f32* emb_pin = nullptr;                                // [m][H] pinned
+    std::vector<f32> hh_host;
+    // pacing
+    std::vector<gpu::Event> ev;
+    long long q = 0;
+    bool reading = false;
+    int cur_moe = -1;
+    Stats* st = nullptr;
+    Stats local;
+    Timer prof_t;
+
+    Impl(Prefill& p) : P(p), c(*p.m_.cfg), M(p.m_), o(p.o_) {
+        H = c.dim; E = c.n_experts; K = c.top_k; L = c.latent; F = c.exp_hidden;
+        nb = (int)M.blk.size();
+    }
+
+    // ---- memory
+    void note_mem() {
+        const size_t fr = gpu::mem_free(), tot = gpu::mem_total();
+        if (st->vram_min_free == 0 || fr < st->vram_min_free) st->vram_min_free = fr;
+        st->vram_peak = std::max(st->vram_peak, tot - fr);
+    }
+    dptr alloc(size_t bytes, const char* what) {
+        bytes = al256(std::max<size_t>(bytes, 256));
+        const size_t fr = gpu::mem_free();
+        if (fr < bytes + o.vram_reserve)
+            die("prefill: allocating %s (%.1f MB) would leave %.1f MB of free VRAM, less than the reserve of %.0f MB (free now %.1f MB)", what,
+                bytes / 1048576.0, (double)(fr > bytes ? fr - bytes : 0) / 1048576.0, o.vram_reserve / 1048576.0, fr / 1048576.0);
+        dptr p = gpu::alloc(bytes);
+        owned.push_back({p, bytes});
+        owned_bytes += bytes;
+        st->vram_module = std::max(st->vram_module, owned_bytes);
+        note_mem();
+        return p;
+    }
+    void free_all() {
+        for (auto& pr : owned) gpu::release(pr.first);
+        owned.clear();
+        owned_bytes = 0;
+    }
+
+    // ---- profile (synchronised; timing only)
+    void tick(int kind) {
+        if (!o.profile) return;
+        gpu::sync();
+        const double dt = prof_t.sec();
+        st->sec_kind[kind] += dt;
+        st->max_kind[kind] = std::max(st->max_kind[kind], dt);
+        prof_t.reset();
+    }
+
+    // ---- products: plain / FP8 row views, decoded packed matrices
+    void decode_block(const BlockRef& k) {
+        decoded.clear();
+        if (!o.decode_packed || !dec || o.gemm_order == 1) return;
+        size_t off = 0;
+        Timer t;
+        for (const Mat* W : {&k.wqkvg, &k.wdb, &k.wo, &k.wqkv, &k.idx_wq, &k.idx_wkw, &k.w1, &k.w2, &k.gate_down, &k.up, &k.sw1, &k.sw2}) {
+            if (!W->w || !gpu::mat_is_p12(*W)) continue;
+            bool dup = false;
+            for (auto& d : decoded) dup = dup || d.first == W->w;
+            if (dup) continue;
+            const size_t b = al256(gpu::mat_f32_bytes(*W));
+            if (off + b > dec_bytes) die("prefill: decode buffer too small (%zu + %zu > %zu)", off, b, dec_bytes);
+            decoded.push_back({W->w, gpu::mat_decode_f32(*W, dec + off)});
+            off += b;
+        }
+        st->sec_decode += t.sec();
+    }
+    void prod(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, int Mr, unsigned fl = 0, f32 clamp = 0.0f) {
+        if (o.gemm_order == 1) {        // [gemm order] gpu::mv's order; packed-12 read packed (exceptions after the chains)
+            gpu::gemm_range(W, r0, nr, X, ldx, Y, ldy, Mr, fl | gpu::GEMM_MV, clamp);
+            return;
+        }
+        if (o.gemm_order != 0) die("prefill: gemm_order = %d (0 = seq, 1 = mv)", o.gemm_order);
+        if (gpu::mat_is_p12(W)) {
+            for (auto& d : decoded)
+                if (d.first == W.w) {
+                    gpu::MatF32 v{nr, d.second.cols, d.second.w + (dptr)((size_t)r0 * (size_t)d.second.cols * 4)};
+                    gpu::gemm_f32(v, X, ldx, Y, ldy, Mr, fl, clamp);
+                    return;
+                }
+            if (r0 != 0 || nr != W.rows) die("prefill: a row range of a packed-12 matrix needs decode_packed");
+            gpu::gemm_ex(W, X, ldx, Y, ldy, Mr, fl, clamp);
+            return;
+        }
+        Mat v = W;
+        if (r0 != 0 || nr != W.rows) {
+            if (r0 < 0 || nr < 1 || r0 + nr > W.rows) die("prefill: row view %d+%d of a %d-row matrix", r0, nr, W.rows);
+            v.rows = nr;
+            const size_t rb = W.kind == MatKind::FP8 ? (size_t)W.cols : 2 * (size_t)W.cols;
+            v.w = W.w + (dptr)((size_t)r0 * rb);
+            if (v.w & 15) die("prefill: row view %d+%d of a %d x %d matrix is not 16-byte aligned", r0, nr, W.rows, W.cols);
+            if (W.kind == MatKind::FP8) v.s = W.s + (dptr)((size_t)r0 * (size_t)(W.cols / 32));
+        }
+        gpu::gemm_ex(v, X, ldx, Y, ldy, Mr, fl, clamp);
+    }
+    void prod(const Mat& W, dptr X, dptr Y, int Mr) { prod(W, 0, W.rows, X, W.cols, Y, W.rows, Mr); }
+    void ffn(const Mat& W1, const Mat& W2, dptr X, dptr tmp, dptr Y, int Mr) {   // = gemm.cpp ffn_batch, through prod
+        if (W2.cols != W1.rows) die("prefill: FFN shapes");
+        prod(W1, 0, W1.rows, X, W1.cols, tmp, W1.rows, Mr, gpu::GEMM_ACT, c.act_clamp);
+        prod(W2, 0, W2.rows, tmp, W2.cols, Y, W2.rows, Mr);
+    }
+
+    // ---- reader callbacks
+    void stage(int e, const u8* rec) {
+        if (o.fault == 12 || o.fault == 20) {
+            // (the dropped expert is removed from the request list; nothing to do here)
+        }
+        gpu::pexp_stage(bank, e, rec);
+        slot_block[(size_t)e] = cur_moe;
+    }
+    void service() {
+        if (o.schedule >= 1) { if (reader) service_b(); return; }
+        if (!reading) return;
+        reader->service([this](int e, const u8* r) { stage(e, r); }, [this](int e) { return gpu::pexp_stage_done(bank, e); });
+    }
+    // ---- schedule 1: jobs (one per segment and MoE block of the run, index g = seg * n_moe_run + i), slot = set * E + e
+    int sets = 1;
+    int n_moe_run = 0, total_jobs = 0;
+    std::vector<int> moe_blocks;                           // indices in M.blk of the MoE blocks, in order
+    std::vector<int> seg_len;                              // tokens of every segment
+    std::vector<int> slot_job;                             // [sets * E] job whose record the slot holds (-1 none)
+    std::vector<char> job_queued;                          // a job was queued (read-ahead or exact)
+    std::vector<int> job_staged;                           // records staged per job
+    double last_frac = -1;                                 // needed share of the last routed job
+    f32* lgp[2] = {nullptr, nullptr};                      // pinned router logits, double-buffered by micro-batch
+    gpu::Event evp[2] = {};
+    int slot_of(int job, int e) const { return (job % sets) * E + e; }
+    void stage_b(int job, int e, const u8* rec) {
+        const int s = slot_of(job, e);
+        gpu::pexp_stage(bank, s, rec);
+        slot_job[(size_t)s] = job;
+        job_staged[(size_t)job]++;
+    }
+    // the slots of job j are free once every pexp_run of job j - sets has been queued (pexp orders a staging behind
+    // the runs QUEUED before it that read the slot): only then may its records be staged; earlier, a completed read of j
+    // is held in its buffer (ExpertReader::Ready), so that the read-ahead of the next block can run during P3 / P4
+    std::vector<char> p3_queued;
+    bool job_ready(int j) const { return j < sets || (j - sets < (int)p3_queued.size() && p3_queued[(size_t)(j - sets)]); }
+    void service_b() {
+        reader->service_jobs([this](int j, int e, const u8* r) { stage_b(j, e, r); }, [this](int j, int e) { return gpu::pexp_stage_done(bank, slot_of(j, e)); },
+                             [this](int j) { return job_ready(j); });
+    }
+    int job_block(int g) const { return moe_blocks[(size_t)(g % n_moe_run)]; }
+    // read-ahead of job g as a whole bank, if the rule says so (docs/PREFILL-DESIGN.md 13.2)
+    void maybe_read_ahead(int g) {
+        if (g >= total_jobs || job_queued[(size_t)g]) return;
+        const int Tg = seg_len[(size_t)(g / n_moe_run)];
+        const int b = job_block(g);
+        if ((o.fault == 12 || o.fault == 20) && b == o.fault_block) return;    // the negative control needs exact reads
+        const bool spec = last_frac < 0 ? Tg >= o.spec_tokens : (last_frac >= o.spec_frac && Tg >= o.spec_min_tokens);
+        if (!spec) return;
+        const int mo = M.blk[(size_t)b].spec.moe_ord;
+        std::vector<int> all;
+        for (int e = 0; e < E; e++) if (!(P.src_ && P.src_->device_record(mo, e))) all.push_back(e);
+        reader->add(g, mo, all);
+        job_queued[(size_t)g] = 1;
+        st->spec_jobs++;
+        service_b();
+    }
+    // ---- pacing: at most inflight_mb micro-batches queued ahead of the GPU
+    void pace_before() {
+        const int N = (int)ev.size();
+        if (q < N) return;
+        gpu::Event e = ev[(size_t)(q % N)];
+        while (!gpu::event_done(e)) {
+            service();
+            SwitchToThread();
+        }
+    }
+    void pace_after() {
+        const int N = (int)ev.size();
+        gpu::record(ev[(size_t)(q % N)]);
+        gpu::flush();
+        q++;
+        service();
+    }
+
+    void run(const Request& rq);
+};
+
+Prefill::Prefill(const Checkpoint& ck, const ModelRef& m, ExpertSource* src, const Options& o) : ck_(ck), m_(m), src_(src), o_(o) {
+    if (!m_.cfg) die("prefill: ModelRef without config");
+    if (m_.blk.empty()) die("prefill: no block");
+    if (m_.cfg->n_streams != 3) die("prefill: %d residual streams (kernels built for 3)", m_.cfg->n_streams);
+}
+Prefill::~Prefill() {}
+
+Plan Prefill::plan(int n, int pos0) const {
+    const ModelConfig& c = *m_.cfg;
+    Plan p;
+    const int H = c.dim;
+    const bool has_moe = std::any_of(m_.blk.begin(), m_.blk.end(), [](const BlockRef& k) { return k.spec.ffn == 'E'; });
+    const bool has_gdp = std::any_of(m_.blk.begin(), m_.blk.end(), [](const BlockRef& k) { return k.spec.mixer == 'M'; });
+    const bool has_att = std::any_of(m_.blk.begin(), m_.blk.end(), [](const BlockRef& k) { return k.spec.mixer == '*'; });
+    const bool has_ffn = std::any_of(m_.blk.begin(), m_.blk.end(), [](const BlockRef& k) { return k.spec.ffn == '-'; });
+    int m = std::max(1, std::min(o_.micro, n));
+    // per-row arena (floats)
+    size_t big = 0;
+    if (has_gdp) big = std::max(big, (size_t)c.gdp_channels() + (size_t)c.gdp_odim() + (size_t)c.gdp_heads * (1 + c.gdp_r) + (size_t)c.gdp_odim() + 192);
+    if (has_att) big = std::max(big, (size_t)c.att_qdim() + 2 * (size_t)c.att_head_dim + (size_t)c.idx_dim + c.idx_heads + (size_t)c.idx_qdim() + (size_t)c.att_qdim() + 256);
+    if (has_ffn) big = std::max(big, (size_t)c.ffn_hidden);
+    if (has_moe) big = std::max(big, (size_t)c.shared_hidden);
+    const size_t row_floats = 8 * (size_t)H + (has_moe ? (size_t)c.n_experts + (size_t)c.latent : 0) + big;
+    auto arena = [&](int mm) { return (size_t)mm * row_floats * 4 + 12 * 256; };
+    const size_t seg_row = ((size_t)3 * H + (has_moe ? 2 * (size_t)c.latent : 0)) * 4;
+    // decode buffer
+    size_t dec = 0;
+    if (o_.decode_packed && o_.gemm_order == 0)      // (mv order reads packed matrices packed: no decode buffer)
+        for (const BlockRef& k : m_.blk) {
+            size_t s = 0;
+            for (const Mat* W : {&k.wqkvg, &k.wdb, &k.wo, &k.wqkv, &k.idx_wq, &k.idx_wkw, &k.w1, &k.w2, &k.gate_down, &k.up, &k.sw1, &k.sw2})
+                if (W->w && gpu::mat_is_p12(*W)) s += al256(gpu::mat_f32_bytes(*W));
+            dec = std::max(dec, s);
+        }
+    size_t gdp_scr = 0;
+    for (const BlockRef& k : m_.blk) if (k.gdp) { gdp_scr = 1024 * gpu::gdp_prefill_bytes_per_token(k.gdp); break; }
+    size_t att_scr = 0;
+    for (const BlockRef& k : m_.blk) if (k.att) { att_scr = gpu::attnb_scratch_bytes(k.att) + (size_t)m * c.idx_topk * 4; break; }
+    auto pexp_bytes = [&](int CC, int sets) { return has_moe ? gpu::pexp_device_bytes_for(c.latent, c.exp_hidden, sets * c.n_experts, c.top_k * CC) : (size_t)0; };
+    int T = o_.segment > 0 ? std::min(o_.segment, n) : 0;
+    auto total = [&](int TT, int CC, int sets) { return arena(std::min(m, TT)) + (size_t)TT * seg_row + dec + gdp_scr + att_scr + pexp_bytes(CC, sets) + 64 * 256; };
+    auto chunk = [&](int TT) { return o_.pexp_chunk > 0 ? std::min(o_.pexp_chunk, TT) : std::min(TT, 8192); };
+    // attention cache rows that run() will still reserve (progressive caches): the plan must count them, else
+    // a plan made before run() (by a caller, or pf_main's printout) overestimates what is left for the module
+    size_t att_grow = 0;
+    for (const BlockRef& k : m_.blk)
+        if (k.att && gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < pos0 + n)
+            att_grow += (size_t)(pos0 + n - gpu::attn_capacity(k.att)) * gpu::attn_cache_layout(k.att).bytes_per_token;
+    const size_t fr0 = gpu::mem_free();
+    const size_t fr = fr0 > att_grow ? fr0 - att_grow : 0;
+    const size_t avail = fr > o_.vram_reserve + ((size_t)256 << 20) ? fr - o_.vram_reserve - ((size_t)256 << 20) : 0;
+    if (T == 0) {
+        T = std::min(n, 65536);
+        while (T > m && total(T, chunk(T), 1) > avail) T = std::max(m, T / 2 / m * m);
+        // balanced segments: as many passes as the greedy plan, of equal length (66,560 = 2 x 33,280 rather
+        // than 65,536 + 1,024: the second pass then hides its bank reads behind as much computation as the first)
+        if (o_.schedule >= 1 && o_.balance_segments && T < n) {
+            const int ns = (n + T - 1) / T;
+            T = (n + ns - 1) / ns;
+        }
+    }
+    T = std::max(1, T);
+    m = std::min(m, T);
+    const int C = chunk(T);
+    int sets = 1;
+    if (o_.schedule >= 1 && has_moe) {
+        if (o_.bank_sets == 1 || o_.bank_sets == 2) sets = o_.bank_sets;
+        else if (o_.bank_sets == 0) sets = total(T, C, 2) + o_.bank_margin <= avail ? 2 : 1;
+        else die("prefill: bank_sets = %d (0, 1 or 2)", o_.bank_sets);
+    }
+    p.segment = T; p.micro = m; p.pexp_chunk = C; p.n_segments = (n + T - 1) / T; p.bank_sets = sets;
+    p.terms = {{"micro-batch arena", arena(m)}, {"segment buffers S + R + Z", (size_t)T * seg_row}, {"decode-once buffer", dec},
+               {"gdp_prefill scratch", gdp_scr}, {"attn_prefill scratch + selection capture", att_scr},
+               {strf("pexp bank (%d x %d slots + rows + outputs + ring)", sets, c.n_experts), pexp_bytes(C, sets)},
+               {"(attention cache rows still to reserve; not in vram_total)", att_grow}};
+    p.att_grow = att_grow;
+    p.vram_total = total(T, C, sets);
+    p.vram_needed = att_grow + p.vram_total + o_.vram_reserve;
+    p.fits = fr0 >= p.vram_needed;
+    const IoCfg io = io_cfg(o_);
+    p.pinned = has_moe ? (size_t)io.buffers * ((size_t)io.run_records * expert_bytes(c) + 3 * 4096) + (size_t)c.top_k * C * 36 : 0;
+    p.pinned += (size_t)m * H * 4;
+    if (o_.schedule >= 1 && has_moe) p.pinned += (size_t)2 * m * c.n_experts * 4;
+    return p;
+}
+
+void Prefill::run(const Request& rq, Stats* st_out) {
+    Impl im(*this);
+    im.st = st_out ? st_out : &im.local;
+    *im.st = Stats();
+    im.run(rq);
+}
+
+void Prefill::Impl::run(const Request& rq) {
+    Timer t_all;
+    const f32 eps = c.norm_eps;
+    gpu::sync();          // the token engine leaves the tail of its last step queued on the default stream
+    note_mem();
+    if (gpu::current_stream() != nullptr) die("prefill: must run on the default stream");
+    if (rq.n < 1 || !rq.ids) die("prefill: empty request");
+    if (rq.pos0 < 0) die("prefill: pos0 = %d", rq.pos0);
+    for (int i = 0; i < rq.n; i++) if (rq.ids[i] < 0 || rq.ids[i] >= c.vocab) die("prefill: token id %d at row %d out of range", rq.ids[i], i);
+    for (int i = 0; i < rq.n_h; i++)
+        if (rq.h_rows[i] < 0 || rq.h_rows[i] >= rq.n || (i && rq.h_rows[i] <= rq.h_rows[i - 1])) die("prefill: h_rows must be ascending rows of the request");
+    if (rq.n_h && !rq.h_out) die("prefill: h_rows without h_out");
+    if (o.inflight_mb < 1) die("prefill: inflight_mb = %d", o.inflight_mb);
+    if (o.fault && (o.fault_block < 0 || o.fault_block >= nb)) die("prefill: fault %d needs fault_block in 0..%d", o.fault, nb - 1);
+    // attention cores: positions and memory for the WHOLE request before anything is queued
+    for (const BlockRef& k : M.blk)
+        if (k.att) {
+            if (gpu::attn_len(k.att) != rq.pos0) die("prefill: attention core of block %d holds %d rows, request starts at %d", (int)(&k - &M.blk[0]), gpu::attn_len(k.att), rq.pos0);
+            if (rq.pos0 + rq.n > gpu::attn_max_ctx(k.att)) die("prefill: %d + %d tokens exceed max_ctx = %d", rq.pos0, rq.n, gpu::attn_max_ctx(k.att));
+            if (gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < rq.pos0 + rq.n) gpu::attn_reserve(k.att, rq.pos0 + rq.n);
+        }
+    note_mem();
+    for (const BlockRef& k : M.blk) if (k.gdp) gpu::gdp_prefill_variant(k.gdp);   // compiles now, not inside the pass
+
+    const Plan pl = P.plan(rq.n, rq.pos0);
+    T = pl.segment; m = pl.micro; C = pl.pexp_chunk;
+    st->segment = T; st->micro = m; st->pexp_chunk = C;
+    const bool has_moe = std::any_of(M.blk.begin(), M.blk.end(), [](const BlockRef& k) { return k.spec.ffn == 'E'; });
+    const bool has_att = std::any_of(M.blk.begin(), M.blk.end(), [](const BlockRef& k) { return k.spec.mixer == '*'; });
+    if (o.verbose)
+        fprintf(stderr, "prefill: %d tokens at %d: %d segment(s) of %d, micro-batch %d, pexp chunk %d; module VRAM planned %.1f MB, %.1f MB free\n", rq.n,
+                rq.pos0, pl.n_segments, T, m, C, pl.vram_total / 1048576.0, gpu::mem_free() / 1048576.0);
+
+    // ---- allocations (all checked against the reserve)
+    S = alloc((size_t)T * 3 * H * 4, "streams S");
+    if (has_moe) { R = alloc((size_t)T * L * 4, "router latent R"); Z = alloc((size_t)T * L * 4, "routed output Z"); }
+    if (o.fault == 11) FIN = alloc((size_t)T * H * 4, "fault 11 buffer");
+    {
+        size_t big = 0;
+        for (const BlockRef& k : M.blk) {
+            if (k.spec.mixer == 'M') big = std::max(big, (size_t)c.gdp_channels() + c.gdp_odim() + 64 + (size_t)c.gdp_heads * (1 + c.gdp_r) + 64 + c.gdp_odim() + 64);
+            if (k.spec.mixer == '*') big = std::max(big, (size_t)c.att_qdim() + 2 * c.att_head_dim + 64 + (size_t)c.idx_dim + c.idx_heads + 64 + c.idx_qdim() + 64 + c.att_qdim() + 64);
+            if (k.spec.ffn == '-') big = std::max(big, (size_t)c.ffn_hidden);
+            if (k.spec.ffn == 'E') big = std::max(big, (size_t)c.shared_hidden);
+        }
+        auto a = [&](size_t cols, const char* w) { return alloc((size_t)m * cols * 4, w); };
+        aX = a(H, "x"); aXS = a(H, "xs"); aU = a(H, "u"); aF = a(H, "f"); aU2 = a(H, "u2"); aRT = a(H, "routed"); aHH = a(H, "h"); aXN = a(H, "xn");
+        if (has_moe) { aLG = a(E, "router logits"); aZN = a(L, "latent norm"); }
+        aBIG = alloc((size_t)m * big * 4 + 4 * 256 * (size_t)m, "mixer / FFN scratch");
+    }
+    if (has_att && rq.on_select) SEL = alloc((size_t)m * c.idx_topk * 4, "selection capture");
+    dec_bytes = 0;
+    if (o.decode_packed && o.gemm_order == 0)
+        for (const BlockRef& k : M.blk) {
+            size_t s = 0;
+            for (const Mat* W : {&k.wqkvg, &k.wdb, &k.wo, &k.wqkv, &k.idx_wq, &k.idx_wkw, &k.w1, &k.w2, &k.gate_down, &k.up, &k.sw1, &k.sw2})
+                if (W->w && gpu::mat_is_p12(*W)) s += al256(gpu::mat_f32_bytes(*W));
+            dec_bytes = std::max(dec_bytes, s);
+        }
+    if (dec_bytes) dec = alloc(dec_bytes, "decode-once buffer");
+    sets = pl.bank_sets;
+    st->bank_sets = sets;
+    if (has_moe) {
+        const size_t need = gpu::pexp_device_bytes_for(L, F, sets * E, K * C);
+        if (gpu::mem_free() < need + o.vram_reserve) die("prefill: the expert bank needs %.1f MB, %.1f MB free, reserve %.0f MB", need / 1048576.0, gpu::mem_free() / 1048576.0, o.vram_reserve / 1048576.0);
+        bank = gpu::pexp_create_dims(L, F, sets * E, K * C);
+        st->vram_module = std::max(st->vram_module, owned_bytes + gpu::pexp_device_bytes(bank));
+        note_mem();
+        slot_block.assign((size_t)E, -1);
+        const IoCfg io = io_cfg(o);
+        reader = new ExpertReader(P.ck_, expert_bytes(c), io.buffers, io.run_records, io.inflight);
+        if (o.io_dbg_delay_ms > 0 || o.io_dbg_jitter_ms > 0 || o.io_dbg_fail_request >= 0 || o.io_dbg_short_request >= 0) {
+            IoDebug dbg;
+            dbg.delay_ms = o.io_dbg_delay_ms; dbg.jitter_ms = o.io_dbg_jitter_ms;
+            dbg.fail_request = o.io_dbg_fail_request; dbg.short_request = o.io_dbg_short_request;
+            reader->set_debug(dbg);
+        }
+        if (P.src_) {     // residents of the host tier: converted on the reader's workers instead of read from the SSD
+            HostSource hs;
+            ExpertSource* src = P.src_;
+            hs.is_host = [src](int mo, int e) { return src->host_record(mo, e); };
+            hs.fill = [src](int mo, int e, u8* dst) { src->host_fill(mo, e, dst); };
+            hs.threads = std::max(1, o.host_threads);
+            hs.inflight = std::max(1, o.host_inflight);
+            reader->set_host_source(hs);
+        }
+    }
+    if (o.schedule >= 1) {
+        for (int b = 0; b < nb; b++) if (M.blk[(size_t)b].spec.ffn == 'E') moe_blocks.push_back(b);
+        n_moe_run = (int)moe_blocks.size();
+        for (int s0 = 0; s0 < rq.n; s0 += T) seg_len.push_back(std::min(T, rq.n - s0));
+        total_jobs = n_moe_run * (int)seg_len.size();
+        slot_job.assign((size_t)sets * E, -1);
+        job_queued.assign((size_t)std::max(total_jobs, 1), 0);
+        job_staged.assign((size_t)std::max(total_jobs, 1), 0);
+        p3_queued.assign((size_t)std::max(total_jobs, 1), 0);
+        if (has_moe) {
+            lgp[0] = (f32*)gpu::alloc_pinned((size_t)m * E * 4);
+            lgp[1] = (f32*)gpu::alloc_pinned((size_t)m * E * 4);
+            evp[0] = gpu::event_create();
+            evp[1] = gpu::event_create();
+        }
+    }
+    {   // the bricks allocate their own scratch at their first call, outside alloc(): gdp_prefill's module
+        // scratch and attn_prefill's (both released at the end of every run(), so neither exists now). Refuse here,
+        // before anything is queued, rather than let a brick allocate into the reserve in the middle of the pass.
+        size_t brick = 0;
+        for (const BlockRef& k : M.blk) if (k.gdp) { brick += std::min<size_t>((size_t)1024 * gpu::gdp_prefill_bytes_per_token(k.gdp), (size_t)256 << 20); break; }
+        for (const BlockRef& k : M.blk) if (k.att) { brick += gpu::attnb_scratch_bytes(k.att); break; }
+        if (gpu::mem_free() < brick + o.vram_reserve)
+            die("prefill: the scratch of gdp_prefill / attn_prefill (%.1f MB) would leave less than the reserve of %.0f MB of free VRAM (free now %.1f MB)", brick / 1048576.0,
+                o.vram_reserve / 1048576.0, gpu::mem_free() / 1048576.0);
+    }
+    emb_pin = (f32*)gpu::alloc_pinned((size_t)m * H * 4);
+    ev.resize((size_t)o.inflight_mb);
+    for (auto& e : ev) e = gpu::event_create();
+    lg_host.assign((size_t)T * E, 0.0f);
+    ids_host.assign((size_t)T * K, 0);
+    w_host.assign((size_t)T * K, 0.0f);
+    if (o.verbose) fprintf(stderr, "prefill: buffers allocated: %.1f MB (+ expert bank %.1f MB); %.1f MB free\n", owned_bytes / 1048576.0,
+                           bank ? gpu::pexp_device_bytes(bank) / 1048576.0 : 0.0, gpu::mem_free() / 1048576.0);
+    prof_t.reset();
+
+    int hpos = 0;               // next wanted h row
+    const int n_seg = (rq.n + T - 1) / T;
+    st->segments = n_seg;
+    // cancellation: polled before every block; once seen, nothing more is queued or read
+    bool stop = false;
+    Timer t_cancel;
+    auto cancelled = [&]() {
+        if (!stop && rq.cancel && rq.cancel()) {
+            stop = true;
+            t_cancel.reset();
+            st->cancelled = true;
+            if (reader) reader->cancel_all();
+            if (o.verbose) fprintf(stderr, "prefill: cancelled\n");
+        }
+        return stop;
+    };
+    if (o.schedule >= 1 && reader && !cancelled())
+        for (int g = 0; g < sets; g++) maybe_read_ahead(g);
+    for (int seg = 0; seg < n_seg && !stop; seg++) {
+        const int s0 = seg * T;                       // first row of the segment, relative to pos0
+        const int Ts = std::min(T, rq.n - s0);
+        const int n_mb = (Ts + m - 1) / m;
+        const int p0 = rq.pos0 + s0;                  // absolute position of the segment's first row
+        auto mb_rows = [&](int k) { return std::min(m, Ts - k * m); };
+        Timer t_seg;
+        const double wait0 = st->sec_wait_reads;
+        const u64 bytes0 = reader ? reader->stats().bytes : 0;
+        const size_t peak_before = st->vram_peak;
+        st->vram_peak = 0;
+        note_mem();
+        if (o.fault == 7 && seg > 0)
+            for (const BlockRef& k : M.blk) if (k.gdp) gpu::gdp_reset(k.gdp);
+        // ---------------- E0: embeddings -> streams
+        for (int k = 0; k < n_mb; k++) {
+            service();
+            const int r0 = k * m, mr = mb_rows(k);
+            std::vector<int> uniq(rq.ids + s0 + r0, rq.ids + s0 + r0 + mr);
+            std::sort(uniq.begin(), uniq.end());
+            uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+            std::vector<std::vector<f32>> rows(uniq.size(), std::vector<f32>((size_t)H));
+            {
+                const int nt = std::max(1, std::min(8, (int)uniq.size() / 16));
+                std::vector<std::thread> th;
+                for (int t = 0; t < nt; t++)
+                    th.emplace_back([&, t] { for (size_t i = (size_t)t; i < uniq.size(); i += (size_t)nt) read_embedding(P.ck_, uniq[i], rows[i].data()); });
+                for (auto& x : th) x.join();
+            }
+            for (int i = 0; i < mr; i++) {
+                const size_t u = (size_t)(std::lower_bound(uniq.begin(), uniq.end(), rq.ids[s0 + r0 + i]) - uniq.begin());
+                memcpy(emb_pin + (size_t)i * H, rows[u].data(), (size_t)H * 4);
+            }
+            gpu::upload(aX, emb_pin, (size_t)mr * H * 4);          // synchronous: emb_pin may be reused at once
+            gpu::streams_init_batch(rowp(S, (size_t)r0, 3 * (size_t)H), aX, mr, H);
+        }
+        tick(K_EMBED);
+        if (has_moe) st->needed.resize((size_t)(seg + 1) * c.n_moe, 0);
+
+        for (int b = 0; b < nb; b++) {
+            if (cancelled()) break;
+            const BlockRef& k = M.blk[(size_t)b];
+            const bool moe = k.spec.ffn == 'E';
+            const bool fb = o.fault && b == o.fault_block;
+            decode_block(k);
+            tick(K_OTHER);
+            auto Smb = [&](int kk) { return rowp(S, (size_t)kk * m, 3 * (size_t)H); };
+            auto cap = [&](const char* key, int kk, dptr src, int cols, int ld) {
+                if (rq.capture) { gpu::sync(); rq.capture(key, b, s0 + kk * m, mb_rows(kk), src, cols, ld); }
+            };
+
+            // ---------------- P1: shortcut read, router logits + latent, host routing, needed set
+            auto p1b = [&]() {
+                // schedule 1: the router logits of micro-batch kk are downloaded asynchronously into a pinned buffer
+                // (double-buffered) and routed on the host while the GPU computes micro-batch kk + 1. Same function
+                // (route_topk on the same logits), same hook order (rows ascending).
+                const f32* bias = k.rbias && !k.rbias->empty() ? k.rbias->data() : nullptr;
+                Timer tr_all;
+                double sec_route = 0;
+                auto route_mb = [&](int kk) {
+                    const int mr = mb_rows(kk);
+                    gpu::event_wait(evp[kk & 1]);
+                    Timer tr;
+                    f32* lg = lg_host.data() + (size_t)kk * m * E;
+                    memcpy(lg, lgp[kk & 1], (size_t)mr * E * 4);
+                    const int r0 = kk * m;
+                    const int nt = std::max(1, std::min(o.route_threads, mr / 64));
+                    std::vector<std::thread> th;
+                    for (int t = 0; t < nt; t++)
+                        th.emplace_back([&, t] {
+                            for (int i = r0 + t; i < r0 + mr; i += nt)
+                                route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                                           w_host.data() + (size_t)i * K);
+                        });
+                    for (auto& x : th) x.join();
+                    if (o.fault == 15 && fb)
+                        for (size_t i = (size_t)r0 * K; i < (size_t)(r0 + mr) * K; i++) w_host[i] = w_host[i] / c.routed_scale;
+                    if (rq.route_hook)
+                        for (int i = r0; i < r0 + mr; i++) {
+                            int before[64];
+                            memcpy(before, ids_host.data() + (size_t)i * K, (size_t)K * 4);
+                            rq.route_hook(b, s0 + i, lg_host.data() + (size_t)i * E, ids_host.data() + (size_t)i * K, w_host.data() + (size_t)i * K);
+                            if (memcmp(before, ids_host.data() + (size_t)i * K, (size_t)K * 4)) st->followed++;
+                        }
+                    sec_route += tr.sec();
+                };
+                for (int kk = 0; kk < n_mb; kk++) {
+                    const int mr = mb_rows(kk);
+                    gpu::Read rd;
+                    memcpy(rd.r, k.r_sc, sizeof rd.r);
+                    rd.gain = k.g_sc;
+                    rd.out = aXS;
+                    gpu::residual_batch(Smb(kk), mr, H, 0, 0, nullptr, nullptr, &rd, 1, eps);
+                    tick(K_ELTWISE);
+                    cap("xs", kk, aXS, H, H);
+                    prod(k.gate_down, 0, E, aXS, H, aLG, E, mr);
+                    prod(k.gate_down, E, L, aXS, H, rowp(R, (size_t)kk * m, (size_t)L), L, mr);
+                    tick(K_DENSE);
+                    if (o.fault == 11 && fb) {
+                        gpu::Read rf;
+                        memcpy(rf.r, k.c_ffn.r, sizeof rf.r);
+                        rf.gain = k.g_ffn;
+                        rf.out = rowp(FIN, (size_t)kk * m, (size_t)H);
+                        gpu::residual_batch(Smb(kk), mr, H, 0, 0, nullptr, nullptr, &rf, 1, eps);
+                    }
+                    // pinned buffer kk & 1 was last read by route_mb(kk - 2), which has returned
+                    gpu::download_async(lgp[kk & 1], aLG, (size_t)mr * E * 4);
+                    gpu::record(evp[kk & 1]);
+                    gpu::flush();
+                    cap("logits", kk, aLG, E, E);
+                    cap("r", kk, rowp(R, (size_t)kk * m, (size_t)L), L, L);
+                    service();
+                    if (kk > 0) route_mb(kk - 1);         // host routing of the previous micro-batch while the GPU runs this one
+                    service();
+                }
+                route_mb(n_mb - 1);
+                tick(K_ROUTE);
+                st->sec_route_host += sec_route;
+                (void)tr_all;
+                if (rq.on_route) rq.on_route(b, s0, Ts, ids_host.data());
+                if (rq.expert_counts)
+                    for (size_t i = 0; i < (size_t)Ts * K; i++) rq.expert_counts[(size_t)k.spec.moe_ord * E + (size_t)ids_host[i]]++;
+            };
+            auto p1 = [&]() {
+                for (int kk = 0; kk < n_mb; kk++) {
+                    const int mr = mb_rows(kk);
+                    gpu::Read rd;
+                    memcpy(rd.r, k.r_sc, sizeof rd.r);
+                    rd.gain = k.g_sc;
+                    rd.out = aXS;
+                    gpu::residual_batch(Smb(kk), mr, H, 0, 0, nullptr, nullptr, &rd, 1, eps);
+                    tick(K_ELTWISE);
+                    cap("xs", kk, aXS, H, H);
+                    prod(k.gate_down, 0, E, aXS, H, aLG, E, mr);
+                    prod(k.gate_down, E, L, aXS, H, rowp(R, (size_t)kk * m, (size_t)L), L, mr);
+                    tick(K_DENSE);
+                    if (o.fault == 11 && fb) {         // shared expert input from the block-INPUT streams (wrong on purpose)
+                        gpu::Read rf;
+                        memcpy(rf.r, k.c_ffn.r, sizeof rf.r);
+                        rf.gain = k.g_ffn;
+                        rf.out = rowp(FIN, (size_t)kk * m, (size_t)H);
+                        gpu::residual_batch(Smb(kk), mr, H, 0, 0, nullptr, nullptr, &rf, 1, eps);
+                    }
+                    gpu::download(lg_host.data() + (size_t)kk * m * E, aLG, (size_t)mr * E * 4);     // synchronous (also paces P1)
+                    cap("logits", kk, aLG, E, E);
+                    cap("r", kk, rowp(R, (size_t)kk * m, (size_t)L), L, L);
+                    tick(K_ROUTE);
+                }
+                // host routing: the engine's own function, rows in parallel (thread-safe: thread_local scratch)
+                Timer tr;
+                const f32* bias = k.rbias && !k.rbias->empty() ? k.rbias->data() : nullptr;
+                const int nt = std::max(1, std::min(o.route_threads, Ts / 64));
+                std::vector<std::thread> th;
+                for (int t = 0; t < nt; t++)
+                    th.emplace_back([&, t] {
+                        for (int i = t; i < Ts; i += nt)
+                            route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                                       w_host.data() + (size_t)i * K);
+                    });
+                for (auto& x : th) x.join();
+                if (o.fault == 15 && fb)
+                    for (size_t i = 0; i < (size_t)Ts * K; i++) w_host[i] = w_host[i] / c.routed_scale;
+                if (rq.route_hook)
+                    for (int i = 0; i < Ts; i++) {
+                        int before[64];
+                        memcpy(before, ids_host.data() + (size_t)i * K, (size_t)K * 4);
+                        rq.route_hook(b, s0 + i, lg_host.data() + (size_t)i * E, ids_host.data() + (size_t)i * K, w_host.data() + (size_t)i * K);
+                        if (memcmp(before, ids_host.data() + (size_t)i * K, (size_t)K * 4)) st->followed++;
+                    }
+                st->sec_route_host += tr.sec();
+                if (rq.on_route) rq.on_route(b, s0, Ts, ids_host.data());
+                if (rq.expert_counts)
+                    for (size_t i = 0; i < (size_t)Ts * K; i++) rq.expert_counts[(size_t)k.spec.moe_ord * E + (size_t)ids_host[i]]++;
+                tick(K_ROUTE);
+            };
+            // needed set -> reads (issued now, serviced while P2 runs)
+            std::vector<int> count;
+            int dropped = -1;
+            auto issue_reads = [&]() {
+                count.assign((size_t)E, 0);
+                for (size_t i = 0; i < (size_t)Ts * K; i++) count[(size_t)ids_host[i]]++;
+                std::vector<int> need;
+                int n_need = 0;
+                for (int e = 0; e < E; e++) {
+                    if (!count[(size_t)e]) continue;
+                    n_need++;
+                    if (P.src_ && P.src_->device_record(k.spec.moe_ord, e)) { st->records_resident++; continue; }
+                    need.push_back(e);
+                }
+                st->needed[(size_t)seg * c.n_moe + (size_t)k.spec.moe_ord] = n_need;
+                if ((o.fault == 12 || o.fault == 20) && fb) {
+                    // drop one needed expert whose slot holds another block's expert (else pexp_run's own "never staged" check fires)
+                    for (size_t i = 0; i < need.size() && dropped < 0; i++)
+                        if (slot_block[(size_t)need[i]] >= 0) { dropped = need[i]; need.erase(need.begin() + (long long)i); }
+                    if (dropped < 0) die("prefill: fault %d: no needed expert of block %d has a previously staged slot", o.fault, b);
+                    fprintf(stderr, "prefill: FAULT %d: expert %d of block %d is not staged\n", o.fault, dropped, b);
+                }
+                cur_moe = k.spec.moe_ord;
+                reader->begin(k.spec.moe_ord, need);
+                reading = true;
+                service();
+            };
+            auto finish_reads = [&]() {
+                Timer tw;
+                reader->drain([this](int e, const u8* r) { stage(e, r); }, [this](int e) { return gpu::pexp_stage_done(bank, e); });
+                reading = false;
+                st->sec_wait_reads += tw.sec();
+                tick(K_READS);
+                // slot tags: every slot used by this block must hold THIS block's record (else pexp_run would silently
+                // compute with the previous MoE block's expert of the same id)
+                if (!(o.fault == 12 && fb))
+                    for (int e = 0; e < E; e++)
+                        if (count[(size_t)e] && !(P.src_ && P.src_->device_record(k.spec.moe_ord, e)) && slot_block[(size_t)e] != k.spec.moe_ord)
+                            die("prefill: block %d (MoE %d): slot %d holds the record of MoE block %d, not this block's expert %d (stale slot)", b,
+                                k.spec.moe_ord, e, slot_block[(size_t)e], e);
+            };
+
+            // ---------------- schedule 1: the job of this (segment, block): withdraw what a read-ahead queued but the
+            // routing does not need, add what is needed and not queued (FIFO: in front of any later job)
+            const int gjob = moe && o.schedule >= 1 ? seg * n_moe_run + (int)(std::find(moe_blocks.begin(), moe_blocks.end(), b) - moe_blocks.begin()) : -1;
+            int n_need_ssd = 0;
+            auto issue_reads_b = [&]() {
+                count.assign((size_t)E, 0);
+                for (size_t i = 0; i < (size_t)Ts * K; i++) count[(size_t)ids_host[i]]++;
+                std::vector<int> need;
+                int n_need = 0;
+                for (int e = 0; e < E; e++) {
+                    if (!count[(size_t)e]) continue;
+                    n_need++;
+                    if (P.src_ && P.src_->device_record(k.spec.moe_ord, e)) { st->records_resident++; continue; }
+                    n_need_ssd++;
+                    if (!reader->queued(gjob, e)) need.push_back(e);
+                }
+                st->needed[(size_t)seg * c.n_moe + (size_t)k.spec.moe_ord] = n_need;
+                if (job_queued[(size_t)gjob]) reader->cancel(gjob, [&](int e) { return count[(size_t)e] > 0; });
+                if ((o.fault == 12 || o.fault == 20) && fb) {
+                    // (schedule 1: with 2 sets of slots the first job of a parity has no previously staged slot: the
+                    // fault then waits for a later segment instead of dying)
+                    for (size_t i = 0; i < need.size() && dropped < 0; i++)
+                        if (slot_job[(size_t)slot_of(gjob, need[i])] >= 0) { dropped = need[i]; need.erase(need.begin() + (long long)i); }
+                    if (dropped >= 0) fprintf(stderr, "prefill: FAULT %d: expert %d of block %d (job %d) is not staged\n", o.fault, dropped, b, gjob);
+                }
+                if (!need.empty()) reader->add(gjob, k.spec.moe_ord, need);
+                job_queued[(size_t)gjob] = 1;
+                last_frac = (double)n_need / E;
+                // the next job's whole-bank read-ahead is queued NOW (behind this job's own records): its completed
+                // reads are held until this job's P3 is queued (job_ready), so the SSD keeps reading during P2 / P3 / P4
+                maybe_read_ahead(gjob + sets);
+                service();
+            };
+            auto finish_reads_b = [&]() {
+                Timer tw;
+                gpu::Event eidle = ev[(size_t)((q + (long long)ev.size() - 1) % (long long)ev.size())];   // the last micro-batch queued
+                double t_idle0 = -1;
+                if (q == 0) t_idle0 = 0;
+                while (reader->pending(gjob) > 0) {
+                    service();
+                    if (reader->pending(gjob) == 0) break;
+                    if (t_idle0 < 0 && gpu::event_done(eidle)) t_idle0 = tw.sec();
+                    reader->wait_any(1);
+                }
+                const double w = tw.sec();
+                st->sec_wait_reads += w;
+                if (t_idle0 >= 0) st->sec_gpu_idle_reads += w - t_idle0;
+                tick(K_READS);
+                st->records_unneeded += (u64)std::max(0, job_staged[(size_t)gjob] - n_need_ssd);
+                if (!(o.fault == 12 && fb && dropped >= 0))
+                    for (int e = 0; e < E; e++)
+                        if (count[(size_t)e] && !(P.src_ && P.src_->device_record(k.spec.moe_ord, e)) && slot_job[(size_t)slot_of(gjob, e)] != gjob)
+                            die("prefill: block %d (MoE %d, job %d): slot %d holds the record of job %d, not this block's expert %d (stale slot)", b, k.spec.moe_ord, gjob,
+                                slot_of(gjob, e), slot_job[(size_t)slot_of(gjob, e)], e);
+            };
+
+            // ---------------- P2: mixer read, mixer, mixer write (+ dense FFN)
+            auto p2 = [&]() {
+                std::vector<int> order((size_t)n_mb);
+                for (int kk = 0; kk < n_mb; kk++) order[(size_t)kk] = kk;
+                if (o.fault == 13 && fb && n_mb >= 2) std::swap(order[0], order[1]);
+                bool iq_fault_done = false;
+                for (int kk : order) {
+                    const int mr = mb_rows(kk);
+                    const int pos = p0 + kk * m;
+                    pace_before();
+                    gpu::Read rd;
+                    memcpy(rd.r, k.c_mix.r, sizeof rd.r);
+                    rd.gain = k.g_mix;
+                    rd.out = aX;
+                    gpu::residual_batch(Smb(kk), mr, H, 0, 0, nullptr, nullptr, &rd, 1, eps);
+                    tick(K_ELTWISE);
+                    cap("x", kk, aX, H, H);
+                    if (k.spec.mixer == 'M') {
+                        const gpu::GdpDims& d = gpu::gdp_dims(k.gdp);
+                        const dptr qkvg = aBIG, db = al256(qkvg + (dptr)((size_t)mr * d.qkvg_cols() * 4)), y = al256(db + (dptr)((size_t)mr * d.db_cols() * 4));
+                        if (k.wdb.w) {
+                            prod(k.wqkvg, aX, qkvg, mr);
+                            prod(k.wdb, aX, db, mr);
+                        } else {       // the engine's fuse_db layout: wdb's rows are behind wqkvg's own
+                            if (k.wqkvg.rows != d.qkvg_cols() + d.db_cols()) die("prefill: block %d: wdb is absent and wqkvg has %d rows, not %d + %d", b, k.wqkvg.rows, d.qkvg_cols(), d.db_cols());
+                            prod(k.wqkvg, 0, d.qkvg_cols(), aX, H, qkvg, d.qkvg_cols(), mr);
+                            prod(k.wqkvg, d.qkvg_cols(), d.db_cols(), aX, H, db, d.db_cols(), mr);
+                        }
+                        tick(K_DENSE);
+                        gpu::gdp_prefill(k.gdp, qkvg, db, y, mr);
+                        tick(K_GDP);
+                        cap("y", kk, y, d.out_cols(), d.out_cols());
+                        prod(k.wo, y, aU, mr);
+                        tick(K_DENSE);
+                    } else {
+                        const gpu::AttDims& d = gpu::attn_dims(k.att);
+                        const dptr qkv = aBIG, ikw = al256(qkv + (dptr)((size_t)mr * d.qkv_cols() * 4)), iq = al256(ikw + (dptr)((size_t)mr * d.ikw_cols() * 4)),
+                                   oo = al256(iq + (dptr)((size_t)mr * d.iq_cols() * 4));
+                        prod(k.wqkv, aX, qkv, mr);
+                        prod(k.idx_wkw, aX, ikw, mr);
+                        cap("ikw", kk, ikw, d.ikw_cols(), d.ikw_cols());
+                        const bool sparse = pos + mr > c.idx_topk;
+                        tick(K_DENSE);
+                        if (sparse) {
+                            gpu::layernorm(aX, gpu::attn_qn_w(k.att), gpu::attn_qn_b(k.att), aXN, mr, H, c.idx_eps);
+                            tick(K_ATTN);
+                            prod(k.idx_wq, aXN, iq, mr);
+                            tick(K_DENSE);
+                            if (o.fault == 8 && fb && !iq_fault_done) { gpu::fill8(iq, 0, (size_t)mr * d.iq_cols() * 4); iq_fault_done = true; }
+                        }
+                        if (gpu::attn_len(k.att) != pos) die("prefill: block %d: attention core holds %d rows, micro-batch starts at %d", b, gpu::attn_len(k.att), pos);
+                        if (SEL && sparse) { gpu::fill8(SEL, 0xFF, (size_t)mr * c.idx_topk * 4); gpu::attnb_dbg_capture_sel(SEL); }
+                        dptr SC = 0;
+                        const int sc_stride = pos + mr;
+                        if (rq.on_scores && sparse) {
+                            SC = gpu::alloc((size_t)mr * sc_stride * 4);       // validation only: not counted in the plan
+                            gpu::fill8(SC, 0xFF, (size_t)mr * sc_stride * 4);
+                            gpu::attnb_dbg_capture_scores(SC, sc_stride);
+                        }
+                        gpu::attn_prefill(k.att, qkv, ikw, sparse ? iq : 0, oo, mr, pos);
+                        if (SC) {
+                            gpu::attnb_dbg_capture_scores(0, 0);
+                            std::vector<f32> sc((size_t)mr * sc_stride);
+                            gpu::download(sc.data(), SC, sc.size() * 4);
+                            gpu::release(SC);
+                            rq.on_scores(b, s0 + kk * m, mr, sc.data(), sc_stride);
+                        }
+                        if (SEL && sparse) {
+                            gpu::attnb_dbg_capture_sel(0);
+                            std::vector<i32> sel((size_t)mr * c.idx_topk);
+                            gpu::download(sel.data(), SEL, sel.size() * 4);
+                            rq.on_select(b, s0 + kk * m, mr, sel.data());
+                        }
+                        tick(K_ATTN);
+                        cap("o", kk, oo, d.out_cols(), d.out_cols());
+                        prod(k.wo, oo, aU, mr);
+                        tick(K_DENSE);
+                    }
+                    cap("u", kk, aU, H, H);
+                    if (k.spec.ffn == 0) {
+                        gpu::residual_batch(Smb(kk), mr, H, aU, 0, k.c_mix.w, k.c_mix.rho, nullptr, 0, eps);
+                        tick(K_ELTWISE);
+                        cap("S", kk, Smb(kk), 3 * H, 3 * H);
+                    } else if (k.spec.ffn == '-') {
+                        gpu::Read rf;
+                        memcpy(rf.r, k.c_ffn.r, sizeof rf.r);
+                        rf.gain = k.g_ffn;
+                        rf.out = aF;
+                        gpu::residual_batch(Smb(kk), mr, H, aU, 0, k.c_mix.w, k.c_mix.rho, &rf, 1, eps);
+                        tick(K_ELTWISE);
+                        cap("f", kk, aF, H, H);
+                        ffn(k.w1, k.w2, aF, aBIG, aU2, mr);
+                        tick(K_DENSE);
+                        cap("u2", kk, aU2, H, H);
+                        gpu::residual_batch(Smb(kk), mr, H, aU2, 0, k.c_ffn.w, k.c_ffn.rho, nullptr, 0, eps);
+                        tick(K_ELTWISE);
+                        cap("S", kk, Smb(kk), 3 * H, 3 * H);
+                    } else {
+                        gpu::residual_batch(Smb(kk), mr, H, aU, 0, k.c_mix.w, k.c_mix.rho, nullptr, 0, eps);
+                        tick(K_ELTWISE);
+                    }
+                    pace_after();
+                }
+            };
+            // ---------------- P3: routed experts, chunks of C tokens (chunks partition the tokens: rank-order sums)
+            auto p3 = [&]() {
+                std::vector<int> nvec((size_t)C, K);
+                for (int t0 = 0; t0 < Ts; t0 += C) {
+                    const int tc = std::min(C, Ts - t0);
+                    gpu::PexpRouting pr = gpu::pexp_route(E, K, tc, nvec.data(), ids_host.data() + (size_t)t0 * K, w_host.data() + (size_t)t0 * K);
+                    std::vector<gpu::PexpGroup> g;
+                    for (int e = 0; e < E; e++) {
+                        if (!pr.count(e)) continue;
+                        const dptr rec = P.src_ ? P.src_->device_record(k.spec.moe_ord, e) : 0;     // looked up now, never cached
+                        g.push_back(rec ? pr.group(e, -1, rec) : pr.group(e, gjob >= 0 ? slot_of(gjob, e) : e));
+                    }
+                    gpu::pexp_run(bank, rowp(R, (size_t)t0, (size_t)L), rowp(Z, (size_t)t0, (size_t)L), tc, g.data(), (int)g.size(), c.act_clamp, false);
+                    gpu::flush();
+                    tick(K_EXPERTS);          // per chunk: Stats::max_kind then bounds one pexp_run, not a whole block
+                    if (gjob >= 0) service();
+                }
+                // schedule 1: every run reading the slots of job gjob is queued: the job that reuses them may be staged now
+                if (gjob >= 0) { p3_queued[(size_t)gjob] = 1; maybe_read_ahead(gjob + sets); service(); }
+            };
+            // ---------------- P4: FFN read (after the mixer write), shared expert, latent norm, up, ONE write
+            auto p4 = [&]() {
+                for (int kk = 0; kk < n_mb; kk++) {
+                    const int mr = mb_rows(kk);
+                    pace_before();
+                    dptr fin = aF;
+                    if (o.fault == 11 && fb) fin = rowp(FIN, (size_t)kk * m, (size_t)H);
+                    else {
+                        gpu::Read rf;
+                        memcpy(rf.r, k.c_ffn.r, sizeof rf.r);
+                        rf.gain = k.g_ffn;
+                        rf.out = aF;
+                        gpu::residual_batch(Smb(kk), mr, H, 0, 0, nullptr, nullptr, &rf, 1, eps);
+                    }
+                    tick(K_ELTWISE);
+                    cap("f", kk, fin, H, H);
+                    ffn(k.sw1, k.sw2, fin, aBIG, aU2, mr);
+                    tick(K_DENSE);
+                    const dptr z = rowp(Z, (size_t)kk * m, (size_t)L);
+                    cap("z", kk, z, L, L);
+                    gpu::rmsnorm_batch(z, k.lnorm, aZN, mr, L, eps);
+                    tick(K_ELTWISE);
+                    prod(k.up, aZN, aRT, mr);
+                    tick(K_DENSE);
+                    cap("routed", kk, aRT, H, H);
+                    cap("shared", kk, aU2, H, H);
+                    gpu::residual_batch(Smb(kk), mr, H, aRT, aU2, k.c_ffn.w, k.c_ffn.rho, nullptr, 0, eps);
+                    tick(K_ELTWISE);
+                    cap("S", kk, Smb(kk), 3 * H, 3 * H);
+                    pace_after();
+                }
+            };
+
+            if (!moe) {
+                p2();
+            } else if (o.fault == 6 && fb) {        // routing from the post-mixer streams (the layer-major ordering bug)
+                p2();
+                if (o.schedule >= 1) { p1b(); issue_reads_b(); finish_reads_b(); }
+                else { p1(); issue_reads(); finish_reads(); }
+                p3();
+                p4();
+            } else if (o.schedule >= 1) {
+                p1b();
+                issue_reads_b();
+                p2();
+                finish_reads_b();
+                p3();
+                p4();
+            } else {
+                p1();
+                issue_reads();
+                p2();
+                finish_reads();
+                p3();
+                p4();
+            }
+            note_mem();
+            if (o.verbose && moe)
+                fprintf(stderr, "  segment %d block %2d %c%c: %d experts needed\n", seg, b, k.spec.mixer, k.spec.ffn,
+                        st->needed[(size_t)seg * c.n_moe + (size_t)k.spec.moe_ord]);
+        }
+        if (stop) break;
+        // ---------------- final read of the wanted rows
+        for (int kk = 0; kk < n_mb; kk++) {
+            const int r0 = kk * m, mr = mb_rows(kk);
+            const int lo = s0 + r0, hi = s0 + r0 + mr;
+            const bool want = hpos < rq.n_h && rq.h_rows[hpos] < hi;
+            if (!want && !rq.capture) continue;
+            gpu::Read rh;
+            memcpy(rh.r, M.r_out, sizeof rh.r);
+            rh.gain = M.g_out;
+            rh.out = aHH;
+            gpu::residual_batch(rowp(S, (size_t)r0, 3 * (size_t)H), mr, H, 0, 0, nullptr, nullptr, &rh, 1, eps);
+            if (rq.capture) { gpu::sync(); rq.capture("h", -1, lo, mr, aHH, H, H); }
+            if (want) {
+                hh_host.resize((size_t)mr * H);
+                gpu::download(hh_host.data(), aHH, (size_t)mr * H * 4);
+                while (hpos < rq.n_h && rq.h_rows[hpos] < hi) {
+                    memcpy(rq.h_out + (size_t)hpos * H, hh_host.data() + (size_t)(rq.h_rows[hpos] - lo) * H, (size_t)H * 4);
+                    hpos++;
+                }
+            }
+        }
+        tick(K_ELTWISE);
+        if (o.schedule >= 1) gpu::sync();             // per-segment timing (one sync per segment)
+        {
+            Stats::Seg sg;
+            sg.pos0 = p0; sg.n = Ts; sg.sec = t_seg.sec(); sg.sec_wait = st->sec_wait_reads - wait0;
+            sg.bytes = (reader ? reader->stats().bytes : 0) - bytes0;
+            note_mem();
+            sg.vram_peak = st->vram_peak;
+            st->vram_peak = std::max(st->vram_peak, peak_before);
+            st->seg.push_back(sg);
+        }
+        if (rq.on_segment) {
+            Timer tc;
+            gpu::sync();
+            rq.on_segment(p0 + Ts);
+            st->sec_callbacks += tc.sec();
+        }
+        if (o.verbose) fprintf(stderr, "prefill: segment %d done (%d tokens), %.2f s\n", seg, Ts, t_all.sec());
+    }
+    gpu::sync();
+    note_mem();
+    // ---- teardown: every buffer of the module is given back (also the bricks' scratch)
+    if (reader) {
+        if (o.schedule >= 1) {
+            while (!reader->service_jobs([this](int j, int e, const u8* r) { stage_b(j, e, r); }, [this](int j, int e) { return gpu::pexp_stage_done(bank, slot_of(j, e)); }))
+                reader->wait_any(2);     // (nothing should be queued: every job was drained before its P3)
+            reader->quiesce_jobs([this](int j, int e) { return gpu::pexp_stage_done(bank, slot_of(j, e)); });
+        } else
+            reader->quiesce([this](int e) { return gpu::pexp_stage_done(bank, e); });
+        const IoStats& is = reader->stats();
+        st->bytes_read = is.bytes;
+        st->records_read = is.records;
+        st->read_requests = is.requests;
+        st->sec_io_busy = is.sec_busy;
+        st->sec_io_inflight = is.sec_inflight;
+        st->sec_io_first_last = is.sec_first_last;
+        st->records_cancelled = is.cancelled;
+        st->records_host = is.host_records;
+        st->sec_host = is.sec_host;
+        delete reader;
+        reader = nullptr;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (lgp[i]) { gpu::free_pinned(lgp[i]); lgp[i] = nullptr; }
+        if (evp[i]) { gpu::event_destroy(evp[i]); evp[i] = {}; }
+    }
+    if (bank) { gpu::pexp_free(bank); bank = nullptr; }
+    for (auto& e : ev) gpu::event_destroy(e);
+    ev.clear();
+    gpu::free_pinned(emb_pin);
+    free_all();
+    gpu::gdp_prefill_release_scratch();
+    gpu::attnb_release_scratch();
+    st->sec_total = t_all.sec();
+    if (stop) st->sec_cancel = t_cancel.sec();
+}
+
+} // namespace nc::prefill

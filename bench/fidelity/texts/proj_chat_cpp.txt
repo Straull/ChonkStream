@@ -1,0 +1,46 @@
+void chat_begin(const Tekken& tok, const std::string* system, const std::string& effort, const std::string& tools_json,
+                std::vector<int>& ids) {
+    const std::string settings = model_settings_json(effort);
+    ids.push_back(tok.bos);
+    if (system) {
+        ids.push_back(tok.special("[SYSTEM_PROMPT]"));
+        tok.encode(*system, ids);
+        ids.push_back(tok.special("[/SYSTEM_PROMPT]"));
+    }
+    if (has_tools(tools_json)) {
+        ids.push_back(tok.special("[AVAILABLE_TOOLS]"));
+        tok.encode(tools_json, ids);
+        ids.push_back(tok.special("[/AVAILABLE_TOOLS]"));
+    }
+    ids.push_back(tok.special("[MODEL_SETTINGS]"));
+    tok.encode(settings, ids);
+    ids.push_back(tok.special("[/MODEL_SETTINGS]"));
+}
+
+void chat_user(const Tekken& tok, std::string_view content, std::vector<int>& ids) {
+    ids.push_back(tok.special("[INST]"));
+    tok.encode(content, ids);
+    ids.push_back(tok.special("[/INST]"));
+}
+
+void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids) {
+    if (!m.reasoning.empty()) {
+        ids.push_back(tok.special("[THINK]"));
+        tok.encode(m.reasoning, ids);
+        ids.push_back(tok.special("[/THINK]"));
+    }
+    tok.encode(m.content, ids);
+    for (const ToolCall& c : m.tool_calls) {
+        ids.push_back(tok.special("[TOOL_CALLS]"));
+        tok.encode(c.name, ids);
+        ids.push_back(tok.special("[ARGS]"));
+        tok.encode(c.arguments.empty() ? std::string_view("{}") : std::string_view(c.arguments), ids);
+    }
+    ids.push_back(tok.eos);
+}
+
+void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<int>& ids) {
+    ids.push_back(tok.special("[TOOL_RESULTS]"));
+    tok.encode(content, ids);
+    ids.push_back(tok.special("[/TOOL_RESULTS]"));
+}

@@ -1,0 +1,16 @@
+{
+ "format": 1,
+ "about": "Reference dumps of ref/ncref.py (full depth, 40 blocks) compared with the engine. Dumps do not record their cache mode: kv / iq below are the modes they were made with. duplicate = its logit rows are a subset of the dump named in engine_run (same ids, same mode) and are not counted twice. judged = false: reported but left out of the totals (FP8 caches on a long sequence: one rounding flip spreads, README part c).",
+ "dumps": [
+  {"name": "e2_real", "file": "e2_real.npz", "kv": "fp32", "iq": "fp32", "role": "53 tokens: a chat prompt and 24 greedy tokens of the reference, every intermediate dumped"},
+  {"name": "e3_real", "file": "e3_real.npz", "kv": "fp32", "iq": "fp32", "engine_run": "e2_real", "duplicate": true, "role": "same ids and logits as e2_real"},
+  {"name": "e_real", "file": "e_real.npz", "kv": "fp32", "iq": "fp32", "engine_run": "e2_real", "duplicate": true, "role": "first 34 tokens of e2_real"},
+  {"name": "mtp_ref_real", "file": "mtp_ref_real.npz", "kv": "fp32", "iq": "fp32", "engine_run": "e2_real", "duplicate": true, "role": "first 41 tokens of e2_real (trunk rows of an MTP dump)"},
+  {"name": "ncref_real_gen6", "file": "ncref_real_gen6.npz", "kv": "fp32", "iq": "fp32", "role": "8 tokens: 3 ids and 5 greedy tokens"},
+  {"name": "ncref_real40", "file": "ncref_real40.npz", "kv": "fp32", "iq": "fp32", "engine_run": "ncref_real_gen6", "duplicate": true, "role": "first 3 tokens of ncref_real_gen6"},
+  {"name": "kv_long32b", "file": "kv_long32b.npz", "kv": "fp32", "iq": "fp32", "role": "2,169-token prompt (sparse attention beyond 2,048): 24 rows, every 256th then the last 16"},
+  {"name": "kv_long32", "file": "kv_long32.npz", "kv": "fp32", "iq": "fp32", "engine_run": "kv_long32b", "duplicate": true, "role": "last 16 rows of kv_long32b"},
+  {"name": "kv_real8", "file": "kv_real8.npz", "kv": "fp8", "iq": "fp8", "role": "same 53 ids as e2_real, FP8 caches"},
+  {"name": "kv_long8", "file": "kv_long8.npz", "kv": "fp8", "iq": "fp8", "judged": false, "role": "same 2,169 ids as kv_long32b, FP8 caches: last 16 rows (chaotic regime, see README)"}
+ ]
+}

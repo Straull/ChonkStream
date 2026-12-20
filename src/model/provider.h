@@ -1,0 +1,95 @@
+// provider.h — the seam between the engine and whatever evaluates the routed experts (DESIGN.md §2, steps 4-8).
+//
+// Per MoE block and token the engine calls, in this order and from the thread that owns the CUDA context:
+//     begin(moe_ord, ids, weights, k, gpu_slots, gpu_weights)      right after routing (sync point A)
+//     [engine queues experts_run on the slab for the returned pairs; old schedule: then the mixer and the shared
+//      expert; schedule D (the default): those were queued BEFORE the routing, so the GPU is busy during begin()]
+//     [optional, routing lookahead: prefetch(moe_ord', ids', n) for one or two LATER MoE blocks of the same token;
+//      only in tokens for which wants_prefetch() returned true at the start of the token]
+//     if has_cpu_work() or no GPU pair was returned:  finish(r, z_cpu)      overlaps with the queued GPU work
+//     [old schedule: the engine uploads z_cpu (sync point B) only when finish() was called. Schedule D: z_cpu IS
+//      host-mapped memory that a kernel queued after finish() returns reads in place (no upload); finish() must have
+//      written all `latent` floats before it returns and must not keep the pointer]
+// and end_token() once per token after the last block (after the logits download, or with the tail of the step still
+// queued when no logits were requested; the engine times it as its own phase).
+// A provider that owns VRAM slots uploads them into the engine's slab (Engine::slab()); slot numbers returned in
+// gpu_slots index that slab. A slot handed out by begin() must keep its record until the next begin() (the engine
+// queues the expert kernels right after begin() returns). Re-using a slot LATER is safe only through an operation
+// that is ORDERED BEHIND those kernels on the engine's stream: the synchronous slab_upload, or a copy queued on the
+// same (default) stream (slab_upload_async, the tier manager's promotions). Never from another stream (DESIGN.md "One
+// stream"). In schedule D a synchronous upload inside begin() also waits for the mixer queued before it: correct, slow.
+//
+// Global expert id = moe_ord * n_experts + e (moe_ord 0..n_moe-1 in block order; n_moe = the MTP block).
+#pragma once
+#include <string>
+#include <vector>
+
+#include "../common/base.h"
+
+namespace nc {
+
+struct ExpertProvider {
+    virtual ~ExpertProvider() {}
+    // One token row at MoE ordinal moe_ord: ids[k], weights[k] in descending key order. Returns in gpu_slots /
+    // gpu_weights (cleared first, same length, at most k entries) the pairs that live in the VRAM slab — possibly
+    // none; records the rest as pending CPU work (and may start asynchronous I/O). Must not block on I/O.
+    virtual void begin(int moe_ord, const int* ids, const f32* weights, int k, std::vector<int>& gpu_slots,
+                       std::vector<f32>& gpu_weights) = 0;
+    // Evaluates the pending non-GPU experts for the latent input r[latent] into z_cpu[latent]
+    // (z_cpu = sum over the pending pairs of weight * W2 act(W1 r); zeros if none). Blocking. Clears the pending work.
+    virtual void finish(const f32* r, f32* z_cpu) = 0;
+    virtual bool has_cpu_work() const = 0;           // pending work after begin()
+    // Routing lookahead (EngineOptions::lookahead): the engine PREDICTS that MoE ordinal moe_ord (a later block of the
+    // token being computed) will route the n expert ids given, most likely first. A hint only: the provider may start
+    // loading them, must not block, and must return exactly the same results whether or not it was called. May be
+    // called between begin() and finish() of another ordinal. The default ignores it.
+    virtual void prefetch(int moe_ord, const int* ids, int n) { (void)moe_ord; (void)ids; (void)n; }
+    // Asked once at the start of every token when the routing lookahead is configured: false = "a prediction would
+    // not pay right now" (e.g. hardly anything is being loaded). The engine then queues, downloads and computes
+    // nothing for the lookahead during that token and does not call prefetch(). Never changes a result.
+    virtual bool wants_prefetch() const { return true; }
+    virtual void end_token() {}                       // called once per token (statistics, rebalancing)
+    virtual void sequence_reset() {}                  // Engine::reset(): a new conversation starts (placement statistics)
+    virtual std::string stats_line() const { return ""; }
+
+    // ---- RANK-ORDER interface: the result must not depend on where an expert lives.
+    // A provider that implements it returns ranked() == true, and the engine (EngineOptions::rank_sum, default on) then
+    // calls begin_ranked() in place of begin() and finish_y() in place of finish(); everything else is unchanged. The
+    // weights are applied by the ENGINE, once, in the order of ids (gpu::moe_sum_rmsnorm): every expert's output must
+    // therefore be the UNWEIGHTED canonical one (src/cpu/canon.h) whichever tier computes it.
+    //   begin_ranked(moe_ord, ids, k, gpu_slots, gpu_ranks): as begin(); gpu_ranks[i] (same length as gpu_slots) is the
+    //     position in ids[0..k) of the GPU pair gpu_slots[i]; every position appears at most once.
+    //   finish_y(r, y): for every position i < k of the pending step that is NOT one of the gpu_ranks, writes row i of y
+    //     (y + i * latent, latent floats) = W2 act(W1 r) of expert ids[i] in the canonical arithmetic (CpuExperts::
+    //     evaluate_each); writes nothing else. Called iff has_cpu_work() after begin_ranked() (some position is not on the
+    //     GPU). Schedule D: y is host-mapped memory read in place by a kernel queued after finish_y returns: every row
+    //     must be written before returning and the pointer must not be kept.
+    virtual bool ranked() const { return false; }
+    virtual void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) {
+        (void)moe_ord; (void)ids; (void)k; (void)gpu_slots; (void)gpu_ranks;
+        die("ExpertProvider::begin_ranked: this provider does not implement the rank-order interface");
+    }
+    virtual void finish_y(const f32* r, f32* y) { (void)r; (void)y; die("ExpertProvider::finish_y: not implemented"); }
+
+    // ---- LAYER-MAJOR INGESTION (Engine::ingest, src/prefill). The pass evaluates the routed experts itself (pexp)
+    // from canonical records; the provider only says where they are, and is told the prompt's routing afterwards.
+    //   ingest_begin(): between steps, before the pass: complete or cancel everything asynchronous (promotions, fills,
+    //     speculative reads) so that nothing moves until ingest_end(). The engine may then shrink the slab (vacate).
+    //   ingest_source(): the provider answers the three queries below (false: every expert is read from the SSD).
+    //   ingest_slot(moe_ord, e): the slab slot holding the expert's canonical record (read in place), -1 = none.
+    //   ingest_host(moe_ord, e): the expert can be produced from host memory by ingest_host_fill (thread-safe, const).
+    //   ingest_recent_tokens(): the last N prompt tokens whose routing the placement policy should see as recent.
+    //   ingest_end(old, n_old, recent, n_recent): counts[moe_ord * n_experts + e] of the routing of the n_old earlier and
+    //     the n_recent last tokens of the ingested prompt (null when the pass was cancelled); placement work may resume.
+    virtual void ingest_begin() {}
+    virtual bool ingest_source() const { return false; }
+    virtual int ingest_slot(int moe_ord, int e) const { (void)moe_ord; (void)e; return -1; }
+    virtual bool ingest_host(int moe_ord, int e) const { (void)moe_ord; (void)e; return false; }
+    virtual void ingest_host_fill(int moe_ord, int e, u8* dst) const { (void)moe_ord; (void)e; (void)dst; die("ExpertProvider::ingest_host_fill: not implemented"); }
+    virtual int ingest_recent_tokens() const { return 0; }
+    virtual void ingest_end(const u32* counts_old, int n_old, const u32* counts_recent, int n_recent) {
+        (void)counts_old; (void)n_old; (void)counts_recent; (void)n_recent;
+    }
+};
+
+} // namespace nc

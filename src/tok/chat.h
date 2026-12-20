@@ -1,0 +1,103 @@
+// chat.h — Mistral v15 chat template as a TOKEN-level grammar, and the parser of generated ids.
+// Spec: docs/spec/07-tokenizer-and-chat-template.md sections 4-6.
+//
+//   prompt    := BOS [SYSTEM_PROMPT T(system) /SYSTEM_PROMPT] [AVAILABLE_TOOLS T(tools_json) /AVAILABLE_TOOLS]
+//                MODEL_SETTINGS T({"reasoning_effort": "<effort>"}) /MODEL_SETTINGS  turn*
+//   user      := INST T(content) /INST
+//   assistant := [THINK T(reasoning) /THINK] T(content) (TOOL_CALLS T(name) ARGS T(arguments))* EOS
+//   tool      := TOOL_RESULTS T(content) /TOOL_RESULTS
+//
+// Special tokens are emitted as ids (looked up by token_str in the Tekken file, never hard-coded); every text
+// segment T(x) is BPE-encoded on its own, so text typed by the user can never become a control token and no BPE
+// piece spans a segment boundary. There is no generation-prompt token: the model continues after the last /INST.
+//
+// Additions to the interface of the assignment: ChatMessage has two optional members (reasoning, tool_calls),
+// build_prompt has an optional tools_json argument, and the turn-level helpers (chat_begin, chat_user, ...) are
+// exposed so that a front-end can extend a prompt incrementally (the previous ids stay a prefix: cache friendly).
+#pragma once
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "tekken.h"
+
+namespace nc {
+
+struct ToolCall {
+    std::string name;
+    std::string arguments;      // JSON text, used verbatim ("" is rendered as {})
+};
+
+struct ChatMessage {
+    std::string role;           // "system" (first message only), "user", "assistant", "tool"
+    std::string content;
+    std::string reasoning;      // assistant only: replayed as [THINK]..[/THINK] before the content
+    std::vector<ToolCall> tool_calls;   // assistant only
+};
+
+// Validation of spec section 4 (roles, alternation, effort). Returns "" if the conversation can be rendered,
+// otherwise the reason.
+std::string chat_error(const std::vector<ChatMessage>& messages, const std::string& reasoning_effort);
+
+// Exactly {"reasoning_effort": "<effort>"} (one space after the colon). Dies unless effort is low, high or max.
+std::string model_settings_json(const std::string& reasoning_effort);
+
+// The whole prompt, ready for prefill. Dies with the message of chat_error() on an invalid conversation and if a
+// special token the conversation needs is absent from the tokenizer. tools_json, if not empty, is the already
+// serialised tool list (JSON with ", " and ": " separators, spec section 4); it is encoded verbatim. An empty list
+// ("", "[]" or "null") emits no tools block at all, as in the reference template.
+std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>& messages,
+                              const std::string& reasoning_effort, const std::string& tools_json = "");
+
+// Building blocks (append to ids; no validation of the conversation structure).
+void chat_begin(const Tekken& tok, const std::string* system, const std::string& reasoning_effort,
+                const std::string& tools_json, std::vector<int>& ids);       // BOS [system] [tools] settings
+void chat_user(const Tekken& tok, std::string_view content, std::vector<int>& ids);
+void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids);     // ends with EOS
+void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<int>& ids);
+
+// State machine over GENERATED ids (spec section 6). Always starts in CONTENT, whatever the prompt contained.
+//   output := [THINK reasoning /THINK] content (TOOL_CALLS name ARGS json)* EOS
+struct OutputParser {
+    enum Channel { CONTENT = 0, REASONING = 1, TOOL_NAME = 2, TOOL_ARGS = 3 };
+    struct Delta {
+        Channel channel;
+        int tool_index;         // index into tool_calls for TOOL_NAME / TOOL_ARGS, else -1
+        std::string text;       // complete UTF-8 (a sequence split over tokens is held back until it is complete)
+    };
+    struct Result {
+        std::string reasoning;              // trailing whitespace stripped
+        std::string content;                // stripped when tool calls are present (whitespace-only content dropped)
+        std::vector<ToolCall> tool_calls;   // name stripped; arguments stripped, "" -> {}; if they start with a complete
+                                            // JSON value only that value is kept (text after it is dropped), otherwise
+                                            // (incomplete or not JSON) the stripped text is returned as generated
+        bool has_reasoning = false;         // a [THINK] was generated
+        bool finished = false;              // EOS was generated
+    };
+
+    explicit OutputParser(const Tekken& tok);
+    // Feeds one generated id. Returns false when the id was EOS (generation must stop) or EOS was seen before.
+    // Text produced by this id is appended to *deltas (0..2 entries) if deltas is not null.
+    bool feed(int id, std::vector<Delta>* deltas = nullptr);
+    void finish(std::vector<Delta>* deltas = nullptr);     // end of generation without EOS: flush a partial sequence
+    void reset();
+    Result result() const;
+
+    // raw accumulated text per channel (no stripping)
+    Channel state = CONTENT;
+    bool done = false, saw_think = false;
+    std::string reasoning, content;
+    std::vector<ToolCall> tool_calls;
+
+    const Tekken* tok;
+    int id_think, id_end_think, id_tool_calls, id_args;    // -1 if the tokenizer has no such token
+    StreamDecoder dec;
+
+  private:
+    std::string& target();
+    void emit(std::string_view bytes, std::vector<Delta>* deltas);
+    void flush(std::vector<Delta>* deltas);
+    void append(const std::string& text, std::vector<Delta>* deltas);
+};
+
+} // namespace nc

@@ -1,0 +1,27 @@
+Customer: Hi, I bought a bicycle from you last month and the gears have started slipping. Is that something you can look at?
+
+Mechanic: Sure. When does it happen: all the time, or mostly when you push hard on the pedals?
+
+Customer: Mostly going uphill. It jumps, makes a clicking noise, and then settles again.
+
+Mechanic: That sounds like the cable has stretched a little. New cables do that during the first few weeks. It's normal, and it's usually a two-minute adjustment.
+
+Customer: Oh, good. I was worried I had broken something.
+
+Mechanic: Let's check. Can you lift the back wheel for me? Thanks. Now I'll shift through the gears while I turn the pedal. Hear that? On the third and fourth cogs it hesitates before it drops in.
+
+Customer: Yes, that's exactly the noise.
+
+Mechanic: I'm turning the barrel adjuster here, half a turn anticlockwise. That takes up the slack in the cable. Let's try again. Better?
+
+Customer: It sounds much smoother.
+
+Mechanic: It is. I'll also put a drop of oil on the chain, because it's a bit dry, and check the tyre pressure while we're at it. The front one is low.
+
+Customer: How much do I owe you?
+
+Mechanic: Nothing. The first service is included for three months after purchase. If it starts slipping again, come back and we'll look at the hanger, but I don't think you'll need to.
+
+Customer: Thank you, that's really kind. Is there anything I should do myself to avoid this?
+
+Mechanic: Keep the chain clean and lightly oiled, and shift before the climb gets steep rather than in the middle of it, while you're pushing hard. The gears last much longer that way.

@@ -1,0 +1,1026 @@
+// api.cpp — see api.h for the behaviour contract.
+#include "api.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <ctime>
+#include <deque>
+#include <mutex>
+
+#include "../load/json.h"
+
+namespace nc {
+
+using Clock = std::chrono::steady_clock;
+typedef unsigned char uchar;
+
+// ================================================================================================ UTF-8
+// Classifies the sequence starting at p (n >= 1 bytes available):
+//   > 0 : a complete valid sequence of that many bytes
+//   = 0 : a valid but incomplete prefix of a sequence (needs more bytes)
+//   < 0 : invalid; *bad = length of the maximal subpart to replace by one U+FFFD (>= 1)
+static int utf8_seq(const uchar* p, size_t n, size_t* bad) {
+    uchar c = p[0];
+    if (c < 0x80) return 1;
+    int len;
+    uchar lo = 0x80, hi = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) len = 2;
+    else if (c == 0xE0) { len = 3; lo = 0xA0; }
+    else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) len = 3;
+    else if (c == 0xED) { len = 3; hi = 0x9F; }
+    else if (c == 0xF0) { len = 4; lo = 0x90; }
+    else if (c >= 0xF1 && c <= 0xF3) len = 4;
+    else if (c == 0xF4) { len = 4; hi = 0x8F; }
+    else { *bad = 1; return -1; }
+    for (int i = 1; i < len; i++) {
+        if ((size_t)i >= n) return 0;
+        uchar b = p[i];
+        uchar l = i == 1 ? lo : 0x80, h = i == 1 ? hi : 0xBF;
+        if (b < l || b > h) { *bad = (size_t)i; return -1; }
+    }
+    return len;
+}
+static const char kFFFD[] = "\xEF\xBF\xBD";
+
+std::string Utf8Stream::push(std::string_view in) {
+    held_.append(in);
+    std::string out;
+    out.reserve(held_.size());
+    const uchar* p = (const uchar*)held_.data();
+    size_t n = held_.size(), i = 0;
+    while (i < n) {
+        // fast path for ASCII runs
+        if (p[i] < 0x80) { size_t j = i; while (j < n && p[j] < 0x80) j++; out.append((const char*)p + i, j - i); i = j; continue; }
+        size_t bad = 0;
+        int r = utf8_seq(p + i, n - i, &bad);
+        if (r > 0) { out.append((const char*)p + i, (size_t)r); i += (size_t)r; }
+        else if (r == 0) break;
+        else { out.append(kFFFD, 3); i += bad; }
+    }
+    held_.erase(0, i);
+    return out;
+}
+std::string Utf8Stream::flush() {
+    std::string r = held_.empty() ? std::string() : std::string(kFFFD, 3);
+    held_.clear();
+    return r;
+}
+std::string api_utf8_sanitize(std::string_view b) {
+    Utf8Stream u;
+    std::string r = u.push(b);
+    r += u.flush();
+    return r;
+}
+bool utf8_valid(std::string_view b) {
+    const uchar* p = (const uchar*)b.data();
+    size_t n = b.size(), i = 0, bad;
+    while (i < n) {
+        if (p[i] < 0x80) { i++; continue; }
+        int r = utf8_seq(p + i, n - i, &bad);
+        if (r <= 0) return false;
+        i += (size_t)r;
+    }
+    return true;
+}
+
+void json_quote(std::string& out, std::string_view s) {
+    static const char hx[] = "0123456789abcdef";
+    out.push_back('"');
+    const uchar* p = (const uchar*)s.data();
+    size_t n = s.size(), i = 0;
+    while (i < n) {
+        uchar c = p[i];
+        if (c < 0x80) {
+            switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '<': out += "\\u003c"; break;
+            case '>': out += "\\u003e"; break;
+            case '&': out += "\\u0026"; break;
+            default:
+                if (c < 0x20 || c == 0x7F) { out += "\\u00"; out.push_back(hx[c >> 4]); out.push_back(hx[c & 15]); }
+                else out.push_back((char)c);
+            }
+            i++;
+            continue;
+        }
+        size_t bad = 0;
+        int r = utf8_seq(p + i, n - i, &bad);
+        if (r == 0) { out.append(kFFFD, 3); break; }          // truncated at the end of the string
+        if (r < 0) { out.append(kFFFD, 3); i += bad; continue; }
+        if (r == 3 && c == 0xE2 && p[i + 1] == 0x80 && (p[i + 2] == 0xA8 || p[i + 2] == 0xA9)) out += p[i + 2] == 0xA8 ? "\\u2028" : "\\u2029";
+        else out.append((const char*)p + i, (size_t)r);
+        i += (size_t)r;
+    }
+    out.push_back('"');
+}
+static std::string jq(std::string_view s) { std::string r; json_quote(r, s); return r; }
+
+// ================================================================================================ JSON validation
+namespace {
+struct Validator {
+    const char* base;
+    const char* p;
+    const char* end;
+    int max_depth;
+    size_t max_values, values = 0;
+    std::string err;
+
+    bool fail(const char* what) {
+        if (err.empty()) err = strf("%s at byte %zu", what, (size_t)(p - base));
+        return false;
+    }
+    void ws() { while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++; }
+    static int hex(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+    bool hex4(unsigned& v) {
+        if (end - p < 4) return fail("truncated \\u escape");
+        v = 0;
+        for (int k = 0; k < 4; k++) {
+            int h = hex(p[k]);
+            if (h < 0) return fail("bad hex digit in \\u escape");
+            v = (v << 4) | (unsigned)h;
+        }
+        p += 4;
+        return true;
+    }
+    static void put(std::string& o, unsigned cp) {
+        if (cp < 0x80) o.push_back((char)cp);
+        else if (cp < 0x800) { o.push_back((char)(0xC0 | (cp >> 6))); o.push_back((char)(0x80 | (cp & 0x3F))); }
+        else if (cp < 0x10000) { o.push_back((char)(0xE0 | (cp >> 12))); o.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); o.push_back((char)(0x80 | (cp & 0x3F))); }
+        else { o.push_back((char)(0xF0 | (cp >> 18))); o.push_back((char)(0x80 | ((cp >> 12) & 0x3F))); o.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); o.push_back((char)(0x80 | (cp & 0x3F))); }
+    }
+    // p just after the opening quote; decodes into *out when out != nullptr, exactly as json.cpp does
+    bool str(std::string* out) {
+        for (;;) {
+            if (p >= end) return fail("unterminated string");
+            uchar c = (uchar)*p;
+            if (c == '"') { p++; return true; }
+            if (c < 0x20) return fail("control character in string");
+            if (c >= 0x80) {
+                size_t bad;
+                int r = utf8_seq((const uchar*)p, (size_t)(end - p), &bad);
+                if (r <= 0) return fail("invalid UTF-8 in string");
+                if (out) out->append(p, (size_t)r);
+                p += r;
+                continue;
+            }
+            if (c != '\\') { if (out) out->push_back((char)c); p++; continue; }
+            p++;
+            if (p >= end) return fail("unterminated escape");
+            char e = *p++;
+            switch (e) {
+            case '"': if (out) out->push_back('"'); break;
+            case '\\': if (out) out->push_back('\\'); break;
+            case '/': if (out) out->push_back('/'); break;
+            case 'b': if (out) out->push_back('\b'); break;
+            case 'f': if (out) out->push_back('\f'); break;
+            case 'n': if (out) out->push_back('\n'); break;
+            case 'r': if (out) out->push_back('\r'); break;
+            case 't': if (out) out->push_back('\t'); break;
+            case 'u': {
+                unsigned cp;
+                if (!hex4(cp)) return false;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                        const char* save = p;
+                        p += 2;
+                        unsigned lo;
+                        if (!hex4(lo)) return false;
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        else { p = save; cp = 0xFFFD; }
+                    } else {
+                        cp = 0xFFFD;
+                    }
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    cp = 0xFFFD;
+                }
+                if (out) put(*out, cp);
+                break;
+            }
+            default: p--; return fail("invalid escape");
+            }
+        }
+    }
+    bool digits() {
+        if (p >= end || *p < '0' || *p > '9') return false;
+        while (p < end && *p >= '0' && *p <= '9') p++;
+        return true;
+    }
+    bool number() {
+        if (p < end && *p == '-') p++;
+        if (p >= end || *p < '0' || *p > '9') return fail("invalid number");
+        if (*p == '0') { p++; if (p < end && *p >= '0' && *p <= '9') return fail("leading zero in number"); }
+        else digits();
+        if (p < end && *p == '.') { p++; if (!digits()) return fail("digit expected after '.'"); }
+        if (p < end && (*p == 'e' || *p == 'E')) {
+            p++;
+            if (p < end && (*p == '+' || *p == '-')) p++;
+            if (!digits()) return fail("digit expected in exponent");
+        }
+        return true;
+    }
+    bool lit(const char* w, size_t n) {
+        if ((size_t)(end - p) < n || memcmp(p, w, n) != 0) return fail("invalid literal");
+        p += n;
+        return true;
+    }
+    bool value(int depth) {
+        ws();
+        if (p >= end) return fail("unexpected end of input");
+        if (++values > max_values) return fail("too many JSON values");
+        char c = *p;
+        if (c == '{') {
+            if (depth >= max_depth) return fail("nesting too deep");
+            p++;
+            ws();
+            if (p < end && *p == '}') { p++; return true; }
+            std::vector<std::string> keys;
+            for (;;) {
+                ws();
+                if (p >= end || *p != '"') return fail("object key expected");
+                p++;
+                keys.emplace_back();
+                if (!str(&keys.back())) return false;
+                ws();
+                if (p >= end || *p != ':') return fail("':' expected");
+                p++;
+                if (!value(depth + 1)) return false;
+                ws();
+                if (p >= end) return fail("unterminated object");
+                if (*p == ',') { p++; continue; }
+                if (*p == '}') { p++; break; }
+                return fail("',' or '}' expected");
+            }
+            std::sort(keys.begin(), keys.end());
+            for (size_t k = 1; k < keys.size(); k++)
+                if (keys[k] == keys[k - 1]) { err = "duplicate object key \"" + api_utf8_sanitize(keys[k].substr(0, 64)) + "\""; return false; }
+            return true;
+        }
+        if (c == '[') {
+            if (depth >= max_depth) return fail("nesting too deep");
+            p++;
+            ws();
+            if (p < end && *p == ']') { p++; return true; }
+            for (;;) {
+                if (!value(depth + 1)) return false;
+                ws();
+                if (p >= end) return fail("unterminated array");
+                if (*p == ',') { p++; continue; }
+                if (*p == ']') { p++; break; }
+                return fail("',' or ']' expected");
+            }
+            return true;
+        }
+        if (c == '"') { p++; return str(nullptr); }
+        if (c == 't') return lit("true", 4);
+        if (c == 'f') return lit("false", 5);
+        if (c == 'n') return lit("null", 4);
+        if (c == '-' || (c >= '0' && c <= '9')) return number();
+        return fail("unexpected character");
+    }
+};
+} // namespace
+
+std::string json_validate(std::string_view t, int max_depth, size_t max_values) {
+    Validator v{t.data(), t.data(), t.data() + t.size(), max_depth, max_values};
+    if (t.size() >= 3 && (uchar)t[0] == 0xEF && (uchar)t[1] == 0xBB && (uchar)t[2] == 0xBF) v.p += 3;
+    if (!v.value(0)) return v.err.empty() ? std::string("invalid JSON") : v.err;
+    v.ws();
+    if (v.p != v.end) { v.fail("trailing characters after the JSON value"); return v.err; }
+    return "";
+}
+
+// ================================================================================================ chat page
+static const char kPage[] = R"HTML(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChonkStream chat</title>
+<style>
+:root{color-scheme:light dark;--fg:#1d1d1f;--bg:#fafafa;--mut:#6e6e73;--u:#e8eefc;--a:#fff;--bd:#d2d2d7}
+@media (prefers-color-scheme:dark){:root{--fg:#eee;--bg:#161618;--mut:#98989d;--u:#23304d;--a:#1f1f22;--bd:#3a3a3c}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg);display:flex;flex-direction:column;height:100vh}
+header{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--bd);font-size:13px}
+header b{font-size:15px}header label{color:var(--mut)}input,select,textarea,button{font:inherit;color:inherit;background:var(--a);border:1px solid var(--bd);border-radius:6px;padding:4px 6px}
+#log{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{max-width:900px;width:100%;margin:0 auto;padding:8px 12px;border-radius:8px;border:1px solid var(--bd);white-space:pre-wrap;word-wrap:break-word}
+.user{background:var(--u)}.assistant{background:var(--a)}.err{color:#d33}
+details{color:var(--mut);font-size:13px;margin-bottom:4px}details div{white-space:pre-wrap}
+.st{color:var(--mut);font-size:12px;margin-top:4px}
+footer{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--bd);max-width:924px;width:100%;margin:0 auto}
+textarea{flex:1;resize:vertical;min-height:44px;max-height:40vh}button{cursor:pointer;padding:4px 14px}button:disabled{opacity:.5;cursor:default}
+</style></head><body>
+<header><b>ChonkStream</b><span id="model"></span>
+<label>effort <select id="effort"><option>low</option><option selected>high</option><option>max</option></select></label>
+<label>temperature <input id="temp" type="number" min="0" max="2" step="0.1" value="0.7" style="width:5em"></label>
+<label>max tokens <input id="maxt" type="number" min="1" value="2048" style="width:6em"></label>
+<label>system <input id="sys" placeholder="(none)" style="width:14em"></label>
+<label>API key <input id="key" type="password" style="width:9em"></label>
+<button id="new">New chat</button></header>
+<div id="log"></div>
+<footer><textarea id="in" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea>
+<button id="send">Send</button><button id="stop" disabled>Stop</button></footer>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let msgs=[],ctl=null;
+$("key").value=localStorage.getItem("nc_key")||"";
+$("key").onchange=()=>localStorage.setItem("nc_key",$("key").value);
+function hdrs(){const h={"Content-Type":"application/json"};if($("key").value)h["Authorization"]="Bearer "+$("key").value;return h;}
+fetch("/v1/models",{headers:hdrs()}).then(r=>r.json()).then(j=>{if(j.data&&j.data[0])$("model").textContent=j.data[0].id;}).catch(()=>{});
+function box(cls){const d=document.createElement("div");d.className="m "+cls;$("log").appendChild(d);return d;}
+function scroll(){const l=$("log");l.scrollTop=l.scrollHeight;}
+$("new").onclick=()=>{if(ctl)ctl.abort();msgs=[];$("log").textContent="";};
+$("stop").onclick=()=>{if(ctl)ctl.abort();};
+$("in").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}});
+$("send").onclick=send;
+async function send(){
+  const text=$("in").value;if(!text.trim()||ctl)return;
+  $("in").value="";
+  if(msgs.length===0&&$("sys").value.trim())msgs.push({role:"system",content:$("sys").value});
+  msgs.push({role:"user",content:text});box("user").textContent=text;
+  const a=box("assistant"),det=document.createElement("details"),sum=document.createElement("summary"),rs=document.createElement("div"),body=document.createElement("div"),st=document.createElement("div");
+  sum.textContent="reasoning";det.appendChild(sum);det.appendChild(rs);det.style.display="none";st.className="st";
+  a.appendChild(det);a.appendChild(body);a.appendChild(st);scroll();
+  let content="",reasoning="",t0=performance.now(),t1=0,n=0,usage=null,fin="";
+  ctl=new AbortController();$("send").disabled=true;$("stop").disabled=false;st.textContent="waiting...";
+  try{
+    const r=await fetch("/v1/chat/completions",{method:"POST",headers:hdrs(),signal:ctl.signal,body:JSON.stringify({
+      messages:msgs,stream:true,stream_options:{include_usage:true},reasoning_effort:$("effort").value,
+      temperature:Number($("temp").value),max_tokens:Number($("maxt").value)})});
+    if(!r.ok){let m=r.status+" "+r.statusText;try{m=(await r.json()).error.message;}catch(e){}throw new Error(m);}
+    const rd=r.body.getReader(),dec=new TextDecoder();let buf="";
+    for(;;){
+      const {value,done}=await rd.read();if(done)break;
+      buf+=dec.decode(value,{stream:true});
+      let k;
+      while((k=buf.indexOf("\n\n"))>=0){
+        const ev=buf.slice(0,k);buf=buf.slice(k+2);
+        for(const line of ev.split("\n")){
+          if(!line.startsWith("data: "))continue;
+          const d=line.slice(6);if(d==="[DONE]")continue;
+          const j=JSON.parse(d);
+          if(j.error)throw new Error(j.error.message);
+          if(j.usage)usage=j.usage;
+          const c=j.choices&&j.choices[0];if(!c)continue;
+          if(c.finish_reason)fin=c.finish_reason;
+          const dl=c.delta||{};
+          if(dl.reasoning_content){if(!t1)t1=performance.now();n++;reasoning+=dl.reasoning_content;rs.textContent=reasoning;det.style.display="";}
+          if(dl.content){if(!t1)t1=performance.now();n++;content+=dl.content;body.textContent=content;}
+          st.textContent="generating...";scroll();
+        }
+      }
+    }
+    const s=(performance.now()-(t1||t0))/1000;
+    st.textContent=(usage?usage.prompt_tokens+" prompt ("+((usage.prompt_tokens_details||{}).cached_tokens||0)+" cached) + "+usage.completion_tokens+" generated tokens":n+" chunks")+
+      (usage&&s>0?", "+(usage.completion_tokens/s).toFixed(1)+" tokens/s":"")+(fin?", "+fin:"");
+  }catch(e){
+    if(e.name==="AbortError")st.textContent="stopped";else{const x=document.createElement("div");x.className="err";x.textContent=e.message;a.appendChild(x);st.textContent="";}
+  }
+  if(content||reasoning){const m={role:"assistant",content:content};if(reasoning)m.reasoning_content=reasoning;msgs.push(m);}
+  else msgs.pop();
+  ctl=null;$("send").disabled=false;$("stop").disabled=true;$("in").focus();
+}
+</script></body></html>
+)HTML";
+const char* chat_page_html() { return kPage; }
+
+// ================================================================================================ jobs
+namespace {
+
+struct Ev {
+    enum Kind { CONTENT, REASONING, FINISH, ERROR } k;
+    std::string text;           // CONTENT / REASONING; ERROR message
+    FinishReason why = FinishReason::Stop;
+    Usage usage;
+    int status = 0;
+    std::string code;
+};
+
+struct Job final : TokenSink {
+    ChatRequest req;
+    bool include_usage = false;
+    long long created = 0;
+    std::string peer;
+    Clock::time_point t_submit = Clock::now(), t_start;
+
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<Ev> evs;
+    bool closed = false;                 // finish / error delivered (guarded by m)
+    std::atomic<bool> cancel{false};
+    Utf8Stream u_content, u_reason;      // generation thread only
+
+    void push(Ev&& e) {
+        {
+            std::lock_guard<std::mutex> g(m);
+            if (closed) return;
+            if (e.k == Ev::FINISH || e.k == Ev::ERROR) closed = true;
+            evs.push_back(std::move(e));
+        }
+        cv.notify_all();
+    }
+    bool is_closed() { std::lock_guard<std::mutex> g(m); return closed; }
+
+    bool cancelled() const override { return cancel.load(); }
+    // An incomplete character held back on one channel can only be completed by more text of the same channel:
+    // when the other channel speaks, it is given up (U+FFFD) first, so that the text of each channel is emitted
+    // in the order it was produced (never a reasoning delta that belongs before content already sent).
+    void content(std::string_view s) override {
+        if (s.empty()) return;
+        if (u_reason.pending()) push({Ev::REASONING, u_reason.flush()});
+        std::string t = u_content.push(s);
+        if (!t.empty()) push({Ev::CONTENT, std::move(t)});
+    }
+    void reasoning(std::string_view s) override {
+        if (s.empty()) return;
+        if (u_content.pending()) push({Ev::CONTENT, u_content.flush()});
+        std::string t = u_reason.push(s);
+        if (!t.empty()) push({Ev::REASONING, std::move(t)});
+    }
+    void finish(FinishReason why, const Usage& u) override {
+        std::string r = u_reason.flush(), c = u_content.flush();
+        if (!r.empty()) push({Ev::REASONING, std::move(r)});
+        if (!c.empty()) push({Ev::CONTENT, std::move(c)});
+        Ev e{Ev::FINISH};
+        e.why = why;
+        e.usage = u;
+        push(std::move(e));
+    }
+    void error(int status, const std::string& msg, const std::string& code) override {
+        Ev e{Ev::ERROR, api_utf8_sanitize(msg)};
+        e.status = (status >= 400 && status <= 599) ? status : 500;
+        e.code = code;
+        push(std::move(e));
+    }
+};
+
+std::string err_body(const std::string& msg, const char* type, const std::string& param = "", const std::string& code = "") {
+    std::string r = "{\"error\":{\"message\":";
+    json_quote(r, msg);
+    r += ",\"type\":";
+    json_quote(r, type);
+    r += ",\"param\":";
+    if (param.empty()) r += "null"; else json_quote(r, param);
+    r += ",\"code\":";
+    if (code.empty()) r += "null"; else json_quote(r, code);
+    r += "}}";
+    return r;
+}
+const char* err_type(int status) {
+    switch (status) {
+    case 401: return "authentication_error";
+    case 403: return "permission_error";
+    case 404: return "not_found_error";
+    case 503: return "overloaded_error";
+    }
+    return status >= 500 ? "server_error" : "invalid_request_error";
+}
+
+struct BadParam {
+    std::string msg, param;
+};
+
+} // namespace
+
+// ================================================================================================ server impl
+struct ApiServer::Impl {
+    Generator& gen;
+    ApiOptions opt;
+    GeneratorInfo info;
+    std::unique_ptr<http::Server> http;
+    bool host_check = false;
+
+    std::mutex qm;
+    std::condition_variable qcv;
+    std::deque<std::shared_ptr<Job>> queue;
+    std::shared_ptr<Job> current;
+    bool stopping = false;
+    std::mutex stop_mu;
+    std::atomic<unsigned long long> n_chat{0}, n_done{0}, n_cancel{0}, n_busy{0}, n_err{0}, id_counter{0};
+
+    Impl(Generator& g, const ApiOptions& o) : gen(g), opt(o) {}
+
+    void log(const std::string& s) { if (opt.log) opt.log(s); }
+    void handle(http::Request& rq, http::Exchange& ex);
+    void send_error(http::Exchange& ex, int status, const std::string& msg, const std::string& param = "",
+                    const std::string& code = "", std::vector<http::Header> extra = {}) {
+        ex.respond(status, "application/json", err_body(msg, err_type(status), param, code), extra);
+    }
+    bool parse_chat(const Json& j, ChatRequest& r, bool& include_usage, BadParam& bad);
+    void chat(http::Request& rq, http::Exchange& ex);
+    std::string new_id();
+    std::string model_json() const;
+};
+
+std::string ApiServer::Impl::new_id() {
+    unsigned long long x = (unsigned long long)Clock::now().time_since_epoch().count() ^ (++id_counter * 0x9E3779B97F4A7C15ull);
+    std::string s = "chatcmpl-";
+    for (int k = 0; k < 2; k++) {        // splitmix64, two rounds -> 24 hex digits
+        x += 0x9E3779B97F4A7C15ull;
+        unsigned long long z = x;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        s += strf(k == 0 ? "%016llx" : "%08llx", k == 0 ? z : (z & 0xFFFFFFFFull));
+    }
+    return s;
+}
+
+std::string ApiServer::Impl::model_json() const {
+    return "{\"id\":" + jq(info.model_id) + ",\"object\":\"model\",\"created\":0,\"owned_by\":\"nc\",\"context_length\":" +
+           std::to_string(info.context_length) + "}";
+}
+
+// `bind` is the (loopback) address the server listens on: a Host naming it literally is local too.
+static bool host_is_local(const std::string& h, const std::string& bind) {
+    std::string_view v(h), host;
+    if (!v.empty() && v[0] == '[') {
+        size_t e = v.find(']');
+        if (e == std::string_view::npos) return false;
+        host = v.substr(0, e + 1);
+        v.remove_prefix(e + 1);
+    } else {
+        size_t c = v.find(':');
+        host = v.substr(0, c);
+        v.remove_prefix(c == std::string_view::npos ? v.size() : c);
+    }
+    if (!v.empty()) {                       // ":port"
+        if (v[0] != ':' || v.size() < 2 || v.size() > 6) return false;
+        for (size_t i = 1; i < v.size(); i++)
+            if (v[i] < '0' || v[i] > '9') return false;
+    }
+    return http::iequals(host, "localhost") || host == "127.0.0.1" || host == "[::1]" || http::iequals(host, bind) ||
+           http::iequals(host, "[" + bind + "]");
+}
+
+static bool consteq(const std::string& a, const std::string& b) {
+    size_t n = std::max(a.size(), b.size());
+    unsigned d = (unsigned)(a.size() ^ b.size());
+    for (size_t i = 0; i < n; i++) d |= (unsigned)(uchar)(i < a.size() ? a[i] : 0) ^ (unsigned)(uchar)(i < b.size() ? b[i] : 0);
+    return d == 0;
+}
+
+void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
+    if (host_check) {
+        const std::string* h = rq.header("host");
+        if (h && !host_is_local(*h, opt.http.bind)) return send_error(ex, 403, "the Host header must name this machine (localhost)");
+    }
+    const std::string& path = rq.path;
+    const bool get = rq.method == "GET" || rq.method == "HEAD";
+    const bool v1 = path.compare(0, 4, "/v1/") == 0 || path == "/v1";
+    // ---- route table: path -> allowed methods
+    std::string allow;
+    if (path == "/" && opt.serve_page) allow = "GET, HEAD, OPTIONS";
+    else if (path == "/health" || path == "/v1/models" || path.compare(0, 11, "/v1/models/") == 0) allow = "GET, HEAD, OPTIONS";
+    else if (path == "/v1/chat/completions") allow = "POST, OPTIONS";
+    else if (path == "*" && rq.method == "OPTIONS") allow = "GET, HEAD, POST, OPTIONS";
+    if (allow.empty()) return send_error(ex, 404, "unknown route " + api_utf8_sanitize(path.substr(0, 200)), "", "not_found");
+    if (rq.method == "OPTIONS") { ex.respond(204, "", "", {{"Allow", allow}}); return; }
+    bool ok_method = (allow.find("GET") != std::string::npos && get) || (allow.find("POST") != std::string::npos && rq.method == "POST");
+    if (!ok_method) return send_error(ex, 405, "method " + rq.method + " not allowed on " + path, "", "method_not_allowed", {{"Allow", allow}});
+    // ---- authentication (/v1/* only)
+    if (v1 && !opt.api_key.empty()) {
+        const std::string* a = rq.header("authorization");
+        bool ok = false;
+        if (a && a->size() > 7 && http::iequals(std::string_view(*a).substr(0, 7), "bearer ")) {
+            std::string k = a->substr(7);
+            while (!k.empty() && k.front() == ' ') k.erase(0, 1);
+            ok = consteq(k, opt.api_key);
+        }
+        if (!ok) return send_error(ex, 401, "missing or invalid API key (Authorization: Bearer <key>)", "", "invalid_api_key",
+                                   {{"WWW-Authenticate", "Bearer"}});
+    }
+    if (path == "/") {
+        ex.respond(200, "text/html; charset=utf-8", opt.page_html.empty() ? std::string_view(kPage) : std::string_view(opt.page_html),
+                   {{"Cache-Control", "no-store"},
+                    {"X-Content-Type-Options", "nosniff"},
+                    {"X-Frame-Options", "DENY"},
+                    {"Referrer-Policy", "no-referrer"},
+                    {"Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                                                "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}});
+        return;
+    }
+    if (path == "/health") {
+        bool busy;
+        size_t q;
+        {
+            std::lock_guard<std::mutex> g(qm);
+            busy = current != nullptr;
+            q = queue.size();
+        }
+        std::string extra = opt.health_extra ? opt.health_extra() : std::string();
+        ex.respond(200, "application/json", "{\"status\":\"ok\",\"model\":" + jq(info.model_id) + ",\"busy\":" + (busy ? "true" : "false") +
+                                                ",\"queued\":" + std::to_string(q) + (extra.empty() ? std::string() : ",\"engine\":" + extra) + "}",
+                   {{"Cache-Control", "no-store"}});
+        return;
+    }
+    if (path == "/v1/models") {
+        ex.respond(200, "application/json", "{\"object\":\"list\",\"data\":[" + model_json() + "]}");
+        return;
+    }
+    if (path.compare(0, 11, "/v1/models/") == 0) {
+        if (path.substr(11) != info.model_id) return send_error(ex, 404, "unknown model", "model", "model_not_found");
+        ex.respond(200, "application/json", model_json());
+        return;
+    }
+    chat(rq, ex);
+}
+
+// ---- request body -> ChatRequest
+bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_usage, BadParam& bad) {
+    auto B = [&](const std::string& m, const std::string& p) { bad = {m, p}; return false; };
+    if (!j.is_object()) return B("the request body must be a JSON object", "");
+    auto present = [&](const char* k) -> const Json* { const Json* v = j.find(k); return (v && !v->is_null()) ? v : nullptr; };
+    // model: informative (single-model server)
+    if (const Json* v = present("model"); v && !v->is_string()) return B("'model' must be a string", "model");
+    // messages
+    const Json* ms = j.find("messages");
+    if (!ms || !ms->is_array() || ms->size() == 0) return B("'messages' must be a non-empty array", "messages");
+    for (size_t i = 0; i < ms->size(); i++) {
+        const Json& m = ms->at(i);
+        std::string p = "messages[" + std::to_string(i) + "]";
+        if (!m.is_object()) return B(p + " must be an object", p);
+        const Json* role = m.find("role");
+        if (!role || !role->is_string()) return B(p + ".role must be a string", p + ".role");
+        ChatMessage cm;
+        cm.role = role->as_string();
+        if (cm.role == "developer") cm.role = "system";
+        if (cm.role != "system" && cm.role != "user" && cm.role != "assistant")
+            return B(p + ".role '" + api_utf8_sanitize(cm.role.substr(0, 40)) + "' is not supported (system, user, assistant)", p + ".role");
+        if (cm.role == "system" && i != 0) return B("a system message is only allowed as the first message", p + ".role");
+        const Json* c = m.find("content");
+        if (!c || c->is_null()) {
+            if (cm.role != "assistant") return B(p + ".content is required", p + ".content");
+        } else if (c->is_string()) {
+            cm.content = c->as_string();
+        } else if (c->is_array()) {
+            for (size_t k = 0; k < c->size(); k++) {
+                const Json& part = c->at(k);
+                std::string pp = p + ".content[" + std::to_string(k) + "]";
+                const Json* ty = part.is_object() ? part.find("type") : nullptr;
+                const Json* tx = part.is_object() ? part.find("text") : nullptr;
+                if (!ty || !ty->is_string() || ty->as_string() != "text" || !tx || !tx->is_string())
+                    return B(pp + " must be {\"type\":\"text\",\"text\":...} (only text is supported)", pp);
+                if (k) cm.content += "\n";
+                cm.content += tx->as_string();
+            }
+        } else {
+            return B(p + ".content must be a string, an array of text parts or null", p + ".content");
+        }
+        for (const char* rk : {"reasoning_content", "reasoning"}) {
+            const Json* rc = m.find(rk);
+            if (!rc || rc->is_null()) continue;
+            if (cm.role != "assistant") return B(p + "." + rk + " is only allowed on assistant messages", p + "." + rk);
+            if (!rc->is_string()) return B(p + "." + rk + " must be a string", p + "." + rk);
+            cm.reasoning = rc->as_string();
+        }
+        if (const Json* tc = m.find("tool_calls"); tc && !tc->is_null() && !(tc->is_array() && tc->size() == 0))
+            return B("tool calls are not supported", p + ".tool_calls");
+        r.messages.push_back(std::move(cm));
+    }
+    // sampling
+    auto num = [&](const char* k, double lo, double hi, bool lo_open, bool hi_open, float& out) -> bool {
+        const Json* v = present(k);
+        if (!v) return true;
+        if (!v->is_number()) return B(std::string("'") + k + "' must be a number", k);
+        double d = v->as_double();
+        if (v->is_int()) d = (double)v->as_i64();
+        // the range is checked on the float the generator receives: 1e-60 is > 0 as a double and 0 as a float
+        float f = std::isfinite(d) && std::fabs(d) < 1e30 ? (float)d : NAN;
+        if (!std::isfinite(f) || d < lo || d > hi || (lo_open && (d == lo || f == (float)lo)) || (hi_open && (d == hi || f == (float)hi)))
+            return B(strf("'%s' must be in %c%g, %g%c", k, lo_open ? '(' : '[', lo, hi, hi_open ? ')' : ']'), k);
+        out = f;
+        return true;
+    };
+    r.temperature = info.default_temperature;
+    r.top_p = info.default_top_p;
+    r.min_p = info.default_min_p;
+    if (!num("temperature", 0, 2, false, false, r.temperature)) return false;
+    if (!num("top_p", 0, 1, true, false, r.top_p)) return false;
+    if (!num("min_p", 0, 1, false, true, r.min_p)) return false;
+    if (const Json* v = present("top_k")) {
+        if (!v->is_int() || v->as_i64() < 0 || v->as_i64() > (1 << 30)) return B("'top_k' must be an integer >= 0", "top_k");
+        r.top_k = (int)v->as_i64();
+    }
+    if (const Json* v = present("seed")) {
+        if (!v->is_int()) return B("'seed' must be an integer", "seed");
+        r.has_seed = true;
+        r.seed = (unsigned long long)v->as_i64();
+    }
+    // length
+    int cap = opt.max_tokens_cap > 0 ? opt.max_tokens_cap : info.context_length;
+    if (cap < 1) cap = 1;
+    long long mt = info.default_max_tokens;
+    bool mt_given = false;
+    for (const char* k : {"max_completion_tokens", "max_tokens"}) {
+        const Json* v = present(k);
+        if (!v) continue;
+        if (!v->is_int() || v->as_i64() < 1) return B(std::string("'") + k + "' must be an integer >= 1", k);
+        if (!mt_given) mt = v->as_i64();
+        mt_given = true;
+    }
+    r.max_tokens = (int)std::min<long long>(std::max<long long>(mt, 1), cap);
+    // effort
+    r.reasoning_effort = info.default_effort;
+    if (const Json* v = present("reasoning_effort")) {
+        if (!v->is_string() || (v->as_string() != "low" && v->as_string() != "high" && v->as_string() != "max"))
+            return B("'reasoning_effort' must be \"low\", \"high\" or \"max\"", "reasoning_effort");
+        r.reasoning_effort = v->as_string();
+    }
+    // streaming
+    if (const Json* v = present("stream")) {
+        if (!v->is_bool()) return B("'stream' must be a boolean", "stream");
+        r.stream = v->as_bool();
+    }
+    if (const Json* v = present("stream_options")) {
+        if (!v->is_object()) return B("'stream_options' must be an object", "stream_options");
+        if (const Json* u = v->find("include_usage"); u && !u->is_null()) {
+            if (!u->is_bool()) return B("'stream_options.include_usage' must be a boolean", "stream_options.include_usage");
+            include_usage = u->as_bool();
+        }
+    }
+    // neutral-only parameters
+    if (const Json* v = present("n"); v && !(v->is_int() && v->as_i64() == 1)) return B("only n = 1 is supported", "n");
+    if (const Json* v = present("stop"); v && !((v->is_string() && v->as_string().empty()) || (v->is_array() && v->size() == 0)))
+        return B("stop sequences are not supported", "stop");
+    for (const char* k : {"presence_penalty", "frequency_penalty"})
+        if (const Json* v = present(k); v && !(v->is_number() && (v->is_int() ? v->as_i64() == 0 : v->as_double() == 0.0)))
+            return B(std::string("'") + k + "' is not supported (only 0)", k);
+    if (const Json* v = present("logprobs"); v && !(v->is_bool() && !v->as_bool())) return B("logprobs are not supported", "logprobs");
+    if (const Json* v = present("tools"); v && !(v->is_array() && v->size() == 0)) return B("tools are not supported", "tools");
+    if (const Json* v = present("logit_bias"); v && !(v->is_object() && v->size() == 0)) return B("logit_bias is not supported", "logit_bias");
+    if (const Json* v = present("response_format")) {
+        const Json* t = v->is_object() ? v->find("type") : nullptr;
+        if (!t || !t->is_string() || t->as_string() != "text") return B("only response_format {\"type\":\"text\"} is supported", "response_format");
+    }
+    return true;
+}
+
+static std::string usage_json(const Usage& u) {
+    std::string r = strf("{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+                         "\"completion_tokens_details\":{\"reasoning_tokens\":%d}",
+                         u.prompt_tokens, u.completion_tokens, u.prompt_tokens + u.completion_tokens, u.cached_tokens, u.reasoning_tokens);
+    if (!u.engine_json.empty()) r += ",\"engine\":" + u.engine_json;      // the generator's statistics (numbers only)
+    return r + "}";
+}
+static const char* finish_str(FinishReason f) { return f == FinishReason::Length ? "length" : "stop"; }
+
+void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
+    n_chat++;
+    // ---- content type
+    const std::string* ct = rq.header("content-type");
+    {
+        bool ok = false;
+        if (ct) {
+            std::string v = http::to_lower(*ct);
+            size_t semi = v.find(';');
+            std::string mt = v.substr(0, semi);
+            while (!mt.empty() && (mt.back() == ' ' || mt.back() == '\t')) mt.pop_back();
+            ok = mt == "application/json";
+            if (ok && semi != std::string::npos) {
+                std::string prm = v.substr(semi + 1);
+                prm.erase(std::remove_if(prm.begin(), prm.end(), [](char c) { return c == ' ' || c == '\t' || c == '"'; }), prm.end());
+                if (prm.compare(0, 8, "charset=") == 0 && prm != "charset=utf-8") ok = false;
+            }
+        }
+        if (!ok) { n_err++; return send_error(ex, 415, "Content-Type must be application/json (UTF-8)"); }
+    }
+    // ---- JSON
+    std::string verr = json_validate(rq.body);
+    if (!verr.empty()) { n_err++; return send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json"); }
+    Json root = Json::parse(rq.body.data(), rq.body.size());
+    std::string().swap(rq.body);     // a large prompt is not kept twice while the request waits and runs
+    auto job = std::make_shared<Job>();
+    BadParam bad;
+    if (!parse_chat(root, job->req, job->include_usage, bad)) { n_err++; return send_error(ex, 400, bad.msg, bad.param); }
+    root = Json();                  // release the DOM (the prompt is now held once, in job->req)
+    std::string why = gen.check(job->req);
+    if (!why.empty()) { n_err++; return send_error(ex, 400, why, "messages", "invalid_conversation"); }
+    job->req.id = new_id();
+    job->created = (long long)std::time(nullptr);
+    job->peer = rq.peer;
+    // ---- queue
+    {
+        std::lock_guard<std::mutex> g(qm);
+        bool full = stopping || (int)queue.size() >= std::max(opt.max_queue, 0) + (current ? 0 : 1);
+        if (!full) queue.push_back(job);
+        else {
+            n_busy++;
+            // fall through to the 503 below (outside the lock)
+            job.reset();
+        }
+    }
+    if (!job) {
+        log(strf("%s busy: 503 (queue full)", rq.peer.c_str()));
+        return send_error(ex, 503, "the server is busy (generation queue full); retry later", "", "server_busy", {{"Retry-After", "1"}});
+    }
+    qcv.notify_all();
+    // ---- wait for events while watching the client
+    const ChatRequest& r = job->req;
+    std::string content, reasoning, head;
+    bool started = false, ended = false, client_left = false;
+    auto chunk = [&](const std::string& delta, const char* fin) {
+        std::string s = "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
+                        ",\"model\":" + jq(info.model_id) + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" +
+                        (fin ? std::string("\"") + fin + "\"" : std::string("null")) + "}]}\n\n";
+        return s;
+    };
+    auto abandon = [&]() {
+        job->cancel = true;
+        std::lock_guard<std::mutex> g(qm);
+        auto it = std::find(queue.begin(), queue.end(), job);
+        if (it != queue.end()) queue.erase(it);
+    };
+    std::deque<Ev> evs;
+    auto last_probe = Clock::now();
+    while (!ended) {
+        {
+            std::unique_lock<std::mutex> lk(job->m);
+            job->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return !job->evs.empty(); });
+            evs.swap(job->evs);
+        }
+        // watch the client at least every 50 ms, also while events keep flowing (a non-streaming request sends
+        // nothing until the end, so only the probe can see that its client went away)
+        if (evs.empty() || Clock::now() - last_probe >= std::chrono::milliseconds(50)) {
+            last_probe = Clock::now();
+            if (ex.stopping()) {
+                abandon();
+                n_cancel++;
+                if (!ex.responded()) send_error(ex, 503, "server shutting down");
+                return;
+            }
+            if (ex.client_gone()) { client_left = true; break; }
+        }
+        if (evs.empty()) continue;
+        std::string out;     // SSE bytes of this batch
+        while (!evs.empty()) {
+            Ev e = std::move(evs.front());
+            evs.pop_front();
+            // merge consecutive deltas of the same kind
+            while ((e.k == Ev::CONTENT || e.k == Ev::REASONING) && !evs.empty() && evs.front().k == e.k) {
+                e.text += evs.front().text;
+                evs.pop_front();
+            }
+            if (e.k == Ev::ERROR) {
+                ended = true;
+                n_err++;
+                log(strf("%s %s error %d: %s", r.id.c_str(), job->peer.c_str(), e.status, e.text.c_str()));
+                if (!r.stream || !ex.streaming()) { send_error(ex, e.status, e.text, "", e.code); return; }
+                out += "data: " + err_body(e.text, err_type(e.status), "", e.code) + "\n\ndata: [DONE]\n\n";
+                break;
+            }
+            if (r.stream && !started) {
+                started = true;
+                if (!ex.begin_stream(200, "text/event-stream; charset=utf-8", {{"Cache-Control", "no-cache"}, {"X-Accel-Buffering", "no"}})) {
+                    client_left = true;
+                    break;
+                }
+                out += chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
+            }
+            started = true;
+            if (e.k == Ev::CONTENT || e.k == Ev::REASONING) {
+                if (r.stream) out += chunk(std::string(e.k == Ev::CONTENT ? "{\"content\":" : "{\"reasoning_content\":") + jq(e.text) + "}", nullptr);
+                else (e.k == Ev::CONTENT ? content : reasoning) += e.text;
+                continue;
+            }
+            // FINISH
+            ended = true;
+            n_done++;
+            double sec = std::chrono::duration<double>(Clock::now() - job->t_start).count();
+            log(strf("%s %s %s msgs=%zu -> %s, %d prompt (%d cached) + %d generated tokens, %.2f s", r.id.c_str(), job->peer.c_str(),
+                     r.stream ? "stream" : "json", r.messages.size(), finish_str(e.why), e.usage.prompt_tokens, e.usage.cached_tokens,
+                     e.usage.completion_tokens, sec));
+            if (r.stream) {
+                out += chunk("{}", finish_str(e.why));
+                if (job->include_usage)
+                    out += "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
+                           ",\"model\":" + jq(info.model_id) + ",\"choices\":[],\"usage\":" + usage_json(e.usage) + "}\n\n";
+                out += "data: [DONE]\n\n";
+            } else {
+                std::string b = "{\"id\":\"" + r.id + "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(job->created) +
+                                ",\"model\":" + jq(info.model_id) + ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+                                jq(content);
+                if (!reasoning.empty()) b += ",\"reasoning_content\":" + jq(reasoning);
+                b += "},\"finish_reason\":\"" + std::string(finish_str(e.why)) + "\"}],\"usage\":" + usage_json(e.usage) + "}";
+                ex.respond(200, "application/json", b);
+                return;
+            }
+            break;
+        }
+        if (client_left) break;
+        if (r.stream && !out.empty()) {
+            if (!ex.send_chunk(out)) { client_left = true; break; }
+        }
+        if (ended && r.stream) ex.end_stream();
+    }
+    if (client_left) {
+        abandon();
+        if (!ended) {          // (ended: the generation was complete and already counted; only its last bytes were lost)
+            n_cancel++;
+            log(strf("%s %s client disconnected: generation cancelled", r.id.c_str(), job->peer.c_str()));
+        }
+        ex.close_after();
+        // the client is gone: whatever is attempted here fails silently; it only keeps the HTTP layer from adding a 500
+        if (!ex.responded()) ex.respond(503, "application/json", err_body("client disconnected", "server_error"));
+    }
+}
+
+// ================================================================================================ ApiServer
+ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, opt)) {
+    m_->info = gen.info();
+    m_->host_check = opt.check_host && http::is_loopback_address(opt.http.bind);
+    // every running or queued chat request holds an I/O thread while it waits: keep 3 more for /health, 503s, etc.
+    http::Options ho = opt.http;
+    ho.io_threads = std::max(ho.io_threads, std::max(opt.max_queue, 0) + 4);
+    m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) { m_->handle(rq, ex); }));
+}
+
+ApiServer::~ApiServer() { stop(); }
+
+std::string ApiServer::start() {
+    {
+        std::lock_guard<std::mutex> g(m_->qm);
+        m_->stopping = false;
+    }
+    std::string e = m_->http->start();
+    if (e.empty()) m_->log(strf("listening on http://%s:%d/", m_->opt.http.bind.find(':') != std::string::npos ? ("[" + m_->opt.http.bind + "]").c_str()
+                                                                                                                  : m_->opt.http.bind.c_str(),
+                                 m_->http->port()));
+    return e;
+}
+
+int ApiServer::port() const { return m_->http->port(); }
+
+void ApiServer::run() {
+    for (;;) {
+        std::shared_ptr<Job> j;
+        {
+            std::unique_lock<std::mutex> lk(m_->qm);
+            m_->qcv.wait(lk, [&] { return m_->stopping || !m_->queue.empty(); });
+            if (m_->stopping) {
+                m_->current.reset();
+                return;
+            }
+            j = m_->queue.front();
+            m_->queue.pop_front();
+            m_->current = j;
+        }
+        j->t_start = Clock::now();
+        if (!j->cancel) {
+            try {
+                m_->gen.chat(j->req, *j);
+            } catch (const std::exception& e) {
+                j->error(500, std::string("generator failure: ") + e.what(), "");
+            } catch (...) {
+                j->error(500, "generator failure", "");
+            }
+            if (!j->is_closed() && !j->cancel) j->error(500, "the generator returned without finishing", "");
+        }
+        {
+            std::lock_guard<std::mutex> g(m_->qm);
+            m_->current.reset();
+        }
+    }
+}
+
+void ApiServer::stop() {
+    std::lock_guard<std::mutex> sg(m_->stop_mu);
+    {
+        std::lock_guard<std::mutex> g(m_->qm);
+        m_->stopping = true;
+        for (auto& j : m_->queue) j->error(503, "server shutting down", "");
+        m_->queue.clear();
+        if (m_->current) m_->current->cancel = true;
+    }
+    m_->qcv.notify_all();
+    m_->http->stop();
+}
+
+ApiStats ApiServer::stats() const {
+    ApiStats s;
+    s.chat_requests = m_->n_chat;
+    s.completed = m_->n_done;
+    s.cancelled = m_->n_cancel;
+    s.rejected_busy = m_->n_busy;
+    s.errors = m_->n_err;
+    {
+        std::lock_guard<std::mutex> g(m_->qm);
+        s.queued = (int)m_->queue.size();
+        s.busy = m_->current != nullptr;
+    }
+    s.http = m_->http->stats();
+    return s;
+}
+
+} // namespace nc

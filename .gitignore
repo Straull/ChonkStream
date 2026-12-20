@@ -1,0 +1,53 @@
+# build outputs (build.ps1, tools\expfile\build.ps1) and the distribution folder (tools\make_dist.ps1)
+/build/
+/dist/
+
+# the derived expert-record file and other local data (never published)
+/data/
+*.ncx
+
+# created at run time by the easy-start layer: remembered local folders (start.ps1) and the engine / relay logs
+/start.settings.json
+/logs/
+
+# benchmark outputs: run reports, logs, usage-file copies, session files, assembled long prompts, score dumps
+# (bench\run_bench.ps1 writes bench\results\<date-time>\, bench\fidelity\fidelity.ps1 bench\fidelity\results\<date-set>\)
+/bench/results/
+/bench/fidelity/results/
+
+# local environment and editor / launcher settings
+/.claude/
+/.vscode/
+/.vs/
+*.local.ps1
+
+# caches and generated files
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.exe
+*.dll
+*.o
+*.obj
+*.pdb
+*.d
+
+# run-derived or model-derived files, wherever they appear: dumps, session files (nc.exe --save-session), usage
+# statistics (usage.bin next to nc.exe, and any copy), logs
+*.npz
+*.npy
+*.f32
+*.raw
+*.samp
+*.kv8
+*.ses
+*.nses
+*.rlog
+*.log
+*.err
+*usage*.bin
+
+# the model itself
+*.safetensors
+tekken.json

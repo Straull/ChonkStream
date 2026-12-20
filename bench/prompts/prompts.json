@@ -1,0 +1,20 @@
+{
+  "comment": "Benchmark prompts of bench/run_bench.ps1. A text prompt is sent as one user message (no system prompt); a conversation prompt (type conversation) is a JSON list of messages turned into token ids by bench/chatids.py. The seed fixes the sampler; the effort is the model's reasoning effort (--effort). set: standard = the suite's own prompts (also used to teach the warm usage file of the coldwarm scenario); heldout = prompts that no usage statistics of the project, and no teaching run of the suite, have ever seen.",
+  "prompts": [
+    { "id": "code",      "file": "code.txt",      "seed": 1101, "effort": "high", "language": "en", "set": "standard", "domain": "code",                "kind": "code writing (Python)" },
+    { "id": "fr",        "file": "fr.txt",        "seed": 2203, "effort": "high", "language": "fr", "set": "standard", "domain": "French",              "kind": "explanation in French" },
+    { "id": "story",     "file": "story.txt",     "seed": 3307, "effort": "low",  "language": "en", "set": "standard", "domain": "creative writing",    "kind": "short story" },
+    { "id": "math",      "file": "math.txt",      "seed": 4409, "effort": "high", "language": "en", "set": "standard", "domain": "mathematics",         "kind": "step-by-step arithmetic" },
+    { "id": "chat",      "file": "chat.json",     "seed": 4511, "effort": "low",  "language": "en", "set": "standard", "domain": "conversation",        "kind": "multi-turn conversation (3 user and 2 assistant turns)", "type": "conversation" },
+    { "id": "h_js",      "file": "h_js.txt",      "seed": 6101, "effort": "high", "language": "en", "set": "heldout",  "domain": "code",                "kind": "code writing (JavaScript)" },
+    { "id": "h_c",       "file": "h_c.txt",       "seed": 6203, "effort": "high", "language": "en", "set": "heldout",  "domain": "code",                "kind": "code writing (C)" },
+    { "id": "h_math",    "file": "h_math.txt",    "seed": 6307, "effort": "high", "language": "en", "set": "heldout",  "domain": "mathematics",         "kind": "optimisation with a derivative" },
+    { "id": "h_science", "file": "h_science.txt", "seed": 6409, "effort": "high", "language": "en", "set": "heldout",  "domain": "science explanation", "kind": "science explanation" },
+    { "id": "h_chat",    "file": "h_chat.txt",    "seed": 6511, "effort": "low",  "language": "en", "set": "heldout",  "domain": "conversation",        "kind": "everyday conversation" },
+    { "id": "h_fr",      "file": "h_fr.txt",      "seed": 6613, "effort": "low",  "language": "fr", "set": "heldout",  "domain": "French",              "kind": "practical message in French" },
+    { "id": "h_summary", "file": "h_summary.txt", "seed": 6719, "effort": "low",  "language": "en", "set": "heldout",  "domain": "summarisation",       "kind": "summary of a short passage" },
+    { "id": "h_json",    "file": "h_json.txt",    "seed": 6823, "effort": "low",  "language": "en", "set": "heldout",  "domain": "structured output",   "kind": "JSON extraction" },
+    { "id": "h_poem",    "file": "h_poem.txt",    "seed": 6929, "effort": "low",  "language": "en", "set": "heldout",  "domain": "creative writing",    "kind": "poem" },
+    { "id": "h_advice",  "file": "h_advice.txt",  "seed": 7031, "effort": "high", "language": "en", "set": "heldout",  "domain": "practical advice",    "kind": "practical advice" }
+  ]
+}
