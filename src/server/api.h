@@ -142,6 +142,7 @@ struct GeneratorInfo {
     int default_max_tokens = 1024;
     std::string default_effort = "high";
     float default_temperature = 1.0f, default_top_p = 1.0f, default_min_p = 0.0f;
+    bool vision = false;                 // true when the loaded model has a vision encoder
 };
 
 class Generator {
@@ -167,6 +168,7 @@ struct ApiOptions {
     int max_tokens_cap = 0;              // 0 = GeneratorInfo::context_length
     bool serve_page = true;              // GET /
     std::string page_html;               // GET / body; "" = the built-in page (chat_page_html()); same headers either way
+    std::string workspace_dir;           // "" = disabled; else on-disk store for /api/{projects,conversations,files}
     // "" = none; else a JSON object text sent as the "engine" member of /health. Called on I/O threads, concurrently
     // with the generator: it must only read data that is safe to read from any thread (atomics).
     std::function<std::string()> health_extra;

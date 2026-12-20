@@ -17,6 +17,25 @@ struct BlockSpec {
     int moe_ord = -1;      // ordinal among MoE blocks, -1 if the block has no MoE
 };
 
+struct VisionConfig {
+    int hidden_size = 2048;
+    int intermediate_size = 6144;
+    int num_layers = 30;
+    int num_heads = 16;
+    int head_dim = 128;
+    int num_channels = 3;
+    int patch_size = 14;
+    int spatial_merge_size = 2;
+    int max_image_size = 1540;
+    f32 rope_theta = 10000.0f;
+    f32 norm_eps = 1e-5f;
+    bool pre_mm_projector_norm = true;
+    bool gelu_tanh = true;
+    int image_token_id = 10;
+    int image_break_token_id = 12;
+    int image_end_token_id = 13;
+};
+
 struct ModelConfig {
     int dim = 0, vocab = 0, n_slots = 0, n_blocks = 0, n_streams = 0;
     f32 norm_eps = 0, max_forget = 0, act_clamp = 0;
@@ -30,6 +49,8 @@ struct ModelConfig {
     f32 routed_scale = 0;
     bool bias_in_score_space = true;
     bool has_mtp = false;
+    bool has_vision = false;
+    VisionConfig vision;
 
     // ---- additions
     std::string pattern;               // hybrid_layer_pattern

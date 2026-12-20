@@ -144,6 +144,9 @@ struct Request {
     const i32* ids = nullptr;
     int n = 0;                     // tokens at positions pos0 .. pos0+n-1
     int pos0 = 0;                  // must equal attn_len() of every attention core (checked)
+    // optional precomputed [cfg.dim] fp32 embeddings overriding token-id lookups at specific rows (non-null entries
+    // replace tok_embeddings[ids[i]] verbatim, used for multimodal image patch vectors)
+    const f32* const* embed_override = nullptr;
     // rows (relative to pos0, ascending) whose final hidden h = RMSNorm(sum r_out S) * g_out is wanted -> h_out[n_h][dim]
     const int* h_rows = nullptr;
     int n_h = 0;

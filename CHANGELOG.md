@@ -1,5 +1,23 @@
 # Changes
 
+## Unreleased (UI redesign, workspace & Pixtral vision)
+
+- **Native Pixtral vision encoder on GPU** (`src/vision/vision.*`, `src/vision/img_decode.*`): encodes images on CUDA
+  using the checkpoint's 3.34 GB Pixtral ViT + `PatchMerger` + `VisionLanguageAdapter` weights by borrowing temporary
+  VRAM from the expert slab (`Engine::borrow_vram_begin` / `borrow_vram_end`) and streaming one ViT layer at a time
+  (zero permanent VRAM or RAM overhead for text-only conversations). Decodes PNG/JPEG/BMP/GIF/WebP/TIFF without third-party
+  dependencies via Windows Imaging Component (isolated behind `#ifdef _WIN32`).
+- **Multimodal ingestion & OpenAI `image_url` API**: `Engine::ingest`, `prefill::Request` and `Engine::step_embed`
+  accept precomputed `[dim]` fp32 patch vectors at `[IMG]` token positions alongside `[IMG_BREAK]` / `[IMG_END]`.
+  `POST /v1/chat/completions` accepts OpenAI `{"type":"image_url","image_url":{"url":"data:image/...;base64,..."}}`
+  parts when the loaded model includes vision weights, with an in-memory LRU image embedding cache and multimodal-safe
+  prefix caching.
+- **Local on-disk workspace API** (`src/server/store.*`, `--workspace-dir DIR|off`, default `data\workspace`):
+  `/api/projects`, `/api/conversations` and `/api/files` with atomic writes, strict ID validation and Bearer key support.
+- **Refreshed minimalist chat UI** (`web/chat.html`): collapsible sidebar with conversation manager (search, rename,
+  delete, export MD/JSON), project manager (shared system instructions and shared project files), file & image attachments
+  via picker, drag-and-drop or clipboard paste (`Ctrl+V`), image lightbox, and live engine telemetry.
+
 ## 1.0.1
 
 - **The fast ingestion pass now runs at default settings.** In 1.0 the layer-major pass required 2.5 GB of RAM to

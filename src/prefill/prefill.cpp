@@ -527,11 +527,16 @@ void Prefill::Impl::run(const Request& rq) {
         for (int k = 0; k < n_mb; k++) {
             service();
             const int r0 = k * m, mr = mb_rows(k);
-            std::vector<int> uniq(rq.ids + s0 + r0, rq.ids + s0 + r0 + mr);
+            std::vector<int> uniq;
+            uniq.reserve((size_t)mr);
+            for (int i = 0; i < mr; i++) {
+                const int gi = s0 + r0 + i;
+                if (!rq.embed_override || !rq.embed_override[gi]) uniq.push_back(rq.ids[gi]);
+            }
             std::sort(uniq.begin(), uniq.end());
             uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
             std::vector<std::vector<f32>> rows(uniq.size(), std::vector<f32>((size_t)H));
-            {
+            if (!uniq.empty()) {
                 const int nt = std::max(1, std::min(8, (int)uniq.size() / 16));
                 std::vector<std::thread> th;
                 for (int t = 0; t < nt; t++)
@@ -539,8 +544,13 @@ void Prefill::Impl::run(const Request& rq) {
                 for (auto& x : th) x.join();
             }
             for (int i = 0; i < mr; i++) {
-                const size_t u = (size_t)(std::lower_bound(uniq.begin(), uniq.end(), rq.ids[s0 + r0 + i]) - uniq.begin());
-                memcpy(emb_pin + (size_t)i * H, rows[u].data(), (size_t)H * 4);
+                const int gi = s0 + r0 + i;
+                if (rq.embed_override && rq.embed_override[gi]) {
+                    memcpy(emb_pin + (size_t)i * H, rq.embed_override[gi], (size_t)H * 4);
+                } else {
+                    const size_t u = (size_t)(std::lower_bound(uniq.begin(), uniq.end(), rq.ids[gi]) - uniq.begin());
+                    memcpy(emb_pin + (size_t)i * H, rows[u].data(), (size_t)H * 4);
+                }
             }
             gpu::upload(aX, emb_pin, (size_t)mr * H * 4);          // synchronous: emb_pin may be reused at once
             gpu::streams_init_batch(rowp(S, (size_t)r0, 3 * (size_t)H), aX, mr, H);

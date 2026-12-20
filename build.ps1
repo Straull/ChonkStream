@@ -51,7 +51,7 @@ $extraLibs = @{ 'xf_expfile' = @('-lbcrypt', '-lsynchronization'); 't_expfile' =
 $alias = @{ 'test' = 't_engine'; 'canon' = 't_canon'; 'kvadv' = 't_kvadv'; 'tier' = 't_tier'; 'npzw' = 't_npzw'; 'ingest' = 't_ingest'; 'xfadv' = 't_xfadv' }
 # tests that need neither the model nor a generated file, with their arguments ({out} = a scratch folder under build\)
 $checkList = @(
-    @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_load', '--no-real'), @('t_base'), @('t_stream'),
+    @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_base'), @('t_stream'),
     @('t_attnb'), @('t_attn'), @('t_gdp'), @('t_gemm'), @('t_engine')
 )
 
@@ -145,6 +145,10 @@ function Get-Libs([string]$name, [string[]]$srcs) {
         $t = [System.IO.File]::ReadAllText($s)
         if ($t -match '#\s*include\s*<winsock2\.h>' -and $libs -notcontains '-lws2_32') { $libs += '-lws2_32' }
         if ($t -match '#\s*include\s*<bcrypt\.h>' -and $libs -notcontains '-lbcrypt') { $libs += '-lbcrypt' }
+        if ($t -match '#\s*include\s*<wincodec\.h>') {
+            if ($libs -notcontains '-lwindowscodecs') { $libs += '-lwindowscodecs' }
+            if ($libs -notcontains '-lole32') { $libs += '-lole32' }
+        }
     }
     return $libs
 }

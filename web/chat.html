@@ -1,954 +1,2632 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="auto">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ChonkStream chat</title>
-<!-- ChonkStream chat page. One self-contained file: no network, no framework, no external resource. It talks only to
-     the server it was opened from (start.ps1 serves it at http://127.0.0.1:8080/). The model's text is always inserted
-     as text, never as HTML. The statistics strip shows whatever the server sends and hides
-     the rest. -->
+<title>ChonkStream</title>
 <style>
-:root{color-scheme:light;
-  --bg:#f6f6f3;--panel:#ffffff;--fg:#1d2126;--mut:#646b73;--faint:#8b9199;--line:#e0e2e5;--user:#e8eef8;--acc:#2a5db0;--acc-fg:#fff;
-  --acc-soft:#e3ebf8;--code:#f1f2f4;--codehead:#e7e9ec;--ok:#2e8b57;--warn:#b7791f;--bad:#c0392b;--focus:#2a5db0;
-  --shadow:0 1px 2px rgba(0,0,0,.05),0 2px 8px rgba(0,0,0,.04);--spark:#2a5db0}
-:root[data-theme=dark]{color-scheme:dark;
-  --bg:#141518;--panel:#1c1d21;--fg:#e7e7e9;--mut:#a0a6ad;--faint:#7b8189;--line:#2f3237;--user:#243149;--acc:#74a2f2;--acc-fg:#0d1117;
-  --acc-soft:#22304a;--code:#23252a;--codehead:#2b2e34;--ok:#4cc38a;--warn:#e0a33a;--bad:#ef6b5e;--focus:#8fb4ff;--shadow:none;--spark:#74a2f2}
-@media (prefers-color-scheme:dark){:root[data-theme=auto]{color-scheme:dark;
-  --bg:#141518;--panel:#1c1d21;--fg:#e7e7e9;--mut:#a0a6ad;--faint:#7b8189;--line:#2f3237;--user:#243149;--acc:#74a2f2;--acc-fg:#0d1117;
-  --acc-soft:#22304a;--code:#23252a;--codehead:#2b2e34;--ok:#4cc38a;--warn:#e0a33a;--bad:#ef6b5e;--focus:#8fb4ff;--shadow:none;--spark:#74a2f2}}
-*{box-sizing:border-box}
-html,body{height:100%}
-body{margin:0;font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--fg);background:var(--bg);
-  display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
-button,input,select,textarea{font:inherit;color:inherit}
-button{cursor:pointer;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 12px}
-button:hover{border-color:var(--faint)}
-button:disabled{opacity:.45;cursor:default}
-button.primary{background:var(--acc);color:var(--acc-fg);border-color:var(--acc);font-weight:600}
-button.small{padding:2px 9px;font-size:12.5px;border-radius:6px;color:var(--mut)}
-button.ghost{background:transparent;border-color:transparent;color:var(--mut)}
-button.ghost:hover{border-color:var(--line);color:var(--fg)}
-:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-kbd{font:12px ui-monospace,"Cascadia Mono",Consolas,monospace;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;background:var(--panel)}
-
-/* ---------------------------------------------------------------- header */
-header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
-.brand{display:flex;align-items:center;gap:10px;min-width:0}
-.mark{width:26px;height:26px;flex:none;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:3px}
-.mark i{border-radius:3px;background:var(--acc)}
-.mark i:nth-child(2){opacity:.55}.mark i:nth-child(3){opacity:.3}.mark i:nth-child(4){opacity:.8}
-.brand .names{display:flex;flex-direction:column;line-height:1.2;min-width:0}
-.brand b{font-size:16.5px;letter-spacing:.01em}
-.brand span{color:var(--mut);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#status{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mut);flex:1;min-width:200px;justify-content:center}
-#dot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
-#dot.ok{background:var(--ok)}#dot.warn{background:var(--warn)}#dot.bad{background:var(--bad)}
-#dot.warn{animation:pulse 1.4s ease-in-out infinite}
-@keyframes pulse{50%{opacity:.35}}
-.actions{display:flex;gap:6px}
-
-/* ---------------------------------------------------------------- statistics strip */
-#strip{border-bottom:1px solid var(--line);background:var(--bg);padding:8px 18px}
-#strip[hidden]{display:none}
-.tiles{max-width:1100px;margin:0 auto;display:flex;flex-wrap:wrap;gap:6px 34px;align-items:flex-end}
-.group{display:flex;gap:4px 20px;align-items:flex-end;min-width:0;flex-wrap:wrap}
-.group[hidden]{display:none}
-.tile{display:flex;flex-direction:column;min-width:0}
-.tile[hidden]{display:none}
-.tile .v{font:600 15.5px/1.25 ui-monospace,"Cascadia Mono",Consolas,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
-.tile .v small{font-size:11.5px;font-weight:400;color:var(--mut)}
-.tile .l{font-size:11px;color:var(--mut);white-space:nowrap;letter-spacing:.01em}
-.tile.lead .v{font-size:20px;color:var(--acc)}
-.tile.idle .v{color:var(--faint)}
-.livebadge,.glabel{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.07em;align-self:center;width:8.2em;white-space:nowrap}
-.livebadge i{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:none}
-.livebadge.on i{background:var(--ok);animation:pulse 1.2s ease-in-out infinite}
-.livebadge.on{color:var(--ok);font-weight:600}
-#spark{width:96px;height:30px;display:block;align-self:center}
-
-/* ---------------------------------------------------------------- settings */
-#settings{border-bottom:1px solid var(--line);background:var(--panel);padding:14px 18px;max-height:65vh;overflow-y:auto}
-#settings[hidden]{display:none}
-.grid{max-width:860px;margin:0 auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px 22px}
-.field{display:flex;flex-direction:column;gap:5px}
-.field>label,.field>.lbl{font-weight:600;font-size:13px}
-.hint{color:var(--mut);font-size:12.5px}
-.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;width:max-content;max-width:100%}
-.seg label{padding:5px 11px;cursor:pointer;font-size:13.5px;border-right:1px solid var(--line)}
-.seg label:last-child{border-right:0}
-.seg input{position:absolute;opacity:0;pointer-events:none}
-.seg input:checked+span{font-weight:600;color:var(--acc)}
-.seg label:has(input:checked){background:var(--acc-soft)}
-.seg label:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:-2px}
-select,input[type=password],input[type=text],textarea.sys{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 8px}
-textarea.sys{resize:vertical;min-height:58px;width:100%}
-.full{grid-column:1/-1}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-
-/* ---------------------------------------------------------------- conversation */
-main{flex:1;overflow-y:auto;padding:22px 18px 10px}
-.wrap{max-width:820px;margin:0 auto;display:flex;flex-direction:column;gap:22px}
-#empty{text-align:center;margin:8vh auto 0;padding:0 8px;max-width:640px}
-#empty .mark{width:40px;height:40px;gap:4px;margin:0 auto 14px}
-#empty .mark i{border-radius:5px}
-#empty h1{font-size:24px;font-weight:650;margin:0 0 8px;letter-spacing:-.01em}
-#empty p{color:var(--mut);margin:0 auto 22px;max-width:560px}
-.examples{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;text-align:left}
-.examples button{text-align:left;padding:11px 14px;border-radius:12px;background:var(--panel);box-shadow:var(--shadow);line-height:1.4;font-size:14px}
-.examples button b{display:block;font-size:12px;font-weight:600;color:var(--acc);margin-bottom:3px;letter-spacing:.02em}
-.examples button:hover{border-color:var(--acc)}
-#empty .keys{margin-top:20px;font-size:12.5px;color:var(--faint)}
-.msg{display:flex;flex-direction:column;gap:8px;min-width:0}
-.msg.user{align-items:flex-end}
-.msg.user .bubble{background:var(--user);border-radius:16px 16px 4px 16px;padding:9px 14px;max-width:80%;white-space:pre-wrap;overflow-wrap:anywhere}
-.who{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--fg)}
-.who .mark{width:18px;height:18px;gap:2px}
-.who .mark i{border-radius:2px}
-.msg.assistant .bubble{overflow-wrap:anywhere;min-width:0;padding-left:26px;font-size:15.5px;line-height:1.65}
-.bubble>:first-child{margin-top:0}.bubble>:last-child{margin-bottom:0}
-.bubble p{margin:0 0 .8em;white-space:pre-wrap}
-.bubble h3{font-size:1.06em;margin:1.1em 0 .45em}
-.bubble ul,.bubble ol{margin:0 0 .8em;padding-left:1.5em}
-.bubble li{white-space:pre-wrap;margin:.15em 0}
-.bubble strong{font-weight:650}
-.bubble code{background:var(--code);border-radius:4px;padding:.08em .36em;font:.86em/1.4 ui-monospace,"Cascadia Mono","Cascadia Code",Consolas,monospace}
-.codeblock{margin:0 0 .9em;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--code)}
-.codeblock .chead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 6px 3px 12px;background:var(--codehead);font-size:12px;color:var(--mut)}
-.codeblock .chead button{background:transparent}
-.codeblock pre{padding:11px 14px;overflow-x:auto;margin:0;font:13.2px/1.55 ui-monospace,"Cascadia Mono","Cascadia Code",Consolas,monospace;white-space:pre;tab-size:4}
-.codeblock pre code{background:none;padding:0;font:inherit}
-.think{font-size:13.5px;color:var(--mut);margin-left:26px}
-.think summary{cursor:pointer;width:max-content;max-width:100%;list-style:none;display:flex;align-items:center;gap:6px;padding:2px 8px 2px 4px;border-radius:6px}
-.think summary::-webkit-details-marker{display:none}
-.think summary:hover{background:var(--code)}
-.think summary::before{content:"";width:0;height:0;border-left:5px solid currentColor;border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform .15s}
-.think[open] summary::before{transform:rotate(90deg)}
-.think .tbody{white-space:pre-wrap;border-left:2px solid var(--line);padding:4px 0 4px 12px;margin:6px 0 2px 6px;max-height:40vh;overflow-y:auto;font-size:13px;line-height:1.55}
-.think.live summary{color:var(--fg)}
-.dots::after{content:"";animation:dots 1.2s steps(4) infinite}
-@keyframes dots{0%{content:""}25%{content:"."}50%{content:".."}75%{content:"..."}}
-.foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12.5px;color:var(--faint);padding-left:26px}
-.note{font-size:13px;border-radius:8px;padding:6px 10px;background:var(--code);margin-left:26px}
-.note.bad{color:var(--bad)}
-.cursor::after{content:"\258D";animation:blink 1s steps(2) infinite;color:var(--acc);margin-left:1px}
-@keyframes blink{50%{opacity:0}}
-
-/* ---------------------------------------------------------------- composer */
-footer{background:var(--bg);padding:6px 18px 14px}
-form{max-width:820px;margin:0 auto;display:flex;gap:8px;align-items:flex-end;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:6px 6px 6px 4px;box-shadow:var(--shadow)}
-form:focus-within{border-color:var(--acc)}
-#input{flex:1;resize:none;min-height:40px;max-height:40vh;border:0;outline:0;padding:8px 10px;background:transparent;line-height:1.45}
-#input:focus-visible{outline:0}
-#send{height:38px;min-width:76px;border-radius:10px}
-#meta{max-width:820px;margin:6px auto 0;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:0 6px}
-
-@media (max-width:640px){
-  header{padding:8px 10px;gap:8px}#status{order:3;flex-basis:100%;justify-content:flex-start}
-  .brand span{max-width:52vw}
-  #strip{padding:6px 10px}
-  .tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 10px}
-  .group{display:contents}
-  .tile .v{font-size:14px}.tile.lead .v{font-size:16px}.tile .l{font-size:10.5px;overflow:hidden;text-overflow:ellipsis}
-  #spark,.livebadge,.glabel,#tTok,#tRes,#tRam,#tSsd .v small{display:none!important}
-  .actions button{padding:5px 9px}.wide{display:none}
-  main{padding:14px 10px 6px}footer{padding:4px 8px 10px}
-  .examples{grid-template-columns:1fr}
-  .msg.user .bubble{max-width:94%}.msg.assistant .bubble,.think,.foot,.note{padding-left:0;margin-left:0}
-  .hint.keys{display:none}
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f7;
+  --panel: #ffffff;
+  --sidebar: #f2f3f5;
+  --soft: #eceef1;
+  --hover: #e6e8ec;
+  --bd: #e1e3e8;
+  --bd2: #cfd3db;
+  --fg: #1b1c1f;
+  --mut: #6b6e76;
+  --acc: #2563eb;
+  --acc-soft: rgba(37, 99, 235, 0.10);
+  --user-bg: #e9effd;
+  --user-bd: #d4e0fb;
+  --code-bg: #f3f4f6;
+  --err: #dc2626;
+  --ok: #16a34a;
+  --warn: #d97706;
+  --vram: #2563eb;
+  --ram: #10b981;
+  --ssd: #f59e0b;
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.08);
+  --r: 12px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
 }
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111214;
+    --panel: #18191d;
+    --sidebar: #141518;
+    --soft: #22242a;
+    --hover: #272a31;
+    --bd: #282b33;
+    --bd2: #363a45;
+    --fg: #eceef2;
+    --mut: #9499a6;
+    --acc: #60a5fa;
+    --acc-soft: rgba(96, 165, 250, 0.14);
+    --user-bg: #1c2740;
+    --user-bd: #283a61;
+    --code-bg: #131418;
+    --err: #f87171;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --vram: #60a5fa;
+    --ram: #34d399;
+    --ssd: #fbbf24;
+    --shadow: 0 10px 32px rgba(0, 0, 0, 0.42);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #111214;
+  --panel: #18191d;
+  --sidebar: #141518;
+  --soft: #22242a;
+  --hover: #272a31;
+  --bd: #282b33;
+  --bd2: #363a45;
+  --fg: #eceef2;
+  --mut: #9499a6;
+  --acc: #60a5fa;
+  --acc-soft: rgba(96, 165, 250, 0.14);
+  --user-bg: #1c2740;
+  --user-bd: #283a61;
+  --code-bg: #131418;
+  --err: #f87171;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --vram: #60a5fa;
+  --ram: #34d399;
+  --ssd: #fbbf24;
+  --shadow: 0 10px 32px rgba(0, 0, 0, 0.42);
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body {
+  font: 14.5px/1.55 var(--font);
+  color: var(--fg);
+  background: var(--bg);
+  display: flex;
+}
+
+button, input, select, textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+}
+button:hover:not(:disabled) { background: var(--hover); }
+button:disabled { opacity: 0.45; cursor: default; }
+button.btn {
+  background: var(--panel);
+  border-color: var(--bd);
+}
+button.btn:hover:not(:disabled) { border-color: var(--bd2); background: var(--soft); }
+button.primary {
+  background: var(--acc);
+  color: #fff;
+  border-color: var(--acc);
+  font-weight: 500;
+}
+button.primary:hover:not(:disabled) { opacity: 0.9; background: var(--acc); }
+button.danger { color: var(--err); }
+button.danger:hover:not(:disabled) { background: rgba(220, 38, 38, 0.1); }
+button.icon {
+  padding: 6px;
+  width: 32px;
+  height: 32px;
+  justify-content: center;
+}
+input[type="text"], input[type="number"], input[type="password"], select, textarea {
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 6px 9px;
+  outline: none;
+}
+input:focus, select:focus, textarea:focus { border-color: var(--acc); }
+
+/* ------------------------------------------------------------------ Layout */
+#app {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------------ Sidebar */
+#sidebar {
+  width: 272px;
+  flex-shrink: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--bd);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  transition: margin-left 0.18s ease;
+  z-index: 20;
+}
+body.sb-collapsed #sidebar { margin-left: -272px; }
+
+.sb-top {
+  padding: 12px 12px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sb-brand {
+  font-weight: 650;
+  font-size: 14.5px;
+  letter-spacing: -0.01em;
+  margin-right: auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-left: 4px;
+}
+.sb-new {
+  padding: 0 12px 10px;
+}
+.sb-new button {
+  width: 100%;
+  justify-content: center;
+  padding: 7px 12px;
+  font-weight: 500;
+}
+
+.sb-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--mut);
+}
+.sb-sec-head button {
+  padding: 2px 6px;
+  font-size: 11.5px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--mut);
+}
+.sb-sec-head button:hover { color: var(--fg); }
+
+.proj-list {
+  padding: 0 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+.proj-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13.5px;
+  color: var(--fg);
+  position: relative;
+}
+.proj-item:hover { background: var(--hover); }
+.proj-item.active { background: var(--acc-soft); color: var(--acc); font-weight: 550; }
+.proj-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--mut);
+}
+.proj-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proj-cnt {
+  font-size: 11.5px;
+  color: var(--mut);
+  font-variant-numeric: tabular-nums;
+}
+.proj-edit {
+  opacity: 0;
+  padding: 2px 5px;
+  font-size: 12px;
+  border-radius: 5px;
+  color: var(--mut);
+}
+.proj-item:hover .proj-edit { opacity: 1; }
+.proj-edit:hover { color: var(--fg); background: var(--panel); }
+
+.sb-search {
+  padding: 4px 12px 8px;
+}
+.sb-search input {
+  width: 100%;
+  font-size: 13px;
+  padding: 5px 9px;
+  background: var(--panel);
+}
+
+.conv-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.conv-empty {
+  padding: 18px 12px;
+  text-align: center;
+  color: var(--mut);
+  font-size: 12.5px;
+}
+.conv-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  position: relative;
+}
+.conv-item:hover { background: var(--hover); }
+.conv-item.active { background: var(--panel); box-shadow: 0 1px 2px rgba(0,0,0,0.05); border: 1px solid var(--bd); padding: 6px 7px; }
+.conv-meta {
+  flex: 1;
+  min-width: 0;
+}
+.conv-title {
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv-sub {
+  font-size: 11.5px;
+  color: var(--mut);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 1px;
+}
+.conv-sub .tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv-acts {
+  display: none;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.conv-item:hover .conv-acts, .conv-item.active .conv-acts { display: flex; }
+.conv-acts button {
+  padding: 3px 5px;
+  font-size: 12px;
+  color: var(--mut);
+  border-radius: 5px;
+}
+.conv-acts button:hover { color: var(--fg); background: var(--soft); }
+.conv-acts button.del:hover { color: var(--err); }
+
+.sb-foot {
+  border-top: 1px solid var(--bd);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--mut);
+}
+
+/* ------------------------------------------------------------------ Main */
+#main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  position: relative;
+}
+
+header {
+  height: 50px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--bd);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.h-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+#model-name {
+  font-weight: 600;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.pill {
+  font-size: 11px;
+  font-weight: 550;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--mut);
+  white-space: nowrap;
+}
+.pill.vision {
+  background: var(--acc-soft);
+  color: var(--acc);
+}
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mut);
+  flex-shrink: 0;
+}
+.status-dot.ok { background: var(--ok); }
+.status-dot.busy { background: var(--acc); animation: pulse 1.2s infinite; }
+.status-dot.err { background: var(--err); }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+.h-spacer { flex: 1; }
+.h-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.h-effort {
+  font-size: 12.5px;
+  padding: 4px 8px;
+  height: 30px;
+}
+
+/* ------------------------------------------------------------------ Telemetry strip */
+#telemetry {
+  background: var(--panel);
+  border-bottom: 1px solid var(--bd);
+  padding: 6px 16px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--mut);
+  flex-shrink: 0;
+}
+#telemetry.hidden { display: none; }
+.tel-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.tel-val { color: var(--fg); font-weight: 550; }
+.tier-bar {
+  width: 72px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--soft);
+  overflow: hidden;
+  display: flex;
+}
+.tier-bar span { height: 100%; display: block; }
+.tier-bar .t-v { background: var(--vram); }
+.tier-bar .t-r { background: var(--ram); }
+.tier-bar .t-s { background: var(--ssd); }
+#spark { width: 64px; height: 18px; display: block; }
+
+/* ------------------------------------------------------------------ Project Context Strip */
+#proj-bar {
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--bd);
+  padding: 7px 16px;
+  display: none;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+#proj-bar.show { display: flex; }
+.pb-name { font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+.pb-files { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+  max-width: 220px;
+}
+.chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip-sz { color: var(--mut); font-size: 11px; flex-shrink: 0; }
+.chip-x {
+  padding: 0 3px;
+  font-size: 13px;
+  color: var(--mut);
+  line-height: 1;
+  border-radius: 4px;
+}
+.chip-x:hover { color: var(--err); background: transparent; }
+
+/* ------------------------------------------------------------------ Chat Log */
+#log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 16px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.empty-state {
+  margin: auto;
+  max-width: 480px;
+  text-align: center;
+  color: var(--mut);
+  padding: 24px 12px;
+}
+.empty-state h2 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--fg);
+  letter-spacing: -0.02em;
+}
+.empty-state p { margin: 0 0 18px; font-size: 13.5px; }
+.quick-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
+.hint-btn {
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  border-radius: 999px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+  color: var(--fg);
+}
+.hint-btn:hover { border-color: var(--acc); color: var(--acc); background: var(--panel); }
+
+.msg-wrap {
+  max-width: 820px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+.msg-wrap.user { align-items: flex-end; }
+.msg-wrap.assistant { align-items: flex-start; }
+
+.bubble {
+  border-radius: var(--r);
+  padding: 11px 15px;
+  max-width: 100%;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+.msg-wrap.user .bubble {
+  background: var(--user-bg);
+  border: 1px solid var(--user-bd);
+  max-width: 85%;
+  white-space: pre-wrap;
+}
+.msg-wrap.assistant .bubble {
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  width: 100%;
+}
+
+.msg-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.msg-img {
+  max-width: 260px;
+  max-height: 220px;
+  border-radius: 8px;
+  border: 1px solid var(--bd);
+  cursor: zoom-in;
+  display: block;
+  object-fit: cover;
+  background: var(--soft);
+}
+.file-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+  cursor: pointer;
+}
+.file-badge:hover { border-color: var(--acc); }
+
+/* Reasoning block */
+details.reason {
+  margin-bottom: 10px;
+  border: 1px solid var(--bd);
+  border-radius: 9px;
+  background: var(--bg);
+  overflow: hidden;
+}
+details.reason summary {
+  padding: 6px 11px;
+  font-size: 12.5px;
+  color: var(--mut);
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+details.reason summary:hover { color: var(--fg); }
+.reason-body {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--bd);
+  font-size: 13px;
+  color: var(--mut);
+  white-space: pre-wrap;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+/* Safe rendered markdown */
+.md p { margin: 0 0 9px; }
+.md p:last-child { margin-bottom: 0; }
+.md h1, .md h2, .md h3 { margin: 14px 0 6px; font-weight: 650; line-height: 1.3; }
+.md h1 { font-size: 1.25em; }
+.md h2 { font-size: 1.12em; }
+.md h3 { font-size: 1.02em; }
+.md ul, .md ol { margin: 4px 0 10px; padding-left: 22px; }
+.md li { margin: 2px 0; }
+.md blockquote {
+  margin: 8px 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--bd2);
+  color: var(--mut);
+}
+.md code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: var(--code-bg);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.code-blk {
+  margin: 8px 0;
+  border: 1px solid var(--bd);
+  border-radius: 9px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--bd);
+  font-size: 11.5px;
+  color: var(--mut);
+}
+.code-head button { padding: 2px 7px; font-size: 11.5px; }
+.code-blk pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12.8px;
+  line-height: 1.5;
+}
+.code-blk pre code { background: transparent; padding: 0; }
+
+.msg-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--mut);
+  flex-wrap: wrap;
+}
+.msg-foot .spacer { flex: 1; }
+.msg-foot button { padding: 2px 7px; font-size: 11.5px; color: var(--mut); }
+.msg-foot button:hover { color: var(--fg); }
+.msg-err {
+  color: var(--err);
+  font-size: 13px;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+/* ------------------------------------------------------------------ Composer */
+#composer-wrap {
+  padding: 8px 16px 14px;
+  background: var(--bg);
+  flex-shrink: 0;
+}
+.composer {
+  max-width: 820px;
+  margin: 0 auto;
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  border-radius: 14px;
+  padding: 8px 10px;
+  box-shadow: 0 2px 10px rgba(0,0,0,0.03);
+  transition: border-color 0.14s;
+}
+.composer:focus-within { border-color: var(--acc); }
+
+#pending-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 2px 2px 8px;
+}
+#pending-atts:empty { display: none; }
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px 4px 5px;
+  border-radius: 9px;
+  background: var(--soft);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+  max-width: 240px;
+}
+.att-chip img {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.att-chip .att-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mut);
+  flex-shrink: 0;
+}
+.att-info { min-width: 0; flex: 1; }
+.att-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.att-sub { display: block; font-size: 11px; color: var(--mut); }
+
+#vision-warn {
+  display: none;
+  font-size: 12px;
+  color: var(--warn);
+  padding: 0 4px 6px;
+}
+#vision-warn.show { display: block; }
+
+.comp-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+#input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  resize: none;
+  min-height: 36px;
+  max-height: 200px;
+  padding: 6px 4px;
+  line-height: 1.5;
+  font-size: 14.5px;
+}
+#input:focus { border: none; }
+.comp-hint {
+  max-width: 820px;
+  margin: 5px auto 0;
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--mut);
+  padding: 0 4px;
+}
+
+/* ------------------------------------------------------------------ Drag overlay */
+#drop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(37, 99, 235, 0.12);
+  backdrop-filter: blur(2px);
+  border: 2.5px dashed var(--acc);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 90;
+  pointer-events: none;
+}
+#drop-overlay.show { display: flex; }
+.drop-card {
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  border-radius: 14px;
+  padding: 20px 30px;
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+.drop-card b { display: block; font-size: 16px; margin-bottom: 4px; }
+.drop-card span { font-size: 13px; color: var(--mut); }
+
+/* ------------------------------------------------------------------ Drawer & Modals */
+.backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.38);
+  z-index: 50;
+  display: none;
+}
+.backdrop.show { display: block; }
+
+#settings-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 340px;
+  max-width: 92vw;
+  background: var(--panel);
+  border-left: 1px solid var(--bd);
+  box-shadow: var(--shadow);
+  z-index: 60;
+  transform: translateX(100%);
+  transition: transform 0.18s ease;
+  display: flex;
+  flex-direction: column;
+}
+#settings-drawer.show { transform: translateX(0); }
+.drawer-head {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--bd);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+}
+.drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field label { font-size: 12.5px; color: var(--mut); font-weight: 500; }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.field textarea { min-height: 82px; resize: vertical; font-size: 13px; }
+.check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  padding: 4px 0;
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.42);
+}
+.modal.show { display: flex; }
+.modal-card {
+  width: 520px;
+  max-width: 100%;
+  max-height: 88vh;
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--bd);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  font-size: 15px;
+}
+.modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+.modal-foot {
+  padding: 12px 18px;
+  border-top: 1px solid var(--bd);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.modal-foot .spacer { flex: 1; }
+.color-row { display: flex; gap: 8px; align-items: center; }
+.swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  cursor: pointer;
+  border: 2px solid transparent;
+  padding: 0;
+}
+.swatch.active { border-color: var(--fg); transform: scale(1.1); }
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 13px;
+}
+.file-row .fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-row .fsz { font-size: 11.5px; color: var(--mut); }
+
+/* Lightbox / text preview */
+#lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(0, 0, 0, 0.76);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+#lightbox.show { display: flex; }
+#lightbox img {
+  max-width: 92vw;
+  max-height: 90vh;
+  border-radius: 10px;
+  box-shadow: 0 14px 48px rgba(0,0,0,0.5);
+}
+#file-preview-pre {
+  margin: 0;
+  padding: 12px;
+  background: var(--code-bg);
+  border-radius: 8px;
+  border: 1px solid var(--bd);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  max-height: 60vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 760px) {
+  #sidebar {
+    position: fixed;
+    top: 0; left: 0; bottom: 0;
+    box-shadow: var(--shadow);
+  }
+  body:not(.sb-open) #sidebar { margin-left: -272px; }
+  body.sb-open #sidebar { margin-left: 0; }
+}
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
-    <div class="names"><b>ChonkStream</b><span id="model">Mistral 5 Nano · on this PC</span></div>
-  </div>
-  <div id="status" role="status" aria-live="polite"><span id="dot"></span><span id="stext">Connecting to the local server…</span></div>
-  <div class="actions">
-    <button id="themeBtn" type="button" class="ghost" title="Colour theme: follow the system, light or dark">Theme: auto</button>
-    <button id="newBtn" type="button" title="Start a new conversation (the current one is deleted)">New</button>
-    <button id="setBtn" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
-  </div>
-</header>
-
-<section id="strip" hidden aria-label="Engine statistics">
-  <div class="tiles">
-    <div class="group" id="gGen">
-      <div class="livebadge" id="liveB"><i></i><span id="liveT">Engine</span></div>
-      <div class="tile lead" id="tRate" hidden title="Generation speed over the last two seconds"><span class="v"></span><span class="l">tokens/s now</span></div>
-      <canvas id="spark" width="96" height="30" aria-hidden="true" hidden></canvas>
-      <div class="tile" id="tAvg" hidden title="Generated tokens divided by the generation time of this answer"><span class="v"></span><span class="l">tokens/s, answer</span></div>
-      <div class="tile" id="tTok" hidden><span class="v"></span><span class="l">tokens</span></div>
-      <div class="tile" id="tTtft" hidden title="From sending the message to the first token of the answer (includes reading the prompt)"><span class="v"></span><span class="l">first token</span></div>
-    </div>
-    <div class="group" id="gMem">
-      <div class="glabel">Memory</div>
-      <div class="tile" id="tHit" hidden title="Share of expert lookups served from VRAM or RAM, without reading the SSD (cache hit rate)"><span class="v"></span><span class="l">experts from memory</span></div>
-      <div class="tile" id="tSsd" hidden title="Experts read from the SSD per generated token, and the data read for this answer"><span class="v"></span><span class="l">SSD reads / token</span></div>
-      <div class="tile" id="tRes" hidden title="Experts held in VRAM and in RAM (the others are read from the SSD when needed)"><span class="v"></span><span class="l">experts in VRAM · RAM</span></div>
-      <div class="tile" id="tVram" hidden title="VRAM in use on the GPU (all programs) and its size"><span class="v"></span><span class="l">VRAM in use</span></div>
-      <div class="tile" id="tRam" hidden title="RAM that holds the experts kept in memory"><span class="v"></span><span class="l">RAM for experts</span></div>
-    </div>
-  </div>
-</section>
-
-<section id="settings" hidden aria-label="Settings">
-  <div class="grid">
-    <div class="field full">
-      <label for="sys">Instructions for the model (optional)</label>
-      <textarea id="sys" class="sys" placeholder="For example: Answer in French. Be concise."></textarea>
-      <span class="hint">Sent as a system prompt at the start of each conversation. Changing it mid-conversation makes the next answer re-read the whole conversation.</span>
-    </div>
-    <div class="field">
-      <span class="lbl" id="styleL">Style</span>
-      <div class="seg" role="radiogroup" aria-labelledby="styleL">
-        <label><input type="radio" name="style" value="precise"><span>Precise</span></label>
-        <label><input type="radio" name="style" value="balanced"><span>Balanced</span></label>
-        <label><input type="radio" name="style" value="creative"><span>Creative</span></label>
+<div id="app">
+  <aside id="sidebar" aria-label="Workspace">
+    <div class="sb-top">
+      <div class="sb-brand">
+        <span class="status-dot" id="sb-dot"></span>
+        <span>ChonkStream</span>
       </div>
-      <span class="hint">Precise = temperature 0.3, Balanced = 0.7, Creative = 1.0.</span>
+      <button class="icon" id="sb-close" title="Toggle sidebar" aria-label="Toggle sidebar">&#9776;</button>
     </div>
-    <div class="field">
-      <span class="lbl" id="thinkL">Thinking</span>
-      <div class="seg" role="radiogroup" aria-labelledby="thinkL">
-        <label><input type="radio" name="effort" value="low"><span>Light</span></label>
-        <label><input type="radio" name="effort" value="high"><span>Normal</span></label>
-        <label><input type="radio" name="effort" value="max"><span>Deep</span></label>
+
+    <div class="sb-new">
+      <button class="btn" id="btn-new-chat">+ New chat</button>
+    </div>
+
+    <div class="sb-sec-head">
+      <span>Projects</span>
+      <button id="btn-new-proj" title="Create a new project">+ New</button>
+    </div>
+    <div class="proj-list" id="proj-list"></div>
+
+    <div class="sb-sec-head" style="margin-top:4px;">
+      <span id="conv-sec-label">Conversations</span>
+    </div>
+    <div class="sb-search">
+      <input type="text" id="conv-search" placeholder="Search chats..." autocomplete="off">
+    </div>
+    <div class="conv-list" id="conv-list"></div>
+
+    <div class="sb-foot">
+      <span id="storage-mode">Local disk</span>
+      <div style="display:flex;gap:4px;">
+        <button id="btn-export-md" title="Export active chat as Markdown" style="padding:2px 6px;font-size:11.5px;">MD</button>
+        <button id="btn-export-json" title="Export active chat as JSON" style="padding:2px 6px;font-size:11.5px;">JSON</button>
       </div>
-      <span class="hint">How much the model reasons before it answers. Deeper is slower and better for hard questions.</span>
     </div>
-    <div class="field">
-      <label for="maxt">Answer length limit</label>
-      <select id="maxt">
-        <option value="512">Short (512 tokens)</option>
-        <option value="2048">Medium (2,048 tokens)</option>
-        <option value="8192">Long (8,192 tokens)</option>
-        <option value="32768">Very long (32,768 tokens)</option>
-      </select>
-      <span class="hint">The thinking counts in this limit. A token is about 3/4 of a word.</span>
+  </aside>
+
+  <main id="main">
+    <header>
+      <button class="icon" id="sb-toggle" title="Toggle sidebar" aria-label="Toggle sidebar">&#9776;</button>
+      <div class="h-title">
+        <span class="status-dot" id="h-dot"></span>
+        <span id="model-name">ChonkStream</span>
+        <span class="pill vision" id="vision-pill" style="display:none;" title="Pixtral native vision encoder active">Vision</span>
+      </div>
+      <div class="h-spacer"></div>
+      <div class="h-controls">
+        <select id="effort" class="h-effort" title="Reasoning effort">
+          <option value="low">Effort: low</option>
+          <option value="high" selected>Effort: high</option>
+          <option value="max">Effort: max</option>
+        </select>
+        <button class="icon" id="btn-settings" title="Settings" aria-label="Settings">&#9881;</button>
+      </div>
+    </header>
+
+    <div id="telemetry">
+      <div class="tel-item">VRAM <span class="tel-val" id="t-vram">-</span></div>
+      <div class="tel-item">RAM <span class="tel-val" id="t-ram">-</span></div>
+      <div class="tel-item" title="Expert hit distribution (VRAM / RAM / SSD)">
+        Tiers
+        <span class="tier-bar"><span class="t-v" id="tb-v" style="width:0%"></span><span class="t-r" id="tb-r" style="width:0%"></span><span class="t-s" id="tb-s" style="width:0%"></span></span>
+        <span class="tel-val" id="t-tiers">-</span>
+      </div>
+      <div class="tel-item">Speed <span class="tel-val" id="t-tps">-</span></div>
+      <canvas id="spark" width="128" height="36" title="Recent generation speed"></canvas>
     </div>
-    <div class="field">
-      <span class="lbl">Display</span>
-      <label class="row"><input type="checkbox" id="openThink"> Show the model's thinking open</label>
-      <label class="row"><input type="checkbox" id="showStrip"> Show the statistics strip</label>
+
+    <div id="proj-bar">
+      <span class="pb-name"><span class="proj-dot" id="pb-dot"></span><span id="pb-title"></span></span>
+      <span class="pill" id="pb-sys" style="display:none;">Instructions</span>
+      <div class="pb-files" id="pb-files"></div>
+      <button class="btn" id="pb-edit" style="padding:3px 9px;font-size:12px;">Project settings</button>
     </div>
-    <div class="field full">
-      <details>
-        <summary>Advanced</summary>
-        <div class="row" style="margin-top:8px">
-          <label for="key">API key</label>
-          <input id="key" type="password" autocomplete="off" placeholder="only if the server was started with --api-key" style="min-width:16em">
+
+    <div id="log" role="log" aria-live="polite"></div>
+
+    <div id="composer-wrap">
+      <div class="composer">
+        <div id="pending-atts"></div>
+        <div id="vision-warn">The loaded model does not have a vision encoder. Remove attached images to send text.</div>
+        <div class="comp-row">
+          <input type="file" id="file-picker" multiple style="display:none;">
+          <button class="icon" id="btn-attach" title="Attach files or images (or drag & drop / paste)" aria-label="Attach files">&#128206;</button>
+          <textarea id="input" rows="1" placeholder="Message ChonkStream... (drop files or paste images)"></textarea>
+          <button class="btn" id="btn-stop" disabled style="display:none;">Stop</button>
+          <button class="primary" id="btn-send">Send</button>
         </div>
-      </details>
-    </div>
-    <div class="field full">
-      <div class="row">
-        <button id="delBtn" type="button">Delete the saved conversation</button>
-        <button id="closeSet" type="button">Close settings</button>
       </div>
-      <span class="hint">The conversation and these settings are kept only in this browser (local storage) on this computer. Nothing is sent anywhere except to the local engine.</span>
+      <div class="comp-hint">
+        <span id="comp-status">Enter to send · Shift+Enter for new line</span>
+        <span id="ctx-info"></span>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div id="drop-overlay">
+  <div class="drop-card">
+    <b>Drop files or images to attach</b>
+    <span>Images go to the vision encoder · text &amp; code files join the prompt context</span>
+  </div>
+</div>
+
+<div class="backdrop" id="drawer-backdrop"></div>
+<aside id="settings-drawer" aria-label="Settings">
+  <div class="drawer-head">
+    <span>Settings</span>
+    <button class="icon" id="drawer-close" aria-label="Close">&times;</button>
+  </div>
+  <div class="drawer-body">
+    <div class="field-row">
+      <div class="field">
+        <label for="s-temp">Temperature</label>
+        <input id="s-temp" type="number" min="0" max="2" step="0.05" value="0.7">
+      </div>
+      <div class="field">
+        <label for="s-maxt">Max tokens</label>
+        <input id="s-maxt" type="number" min="1" max="262144" step="64" value="2048">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="s-topp">Top-p</label>
+        <input id="s-topp" type="number" min="0.01" max="1" step="0.05" value="1">
+      </div>
+      <div class="field">
+        <label for="s-minp">Min-p</label>
+        <input id="s-minp" type="number" min="0" max="0.99" step="0.005" value="0.005">
+      </div>
+    </div>
+    <div class="field">
+      <label for="s-sys">Conversation system prompt</label>
+      <textarea id="s-sys" placeholder="Optional instructions for this conversation (appended after project instructions)"></textarea>
+    </div>
+    <div class="field">
+      <label for="s-proj">Conversation project</label>
+      <select id="s-proj"></select>
+    </div>
+    <div class="field">
+      <label for="s-theme">Appearance</label>
+      <select id="s-theme">
+        <option value="auto">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </div>
+    <div class="check-row">
+      <span>Show engine telemetry bar</span>
+      <input type="checkbox" id="s-tel" checked>
+    </div>
+    <div class="field">
+      <label for="s-key">API key (if server uses --api-key)</label>
+      <input id="s-key" type="password" placeholder="Optional Bearer token" autocomplete="off">
     </div>
   </div>
-</section>
+</aside>
 
-<main id="log" tabindex="-1">
-  <div class="wrap" id="msgs"></div>
-</main>
+<!-- Project modal -->
+<div class="modal" id="proj-modal" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span id="pm-heading">New project</span>
+      <button class="icon" id="pm-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="pm-name">Project name</label>
+        <input id="pm-name" type="text" placeholder="e.g. C++ Engine, Research Notes, Vision Lab">
+      </div>
+      <div class="field">
+        <label for="pm-desc">Description</label>
+        <input id="pm-desc" type="text" placeholder="Short optional description">
+      </div>
+      <div class="field">
+        <label>Accent color</label>
+        <div class="color-row" id="pm-colors"></div>
+      </div>
+      <div class="field">
+        <label for="pm-sys">Project instructions (system prompt)</label>
+        <textarea id="pm-sys" placeholder="Shared instructions applied to every conversation in this project"></textarea>
+      </div>
+      <div class="field">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <label>Shared project files</label>
+          <input type="file" id="pm-file-picker" multiple style="display:none;">
+          <button class="btn" id="pm-add-file" style="padding:3px 9px;font-size:12px;">+ Add files</button>
+        </div>
+        <div class="file-list" id="pm-files"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="danger" id="pm-delete" style="display:none;">Delete project</button>
+      <div class="spacer"></div>
+      <button class="btn" id="pm-cancel">Cancel</button>
+      <button class="primary" id="pm-save">Save</button>
+    </div>
+  </div>
+</div>
 
-<footer>
-  <form id="composer" autocomplete="off">
-    <label class="sr" for="input">Message</label>
-    <textarea id="input" rows="1" placeholder="Message Mistral 5 Nano"></textarea>
-    <button id="send" class="primary" type="submit">Send</button>
-  </form>
-  <div id="meta"><span class="hint keys"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>Esc</kbd> stop · <kbd>/</kbd> type</span><span class="hint" id="speed"></span></div>
-</footer>
+<!-- Text file preview modal -->
+<div class="modal" id="file-modal" role="dialog" aria-modal="true">
+  <div class="modal-card" style="width:680px;">
+    <div class="modal-head">
+      <span id="fm-title">File preview</span>
+      <button class="icon" id="fm-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <pre id="file-preview-pre"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- Image lightbox -->
+<div id="lightbox" title="Click to close">
+  <img id="lb-img" alt="Preview">
+</div>
 
 <script>
 "use strict";
-(function () {
+
 const $ = id => document.getElementById(id);
-const K_CHAT = "nc.chat.v1", K_SET = "nc.settings.v1";
-const STYLES = {precise: 0.3, balanced: 0.7, creative: 1.0};
-const DEFAULTS = {style: "balanced", effort: "high", maxt: "2048", openThink: false, sys: "", key: "", theme: "auto", strip: true};
-const EXAMPLES = [
-  ["Explain", "Explain in five sentences how a mixture-of-experts model chooses which experts to use for a token."],
-  ["Code", "Write a Python function that merges overlapping intervals, with a short example."],
-  ["Plan", "Plan a relaxed three-day visit to Lisbon on a modest budget."],
-  ["Write", "Write a short poem about a lighthouse keeper who loves the fog."]
-];
+const COLORS = ["#2563eb", "#0d9488", "#16a34a", "#d97706", "#dc2626", "#7c3aed", "#64748b"];
 
-// ------------------------------------------------------------------ state
-let settings = Object.assign({}, DEFAULTS, load(K_SET) || {});
-let chat = load(K_CHAT);
-if (!chat || !Array.isArray(chat.messages)) chat = {v: 1, messages: []};
-let gen = null;            // {ctl, ...} while a request runs
-let health = "unknown";    // ready | busy | loading | down | auth
-let pollTimer = 0;
-let engNow = null;         // the latest /health "engine" object, or null when the server sends none
+const state = {
+  model: "mistral-5-nano",
+  ctx: 262144,
+  vision: false,
+  workspaceApi: false,
+  projects: [],
+  conversations: [],
+  filesMeta: new Map(),     // file_id -> meta
+  fileTextCache: new Map(), // file_id -> string
+  fileDataUrlCache: new Map(), // file_id -> "data:image/...;base64,..."
+  fileBlobUrlCache: new Map(), // file_id -> blob: URL (for authenticated <img>)
+  activeProjectId: "",      // "" = All chats
+  activeConvId: "",
+  activeConv: null,         // full conversation object
+  pendingAtts: [],          // [{id, name, mime_type, size, is_image, is_text, text?, dataUrl?}]
+  ctl: null,                // AbortController for active generation
+  tpsHistory: [],
+  editingProjId: null,
+  editingProjFiles: [],
+  editingProjColor: COLORS[0],
+  dragDepth: 0
+};
 
-function load(k) { try { const s = localStorage.getItem(k); return s ? JSON.parse(s) : null; } catch (e) { return null; } }
-function save(k, v) {
-  try { localStorage.setItem(k, JSON.stringify(v)); return true; }
-  catch (e) { setStatus("warn", "Could not save the conversation in this browser (storage full or disabled)."); return false; }
-}
-function saveChat() { save(K_CHAT, chat); }
-function saveSettings() { save(K_SET, settings); }
-
-// ------------------------------------------------------------------ theme
-const THEMES = ["auto", "light", "dark"];
-function applyTheme() {
-  if (THEMES.indexOf(settings.theme) < 0) settings.theme = "auto";
-  document.documentElement.setAttribute("data-theme", settings.theme);
-  const b = $("themeBtn");
-  b.replaceChildren(el("span", "wide", "Theme: "), document.createTextNode(settings.theme));
-  b.setAttribute("aria-label", "Colour theme: " + settings.theme + " (click to change)");
-  drawSpark();
-}
-
-// ------------------------------------------------------------------ status line
-function setStatus(kind, text) {
-  $("dot").className = kind || "";
-  $("stext").textContent = text;
-}
-function showHealth() {
-  if (gen) return;
-  if (location.protocol === "file:") {
-    setStatus("bad", "Open this page through the server, not as a file: run start.bat and use the address it prints (http://127.0.0.1:8080/).");
-    return;
-  }
-  switch (health) {
-    case "ready": setStatus("ok", "Ready"); break;
-    case "busy": setStatus("warn", "Ready · the engine is finishing another request, yours will wait its turn"); break;
-    case "loading": setStatus("warn", "Loading the model… (usually under a minute)" + (loadingDetail ? " · " + loadingDetail : "")); break;
-    case "auth": setStatus("warn", "This server needs an API key: Settings › Advanced."); break;
-    case "down": setStatus("bad", "The engine is not running. Start it with start.bat (or .\\start.ps1) and keep its window open."); break;
-    default: setStatus("bad", "Server not reachable. Start it with start.bat (or .\\start.ps1) and keep its window open, then reload this page.");
-  }
-  document.body.setAttribute("data-health", health);
-  updateSend();
-}
-let loadingDetail = "";
-async function poll() {
-  clearTimeout(pollTimer);
-  if (location.protocol === "file:") { showHealth(); return; }
-  let next = 4000;
-  try {
-    const r = await fetch("/health", {cache: "no-store"});
-    let j = {};
-    try { j = await r.json(); } catch (e) {}
-    if (r.ok && j.status === "ok") {
-      const was = health;
-      health = j.busy ? "busy" : "ready";
-      if (was !== "ready" && was !== "busy") fetchModel();
-      onEngine(j.engine);
-    } else if (j.status === "loading") { health = "loading"; loadingDetail = j.detail || j.phase || ""; next = 1500; }
-    else if (j.status === "down") { health = "down"; next = 3000; }
-    else { health = "unreachable"; next = 3000; }
-  } catch (e) { health = "unreachable"; next = 3000; }
-  if (gen && engNow) next = 1000;        // live counters while an answer is generated
-  showHealth();
-  pollTimer = setTimeout(poll, next);
-}
-async function fetchModel() {
-  try {
-    const r = await fetch("/v1/models", {headers: hdrs()});
-    if (r.status === 401) { health = "auth"; showHealth(); return; }
-    const j = await r.json();
-    if (j.data && j.data[0] && j.data[0].id) {
-      const m = j.data[0];
-      $("model").textContent = m.id + (nn(m.context_length) && m.context_length > 0 ? " · context " + m.context_length.toLocaleString("en-US") + " tokens" : "") + " · on this PC";
-    }
-  } catch (e) {}
-}
-function hdrs() {
-  const h = {"Content-Type": "application/json"};
-  if (settings.key) h["Authorization"] = "Bearer " + settings.key;
+// ------------------------------------------------------------------ Helpers
+function apiKey() { return $("s-key").value.trim(); }
+function authHeaders(json) {
+  const h = {};
+  if (json) h["Content-Type"] = "application/json";
+  const k = apiKey();
+  if (k) h["Authorization"] = "Bearer " + k;
   return h;
 }
-
-// ------------------------------------------------------------------ statistics strip
-// Sources, best first: the engine's counters (usage.engine at the end of an answer, /health "engine" while it
-// runs), then what the browser measures itself (deltas received, marked with "≈"). A tile without a value is hidden.
-const num = (x) => typeof x === "number" && isFinite(x);
-const nn = (x) => num(x) && x >= 0;     // engine counters: a negative or non-numeric value is treated as missing
-const fmtInt = (x) => Math.round(x).toLocaleString("en-US");
-const fmtGB = (b) => (b / 1e9).toFixed(1);
-let spark = [];            // tokens/s samples of the current (or last) answer
-let liveTick = 0;
-let L = null;              // live measurements of the running answer
-
-function tile(id, value, sub, title) {
-  const t = $(id);
-  if (value === null || value === undefined || value === "") { t.hidden = true; return; }
-  t.hidden = false;
-  const v = t.querySelector(".v");
-  v.textContent = value;
-  if (sub) { v.appendChild(document.createTextNode(" ")); v.appendChild(el("small", "", sub)); }
-  if (title) t.setAttribute("data-src", title);
+function fmtBytes(n) {
+  if (!n || n < 0) return "0 B";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
 }
-function stripVisible() {
-  const any = ["tRate", "tAvg", "tTok", "tTtft", "tHit", "tSsd", "tRes", "tVram", "tRam"].some(id => !$(id).hidden);
-  $("strip").hidden = !settings.strip || !any;
-  $("gMem").hidden = $("tHit").hidden && $("tSsd").hidden && $("tRes").hidden && $("tVram").hidden && $("tRam").hidden;
-  $("gGen").hidden = $("tRate").hidden && $("tAvg").hidden && $("tTok").hidden && $("tTtft").hidden;
-  $("spark").hidden = spark.length < 2;
+function fmtGB(b) { return (b / 1073741824).toFixed(1) + " GB"; }
+function fmtAgo(ms) {
+  if (!ms) return "";
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 60) return "now";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  if (s < 86400) return Math.floor(s / 3600) + "h";
+  const d = new Date(ms);
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
-// memory tiles: from the newest engine snapshot (health while idle or running; usage.engine after an answer)
-function memoryTiles(e) {
-  if (!e) return;
-  const maxExp = nn(e.experts_total) && e.experts_total > 0 && e.experts_total < 1e7 ? e.experts_total : 1e7;   // absurd counts are hidden
-  if (nn(e.experts_in_vram) && nn(e.experts_in_ram) && e.experts_in_vram + e.experts_in_ram <= maxExp)
-    tile("tRes", fmtInt(e.experts_in_vram) + " · " + fmtInt(e.experts_in_ram), maxExp < 1e7 ? "of " + fmtInt(maxExp) : "");
-  if (nn(e.vram_used_bytes) && e.vram_used_bytes < 1e14 && !(nn(e.vram_total_bytes) && e.vram_used_bytes > e.vram_total_bytes)) tile("tVram", fmtGB(e.vram_used_bytes), nn(e.vram_total_bytes) && e.vram_total_bytes >= e.vram_used_bytes ? "/ " + fmtGB(e.vram_total_bytes) + " GB" : "GB");
-  if (nn(e.ram_experts_bytes) && e.ram_experts_bytes < 1e14) tile("tRam", fmtGB(e.ram_experts_bytes), "GB");
+function uid(prefix) {
+  return prefix + "_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
-function onEngine(e) {
-  engNow = e && typeof e === "object" ? e : null;
-  if (!engNow) { stripVisible(); return; }
-  engNow.t_local = performance.now();
-  memoryTiles(engNow);
-  if (L && L.tFirst && !L.base) L.base = engNow;                    // the answer's baseline: first sample after its first token
-  if (L && L.prevE && num(engNow.tokens_generated) && num(engNow.uptime_ms)) {
-    const dt = engNow.uptime_ms - L.prevE.uptime_ms, dn = engNow.tokens_generated - L.prevE.tokens_generated;
-    if (dt > 200 && dn >= 0) L.engRate = {v: dn * 1000 / dt, at: performance.now()};
-  }
-  if (L) L.prevE = engNow;
-  if (L && L.base) liveCacheTiles(L.base, engNow);
-  stripVisible();
+function fileExt(name) {
+  const i = (name || "").lastIndexOf(".");
+  return i >= 0 ? name.slice(i + 1).toUpperCase().slice(0, 4) : "FILE";
 }
-function cacheTiles(lookups, vh, rh, loads, steps, bytes, approx) {
-  if (nn(lookups) && lookups > 0 && nn(vh) && nn(rh) && vh + rh <= lookups) tile("tHit", (approx ? "≈ " : "") + (100 * (vh + rh) / lookups).toFixed(1), "%");
-  if (nn(loads) && num(steps) && steps > 0) tile("tSsd", (approx ? "≈ " : "") + (loads / steps).toFixed(1), nn(bytes) ? fmtBytes(bytes) : "");
-}
-function fmtBytes(b) { return b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : Math.round(b / 1e6) + " MB"; }
-function liveCacheTiles(a, b) {
-  const d = k => (num(a[k]) && num(b[k])) ? b[k] - a[k] : NaN;
-  cacheTiles(d("expert_lookups"), d("vram_hits"), d("ram_hits"), d("ssd_loads"), d("tokens_generated"), d("ssd_bytes_read"), false);
-}
-function liveBadge(on, text) {
-  $("liveB").classList.toggle("on", on);
-  $("liveT").textContent = text;
-}
-function startLive(t0) {
-  L = {t0, tFirst: 0, n: 0, marks: [], base: null, prevE: engNow, engRate: null};
-  spark = [];
-  for (const id of ["tRate", "tAvg", "tTok", "tTtft", "tHit", "tSsd"]) $(id).hidden = true;
-  $("tRate").classList.remove("idle");
-  liveBadge(true, "Live");
-  tile("tTtft", "…");
-  stripVisible();
-  clearInterval(liveTick);
-  liveTick = setInterval(liveUpdate, 500);
-}
-function liveToken(now) {
-  if (!L.tFirst) {
-    L.tFirst = now;
-    tile("tTtft", fmtSec((now - L.t0) / 1000));
-    if (engNow) { clearTimeout(pollTimer); poll(); }             // baseline of the engine counters for this answer
-  }
-  L.n++;
-  L.marks.push(now);
-}
-function liveUpdate() {
-  if (!L || !L.tFirst) return;
-  const now = performance.now();
-  while (L.marks.length && now - L.marks[0] > 2000) L.marks.shift();
-  let rate, approx = true;
-  if (L.engRate && now - L.engRate.at < 2500) { rate = L.engRate.v; approx = false; }
-  else {
-    const span = Math.min(2000, now - L.tFirst);
-    rate = span > 300 ? L.marks.length * 1000 / span : NaN;
-  }
-  if (num(rate)) {
-    tile("tRate", (approx ? "≈ " : "") + rate.toFixed(1));
-    spark.push(rate); if (spark.length > 60) spark.shift();
-    drawSpark();
-  }
-  const s = (now - L.tFirst) / 1000;
-  tile("tTok", fmtInt(L.n));
-  if (s > 0.5) tile("tAvg", "≈ " + (Math.max(0, L.n - 1) / s).toFixed(1));
-  stripVisible();
-}
-// end of an answer: exact values from usage / usage.engine when the server sends them
-function endLive(usage, tEnd) {
-  clearInterval(liveTick); liveTick = 0;
-  liveBadge(false, "Last answer");
-  if (!L) return null;
-  const e = usage && usage.engine && typeof usage.engine === "object" ? usage.engine : null;
-  const out = {};
-  const toks = usage && nn(usage.completion_tokens) ? usage.completion_tokens : L.n;
-  if (L.tFirst) {
-    const s = (tEnd - L.tFirst) / 1000;
-    if (e && nn(e.tokens_per_second)) out.avg = e.tokens_per_second.toFixed(1);
-    else if (s > 0.2 && toks > 1) out.avg = "≈ " + ((toks - 1) / s).toFixed(1);
-    out.ttft = fmtSec((L.tFirst - L.t0) / 1000);
-  }
-  if (toks) out.tok = fmtInt(toks);
-  tile("tAvg", out.avg || null);
-  tile("tTok", out.tok || null);
-  tile("tTtft", out.ttft || null);
-  $("tRate").classList.add("idle");
-  tile("tRate", spark.length ? "idle" : null);
-  if (e) {
-    cacheTiles(e.expert_lookups, e.vram_hits, e.ram_hits, e.ssd_loads, Math.max(1, toks - 1), e.ssd_bytes_read, false);
-    memoryTiles(e);
-  }
-  out.hit = $("tHit").hidden ? "" : $("tHit").querySelector(".v").firstChild.textContent;
-  out.ssd = $("tSsd").hidden ? "" : $("tSsd").querySelector(".v").firstChild.textContent;
-  L = null;
-  stripVisible();
-  return out;
-}
-function drawSpark() {
-  const c = $("spark");
-  if (!c || spark.length < 2) return;
-  const dpr = window.devicePixelRatio || 1, w = 96, h = 30;
-  if (c.width !== w * dpr) { c.width = w * dpr; c.height = h * dpr; }
-  const g = c.getContext("2d");
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.clearRect(0, 0, w, h);
-  const max = Math.max.apply(null, spark) * 1.15 || 1, n = spark.length, step = w / Math.max(1, n - 1);
-  const col = getComputedStyle(document.documentElement).getPropertyValue("--spark").trim() || "#2a5db0";
-  g.beginPath();
-  spark.forEach((v, i) => { const x = i * step, y = h - 2 - (v / max) * (h - 4); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
-  g.strokeStyle = col; g.lineWidth = 1.6; g.lineJoin = "round"; g.stroke();
-  g.lineTo((n - 1) * step, h); g.lineTo(0, h); g.closePath();
-  g.globalAlpha = 0.12; g.fillStyle = col; g.fill(); g.globalAlpha = 1;
+function isImageFile(file) {
+  return (file.type || "").startsWith("image/") &&
+    ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"].includes(file.type);
 }
 
-// ------------------------------------------------------------------ safe rendering (text only, never innerHTML)
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
+// ------------------------------------------------------------------ Preferences
+function loadPrefs() {
+  $("s-key").value = localStorage.getItem("cs_key") || "";
+  $("s-temp").value = localStorage.getItem("cs_temp") || "0.7";
+  $("s-topp").value = localStorage.getItem("cs_topp") || "1";
+  $("s-minp").value = localStorage.getItem("cs_minp") || "0.005";
+  $("s-maxt").value = localStorage.getItem("cs_maxt") || "2048";
+  $("effort").value = localStorage.getItem("cs_effort") || "high";
+  const th = localStorage.getItem("cs_theme") || "auto";
+  $("s-theme").value = th;
+  applyTheme(th);
+  const tel = localStorage.getItem("cs_tel") !== "0";
+  $("s-tel").checked = tel;
+  $("telemetry").classList.toggle("hidden", !tel);
 }
-function markEl() { const m = el("div", "mark"); m.setAttribute("aria-hidden", "true"); for (let i = 0; i < 4; i++) m.appendChild(el("i")); return m; }
-// inline: `code` and **bold**; everything else stays literal text
-function inline(parent, s) {
-  const re = /(`[^`\n]+`)|(\*\*[^*\n][^\n]*?\*\*)/g;
+function savePrefs() {
+  localStorage.setItem("cs_key", $("s-key").value);
+  localStorage.setItem("cs_temp", $("s-temp").value);
+  localStorage.setItem("cs_topp", $("s-topp").value);
+  localStorage.setItem("cs_minp", $("s-minp").value);
+  localStorage.setItem("cs_maxt", $("s-maxt").value);
+  localStorage.setItem("cs_effort", $("effort").value);
+  localStorage.setItem("cs_theme", $("s-theme").value);
+  localStorage.setItem("cs_tel", $("s-tel").checked ? "1" : "0");
+}
+function applyTheme(t) {
+  if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+  else document.documentElement.removeAttribute("data-theme");
+}
+
+// ------------------------------------------------------------------ Storage API (disk /api/* with localStorage fallback)
+async function apiReq(method, path, body) {
+  const opts = { method, headers: authHeaders(body !== undefined) };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  if (!r.ok) {
+    let msg = r.status + " " + r.statusText;
+    try { const j = await r.json(); if (j.error && j.error.message) msg = j.error.message; } catch (_) {}
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+function lsRead(key, def) {
+  try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : def; } catch (_) { return def; }
+}
+function lsWrite(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
+}
+
+async function storeListProjects() {
+  if (state.workspaceApi) {
+    const j = await apiReq("GET", "/api/projects");
+    return j.projects || [];
+  }
+  return lsRead("cs_projects", []);
+}
+async function storeCreateProject(p) {
+  if (state.workspaceApi) return apiReq("POST", "/api/projects", p);
+  const item = Object.assign({ id: uid("proj"), created_at: Date.now(), updated_at: Date.now() }, p);
+  const list = lsRead("cs_projects", []);
+  list.unshift(item);
+  lsWrite("cs_projects", list);
+  return item;
+}
+async function storeUpdateProject(id, p) {
+  if (state.workspaceApi) return apiReq("PUT", "/api/projects/" + encodeURIComponent(id), p);
+  const list = lsRead("cs_projects", []);
+  const idx = list.findIndex(x => x.id === id);
+  if (idx >= 0) {
+    list[idx] = Object.assign({}, list[idx], p, { updated_at: Date.now() });
+    lsWrite("cs_projects", list);
+    return list[idx];
+  }
+  return p;
+}
+async function storeDeleteProject(id) {
+  if (state.workspaceApi) return apiReq("DELETE", "/api/projects/" + encodeURIComponent(id));
+  lsWrite("cs_projects", lsRead("cs_projects", []).filter(x => x.id !== id));
+  const convs = lsRead("cs_convs", []);
+  convs.forEach(c => { if (c.project_id === id) c.project_id = ""; });
+  lsWrite("cs_convs", convs);
+}
+
+async function storeListConversations() {
+  if (state.workspaceApi) {
+    const j = await apiReq("GET", "/api/conversations");
+    return j.conversations || [];
+  }
+  return lsRead("cs_convs", []).map(c => ({
+    id: c.id, title: c.title, project_id: c.project_id || "",
+    message_count: (c.messages || []).length, created_at: c.created_at, updated_at: c.updated_at
+  })).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+}
+async function storeGetConversation(id) {
+  if (state.workspaceApi) return apiReq("GET", "/api/conversations/" + encodeURIComponent(id));
+  return lsRead("cs_convs", []).find(c => c.id === id) || null;
+}
+async function storeCreateConversation(c) {
+  if (state.workspaceApi) return apiReq("POST", "/api/conversations", c);
+  const item = Object.assign({
+    id: uid("conv"), title: "New chat", project_id: "", system_prompt: "",
+    messages: [], file_ids: [], settings: {}, created_at: Date.now(), updated_at: Date.now()
+  }, c);
+  const list = lsRead("cs_convs", []);
+  list.unshift(item);
+  lsWrite("cs_convs", list);
+  return item;
+}
+async function storeUpdateConversation(id, c) {
+  if (state.workspaceApi) return apiReq("PUT", "/api/conversations/" + encodeURIComponent(id), c);
+  const list = lsRead("cs_convs", []);
+  const idx = list.findIndex(x => x.id === id);
+  const updated = Object.assign({}, idx >= 0 ? list[idx] : { id, created_at: Date.now() }, c, { updated_at: Date.now() });
+  if (idx >= 0) list[idx] = updated; else list.unshift(updated);
+  lsWrite("cs_convs", list);
+  return updated;
+}
+async function storeDeleteConversation(id) {
+  if (state.workspaceApi) return apiReq("DELETE", "/api/conversations/" + encodeURIComponent(id));
+  lsWrite("cs_convs", lsRead("cs_convs", []).filter(x => x.id !== id));
+}
+
+async function storeListFiles() {
+  if (state.workspaceApi) {
+    const j = await apiReq("GET", "/api/files");
+    return j.files || [];
+  }
+  return lsRead("cs_files", []);
+}
+async function storeUploadBrowserFile(file) {
+  const isImg = isImageFile(file);
+  if (isImg) {
+    const dataUrl = await new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(String(fr.result || ""));
+      fr.onerror = () => rej(new Error("Could not read image"));
+      fr.readAsDataURL(file);
+    });
+    const comma = dataUrl.indexOf(",");
+    const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : "";
+    let meta;
+    if (state.workspaceApi) {
+      meta = await apiReq("POST", "/api/files", {
+        name: file.name || "image.png",
+        mime_type: file.type || "image/png",
+        data_base64: b64
+      });
+    } else {
+      meta = { id: uid("file"), name: file.name || "image.png", mime_type: file.type || "image/png", size: file.size, is_image: true, is_text: false, created_at: Date.now() };
+    }
+    state.filesMeta.set(meta.id, meta);
+    state.fileDataUrlCache.set(meta.id, dataUrl);
+    return meta;
+  } else {
+    const text = await file.text();
+    let meta;
+    if (state.workspaceApi) {
+      meta = await apiReq("POST", "/api/files", {
+        name: file.name || "file.txt",
+        mime_type: file.type || "text/plain",
+        text: text
+      });
+    } else {
+      meta = { id: uid("file"), name: file.name || "file.txt", mime_type: file.type || "text/plain", size: text.length, is_image: false, is_text: true, created_at: Date.now() };
+      const list = lsRead("cs_files", []);
+      list.unshift(meta);
+      lsWrite("cs_files", list);
+      lsWrite("cs_ftxt_" + meta.id, text);
+    }
+    state.filesMeta.set(meta.id, meta);
+    state.fileTextCache.set(meta.id, text);
+    return meta;
+  }
+}
+
+async function getFileText(id) {
+  if (state.fileTextCache.has(id)) return state.fileTextCache.get(id);
+  if (state.workspaceApi) {
+    const r = await fetch("/api/files/" + encodeURIComponent(id), { headers: authHeaders(false) });
+    if (!r.ok) return "";
+    const txt = await r.text();
+    state.fileTextCache.set(id, txt);
+    return txt;
+  }
+  const t = lsRead("cs_ftxt_" + id, "");
+  state.fileTextCache.set(id, t);
+  return t;
+}
+
+async function getFileDataUrl(id, mimeHint) {
+  if (state.fileDataUrlCache.has(id)) return state.fileDataUrlCache.get(id);
+  if (!state.workspaceApi) return "";
+  const r = await fetch("/api/files/" + encodeURIComponent(id), { headers: authHeaders(false) });
+  if (!r.ok) return "";
+  const blob = await r.blob();
+  const dataUrl = await new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result || ""));
+    fr.onerror = () => rej(new Error("read failed"));
+    fr.readAsDataURL(blob);
+  });
+  state.fileDataUrlCache.set(id, dataUrl);
+  return dataUrl;
+}
+
+async function setImageSrc(imgEl, att) {
+  if (state.fileDataUrlCache.has(att.id)) {
+    imgEl.src = state.fileDataUrlCache.get(att.id);
+    return;
+  }
+  if (!state.workspaceApi) return;
+  const url = "/api/files/" + encodeURIComponent(att.id);
+  if (!apiKey()) {
+    imgEl.src = url;
+    return;
+  }
+  if (state.fileBlobUrlCache.has(att.id)) {
+    imgEl.src = state.fileBlobUrlCache.get(att.id);
+    return;
+  }
+  try {
+    const r = await fetch(url, { headers: authHeaders(false) });
+    if (!r.ok) return;
+    const b = await r.blob();
+    const objUrl = URL.createObjectURL(b);
+    state.fileBlobUrlCache.set(att.id, objUrl);
+    imgEl.src = objUrl;
+  } catch (_) {}
+}
+
+// ------------------------------------------------------------------ Safe Markdown renderer (DOM only, zero innerHTML)
+function renderInline(parent, text) {
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
   let last = 0, m;
-  while ((m = re.exec(s))) {
-    if (m.index > last) parent.appendChild(document.createTextNode(s.slice(last, m.index)));
-    if (m[1]) parent.appendChild(el("code", "", m[1].slice(1, -1)));
-    else parent.appendChild(el("strong", "", m[2].slice(2, -2)));
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith("`")) {
+      const c = document.createElement("code");
+      c.textContent = tok.slice(1, -1);
+      parent.appendChild(c);
+    } else if (tok.startsWith("**")) {
+      const b = document.createElement("strong");
+      b.textContent = tok.slice(2, -2);
+      parent.appendChild(b);
+    } else if (tok.startsWith("*")) {
+      const e = document.createElement("em");
+      e.textContent = tok.slice(1, -1);
+      parent.appendChild(e);
+    }
     last = re.lastIndex;
   }
-  if (last < s.length) parent.appendChild(document.createTextNode(s.slice(last)));
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
 }
-function codeBlock(parent, lang, code, plain) {
-  const box = el("div", "codeblock");
-  if (!plain) {
-    const head = el("div", "chead");
-    head.appendChild(el("span", "", lang || "code"));
-    const b = el("button", "small", "Copy");
-    b.type = "button";
-    b.setAttribute("aria-label", "Copy this code");
-    b.addEventListener("click", () => copy(code, b));
-    head.appendChild(b);
-    box.appendChild(head);
-  }
-  const pre = el("pre");
-  pre.appendChild(el("code", "", code));
-  box.appendChild(pre);
-  parent.appendChild(box);
-}
-function render(target, text) {
-  const frag = document.createDocumentFragment();
-  const lines = text.split("\n");
-  let para = [], list = null, listType = "";
-  const flushPara = () => { if (para.length) { const p = el("p"); inline(p, para.join("\n")); frag.appendChild(p); para = []; } };
-  const flushList = () => { if (list) { frag.appendChild(list); list = null; listType = ""; } };
-  for (let i = 0; i < lines.length; i++) {
+
+function renderMarkdown(container, src) {
+  container.textContent = "";
+  const lines = (src || "").replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
     const line = lines[i];
-    const fence = line.match(/^\s*```\s*([\w+#.-]*)\s*$/);
-    if (fence) {
-      flushPara(); flushList();
-      const buf = [];
+    if (line.startsWith("```")) {
+      const lang = line.slice(3).trim();
+      const codeLines = [];
       i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) buf.push(lines[i++]);
-      codeBlock(frag, fence[1], buf.join("\n"));      // an unterminated fence (still streaming) runs to the end
+      while (i < lines.length && !lines[i].startsWith("```")) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      const blk = document.createElement("div"); blk.className = "code-blk";
+      const hd = document.createElement("div"); hd.className = "code-head";
+      const lg = document.createElement("span"); lg.textContent = lang || "code";
+      const cp = document.createElement("button"); cp.textContent = "Copy";
+      const codeText = codeLines.join("\n");
+      cp.onclick = () => {
+        navigator.clipboard.writeText(codeText).then(() => {
+          cp.textContent = "Copied";
+          setTimeout(() => { cp.textContent = "Copy"; }, 1200);
+        }).catch(() => {});
+      };
+      hd.appendChild(lg); hd.appendChild(cp);
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = codeText;
+      pre.appendChild(code);
+      blk.appendChild(hd); blk.appendChild(pre);
+      container.appendChild(blk);
       continue;
     }
-    const h = line.match(/^#{1,6}\s+(.*)$/);
-    if (h) { flushPara(); flushList(); const e = el("h3"); inline(e, h[1]); frag.appendChild(e); continue; }
-    const li = line.match(/^\s*([-*•]|\d+[.)])\s+(.*)$/);
-    if (li) {
-      flushPara();
-      const t = /\d/.test(li[1]) ? "ol" : "ul";
-      if (!list || listType !== t) { flushList(); list = el(t); listType = t; }
-      const item = el("li"); inline(item, li[2]); list.appendChild(item);
+    if (!line.trim()) { i++; continue; }
+    const hm = line.match(/^(#{1,3})\s+(.*)$/);
+    if (hm) {
+      const h = document.createElement("h" + hm[1].length);
+      renderInline(h, hm[2]);
+      container.appendChild(h);
+      i++; continue;
+    }
+    if (line.startsWith("> ")) {
+      const bq = document.createElement("blockquote");
+      const bLines = [];
+      while (i < lines.length && lines[i].startsWith("> ")) { bLines.push(lines[i].slice(2)); i++; }
+      renderInline(bq, bLines.join("\n"));
+      container.appendChild(bq);
       continue;
     }
-    if (/^\s*\|.*\|\s*$/.test(line)) {                  // a table: shown as monospace text
-      flushPara(); flushList();
-      const buf = [line];
-      while (i + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[i + 1])) buf.push(lines[++i]);
-      codeBlock(frag, "", buf.join("\n"), true);
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        renderInline(li, lines[i].replace(/^\s*[-*]\s+/, ""));
+        ul.appendChild(li);
+        i++;
+      }
+      container.appendChild(ul);
       continue;
     }
-    if (!line.trim()) { flushPara(); flushList(); continue; }
-    if (list) flushList();
-    para.push(line);
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        renderInline(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+        ol.appendChild(li);
+        i++;
+      }
+      container.appendChild(ol);
+      continue;
+    }
+    const pLines = [];
+    while (i < lines.length && lines[i].trim() && !lines[i].startsWith("```") && !/^#{1,3}\s+/.test(lines[i]) && !lines[i].startsWith("> ") && !/^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    const p = document.createElement("p");
+    for (let k = 0; k < pLines.length; k++) {
+      if (k) p.appendChild(document.createElement("br"));
+      renderInline(p, pLines[k]);
+    }
+    container.appendChild(p);
   }
-  flushPara(); flushList();
-  target.replaceChildren(frag);
 }
 
-async function copy(text, btn) {
-  let ok = false;
-  try { await navigator.clipboard.writeText(text); ok = true; }
-  catch (e) {
-    const t = el("textarea"); t.value = text; t.style.position = "fixed"; t.style.opacity = "0";
-    document.body.appendChild(t); t.select();
-    try { ok = document.execCommand("copy"); } catch (e2) {}
-    t.remove();
+// ------------------------------------------------------------------ Rendering Sidebar & Project Bar
+function findProject(id) { return state.projects.find(p => p.id === id) || null; }
+
+function renderProjects() {
+  const list = $("proj-list");
+  list.textContent = "";
+
+  const counts = new Map();
+  for (const c of state.conversations) {
+    const pid = c.project_id || "";
+    counts.set(pid, (counts.get(pid) || 0) + 1);
   }
-  if (btn) { const o = btn.textContent; btn.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => btn.textContent = o, 1400); }
+
+  const allRow = document.createElement("div");
+  allRow.className = "proj-item" + (state.activeProjectId === "" ? " active" : "");
+  const allDot = document.createElement("span"); allDot.className = "proj-dot"; allDot.style.background = "var(--mut)";
+  const allName = document.createElement("span"); allName.className = "proj-name"; allName.textContent = "All chats";
+  const allCnt = document.createElement("span"); allCnt.className = "proj-cnt"; allCnt.textContent = String(state.conversations.length);
+  allRow.appendChild(allDot); allRow.appendChild(allName); allRow.appendChild(allCnt);
+  allRow.onclick = () => selectProject("");
+  list.appendChild(allRow);
+
+  for (const p of state.projects) {
+    const row = document.createElement("div");
+    row.className = "proj-item" + (state.activeProjectId === p.id ? " active" : "");
+    const dot = document.createElement("span"); dot.className = "proj-dot"; dot.style.background = p.color || COLORS[0];
+    const nm = document.createElement("span"); nm.className = "proj-name"; nm.textContent = p.name;
+    const cnt = document.createElement("span"); cnt.className = "proj-cnt"; cnt.textContent = String(counts.get(p.id) || 0);
+    const ed = document.createElement("button"); ed.className = "proj-edit"; ed.textContent = "\u270E"; ed.title = "Edit project";
+    ed.onclick = e => { e.stopPropagation(); openProjectModal(p); };
+    row.appendChild(dot); row.appendChild(nm); row.appendChild(cnt); row.appendChild(ed);
+    row.onclick = () => selectProject(p.id);
+    list.appendChild(row);
+  }
+
+  // Update project dropdown inside Settings drawer
+  const sel = $("s-proj");
+  sel.textContent = "";
+  const optNone = document.createElement("option"); optNone.value = ""; optNone.textContent = "(No project)";
+  sel.appendChild(optNone);
+  for (const p of state.projects) {
+    const o = document.createElement("option"); o.value = p.id; o.textContent = p.name;
+    sel.appendChild(o);
+  }
+  sel.value = (state.activeConv && state.activeConv.project_id) || "";
 }
 
-// ------------------------------------------------------------------ conversation view
-function nearBottom() { const l = $("log"); return l.scrollHeight - l.scrollTop - l.clientHeight < 80; }
-function toBottom() { const l = $("log"); l.scrollTop = l.scrollHeight; }
+function renderProjectBar() {
+  const pid = (state.activeConv && state.activeConv.project_id) || state.activeProjectId;
+  const proj = pid ? findProject(pid) : null;
+  const bar = $("proj-bar");
+  if (!proj) {
+    bar.classList.remove("show");
+    return;
+  }
+  bar.classList.add("show");
+  $("pb-dot").style.background = proj.color || COLORS[0];
+  $("pb-title").textContent = proj.name;
+  $("pb-sys").style.display = (proj.system_prompt && proj.system_prompt.trim()) ? "" : "none";
+  const filesDiv = $("pb-files");
+  filesDiv.textContent = "";
+  for (const fid of (proj.file_ids || [])) {
+    const meta = state.filesMeta.get(fid);
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.style.cursor = "pointer";
+    const cn = document.createElement("span"); cn.className = "chip-name"; cn.textContent = meta ? meta.name : fid;
+    chip.appendChild(cn);
+    if (meta) {
+      const sz = document.createElement("span"); sz.className = "chip-sz"; sz.textContent = fmtBytes(meta.size);
+      chip.appendChild(sz);
+      chip.onclick = () => previewAttachment(meta);
+    }
+    filesDiv.appendChild(chip);
+  }
+  $("pb-edit").onclick = () => openProjectModal(proj);
+}
 
-function userView(m) {
-  const d = el("div", "msg user");
-  d.appendChild(el("div", "bubble", m.content));
-  return d;
-}
-function assistantView(m, isLast) {
-  const d = el("div", "msg assistant");
-  const v = {root: d};
-  const who = el("div", "who"); who.appendChild(markEl()); who.appendChild(el("span", "", "Mistral 5 Nano"));
-  v.det = el("details", "think");
-  v.sum = el("summary");
-  v.tbody = el("div", "tbody");
-  v.det.appendChild(v.sum); v.det.appendChild(v.tbody);
-  v.det.open = !!settings.openThink;
-  v.bubble = el("div", "bubble");
-  v.notes = el("div");
-  v.foot = el("div", "foot");
-  d.appendChild(who); d.appendChild(v.det); d.appendChild(v.bubble); d.appendChild(v.notes); d.appendChild(v.foot);
-  fillAssistant(v, m, isLast);
-  return v;
-}
-function thinkLabel(m) { return "Thought for " + fmtSec(m.thinkSec || 0) + (m.reasoningTokens ? " · " + fmtInt(m.reasoningTokens) + (m.reasoningTokens === 1 ? " token" : " tokens") : ""); }
-function fillAssistant(v, m, isLast) {
-  if (m.reasoning) {
-    v.det.style.display = "";
-    v.sum.textContent = m.thinkSec ? thinkLabel(m) : "Thinking";
-    v.tbody.textContent = m.reasoning;
-  } else v.det.style.display = "none";
-  render(v.bubble, m.content || "");
-  v.bubble.style.display = m.content ? "" : "none";
-  v.notes.replaceChildren();
-  if (m.note) v.notes.appendChild(el("div", "note" + (m.noteBad ? " bad" : ""), m.note));
-  v.foot.replaceChildren();
-  if (m.stats) v.foot.appendChild(el("span", "", m.stats));
-  if (m.content) {
-    const b = el("button", "small", "Copy"); b.type = "button"; b.setAttribute("aria-label", "Copy this answer");
-    b.addEventListener("click", () => copy(m.content, b));
-    v.foot.appendChild(b);
-  }
-  if (isLast) {
-    const r = el("button", "small", "Regenerate"); r.type = "button"; r.setAttribute("aria-label", "Generate this answer again");
-    r.addEventListener("click", regenerate);
-    v.foot.appendChild(r);
-  }
-}
-function fmtSec(s) { return s < 10 ? s.toFixed(1) + " s" : Math.round(s) + " s"; }
-
-function emptyView() {
-  const e = el("div"); e.id = "empty";
-  e.appendChild(markEl());
-  e.appendChild(el("h1", "", "Ask Mistral 5 Nano anything"));
-  e.appendChild(el("p", "", "The model runs on this computer. ChonkStream keeps the experts it uses most in VRAM and RAM and reads the others " +
-                         "from the SSD when a token needs them; the strip above the conversation shows the speed of each answer, and where the experts came from when the engine reports it."));
-  const ex = el("div", "examples");
-  for (const [k, text] of EXAMPLES) {
-    const b = el("button"); b.type = "button";
-    b.appendChild(el("b", "", k)); b.appendChild(document.createTextNode(text));
-    b.addEventListener("click", () => { if (gen) return; $("input").value = text; autosize(); send(); });
-    ex.appendChild(b);
-  }
-  e.appendChild(ex);
-  e.appendChild(el("div", "keys", "Enter sends · Shift+Enter adds a line · Esc stops an answer · / returns to the message box"));
-  return e;
-}
-function redraw() {
-  const box = $("msgs");
-  box.replaceChildren();
-  if (!chat.messages.length) { box.appendChild(emptyView()); return; }
-  const lastA = lastAssistantIndex(), n = chat.messages.length;
-  chat.messages.forEach((m, i) => {
-    if (m.role === "user") box.appendChild(userView(m));
-    else box.appendChild(assistantView(m, i === lastA && lastA === n - 1 && !gen).root);
+function renderConversations() {
+  const list = $("conv-list");
+  list.textContent = "";
+  const q = $("conv-search").value.trim().toLowerCase();
+  const filtered = state.conversations.filter(c => {
+    if (state.activeProjectId && (c.project_id || "") !== state.activeProjectId) return false;
+    if (q) {
+      const hay = ((c.title || "") + " " + (c.preview || "")).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
   });
-  if (!gen && chat.messages[n - 1].role === "user") {
-    // the page was reloaded or closed while this question was being answered
-    const d = el("div", "msg assistant"), f = el("div", "foot");
-    f.appendChild(el("span", "", "This question has no answer (the page was reloaded while it was being answered)."));
-    const b = el("button", "small", "Answer it now"); b.type = "button";
-    b.addEventListener("click", () => { if (!gen) generate(); });
-    f.appendChild(b); d.appendChild(f); box.appendChild(d);
+  const activeProj = findProject(state.activeProjectId);
+  $("conv-sec-label").textContent = activeProj ? activeProj.name : "Conversations";
+
+  if (!filtered.length) {
+    const em = document.createElement("div");
+    em.className = "conv-empty";
+    em.textContent = q ? "No matching chats" : "No conversations yet";
+    list.appendChild(em);
+    return;
+  }
+
+  for (const c of filtered) {
+    const row = document.createElement("div");
+    row.className = "conv-item" + (c.id === state.activeConvId ? " active" : "");
+    const meta = document.createElement("div"); meta.className = "conv-meta";
+    const title = document.createElement("div"); title.className = "conv-title"; title.textContent = c.title || "New chat";
+    const sub = document.createElement("div"); sub.className = "conv-sub";
+    const ago = document.createElement("span"); ago.textContent = fmtAgo(c.updated_at || c.created_at);
+    sub.appendChild(ago);
+    if (!state.activeProjectId && c.project_id) {
+      const p = findProject(c.project_id);
+      if (p) {
+        const tag = document.createElement("span"); tag.className = "tag";
+        const d = document.createElement("span"); d.className = "proj-dot"; d.style.width = "6px"; d.style.height = "6px"; d.style.background = p.color || COLORS[0];
+        const tn = document.createElement("span"); tn.textContent = p.name;
+        tag.appendChild(d); tag.appendChild(tn);
+        sub.appendChild(tag);
+      }
+    }
+    meta.appendChild(title); meta.appendChild(sub);
+
+    const acts = document.createElement("div"); acts.className = "conv-acts";
+    const ren = document.createElement("button"); ren.textContent = "\u270E"; ren.title = "Rename";
+    ren.onclick = async e => {
+      e.stopPropagation();
+      const next = prompt("Rename conversation:", c.title || "New chat");
+      if (next && next.trim()) await renameConversation(c.id, next.trim());
+    };
+    const del = document.createElement("button"); del.className = "del"; del.textContent = "\u00D7"; del.title = "Delete";
+    del.onclick = async e => {
+      e.stopPropagation();
+      if (confirm("Delete \"" + (c.title || "New chat") + "\"?")) await deleteConversation(c.id);
+    };
+    acts.appendChild(ren); acts.appendChild(del);
+
+    row.appendChild(meta); row.appendChild(acts);
+    row.onclick = () => openConversation(c.id);
+    list.appendChild(row);
   }
 }
-function lastAssistantIndex() {
-  for (let i = chat.messages.length - 1; i >= 0; i--) if (chat.messages[i].role === "assistant") return i;
-  return -1;
+
+// ------------------------------------------------------------------ Rendering Chat Messages
+function scrollLog() {
+  const l = $("log");
+  l.scrollTop = l.scrollHeight;
 }
 
-// ------------------------------------------------------------------ sending
-function updateSend() {
-  const b = $("send");
-  if (gen) { b.textContent = "Stop"; b.classList.remove("primary"); b.disabled = false; b.setAttribute("aria-label", "Stop the answer"); return; }
-  b.textContent = "Send"; b.classList.add("primary"); b.removeAttribute("aria-label");
-  b.disabled = !$("input").value.trim() || health === "loading" || health === "down";
+function renderEmptyState() {
+  const l = $("log");
+  l.textContent = "";
+  const box = document.createElement("div"); box.className = "empty-state";
+  const h = document.createElement("h2");
+  const proj = findProject((state.activeConv && state.activeConv.project_id) || state.activeProjectId);
+  h.textContent = proj ? proj.name : "ChonkStream";
+  const p = document.createElement("p");
+  p.textContent = proj && proj.description
+    ? proj.description
+    : (state.vision
+        ? "Local Mistral 5 Nano inference with native Pixtral vision. Drop files or paste images directly into the chat."
+        : "Local Mistral 5 Nano inference. Attach code or text files, organize chats in projects, and keep everything on disk.");
+  box.appendChild(h); box.appendChild(p);
+
+  const hints = document.createElement("div"); hints.className = "quick-hints";
+  const samples = state.vision
+    ? ["Summarize an attached file", "Analyze a screenshot or diagram", "Explain this code step by step"]
+    : ["Summarize an attached file", "Review a code snippet", "Draft a technical design"];
+  for (const s of samples) {
+    const b = document.createElement("button"); b.className = "hint-btn"; b.textContent = s;
+    b.onclick = () => { $("input").value = s + ": "; $("input").focus(); autoResize(); };
+    hints.appendChild(b);
+  }
+  box.appendChild(hints);
+  l.appendChild(box);
 }
-function apiMessages(upTo) {
+
+function buildMessageEl(msg, index) {
+  const wrap = document.createElement("div");
+  wrap.className = "msg-wrap " + msg.role;
+  const bub = document.createElement("div");
+  bub.className = "bubble";
+
+  if (msg.role === "user") {
+    if (msg.attachments && msg.attachments.length) {
+      const atts = document.createElement("div"); atts.className = "msg-atts";
+      for (const a of msg.attachments) {
+        if (a.is_image) {
+          const im = document.createElement("img");
+          im.className = "msg-img";
+          im.alt = a.name || "image";
+          setImageSrc(im, a);
+          im.onclick = () => openLightbox(im.src);
+          atts.appendChild(im);
+        } else {
+          const badge = document.createElement("span"); badge.className = "file-badge";
+          badge.textContent = fileExt(a.name) + " · " + a.name + " (" + fmtBytes(a.size) + ")";
+          badge.onclick = () => previewAttachment(a);
+          atts.appendChild(badge);
+        }
+      }
+      bub.appendChild(atts);
+    }
+    if (msg.content) {
+      const txt = document.createElement("div");
+      txt.textContent = msg.content;
+      bub.appendChild(txt);
+    }
+    wrap.appendChild(bub);
+    return wrap;
+  }
+
+  // Assistant message
+  const det = document.createElement("details"); det.className = "reason";
+  const sum = document.createElement("summary"); sum.textContent = "Reasoning";
+  const rbody = document.createElement("div"); rbody.className = "reason-body";
+  det.appendChild(sum); det.appendChild(rbody);
+  if (msg.reasoning) { rbody.textContent = msg.reasoning; }
+  else { det.style.display = "none"; }
+
+  const body = document.createElement("div"); body.className = "md";
+  renderMarkdown(body, msg.content || "");
+
+  const foot = document.createElement("div"); foot.className = "msg-foot";
+  const stat = document.createElement("span");
+  stat.textContent = msg.stats || "";
+  const sp = document.createElement("span"); sp.className = "spacer";
+  const cpBtn = document.createElement("button"); cpBtn.textContent = "Copy";
+  cpBtn.onclick = () => {
+    navigator.clipboard.writeText(msg.content || "").then(() => {
+      cpBtn.textContent = "Copied";
+      setTimeout(() => { cpBtn.textContent = "Copy"; }, 1200);
+    }).catch(() => {});
+  };
+  foot.appendChild(stat); foot.appendChild(sp); foot.appendChild(cpBtn);
+
+  if (state.activeConv && index === state.activeConv.messages.length - 1 && !state.ctl) {
+    const reg = document.createElement("button"); reg.textContent = "Regenerate";
+    reg.onclick = () => regenerateLast();
+    foot.appendChild(reg);
+  }
+
+  bub.appendChild(det); bub.appendChild(body);
+  wrap.appendChild(bub);
+  wrap.appendChild(foot);
+  return wrap;
+}
+
+function renderChat() {
+  const l = $("log");
+  if (!state.activeConv || !state.activeConv.messages || !state.activeConv.messages.length) {
+    renderEmptyState();
+    return;
+  }
+  l.textContent = "";
+  for (let i = 0; i < state.activeConv.messages.length; i++) {
+    l.appendChild(buildMessageEl(state.activeConv.messages[i], i));
+  }
+  scrollLog();
+}
+
+// ------------------------------------------------------------------ Pending attachments in composer
+function renderPendingAtts() {
+  const el = $("pending-atts");
+  el.textContent = "";
+  let hasImg = false;
+  state.pendingAtts.forEach((a, idx) => {
+    const chip = document.createElement("div"); chip.className = "att-chip";
+    if (a.is_image) {
+      hasImg = true;
+      const im = document.createElement("img");
+      im.alt = a.name;
+      setImageSrc(im, a);
+      im.onclick = () => openLightbox(im.src);
+      chip.appendChild(im);
+    } else {
+      const ic = document.createElement("span"); ic.className = "att-icon"; ic.textContent = fileExt(a.name);
+      chip.appendChild(ic);
+    }
+    const info = document.createElement("div"); info.className = "att-info";
+    const nm = document.createElement("span"); nm.className = "att-name"; nm.textContent = a.name;
+    const sub = document.createElement("span"); sub.className = "att-sub"; sub.textContent = fmtBytes(a.size);
+    info.appendChild(nm); info.appendChild(sub);
+    const x = document.createElement("button"); x.className = "chip-x"; x.textContent = "\u00D7"; x.title = "Remove";
+    x.onclick = () => { state.pendingAtts.splice(idx, 1); renderPendingAtts(); };
+    chip.appendChild(info); chip.appendChild(x);
+    el.appendChild(chip);
+  });
+  $("vision-warn").classList.toggle("show", hasImg && !state.vision);
+}
+
+async function attachFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  $("comp-status").textContent = "Uploading attachment...";
+  for (const f of Array.from(fileList)) {
+    try {
+      const meta = await storeUploadBrowserFile(f);
+      state.pendingAtts.push(meta);
+    } catch (e) {
+      alert("Could not attach " + f.name + ": " + e.message);
+    }
+  }
+  $("comp-status").textContent = "Enter to send · Shift+Enter for new line";
+  renderPendingAtts();
+}
+
+// ------------------------------------------------------------------ Conversation & Project actions
+async function selectProject(pid) {
+  state.activeProjectId = pid;
+  renderProjects();
+  renderConversations();
+  renderProjectBar();
+  if (state.activeConv && pid && (state.activeConv.project_id || "") !== pid) {
+    const first = state.conversations.find(c => (c.project_id || "") === pid);
+    if (first) await openConversation(first.id);
+    else { state.activeConvId = ""; state.activeConv = null; $("s-sys").value = ""; renderChat(); }
+  }
+}
+
+async function startNewChat() {
+  if (state.ctl) state.ctl.abort();
+  state.activeConvId = "";
+  state.activeConv = {
+    id: "",
+    title: "New chat",
+    project_id: state.activeProjectId,
+    system_prompt: "",
+    messages: [],
+    file_ids: [],
+    settings: {}
+  };
+  $("s-sys").value = "";
+  $("s-proj").value = state.activeProjectId;
+  state.pendingAtts = [];
+  renderPendingAtts();
+  renderConversations();
+  renderProjectBar();
+  renderChat();
+  $("input").focus();
+}
+
+async function openConversation(id) {
+  if (state.ctl) state.ctl.abort();
+  try {
+    const full = await storeGetConversation(id);
+    if (!full) return;
+    state.activeConvId = full.id;
+    state.activeConv = full;
+    $("s-sys").value = full.system_prompt || "";
+    $("s-proj").value = full.project_id || "";
+    if (full.settings && full.settings.effort) $("effort").value = full.settings.effort;
+    state.pendingAtts = [];
+    renderPendingAtts();
+    renderConversations();
+    renderProjectBar();
+    renderChat();
+    document.body.classList.remove("sb-open");
+  } catch (e) {
+    alert("Failed to load conversation: " + e.message);
+  }
+}
+
+async function persistActiveConv() {
+  if (!state.activeConv) return;
+  const c = state.activeConv;
+  c.system_prompt = $("s-sys").value;
+  c.settings = {
+    effort: $("effort").value,
+    temperature: Number($("s-temp").value),
+    top_p: Number($("s-topp").value),
+    min_p: Number($("s-minp").value),
+    max_tokens: Number($("s-maxt").value)
+  };
+  if (!c.id) {
+    const created = await storeCreateConversation(c);
+    state.activeConv = created;
+    state.activeConvId = created.id;
+  } else {
+    const saved = await storeUpdateConversation(c.id, c);
+    state.activeConv = saved;
+  }
+  state.conversations = await storeListConversations();
+  renderProjects();
+  renderConversations();
+}
+
+async function renameConversation(id, title) {
+  await storeUpdateConversation(id, { title });
+  if (state.activeConv && state.activeConv.id === id) state.activeConv.title = title;
+  state.conversations = await storeListConversations();
+  renderConversations();
+}
+
+async function deleteConversation(id) {
+  await storeDeleteConversation(id);
+  state.conversations = await storeListConversations();
+  if (state.activeConvId === id) await startNewChat();
+  renderProjects();
+  renderConversations();
+}
+
+// ------------------------------------------------------------------ Project Modal
+function openProjectModal(proj) {
+  state.editingProjId = proj ? proj.id : null;
+  state.editingProjFiles = proj ? (proj.file_ids || []).slice() : [];
+  state.editingProjColor = (proj && proj.color) || COLORS[0];
+  $("pm-heading").textContent = proj ? "Edit project" : "New project";
+  $("pm-name").value = proj ? (proj.name || "") : "";
+  $("pm-desc").value = proj ? (proj.description || "") : "";
+  $("pm-sys").value = proj ? (proj.system_prompt || "") : "";
+  $("pm-delete").style.display = proj ? "" : "none";
+  renderModalColors();
+  renderModalFiles();
+  $("proj-modal").classList.add("show");
+  $("pm-name").focus();
+}
+function closeProjectModal() { $("proj-modal").classList.remove("show"); }
+
+function renderModalColors() {
+  const row = $("pm-colors");
+  row.textContent = "";
+  for (const col of COLORS) {
+    const b = document.createElement("button");
+    b.className = "swatch" + (col === state.editingProjColor ? " active" : "");
+    b.style.background = col;
+    b.title = col;
+    b.onclick = () => { state.editingProjColor = col; renderModalColors(); };
+    row.appendChild(b);
+  }
+}
+
+function renderModalFiles() {
+  const box = $("pm-files");
+  box.textContent = "";
+  if (!state.editingProjFiles.length) {
+    const s = document.createElement("div");
+    s.style.cssText = "font-size:12.5px;color:var(--mut);padding:4px 0;";
+    s.textContent = "No shared files attached to this project.";
+    box.appendChild(s);
+    return;
+  }
+  state.editingProjFiles.forEach((fid, idx) => {
+    const meta = state.filesMeta.get(fid);
+    const r = document.createElement("div"); r.className = "file-row";
+    const nm = document.createElement("span"); nm.className = "fname"; nm.textContent = meta ? meta.name : fid;
+    const sz = document.createElement("span"); sz.className = "fsz"; sz.textContent = meta ? fmtBytes(meta.size) : "";
+    const rm = document.createElement("button"); rm.className = "chip-x"; rm.textContent = "\u00D7"; rm.title = "Remove from project";
+    rm.onclick = () => { state.editingProjFiles.splice(idx, 1); renderModalFiles(); };
+    r.appendChild(nm); r.appendChild(sz); r.appendChild(rm);
+    box.appendChild(r);
+  });
+}
+
+async function saveProjectModal() {
+  const name = $("pm-name").value.trim();
+  if (!name) { $("pm-name").focus(); return; }
+  const payload = {
+    name,
+    description: $("pm-desc").value.trim(),
+    system_prompt: $("pm-sys").value,
+    color: state.editingProjColor,
+    file_ids: state.editingProjFiles
+  };
+  let saved;
+  if (state.editingProjId) saved = await storeUpdateProject(state.editingProjId, payload);
+  else saved = await storeCreateProject(payload);
+  state.projects = await storeListProjects();
+  if (!state.editingProjId && saved && saved.id) state.activeProjectId = saved.id;
+  closeProjectModal();
+  renderProjects();
+  renderConversations();
+  renderProjectBar();
+}
+
+// ------------------------------------------------------------------ Preview modal & Lightbox
+async function previewAttachment(meta) {
+  if (meta.is_image) {
+    const url = state.fileDataUrlCache.get(meta.id) || (state.workspaceApi && !apiKey() ? "/api/files/" + encodeURIComponent(meta.id) : await getFileDataUrl(meta.id, meta.mime_type));
+    if (url) openLightbox(url);
+    return;
+  }
+  $("fm-title").textContent = meta.name + " (" + fmtBytes(meta.size) + ")";
+  $("file-preview-pre").textContent = "Loading...";
+  $("file-modal").classList.add("show");
+  const txt = await getFileText(meta.id);
+  $("file-preview-pre").textContent = txt.slice(0, 200000) + (txt.length > 200000 ? "\n\n... (truncated for preview)" : "");
+}
+
+function openLightbox(src) {
+  if (!src) return;
+  $("lb-img").src = src;
+  $("lightbox").classList.add("show");
+}
+
+// ------------------------------------------------------------------ Build OpenAI messages payload
+async function buildApiMessages(conv) {
   const out = [];
-  const sys = settings.sys.trim();
-  if (sys) out.push({role: "system", content: sys});
-  for (let i = 0; i < upTo; i++) {
-    const m = chat.messages[i];
-    const prev = out[out.length - 1];
-    if (m.role === "user") {
-      // the engine wants user / assistant turns to alternate: a question whose answer failed is joined to the next one
-      if (prev && prev.role === "user") prev.content += "\n\n" + m.content;
-      else out.push({role: "user", content: m.content});
-    } else if (!m.failed && (m.content || m.reasoning)) {
-      // the reasoning of earlier turns is sent back: the engine then reuses its state instead of re-reading everything
-      const a = {role: "assistant", content: m.content || ""};
-      if (m.reasoning) a.reasoning_content = m.reasoning;
-      out.push(a);
+  const proj = conv.project_id ? findProject(conv.project_id) : null;
+  const sysParts = [];
+  const projImageIds = [];
+
+  if (proj) {
+    if (proj.system_prompt && proj.system_prompt.trim()) sysParts.push(proj.system_prompt.trim());
+    for (const fid of (proj.file_ids || [])) {
+      const meta = state.filesMeta.get(fid);
+      if (meta && meta.is_image) {
+        projImageIds.push(meta);
+      } else {
+        const txt = await getFileText(fid);
+        if (txt) sysParts.push("<file name=\"" + (meta ? meta.name : fid) + "\">\n" + txt + "\n</file>");
+      }
+    }
+  }
+  const convSys = $("s-sys").value.trim();
+  if (convSys) sysParts.push(convSys);
+  if (sysParts.length) out.push({ role: "system", content: sysParts.join("\n\n") });
+
+  let firstUserSeen = false;
+  for (const m of conv.messages) {
+    if (m.role === "assistant") {
+      const am = { role: "assistant", content: m.content || "" };
+      if (m.reasoning) am.reasoning_content = m.reasoning;
+      out.push(am);
+      continue;
+    }
+    const textBlocks = [];
+    const imgParts = [];
+    // Attach project-level images on the first user turn
+    if (!firstUserSeen && projImageIds.length && state.vision) {
+      for (const im of projImageIds) {
+        const url = await getFileDataUrl(im.id, im.mime_type);
+        if (url) imgParts.push({ type: "image_url", image_url: { url } });
+      }
+    }
+    firstUserSeen = true;
+
+    for (const att of (m.attachments || [])) {
+      if (att.is_image) {
+        const url = await getFileDataUrl(att.id, att.mime_type);
+        if (url) imgParts.push({ type: "image_url", image_url: { url } });
+      } else {
+        const txt = await getFileText(att.id);
+        if (txt) textBlocks.push("<file name=\"" + att.name + "\">\n" + txt + "\n</file>");
+      }
+    }
+    if (m.content) textBlocks.push(m.content);
+    const fullText = textBlocks.join("\n\n");
+
+    if (imgParts.length) {
+      const parts = imgParts.slice();
+      if (fullText) parts.push({ type: "text", text: fullText });
+      else parts.push({ type: "text", text: "Describe this image." });
+      out.push({ role: "user", content: parts });
+    } else {
+      out.push({ role: "user", content: fullText });
     }
   }
   return out;
 }
-function send() {
-  if (gen) return;
-  const text = $("input").value;
-  if (!text.trim()) return;
-  if (health === "loading") { setStatus("warn", "The model is still loading; your message is kept in the box."); return; }
-  $("input").value = ""; autosize();
-  chat.messages.push({role: "user", content: text});
-  saveChat();
-  generate();
+
+// ------------------------------------------------------------------ Streaming generation
+async function send() {
+  if (state.ctl) return;
+  const text = $("input").value.trim();
+  if (!text && !state.pendingAtts.length) return;
+  if (!state.vision && state.pendingAtts.some(a => a.is_image)) {
+    $("vision-warn").classList.add("show");
+    return;
+  }
+
+  if (!state.activeConv) {
+    state.activeConv = {
+      id: "", title: "New chat", project_id: state.activeProjectId,
+      system_prompt: $("s-sys").value, messages: [], file_ids: [], settings: {}
+    };
+  }
+  const atts = state.pendingAtts.map(a => ({
+    id: a.id, name: a.name, mime_type: a.mime_type, size: a.size, is_image: !!a.is_image, is_text: !!a.is_text
+  }));
+  state.pendingAtts = [];
+  renderPendingAtts();
+  $("input").value = "";
+  autoResize();
+
+  const userMsg = { role: "user", content: text, attachments: atts };
+  state.activeConv.messages.push(userMsg);
+  if (state.activeConv.messages.length === 1) {
+    const rawTitle = text || (atts[0] ? atts[0].name : "New chat");
+    state.activeConv.title = rawTitle.replace(/\s+/g, " ").slice(0, 56);
+  }
+  await runAssistantTurn();
 }
-function regenerate() {
-  if (gen) return;
-  const i = lastAssistantIndex();
-  if (i < 0 || i !== chat.messages.length - 1) return;
-  chat.messages.pop();
-  saveChat();
-  generate();
+
+async function regenerateLast() {
+  if (state.ctl || !state.activeConv || !state.activeConv.messages.length) return;
+  const last = state.activeConv.messages[state.activeConv.messages.length - 1];
+  if (last.role === "assistant") state.activeConv.messages.pop();
+  await runAssistantTurn();
 }
-async function generate() {
-  const m = {role: "assistant", content: "", reasoning: ""};
-  chat.messages.push(m);
-  redraw();
-  const v = assistantView(m, false);
-  $("msgs").lastChild.replaceWith(v.root);
-  v.bubble.classList.add("cursor"); v.bubble.style.display = ""; v.bubble.textContent = "";
-  toBottom();
-  const ctl = new AbortController();
-  gen = {ctl};
-  document.body.setAttribute("data-gen", "1");
-  updateSend();
-  setStatus("warn", "Reading your message…");
+
+async function runAssistantTurn() {
+  renderChat();
+  const l = $("log");
+  const wrap = document.createElement("div"); wrap.className = "msg-wrap assistant";
+  const bub = document.createElement("div"); bub.className = "bubble";
+  const det = document.createElement("details"); det.className = "reason"; det.style.display = "none";
+  const sum = document.createElement("summary"); sum.textContent = "Thinking...";
+  const rbody = document.createElement("div"); rbody.className = "reason-body";
+  det.appendChild(sum); det.appendChild(rbody);
+  const body = document.createElement("div"); body.className = "md";
+  const foot = document.createElement("div"); foot.className = "msg-foot";
+  const stat = document.createElement("span"); stat.textContent = "Preparing prompt...";
+  foot.appendChild(stat);
+  bub.appendChild(det); bub.appendChild(body);
+  wrap.appendChild(bub); wrap.appendChild(foot);
+  l.appendChild(wrap);
+  scrollLog();
+
+  state.ctl = new AbortController();
+  $("btn-send").style.display = "none";
+  $("btn-stop").style.display = "";
+  $("btn-stop").disabled = false;
+  setStatus("busy");
+
+  let content = "", reasoning = "", usage = null, fin = "";
   const t0 = performance.now();
-  startLive(t0);
-  let tFirst = 0, tThinkEnd = 0, n = 0, nr = 0, usage = null, fin = "", errMsg = "", aborted = false, dirty = false, raf = 0, sawEnd = false;
-  const paint = () => {
-    raf = 0;
-    const stick = nearBottom();
-    if (m.reasoning) {
-      v.det.style.display = "";
-      if (tThinkEnd) { v.det.classList.remove("live"); v.sum.textContent = "Thought for " + fmtSec((tThinkEnd - tFirst) / 1000); }
-      else { v.det.classList.add("live"); v.sum.replaceChildren(el("span", "dots", "Thinking")); }
-      v.tbody.textContent = m.reasoning;
-      if (v.det.open) v.tbody.scrollTop = v.tbody.scrollHeight;
-    }
-    if (m.content) render(v.bubble, m.content);
-    if (stick) toBottom();
-  };
-  const schedule = () => { if (!raf) raf = requestAnimationFrame(paint); };
+  let t1 = 0, chunks = 0, mdTick = 0;
+
   try {
-    const body = {messages: apiMessages(chat.messages.length - 1), stream: true, stream_options: {include_usage: true},
-                  reasoning_effort: settings.effort, temperature: STYLES[settings.style] ?? 0.7, max_tokens: Number(settings.maxt) || 2048};
-    const r = await fetch("/v1/chat/completions", {method: "POST", headers: hdrs(), body: JSON.stringify(body), signal: ctl.signal});
-    if (!r.ok) {
-      let j = null; try { j = await r.json(); } catch (e) {}
-      throw new ApiError(r.status, j && j.error ? j.error : {message: r.status + " " + r.statusText});
+    const apiMsgs = await buildApiMessages(state.activeConv);
+    const hasImgs = apiMsgs.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url"));
+    stat.textContent = hasImgs ? "Encoding image & prefilling..." : "Prefilling...";
+
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: authHeaders(true),
+      signal: state.ctl.signal,
+      body: JSON.stringify({
+        messages: apiMsgs,
+        stream: true,
+        stream_options: { include_usage: true },
+        reasoning_effort: $("effort").value,
+        temperature: Number($("s-temp").value),
+        top_p: Number($("s-topp").value),
+        min_p: Number($("s-minp").value),
+        max_tokens: Number($("s-maxt").value)
+      })
+    });
+    if (!resp.ok) {
+      let msg = resp.status + " " + resp.statusText;
+      try { const j = await resp.json(); if (j.error && j.error.message) msg = j.error.message; } catch (_) {}
+      throw new Error(msg);
     }
-    const rd = r.body.getReader(), dec = new TextDecoder();
+
+    const rd = resp.body.getReader(), dec = new TextDecoder();
     let buf = "";
     for (;;) {
-      const {value, done} = await rd.read();
+      const { value, done } = await rd.read();
       if (done) break;
-      buf += dec.decode(value, {stream: true}).replace(/\r\n/g, "\n");
+      buf += dec.decode(value, { stream: true });
       let k;
       while ((k = buf.indexOf("\n\n")) >= 0) {
         const ev = buf.slice(0, k); buf = buf.slice(k + 2);
         for (const line of ev.split("\n")) {
-          if (!line.startsWith("data:")) continue;
-          const d = line.slice(5).trim();
-          if (d === "[DONE]") { sawEnd = true; continue; }
-          if (!d) continue;
-          let j; try { j = JSON.parse(d); } catch (e) { continue; }
-          if (j.error) throw new ApiError(500, j.error);
+          if (!line.startsWith("data: ")) continue;
+          const d = line.slice(6);
+          if (d === "[DONE]") continue;
+          const j = JSON.parse(d);
+          if (j.error) throw new Error(j.error.message);
           if (j.usage) usage = j.usage;
           const c = j.choices && j.choices[0];
           if (!c) continue;
           if (c.finish_reason) fin = c.finish_reason;
           const dl = c.delta || {};
-          const now = performance.now();
-          if (dl.reasoning_content) { if (!tFirst) tFirst = now; n++; nr++; m.reasoning += dl.reasoning_content; dirty = true; liveToken(now); }
-          if (dl.content) {
-            if (!tFirst) tFirst = now;
-            if (m.reasoning && !tThinkEnd) tThinkEnd = now;
-            n++; m.content += dl.content; dirty = true; liveToken(now);
+          if (dl.reasoning_content) {
+            if (!t1) t1 = performance.now();
+            chunks++;
+            reasoning += dl.reasoning_content;
+            rbody.textContent = reasoning;
+            det.style.display = "";
+            stat.textContent = "Thinking...";
           }
+          if (dl.content) {
+            if (!t1) t1 = performance.now();
+            chunks++;
+            content += dl.content;
+            if (!mdTick || performance.now() - mdTick > 60) {
+              renderMarkdown(body, content);
+              mdTick = performance.now();
+            }
+            stat.textContent = "Generating...";
+          }
+          scrollLog();
         }
       }
-      if (dirty) {
-        dirty = false; schedule();
-        setStatus("warn", m.content ? "Writing the answer…" : "Thinking…");
-      }
+    }
+    renderMarkdown(body, content);
+    sum.textContent = "Reasoning";
+
+    const genSec = (performance.now() - (t1 || t0)) / 1000;
+    const eng = usage && usage.engine;
+    const tps = eng && eng.tokens_per_second ? eng.tokens_per_second : (usage && genSec > 0 ? usage.completion_tokens / genSec : 0);
+    if (tps > 0) pushTps(tps);
+
+    const parts = [];
+    if (usage) {
+      const cached = (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0;
+      parts.push(usage.prompt_tokens + " prompt" + (cached ? " (" + cached + " cached)" : ""));
+      parts.push(usage.completion_tokens + " generated");
+    }
+    if (tps > 0) parts.push(tps.toFixed(1) + " tok/s");
+    if (eng && eng.vision_ms) parts.push("vision " + (eng.vision_ms / 1000).toFixed(2) + "s");
+    if (eng && eng.expert_lookups > 0) {
+      const vp = Math.round(100 * eng.vram_hits / eng.expert_lookups);
+      const rp = Math.round(100 * eng.ram_hits / eng.expert_lookups);
+      parts.push("VRAM " + vp + "% / RAM " + rp + "%");
+    }
+    if (fin && fin !== "stop") parts.push(fin);
+    const statLine = parts.join(" · ");
+    stat.textContent = statLine;
+
+    if (content || reasoning) {
+      state.activeConv.messages.push({ role: "assistant", content, reasoning, stats: statLine });
+      await persistActiveConv();
     }
   } catch (e) {
-    if (e.name === "AbortError") aborted = true;
-    else errMsg = friendly(e);
+    if (e.name === "AbortError") {
+      stat.textContent = "Stopped";
+      if (content || reasoning) {
+        state.activeConv.messages.push({ role: "assistant", content, reasoning, stats: "Stopped" });
+        await persistActiveConv();
+      }
+    } else {
+      const er = document.createElement("div"); er.className = "msg-err"; er.textContent = e.message;
+      bub.appendChild(er);
+      stat.textContent = "";
+      if (!content && !reasoning) state.activeConv.messages.pop();
+    }
   }
-  if (raf) cancelAnimationFrame(raf);
-  const tEnd = performance.now();
-  if (m.reasoning && !tThinkEnd && tFirst) tThinkEnd = tEnd;
-  if (tFirst && m.reasoning) m.thinkSec = (tThinkEnd - tFirst) / 1000;
-  if (usage && usage.completion_tokens_details && nn(usage.completion_tokens_details.reasoning_tokens)) m.reasoningTokens = usage.completion_tokens_details.reasoning_tokens;
-  const sec = tFirst ? (tEnd - tFirst) / 1000 : 0;
-  const toks = usage && nn(usage.completion_tokens) ? usage.completion_tokens : n;
-  const st = endLive(usage, tEnd) || {};
-  const parts = [];
-  if (toks && sec > 0.2) parts.push((usage ? "" : "≈ ") + fmtInt(toks) + " tokens · " + (st.avg ? st.avg.replace("≈ ", "") : (toks / sec).toFixed(1)) + " tokens/s");
-  if (usage && usage.prompt_tokens_details && usage.prompt_tokens) {
-    const cached = usage.prompt_tokens_details.cached_tokens;
-    if (nn(cached) && cached > 0 && nn(usage.prompt_tokens)) parts.push(fmtInt(cached) + " of " + fmtInt(usage.prompt_tokens) + " prompt tokens reused");
-  }
-  if (tFirst) parts.push("first token after " + fmtSec((tFirst - t0) / 1000));
-  if (st.hit) parts.push(st.hit + " % experts from memory");
-  m.stats = parts.join(" · ");
-  if (aborted) m.note = "Stopped.";
-  else if (errMsg) { m.note = errMsg; m.noteBad = true; if (!m.content && !m.reasoning) m.failed = true; }
-  else if (!sawEnd && !fin) { m.note = "The answer was cut off: the connection to the engine ended before the answer was complete. Is the engine window still open?"; m.noteBad = true; }
-  else if (fin === "length") m.note = m.content ? "The answer reached the length limit (Settings › Answer length limit)."
-      : "The model used the whole length limit for thinking and wrote no answer. Raise the limit (Settings) or choose lighter thinking, then Regenerate.";
-  if (!m.content && !m.reasoning) m.failed = true;
-  gen = null;
-  document.body.removeAttribute("data-gen");
-  $("speed").textContent = st.avg ? st.avg + " tokens/s (last answer)" : "";
-  // a failed answer is shown but not kept in the conversation sent to the engine
-  saveChat();
-  redraw(); toBottom();
-  updateSend();
-  setStatus(errMsg ? "bad" : "ok", aborted ? "Stopped" : errMsg ? "Ready · the last answer failed" : "Ready");
-  clearTimeout(pollTimer);
-  pollTimer = setTimeout(poll, 600);     // the engine needs a moment to notice a stop
+
+  state.ctl = null;
+  $("btn-send").style.display = "";
+  $("btn-stop").style.display = "none";
+  $("btn-stop").disabled = true;
+  setStatus("ok");
+  renderChat();
   $("input").focus();
 }
-class ApiError extends Error {
-  constructor(status, err) { super(err.message || "error"); this.status = status; this.code = err.code || ""; }
-}
-function friendly(e) {
-  if (!(e instanceof ApiError)) return "The connection to the local server was lost. Is the engine window still open? (" + e.message + ")";
-  if (e.code === "context_length_exceeded") return "This conversation is now longer than the model's context window. Start a new conversation.";
-  if (e.code === "server_busy" || e.status === 503 && /busy/.test(e.message)) return "The engine is busy with other requests. Try again in a moment.";
-  if (e.code === "engine_loading" || e.code === "model_loading") return "The model is still loading. Try again in a moment.";
-  if (e.code === "engine_down") return "The engine is not running. Start it with start.bat and keep its window open.";
-  if (e.status === 401) { health = "auth"; return "This server needs an API key: Settings › Advanced."; }
-  return "The engine answered with an error: " + e.message;
-}
-function stop() { if (gen) gen.ctl.abort(); }
 
-// ------------------------------------------------------------------ UI wiring
-function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight + 2, window.innerHeight * 0.4) + "px"; updateSend(); }
-$("input").addEventListener("input", autosize);
+// ------------------------------------------------------------------ Telemetry & Health polling
+function setStatus(s) {
+  for (const id of ["sb-dot", "h-dot"]) {
+    const el = $(id);
+    el.className = "status-dot " + s;
+  }
+}
+
+function pushTps(v) {
+  state.tpsHistory.push(v);
+  if (state.tpsHistory.length > 24) state.tpsHistory.shift();
+  $("t-tps").textContent = v.toFixed(1) + " tok/s";
+  drawSpark();
+}
+
+function drawSpark() {
+  const cv = $("spark");
+  const ctx = cv.getContext("2d");
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  const arr = state.tpsHistory;
+  if (arr.length < 2) return;
+  const max = Math.max(...arr, 1);
+  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--acc").trim() || "#2563eb";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  arr.forEach((v, i) => {
+    const x = (i / (arr.length - 1)) * (w - 4) + 2;
+    const y = h - 3 - (v / max) * (h - 6);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+async function pollHealth() {
+  try {
+    const r = await fetch("/health", { cache: "no-store" });
+    if (!r.ok) { setStatus("err"); return; }
+    const j = await r.json();
+    if (j.model) { state.model = j.model; $("model-name").textContent = j.model; }
+    state.vision = !!j.vision;
+    $("vision-pill").style.display = state.vision ? "" : "none";
+    setStatus(j.busy ? "busy" : "ok");
+    const e = j.engine;
+    if (e) {
+      if (e.vram_total_bytes) {
+        $("t-vram").textContent = fmtGB(e.vram_used_bytes || 0) + " / " + fmtGB(e.vram_total_bytes);
+      }
+      if (e.ram_experts_bytes !== undefined) {
+        $("t-ram").textContent = fmtGB(e.ram_experts_bytes) + (e.experts_in_ram ? " (" + e.experts_in_ram + ")" : "");
+      }
+      if (e.expert_lookups > 0) {
+        const vp = (100 * e.vram_hits / e.expert_lookups);
+        const rp = (100 * e.ram_hits / e.expert_lookups);
+        const sp = Math.max(0, 100 - vp - rp);
+        $("tb-v").style.width = vp.toFixed(1) + "%";
+        $("tb-r").style.width = rp.toFixed(1) + "%";
+        $("tb-s").style.width = sp.toFixed(1) + "%";
+        $("t-tiers").textContent = Math.round(vp) + "% / " + Math.round(rp) + "% / " + Math.round(sp) + "%";
+      }
+    }
+    return j;
+  } catch (_) {
+    setStatus("err");
+    return null;
+  }
+}
+
+// ------------------------------------------------------------------ Export
+function downloadText(filename, content, mime) {
+  const b = new Blob([content], { type: mime });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(b);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function exportActive(fmt) {
+  if (!state.activeConv || !state.activeConv.messages.length) return;
+  const slug = (state.activeConv.title || "chat").replace(/[^a-z0-9_-]+/gi, "_").slice(0, 48);
+  if (fmt === "json") {
+    downloadText(slug + ".json", JSON.stringify(state.activeConv, null, 2), "application/json");
+    return;
+  }
+  const lines = ["# " + (state.activeConv.title || "ChonkStream Chat"), ""];
+  for (const m of state.activeConv.messages) {
+    lines.push("## " + (m.role === "user" ? "User" : "Assistant"));
+    if (m.attachments && m.attachments.length) {
+      lines.push("_Attachments: " + m.attachments.map(a => a.name).join(", ") + "_");
+    }
+    if (m.reasoning) lines.push("\n<details><summary>Reasoning</summary>\n\n" + m.reasoning + "\n\n</details>\n");
+    lines.push(m.content || "", "");
+  }
+  downloadText(slug + ".md", lines.join("\n"), "text/markdown");
+}
+
+// ------------------------------------------------------------------ Auto-resize textarea
+function autoResize() {
+  const ta = $("input");
+  ta.style.height = "auto";
+  ta.style.height = Math.min(200, Math.max(36, ta.scrollHeight)) + "px";
+}
+
+// ------------------------------------------------------------------ Event wiring
+function toggleSidebar() {
+  if (window.innerWidth <= 760) document.body.classList.toggle("sb-open");
+  else document.body.classList.toggle("sb-collapsed");
+}
+$("sb-toggle").onclick = toggleSidebar;
+$("sb-close").onclick = toggleSidebar;
+$("btn-new-chat").onclick = startNewChat;
+$("btn-new-proj").onclick = () => openProjectModal(null);
+$("conv-search").oninput = renderConversations;
+
+$("btn-attach").onclick = () => $("file-picker").click();
+$("file-picker").onchange = e => { attachFiles(e.target.files); e.target.value = ""; };
+$("btn-send").onclick = send;
+$("btn-stop").onclick = () => { if (state.ctl) state.ctl.abort(); };
+
+$("input").addEventListener("input", autoResize);
 $("input").addEventListener("keydown", e => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!gen) send(); }
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
-$("composer").addEventListener("submit", e => { e.preventDefault(); if (gen) stop(); else send(); });
+$("input").addEventListener("paste", e => {
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  const files = [];
+  for (const it of items) {
+    if (it.kind === "file") {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length) { e.preventDefault(); attachFiles(files); }
+});
+
+// Window-wide drag and drop
+window.addEventListener("dragenter", e => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+  e.preventDefault();
+  state.dragDepth++;
+  $("drop-overlay").classList.add("show");
+});
+window.addEventListener("dragover", e => {
+  if (state.dragDepth > 0) e.preventDefault();
+});
+window.addEventListener("dragleave", e => {
+  if (state.dragDepth > 0) {
+    state.dragDepth--;
+    if (state.dragDepth === 0) $("drop-overlay").classList.remove("show");
+  }
+});
+window.addEventListener("drop", e => {
+  e.preventDefault();
+  state.dragDepth = 0;
+  $("drop-overlay").classList.remove("show");
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    attachFiles(e.dataTransfer.files);
+  }
+});
+
+// Settings drawer
+function openDrawer() { $("settings-drawer").classList.add("show"); $("drawer-backdrop").classList.add("show"); }
+function closeDrawer() { $("settings-drawer").classList.remove("show"); $("drawer-backdrop").classList.remove("show"); }
+$("btn-settings").onclick = openDrawer;
+$("drawer-close").onclick = closeDrawer;
+$("drawer-backdrop").onclick = closeDrawer;
+
+for (const id of ["s-temp", "s-topp", "s-minp", "s-maxt", "effort", "s-key"]) {
+  $(id).onchange = savePrefs;
+}
+$("s-theme").onchange = () => { applyTheme($("s-theme").value); savePrefs(); };
+$("s-tel").onchange = () => { $("telemetry").classList.toggle("hidden", !$("s-tel").checked); savePrefs(); };
+$("s-sys").onchange = () => { if (state.activeConv && state.activeConv.id) persistActiveConv(); };
+$("s-proj").onchange = async () => {
+  if (state.activeConv) {
+    state.activeConv.project_id = $("s-proj").value;
+    if (state.activeConv.id) await persistActiveConv();
+    renderProjectBar();
+  }
+};
+
+// Project modal
+$("pm-close").onclick = closeProjectModal;
+$("pm-cancel").onclick = closeProjectModal;
+$("pm-save").onclick = saveProjectModal;
+$("pm-add-file").onclick = () => $("pm-file-picker").click();
+$("pm-file-picker").onchange = async e => {
+  for (const f of Array.from(e.target.files || [])) {
+    try {
+      const meta = await storeUploadBrowserFile(f);
+      state.editingProjFiles.push(meta.id);
+    } catch (err) {
+      alert("Upload failed: " + err.message);
+    }
+  }
+  e.target.value = "";
+  renderModalFiles();
+};
+$("pm-delete").onclick = async () => {
+  if (!state.editingProjId) return;
+  if (!confirm("Delete this project? Conversations inside will be kept under All chats.")) return;
+  await storeDeleteProject(state.editingProjId);
+  if (state.activeProjectId === state.editingProjId) state.activeProjectId = "";
+  if (state.activeConv && state.activeConv.project_id === state.editingProjId) state.activeConv.project_id = "";
+  state.projects = await storeListProjects();
+  state.conversations = await storeListConversations();
+  closeProjectModal();
+  renderProjects();
+  renderConversations();
+  renderProjectBar();
+};
+
+// File preview & Lightbox
+$("fm-close").onclick = () => $("file-modal").classList.remove("show");
+$("file-modal").onclick = e => { if (e.target === $("file-modal")) $("file-modal").classList.remove("show"); };
+$("lightbox").onclick = () => $("lightbox").classList.remove("show");
+$("btn-export-md").onclick = () => exportActive("md");
+$("btn-export-json").onclick = () => exportActive("json");
+
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (gen) { e.preventDefault(); stop(); }
-    else if (!$("settings").hidden) { toggleSettings(false); }
-  } else if (e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey) {
-    const t = e.target, tag = t && t.tagName;
-    if (tag !== "TEXTAREA" && tag !== "INPUT" && tag !== "SELECT" && !(t && t.isContentEditable)) { e.preventDefault(); $("input").focus(); }
+    closeDrawer();
+    closeProjectModal();
+    $("file-modal").classList.remove("show");
+    $("lightbox").classList.remove("show");
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    $("conv-search").focus();
   }
 });
-$("newBtn").addEventListener("click", () => {
-  if (gen) stop();
-  chat = {v: 1, messages: []}; saveChat(); redraw(); $("speed").textContent = ""; $("input").focus();
-});
-$("themeBtn").addEventListener("click", () => {
-  settings.theme = THEMES[(THEMES.indexOf(settings.theme) + 1) % THEMES.length];
-  saveSettings(); applyTheme();
-});
-function toggleSettings(open) {
-  const s = $("settings");
-  s.hidden = open === undefined ? !s.hidden : !open;
-  $("setBtn").setAttribute("aria-expanded", String(!s.hidden));
-  if (!s.hidden) $("sys").focus(); else $("setBtn").focus();
-}
-$("setBtn").addEventListener("click", () => toggleSettings());
-$("closeSet").addEventListener("click", () => toggleSettings(false));
-$("delBtn").addEventListener("click", () => {
-  if (gen) stop();
-  chat = {v: 1, messages: []};
-  try { localStorage.removeItem(K_CHAT); } catch (e) {}
-  redraw();
-  $("delBtn").textContent = "Deleted";
-  setTimeout(() => $("delBtn").textContent = "Delete the saved conversation", 1500);
-});
-function bindSettings() {
-  for (const r of document.querySelectorAll("input[name=style]")) {
-    r.checked = r.value === settings.style;
-    r.addEventListener("change", () => { settings.style = r.value; saveSettings(); });
-  }
-  for (const r of document.querySelectorAll("input[name=effort]")) {
-    r.checked = r.value === settings.effort;
-    r.addEventListener("change", () => { settings.effort = r.value; saveSettings(); });
-  }
-  $("maxt").value = settings.maxt;
-  if ($("maxt").selectedIndex < 0) $("maxt").value = DEFAULTS.maxt;
-  $("maxt").addEventListener("change", () => { settings.maxt = $("maxt").value; saveSettings(); });
-  $("openThink").checked = !!settings.openThink;
-  $("openThink").addEventListener("change", () => { settings.openThink = $("openThink").checked; saveSettings(); });
-  $("showStrip").checked = !!settings.strip;
-  $("showStrip").addEventListener("change", () => { settings.strip = $("showStrip").checked; saveSettings(); stripVisible(); });
-  $("sys").value = settings.sys;
-  $("sys").addEventListener("input", () => { settings.sys = $("sys").value; saveSettings(); });
-  $("key").value = settings.key;
-  $("key").addEventListener("change", () => { settings.key = $("key").value.trim(); saveSettings(); fetchModel(); });
-}
-// another tab of the same page changed the conversation
-window.addEventListener("storage", e => { if (e.key === K_CHAT && !gen) { chat = load(K_CHAT) || {v: 1, messages: []}; redraw(); } });
-if (window.matchMedia) { const mq = window.matchMedia("(prefers-color-scheme: dark)"); if (mq.addEventListener) mq.addEventListener("change", drawSpark); }
 
-applyTheme();
-bindSettings();
-redraw();
-autosize();
-requestAnimationFrame(toBottom);
-poll();
-$("input").focus();
-})();
+// ------------------------------------------------------------------ Boot
+async function boot() {
+  loadPrefs();
+  const h = await pollHealth();
+  state.workspaceApi = !!(h && h.workspace);
+  $("storage-mode").textContent = state.workspaceApi ? "Saved on disk" : "Browser storage";
+
+  try {
+    const r = await fetch("/v1/models", { headers: authHeaders(false) });
+    if (r.ok) {
+      const j = await r.json();
+      if (j.data && j.data[0]) {
+        state.model = j.data[0].id;
+        state.ctx = j.data[0].context_length || state.ctx;
+        state.vision = !!j.data[0].vision || state.vision;
+        $("model-name").textContent = state.model;
+        $("vision-pill").style.display = state.vision ? "" : "none";
+        $("ctx-info").textContent = Math.round(state.ctx / 1024) + "K context";
+      }
+    }
+  } catch (_) {}
+
+  try {
+    const [projs, convs, files] = await Promise.all([
+      storeListProjects(),
+      storeListConversations(),
+      storeListFiles()
+    ]);
+    state.projects = projs;
+    state.conversations = convs;
+    for (const f of files) state.filesMeta.set(f.id, f);
+  } catch (e) {
+    state.workspaceApi = false;
+    $("storage-mode").textContent = "Browser storage";
+  }
+
+  renderProjects();
+  renderConversations();
+  if (state.conversations.length) await openConversation(state.conversations[0].id);
+  else await startNewChat();
+
+  setInterval(pollHealth, 2500);
+}
+
+boot();
 </script>
 </body>
 </html>
