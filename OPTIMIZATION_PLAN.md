@@ -305,3 +305,66 @@ Faut-il migrer l'orchestration de ChonkStream en **Rust** en gardant les noyaux 
 | Non-régression arithmétique | `nc check --provider tier --ref <dump.npz> --tol 1e-3 --usage scratch.bin` | `ALL: PASS` |
 | Benchmark canonique 21 GiB | `bench\run_bench.ps1 -Profile standard -Scenarios gen -RamGb 21 -RamMarginGb 1.5 -EngineArgs '--vram-reserve-mb 256' -UsageFile d:\mistral\bench\results\vs-pote-21gb-coldwarm\work\usage_warm.bin` | Gain mesuré + **4 hashs identiques** (`9e07a74059013670`, `4d255390b10585ee`, `b977da110b2a9deb`, `7539f18f5f09271c`) pour Phases 1–2 |
 | Benchmark MTP lossless | `nc run --temp 0 --mtp off` vs `--mtp on` sur `code/fr/story/math` | IDs **strictement identiques** + gain net `tok/s` |
+
+---
+
+## Annexe A — Mesures Empiriques Phase 0 (MTP Go/No-Go)
+
+*(Scripts et artefacts non suivis dans `build\mtp_eval\` : `code/fr/story/math.bin`, `accept.txt`, `code_ref.npz`, `bench.txt`, `*.rlog`, `*.json`, `union.txt`, `make_bench_npz.py`, `union_stats.py`.)*
+
+### A.1 Taux d'acceptation mesurés (`t_mtp --accept --kv fp8 --K 3`, 0 mismatch / 1 024 positions, `ACCEPT: PASS`)
+
+| Prompt | Effort | `d=1` (`G_1` / `a_1`) | `d=2` (`G_2` / `a_1, a_2`) | `d=3` (`G_3` / `a_1, a_2, a_3`) | `T=1, min_p=0.005` est. (`G_1/G_2/G_3`) |
+|---|---|---:|---:|---:|---:|
+| `code` | high | **1,764** (`0,764`) | **2,321** (`0,734 / 0,800`) | **2,731** (`0,753 / 0,757 / 0,717`) | `1,765 / 2,332 / 2,711` |
+| `fr` | high | **1,552** (`0,552`) | **1,721** (`0,537 / 0,342`) | **1,794** (`0,539 / 0,355 / 0,333`) | `1,491 / 1,674 / 1,741` |
+| `story` | low | **1,543** (`0,543`) | **1,769** (`0,559 / 0,375`) | **1,860** (`0,551 / 0,400 / 0,400`) | `1,515 / 1,729 / 1,831` |
+| `math` | high | **1,776** (`0,776`) | **2,219** (`0,737 / 0,655`) | **2,663** (`0,779 / 0,676 / 0,680`) | `1,745 / 2,199 / 2,455` |
+| **ALL (1 012 pos)** | — | **1,651** (`0,651`) | **1,973** (`0,630 / 0,545`) | **2,178** (`0,634 / 0,542 / 0,581`) | **`1,629 / 1,981 / 2,179`** |
+
+**Confidence gate sur `p(d_1)` (1 012 positions)** :
+
+| Seuil `p(d_1) >=` | Positions couvertes | Acceptation `d_1` |
+|---:|---:|---:|
+| `0,0` | 100,0 % | 67,2 % |
+| `0,3` | 91,8 % | 71,5 % |
+| `0,5` | 77,3 % | 78,9 % |
+| `0,7` | 62,5 % | 86,1 % |
+| `0,9` | 46,4 % | 94,3 % |
+
+### A.2 Coût mesuré de `MtpHead` (`t_mtp --bench`, `code_ref.npz` + walk sur `code.bin`)
+- **Unembedding BF16 plain (`262144 × 3072`)** : `mv 1,992 ms`, GPU argmax `0,033 ms`, total `2,042 ms`. (Avec `--pack12` : `~1,51 ms`.)
+- **Experts GPU (slab 512/512)** :
+  - Step sans logits (synced) : **`0,428 ms`** (walk catch-up sans sync : **`0,421 ms`** [min `0,413`]).
+  - Walk `C_draft(d)` (BF16 plain) : `d=1` **`2,447 ms`** [`2,413`], `d=2` **`4,917 ms`** [`4,899`], `d=3` **`7,378 ms`**.
+- **Experts CPU (RAM-resident, 8 threads AVX-512)** :
+  - Step sans logits : `0,620 ms` (eval `0,123 ms`/step en chaud L3), walk `C_draft(d)` : `3,003 / 5,879 / 8,761 ms` (lectures disque soustraites `1,231 / 1,896 / 2,480 ms`).
+
+### A.3 Union réelle d'experts uniques `U(B)` (`--route-log`, 28 couches MoE, 256 tokens générés)
+
+| Prompt | `n_gen` | `U(1)` | `U(2)` *(ratio)* | `U(3)` *(ratio)* | `U(4)` *(ratio)* | Misses SSD uniques est. (`B=1..4`) |
+|---|---:|---:|---:|---:|---:|---|
+| `code` | 256 | 280,0 | 473,9 *(1,693×)* | 643,0 *(2,297×)* | 797,1 *(2,847×)* | `4,80 / 8,12 / 11,02 / 13,66` |
+| `fr` | 256 | 280,0 | 470,2 *(1,679×)* | 638,4 *(2,280×)* | 793,4 *(2,833×)* | `3,60 / 6,05 / 8,21 / 10,20` |
+| `story` | 256 | 280,0 | 459,7 *(1,642×)* | 615,5 *(2,198×)* | 757,4 *(2,705×)* | `2,70 / 4,43 / 5,94 / 7,30` |
+| `math` | 256 | 280,0 | 473,6 *(1,691×)* | 639,8 *(2,285×)* | 788,9 *(2,818×)* | `3,70 / 6,26 / 8,45 / 10,43` |
+| **Moyenne** | — | **280,0** | **469,3 *(1,676×)*** | **634,2 *(2,265×)*** | **784,2 *(2,801×)*** | — |
+
+### A.4 Projection `S_d = G_d · T_1 / (C_verify(d+1) + C_d + C_catchup)` & Décision Go/No-Go
+
+Modèle conservateur baseline (`T_1 = 13,54 ms`, `T_cpu+ssd = 5,27 ms`, `T_dense(2/3/4) = 9,3 / 9,7 / 10,3 ms`, `C_catchup = 0,42 · (G_d − 1)`) :
+
+| Draft head | Coût/draft | `S_1` (`d=1, B=2`) | `S_2` (`d=2, B=3`) | `S_3` (`d=3, B=4`) | `code` max | `fr` max | Verdict (`>= 1,15×`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `full` BF16 | 2,45 ms | 1,072× | 0,992× | 0,896× | 1,160× *(d=2)* | 1,010× *(d=1)* | NO-GO |
+| `full` p12 | 1,98 ms | 1,097× | 1,027× | 0,936× | 1,202× *(d=2)* | 1,033× *(d=1)* | NO-GO |
+| `split` p1 | 1,48 ms | 1,124× | 1,068× | 0,983× | 1,249× *(d=2)* | 1,059× *(d=1)* | NO-GO |
+| `int4` | 1,02 ms | **1,151×** | 1,109× | 1,031× | **1,297×** *(d=2)* | 1,084× *(d=1)* | **GO (limite)** |
+| **`short64k`** | **0,61 ms** | **1,176×** | **1,148×** | 1,077× | **1,342×** *(d=2)* | 1,107× *(d=1)* | **GO** |
+
+*(Sensibilité post-Phase 2 avec `T_1 = 10,0 ms`, `T_dense = 6,8 / 7,2 / 7,8 ms`, `T_cpu+ssd = 3,5 ms` : `short64k` donne **`S_1 = 1,219×`** global et **`1,373×`** sur `code` à `d=2` ; `int4` donne **`S_1 = 1,183×`** global et **`1,310×`** sur `code` à `d=2`.)*
+
+### Décision retenue pour Phase 3
+- **Verdict : GO conditionnel** (requiert impérativement un draft head rapide **`short64k`** ou **`int4`**, pas `full` ni `split` seul).
+- **Profondeur par défaut** : **`K = 1`** (`B = 2` en vérification, `U(2)/U(1) = 1,676×`), avec option `--draft-k 2` rentable sur code/math (et via confidence gate `p(d_1) >= 0,5`..`0,7` qui couvre 62–77 % des positions avec 79–86 % d'acceptation).
+- **Réévaluation post-Phase 2** : la vitesse réelle `B=1` et le temps CPU/SSD après CUDA Graphs + L3 warm devront être injectés avant d'ouvrir la Phase 3.
