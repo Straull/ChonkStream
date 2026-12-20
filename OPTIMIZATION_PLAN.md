@@ -368,3 +368,42 @@ Modèle conservateur baseline (`T_1 = 13,54 ms`, `T_cpu+ssd = 5,27 ms`, `T_dense
 - **Verdict : GO conditionnel** (requiert impérativement un draft head rapide **`short64k`** ou **`int4`**, pas `full` ni `split` seul).
 - **Profondeur par défaut** : **`K = 1`** (`B = 2` en vérification, `U(2)/U(1) = 1,676×`), avec option `--draft-k 2` rentable sur code/math (et via confidence gate `p(d_1) >= 0,5`..`0,7` qui couvre 62–77 % des positions avec 79–86 % d'acceptation).
 - **Réévaluation post-Phase 2** : la vitesse réelle `B=1` et le temps CPU/SSD après CUDA Graphs + L3 warm devront être injectés avant d'ouvrir la Phase 3.
+
+---
+
+## Annexe B — Résultats Phase 1 (Quick Wins, 100 % bit-identiques)
+
+*(Mesures A/B appariées à **`-RamGb 19 -RamMarginGb 1.5 --vram-reserve-mb 256`**, 3 répétitions / 12 runs propres par jalon sauf mention contraire, sur RTX 5070 Ti + Ryzen 7 9800X3D + Samsung 990 PRO. Tous les 4 hashs déterministes sont strictement identiques à la baseline : `code=9e07a74059013670`, `fr=4d255390b10585ee`, `story=7539f18f5f09271c`, `math=b977da110b2a9deb`. Binaire sauvegardé dans `build\ab\p1-final\`.)*
+
+### B.1 Progression génération (`gen`, 256 tokens, médianes via `build\perf\ab.py`)
+
+| Jalon | Commit | `code` | `fr` | `story` | `math` | **Médiane** | Δ cumul | `p50 / p99` (ms) | `gpu_q` | `sync_a` | `rt+la` | `cpu_exp` | `logits` | `miss` | `lnch` | Hashs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Baseline (`p0-base-19gb`) | `4363e66` | 63,82 | 67,86 | 74,46 | 69,06 | **68,23** | — | 12,96 / 18,58 | 2,39 | 3,03 | 0,66 | 6,26 | 2,11 | 4,4 | 460 | 4/4 OK |
+| Lot 1.1 (hôte & routage) | `f985019` | 63,87 | 68,92 | 75,37 | 69,81 | **69,38** | **+1,70 %** | 13,79 / 23,23 | 2,19 | 3,10 | 0,62 | 6,25 | 2,10 | 4,5 | 460 | 4/4 OK |
+| Lot 1.2 (`--demote smart`) | `f945a1a` | 64,22 | 69,24 | 75,64 | 70,61 | **69,90** | **+2,45 %** | 13,85 / 23,50 | 2,15 | 3,28 | 0,58 | 6,00 | 2,10 | 4,1 | 455 | 4/4 OK |
+| Lot 1.3 (`--cpu-early` + AVX-512) | `6785030` | 64,44 | 70,03 | 76,24 | 70,76 | **70,29** | **+3,03 %** | 13,59 / 23,20 | 2,23 | 3,50 | 0,61 | 5,54 | 2,11 | 4,1 | 455 | 4/4 OK |
+| Lot 1.4 (`ey_p2` `YR2=8` + zero-skip) | *(reverté)* | ~63,11 | ~68,6 | ~74,5 | ~70,1 | *(−2 %)* | — | — | — | — | — | — | — | — | — | — |
+| Lot 1.5 (prefill/refill, 1 rép.) | `fbb55bc` | 63,94 | 69,94 | 76,56 | 70,73 | **70,33** | **+3,08 %** | 13,66 / 23,05 | 2,22 | 3,53 | 0,59 | 5,56 | 2,11 | 4,1 | 455 | 4/4 OK |
+
+### B.2 Lot 1.5 — Mesures ingestion & refill (`-Scenarios context -ContextSizes 4096,16384 -Repeats 1`)
+
+| Métrique | Baseline (`p0-base`) | Lot 1.5 (`fbb55bc`) | Δ |
+|---|---:|---:|---:|
+| `ctx4096` débit / TTFT | 297,9 tok/s / 13,81 s | **302,4 tok/s / 13,61 s** | **+1,51 %** (−0,20 s) |
+| `ctx4096` `shrink_vram` | 455,6 ms (864 exp, 0,527 ms/exp) | **289,2 ms (800 exp, 0,362 ms/exp)** | **−31,3 %**/exp |
+| `ctx4096` rounds `ingest_end` | 30 508 | **1 911** | **−93,7 %** |
+| `ctx4096` host routing | 0,22 s | **0,17 s** | **−22,7 %** |
+| `ctx16384` débit / TTFT | 1 150,8 tok/s / 14,24 s | **1 172,3 tok/s / 13,98 s** | **+1,87 %** (−0,26 s) |
+| `ctx16384` `shrink_vram` | 507,0 ms (992 exp, 0,511 ms/exp) | **340,8 ms (960 exp, 0,355 ms/exp)** | **−30,5 %**/exp |
+| `ctx16384` rounds `ingest_end` | 34 797 | **2 269** | **−93,5 %** |
+| `ctx16384` host routing | 0,53 s | **0,38 s** | **−28,3 %** |
+| `ctx4096_steps` lectures SSD | 140,4 Go | **126,3 Go** | **−14,1 Go** (`--demote smart`) |
+
+### B.3 Décisions & tests Phase 1
+- **Écartés sur mesure** :
+  - Tas indexés (`take_ram_slots`/`promote_async`) et `save_usage` asynchrone : non implémentés car `promote_async` ne coûte que **`0,079 ms/tok`** (< seuil `0,2 ms/tok`).
+  - Lot 1.2 toggles `--io-placement` (−0,27 %), `--miss-offload` (−1,82 %, piège classique de timer : `rt+la` −0,44 ms mais `cpu_exp` +0,68 ms), `--pf-split` (−0,27 %) : conservés par défaut à `off`.
+  - Lot 1.3 bisection `--cpu-early off` vs `on` : `off` régresse de **−0,83 %** (`70,29 → 69,71 tok/s`, `p50/p99 13,59/23,20 → 14,73/25,73 ms`) → conservé par défaut à `on`.
+  - Lot 1.4 (`src/gpu/expert.cpp` : `YR2=8` + zero-skip élément par élément) : régression d'environ **−2 %** sur les 6 premiers runs (divergence warp / occupation réduite), reverté.
+- **Tests validés** : `build.ps1 check -Jobs 8` (**11/11 PASS**, `t_engine` 168/168), `t_canon` (102/102 bit-exact), `t_cpuexp` (0 mismatch / 203 vecteurs vs `canon`, real experts PASS), `t_tier --no-perf` (`ALL: PASS`), `t_ingest` (`ALL: PASS`), `t_prefill` (244/244 PASS).
