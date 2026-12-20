@@ -214,7 +214,7 @@ $haveNc      = (Test-Path -LiteralPath $distNc -PathType Leaf)
 $needBuildNc = (-not $haveNc) -and (-not (Test-Path -LiteralPath $buildNc -PathType Leaf))
 $haveXf      = (Test-Path -LiteralPath $distXf -PathType Leaf) -or (Test-Path -LiteralPath $buildXf -PathType Leaf)
 $expDone     = Test-ExpertFileComplete $ExpertFile
-$needBuildXf = (-not $SkipExpertFile) -and (-not $expDone) -and (-not $haveXf)
+$needBuildXf = $hasSrc -and (-not $SkipExpertFile) -and (-not $expDone) -and (-not $haveXf)
 $needCompiler = ($needBuildNc -or $needBuildXf) -and (-not (Test-Path -LiteralPath $clangExe -PathType Leaf))
 
 $haveNvrtc = (Test-NvrtcIn $DistDir)
@@ -294,20 +294,21 @@ if ($haveNvrtc) {
 Write-Host ''
 
 Write-Host '  3. Engine binary (dist\nc.exe)'
-if ($haveNc) {
+if ($haveNc -and -not $needBuildXf) {
     Write-Host ("     - Prebuilt {0} already present [OK]" -f $distNc) -ForegroundColor Green
-} elseif (-not $needBuildNc) {
+} elseif (-not $needBuildNc -and -not $needBuildXf) {
     Write-Host ("     - {0} already built; will copy to dist\ [COPY]" -f $buildNc)
 } else {
+    if (-not $needBuildNc) { Write-Host '     - nc.exe already present; only xf_expfile.exe (expert-file builder) is built' }
     if (-not $hasSrc) {
         Write-Host '     - ERROR: neither dist\nc.exe nor build.ps1 found in this folder.' -ForegroundColor Red
     } elseif ($needCompiler) {
         Write-Host ("     - Download compiler {0}.zip ({1}) -> {2}" -f $LlvmName, (Format-Size $LlvmSize), $ToolchainDir)
         Write-Host ("       Source : {0}" -f $LlvmUrl) -ForegroundColor DarkGray
         Write-Host ("       SHA-256: {0}" -f $LlvmSha256) -ForegroundColor DarkGray
-        Write-Host '     - Build build\nc.exe with clang++ (no Python needed) and assemble dist\'
+        Write-Host '     - Build the missing programs with clang++ (no Python needed) and assemble dist\'
     } else {
-        Write-Host ("     - Build build\nc.exe using compiler in {0} and assemble dist\" -f $ToolchainDir)
+        Write-Host ("     - Build the missing programs using the compiler in {0} and assemble dist\" -f $ToolchainDir)
     }
 }
 Write-Host ''
@@ -317,6 +318,8 @@ if ($SkipExpertFile) {
     Write-Host '     - Skipped (-SkipExpertFile).' -ForegroundColor DarkGray
 } elseif ($expDone) {
     Write-Host ("     - Already complete: {0} [OK]" -f $ExpertFile) -ForegroundColor Green
+} elseif (-not $haveXf -and -not $needBuildXf) {
+    Write-Host '     - xf_expfile.exe not found and no source to build it: skipped (the engine runs from the checkpoint).' -ForegroundColor Yellow
 } else {
     $efFree = Get-DriveFree ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ExpertFile)))
     if ($efFree -ge 0 -and $efFree -lt $ExpNeedFree) {
@@ -352,6 +355,9 @@ if ($DryRun) {
     Write-Host ''
     Write-Host 'Dry run complete. Nothing was downloaded or modified.' -ForegroundColor Green
     exit 0
+}
+if ($modelDownloadBytes -gt 0 -and $mdFree -ge 0 -and $mdFree -lt ($modelDownloadBytes + 1e9)) {
+    throw ("Not enough free space on {0} for the remaining model files: {1} free, {2} needed (plus 1 GB margin). Free some space or choose another -ModelDir." -f $mdRoot, (Format-Size $mdFree), (Format-Size $modelDownloadBytes))
 }
 
 # ---------------------------------------------------------------------------------------------- hardware pre-check
@@ -442,7 +448,11 @@ if ($haveNvrtc) {
 # ---------------------------------------------------------------------------------------------- step 3: engine binary
 Write-Host ''
 Write-Host '=== Step 3: ChonkStream engine ===' -ForegroundColor Cyan
-if ($haveNc) {
+if (-not $needBuildNc -and -not $needBuildXf) {
+    if (-not $haveNc) {
+        Copy-Item -LiteralPath $buildNc -Destination $distNc -Force
+        Write-Host ("  copied {0} to {1}" -f $buildNc, $distNc) -ForegroundColor Green
+    }
     Write-Host ("  [OK] {0} ready" -f $distNc) -ForegroundColor Green
 } else {
     if (-not $hasSrc) { throw "neither $distNc nor build.ps1 exists in $Root" }
@@ -483,8 +493,10 @@ if ($haveNc) {
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'build.ps1') @targets
         if ($LASTEXITCODE -ne 0) { throw 'build.ps1 failed' }
     }
-    Copy-Item -LiteralPath $buildNc -Destination $distNc -Force
-    foreach ($d in $NvrtcDlls) { Copy-Item -LiteralPath (Join-Path $DistDir $d) -Destination $BuildDir -Force }
+    if (-not $haveNc) {
+        Copy-Item -LiteralPath $buildNc -Destination $distNc -Force
+        foreach ($d in $NvrtcDlls) { Copy-Item -LiteralPath (Join-Path $DistDir $d) -Destination $BuildDir -Force }
+    }
     Write-Host ("  assembled {0}" -f $distNc) -ForegroundColor Green
 }
 
@@ -508,11 +520,13 @@ if ($SkipExpertFile) {
     } elseif ($efFree -ge 0 -and $efFree -lt $ExpNeedFree) {
         Write-Host ("  not enough free space for expert file ({0} free, needs {1}); skipping (the engine runs directly from the checkpoint)." -f (Format-Size $efFree), (Format-Size $ExpNeedFree)) -ForegroundColor Yellow
     } else {
+        # xf_expfile reads the model folder from NC_CKPT only (it has no --ckpt option); selftest needs it too
+        $env:NC_CKPT = (Resolve-Path -LiteralPath $ModelDir).Path
         Write-Host '  running xf_expfile selftest ...'
         & $xfExe selftest
         if ($LASTEXITCODE -ne 0) { throw "xf_expfile selftest failed (exit $LASTEXITCODE)" }
         Write-Host ("  building {0} (49.6 GB, resumable; ~5 min on NVMe) ..." -f $ExpertFile)
-        & $xfExe build --ckpt $ModelDir --out $ExpertFile
+        & $xfExe build --out $ExpertFile
         if ($LASTEXITCODE -ne 0) {
             throw "xf_expfile build exited with code $LASTEXITCODE (run install.ps1 again to resume)"
         }
