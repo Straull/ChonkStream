@@ -68,7 +68,7 @@ usage file decides which ones are worth memory.
   card 2,560 slots, 8.56 GB, when 1 GB is left to the desktop, the default; 2,784 slots, 9.3 GB, with
   `--vram-reserve-mb 256`), and the attention caches, which grow with the context.
 - **CPU and RAM:** routing, sampler, tokenizer and scheduler; the arena (by default the available RAM minus 3 GB)
-  with the next most used experts, evaluated by an AVX-512 kernel on the other cores; the embedding table. With the
+  with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores; the embedding table. With the
   default arena on the 32 GB test machine (20.9 to 21.6 GiB with nothing else running), 6,724 to 6,941 experts are in
   RAM.
 - **NVMe SSD:** `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one 3.3 MB read.
@@ -202,9 +202,12 @@ equal segments.
 `nc.exe` checks at start-up, before any instruction specific to its build runs, that the processor has every
 instruction set the build uses and that Windows has enabled their registers. If one is missing it prints one line and
 exits with code 1, for example `fatal: this nc.exe was built for <target>; this CPU lacks avx512vbmi. ...`. The line
-ends with how to rebuild for this CPU (`$env:NC_MARCH = 'native'`) when only build-specific sets are missing, or says
-that the processor is not supported when one of the sets the CPU kernel needs (AVX-512 F, BW, VL, VBMI, VNNI) is
-missing. This replaces the silent "illegal instruction" crash of a build run on the wrong processor.
+ends with how to rebuild (the default target, or `$env:NC_MARCH = 'native'`) when only build-specific sets are
+missing, or says that the processor is not supported when one of the x86-64-v3 sets every build needs (AVX2, FMA,
+BMI2, ...) is missing. This replaces the silent "illegal instruction" crash of a build run on the wrong processor.
+The CPU kernel is chosen after this check: the AVX-512 one when the processor and Windows provide AVX-512 F, BW, VL,
+VBMI and VNNI, the AVX2 fallback otherwise (same results bit for bit; `NC_CPU_KERNEL=avx2` forces the fallback, and
+the load log names the kernel in its `cpu experts (...)` line).
 
 While it serves, the engine publishes its counters (tokens, expert lookups and where they were served, SSD reads,
 experts and memory per tier) after every generated token; `GET /health` and each answer's `usage.engine` carry them
@@ -218,7 +221,7 @@ src\common\       shared base definitions, the start-up processor check
 src\load\         checkpoint reader (safetensors), configuration, dense weights
 src\tok\          tokenizer (tekken.json) and chat template
 src\gpu\          CUDA driver API, NVRTC kernels: linear layers, 12-bit packing, mixers, attention, experts
-src\cpu\          AVX-512 expert kernel, canonical expert arithmetic
+src\cpu\          expert kernel (AVX-512 and AVX2 fallback), canonical expert arithmetic
 src\tier\         the three tiers: VRAM slab, RAM arena, SSD reads, placement, promotions
 src\expfile\      reader of the expert file
 src\model\        engine, sampler, sessions, validation against the reference

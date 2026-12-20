@@ -1006,7 +1006,7 @@ default):
 - an explicit `--threads N` larger than the cores between is placed on the first core next, then on the second logical
   CPUs of the cores, then on the engine core's sibling, and wraps around beyond that;
 - `--thread-placement off` restores the fixed placement exactly (engine thread on logical CPU 0, one thread per physical
-  core by default). The load log prints the placement in one line (`cpu experts: ...`) and `run.json` echoes it.
+  core by default). The load log prints the placement in one line (`cpu experts (<kernel>): ...`) and `run.json` echoes it.
 
 `tests/t_placement.cpp` sets 11 process affinity masks on itself (all logical CPUs, 6 cores, one logical CPU per core as
 with hyper-threading off, only second logical CPUs, the first logical CPU excluded, two cores, one core, one logical CPU,
@@ -1065,11 +1065,14 @@ priority 101 repeats the check for a build linked without the entry option). The
 Every instruction set the compiler may use on its own is checked with CPUID, and the operating system's support of the
 AVX / AVX-512 registers with XGETBV; sets reachable only through intrinsics the engine does not use (AES, SHA, PCLMUL,
 VAES, VPCLMULQDQ, RDRAND, VP2INTERSECT, ...) are not. On a miss `nc.exe` prints one line and exits with code 1: "this nc.exe
-was built for AMD Zen 5 (-march=znver5); this CPU lacks ... Rebuild nc.exe for this CPU: set $env:NC_MARCH = 'native'
-...", or "This processor is not supported" when AVX-512 F / BW / VL / VBMI / VNNI (the CPU kernel's own needs) are
-missing. `NC_CPUCHECK_TEST=lack:<set>[,<set>]`, `=noos` and `=report` simulate a missing set, missing operating-system
-support, or print what was checked; `tests/t_cpucheck.cpp` (an AVX-512 static initialiser) shows the check's line first
-and nothing else on a simulated miss. Checked on the binary: the PE entry point is `nc_cpucheck_entry`, and the
+was built for AMD Zen 5 (-march=znver5); this CPU lacks ... Rebuild nc.exe with the default portable target ...", or
+"This processor is not supported" when an x86-64-v3 set is missing (AVX2, FMA, BMI2, ...: the needs of the AVX2
+fallback units, checked in every build). Since the AVX2 fallback, AVX-512 F / BW / VL / VBMI / VNNI are required
+only by a build whose flags list them (`NC_MARCH = 'znver5'`); the default build (x86-64-v3) starts without them and
+`src/common/cpudispatch.cpp` selects the kernel. `NC_CPUCHECK_TEST=lack:<set>[,<set>]`, `=noos`, `=noos512` and
+`=report` simulate a missing set, missing operating-system support (AVX and AVX-512, or AVX-512 only), or print what
+was checked and the kernel; `tests/t_cpucheck.cpp` (a static initialiser with the build's widest vectors) shows the
+check's line first and nothing else on a simulated miss. Checked on the binary: the PE entry point is `nc_cpucheck_entry`, and the
 check's object file contains no AVX or AVX-512 instruction. NOT tested: a real processor without these instruction sets.
 
 #### Live statistics (`usage.engine`, `/health` `engine`)

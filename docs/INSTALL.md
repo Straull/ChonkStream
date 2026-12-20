@@ -30,7 +30,7 @@ is the same thing throughout this guide.
 |---|---|---|
 | Operating system | Windows 11, 64-bit | Windows 10 has never been tried. Nothing else is supported. |
 | Graphics card | NVIDIA, **16 GB of VRAM**, recent driver | Tested on an RTX 5070 Ti. Smaller cards were never tried and will very likely not load the model. |
-| Processor | x86-64 with **AVX-512** (F, BW, VL, VBMI, VNNI) | **AVX-512 is mandatory today**: CPUs without it cannot run ChonkStream, and there is no fallback. The default build targets AMD Zen 5 (Ryzen 9000 series). Other AVX-512 CPUs (Zen 4, some Intel) need one extra setting (step 4); they are untested, and a Zen 5 build may not run on them. |
+| Processor | x86-64-v3 (**AVX2, FMA, BMI2**); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended | The default build runs on both: at start-up it selects the AVX-512 kernel for the experts in RAM, or the AVX2 fallback when the processor or Windows does not provide AVX-512, with identical results. Developed and measured on AMD Zen 5 (Ryzen 9000 series) only: no processor without AVX-512 has been tried, the AVX2 kernel was run forced on that machine ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#other-hardware)). CPUs without AVX2, FMA or BMI2 cannot run ChonkStream. |
 | Memory | **32 GB of RAM** | Less was never tried. More free RAM = faster answers. |
 | Disk | an **NVMe SSD** with about **175 GB free** if everything is on one drive | 63.3 GB for the model and about 1.3 GB for the build tools and the build; then the expert file's builder refuses to start unless the file's 49.6 GB plus a 60 GB margin (about 110 GB) are free on its drive. Afterwards the model and the expert file use 113 GB (the margin is given back). A hard disk (HDD) is far too slow. |
 | Internet | for the downloads only | 63.3 GB (model) + about 300 MB (build tools). ChonkStream (nc.exe) itself never connects to the internet. |
@@ -68,7 +68,7 @@ powershell -ExecutionPolicy Bypass -File .\doctor.ps1
 `Next step:`. On a fresh PC it is normal to see `MISSING` for the model files, the build tools and the engine:
 the next steps add them. The doctor changes nothing on your PC; run it whenever you want.
 
-**If you see** `This PC cannot run ChonkStream`: the lines marked `MISSING` say why (no NVIDIA GPU, no AVX-512, too little
+**If you see** `This PC cannot run ChonkStream`: the lines marked `MISSING` say why (no NVIDIA GPU, no AVX2, too little
 memory). There is no workaround for those today.
 
 ---
@@ -170,17 +170,18 @@ $env:NC_TC = 'C:\nc-tc'
 **What you should see:** a line per compiled file, `built build\nc.exe`, then a small table listing `nc.exe`,
 `nvrtc64_120_0.dll` and `nvrtc-builtins64_129.dll` in `dist\`.
 
-**If your CPU is not an AMD Zen 5** (the doctor says so in its `CPU` line), tell the compiler to target your own
-CPU before building. In the same PowerShell window, before `. .\env.ps1`:
+**Which CPU the build targets.** Nothing to set: the default build targets x86-64-v3 (AVX2, FMA, BMI2) and chooses
+the AVX-512 or the AVX2 kernel when it starts (the doctor's `CPU` line says which one this PC will use). To build
+for one processor instead, set `NC_MARCH` in the same PowerShell window, before `. .\env.ps1`:
 
 ```powershell
-$env:NC_MARCH = 'native'
+$env:NC_MARCH = 'znver5'     # AMD Zen 5; or 'native' for the CPU you build on
 ```
 
-Then build (or run `.\start.bat -Rebuild`). Other CPUs than Zen 5 are untested. An engine built for Zen 5 stops at once
-on a CPU that lacks one of its instruction sets, with one line that names them and says how to rebuild. The build notices
-a new `NC_MARCH` by itself (every file is recompiled when the compiler flags change), also in a window where
-`. .\env.ps1` already ran.
+Then build (or run `.\start.bat -Rebuild`). CPUs other than Zen 5 are untested. An engine built for one processor
+stops at once on a CPU that lacks one of its instruction sets, with one line that names them and says how to rebuild.
+The build notices a new `NC_MARCH` by itself (every file is recompiled when the compiler flags change), also in a
+window where `. .\env.ps1` already ran.
 
 **If you see** `set NC_TC to the directory created by tools\setup_toolchain.ps1`: step 3 is not done, or you
 chose another folder: set `$env:NC_TC` to it. `COMPILE FAILED`: send the lines that follow it with your report.
@@ -345,7 +346,7 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | You see | Why | What to do |
 |---|---|---|
 | `running scripts is disabled on this system` | Windows blocks `.ps1` files by default | use `start.bat`, or `powershell -ExecutionPolicy Bypass -File .\start.ps1` |
-| `fatal: this nc.exe was built for ...; this CPU lacks ...` | the engine was built for another CPU (default: AMD Zen 5) | if the line says to rebuild: `$env:NC_MARCH = 'native'`, then `.\start.bat -Rebuild` (step 4); if it says the processor is not supported, it lacks AVX-512 and cannot run ChonkStream |
+| `fatal: this nc.exe was built for ...; this CPU lacks ...` | the engine was built for another CPU (with `NC_MARCH` set) | if the line says to rebuild: remove `NC_MARCH` (the default build runs on every supported CPU) or set `$env:NC_MARCH = 'native'`, then `.\start.bat -Rebuild` (step 4); if it says the processor is not supported, it lacks AVX2, FMA or BMI2 and cannot run ChonkStream |
 | `fatal: GPU out of memory: wanted ... MB, ... MB free` | another program holds VRAM | close games, video and AI programs; run the doctor to see the VRAM in use |
 | `fatal: tiers: cannot pin the RAM arena: ...` | not enough free RAM at start-up | close large programs, or `.\start.bat -RamGB 8` |
 | `fatal: NVRTC not found: put nvrtc64_*.dll ...` | the engine cannot find NVIDIA's kernel compiler DLLs | run `tools\make_dist.ps1` (step 4), or start with `-ToolchainDir C:\nc-tc` |

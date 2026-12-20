@@ -79,7 +79,8 @@ What you should see:
    filled, and one warm-up token is computed. On the development machine this took 14.5 s with a 21 GiB arena and
    14.6 s at default settings (medians of the 1.0.1 benchmark runs, from process start to the end of the warm-up). A
    line starting with `tiers:` reports how many experts went to VRAM, to the RAM arena and to the SSD, and how much
-   RAM was available; a line starting with `cpu experts:` says how many expert threads run and where. Without an
+   RAM was available; a line starting with `cpu experts` names the CPU kernel in use (`AVX-512` or `AVX2`) and says how many expert
+   threads run and where. Without an
    expert file the log says `expert file: none found` and the checkpoint is read instead.
 2. The answer, printed as it is generated. The model reasons first; its reasoning is hidden and counted
    (`(N reasoning tokens hidden; --show-thinking prints them)`). `--effort low` asks for shorter reasoning.

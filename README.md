@@ -90,7 +90,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Checkpo
 |---|---|
 | OS | Windows 11, 64-bit (Windows 10 never tried). No Linux or macOS |
 | GPU | NVIDIA, 16 GB of VRAM, a driver for CUDA 12.9 or later (tested: 621.47); no CUDA toolkit needed |
-| CPU | **x86-64-v3** (AVX2, FMA, BMI2); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended. The default build selects AVX-512 or AVX2 automatically at start-up with bit-identical results; experts in RAM are slower on AVX2-only CPUs (unmeasured on end-to-end generation). Set `$env:NC_MARCH = 'znver5'` (or `'native'`) for the all-AVX-512 reference build |
+| CPU | **x86-64-v3** (AVX2, FMA, BMI2); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended. The default build selects the AVX-512 kernel or its AVX2 fallback at start-up, with bit-identical results. No processor without AVX-512 has been tried: the fallback was measured forced (`NC_CPU_KERNEL=avx2`) on the development machine, where the kernel alone is about 1.9 times slower on one thread and generation is less than 1 % slower ([details](docs/TROUBLESHOOTING.md#other-hardware)). Set `$env:NC_MARCH = 'znver5'` (or `'native'`) for a build targeted at one processor |
 | RAM | 32 GB |
 | Disk | NVMe SSD. Everything on one drive: about **175 GB free** to start. The expert-file builder needs about 110 GB free when it starts, after the 63.3 GB download; afterwards 113 GB stay used |
 | Software | Windows PowerShell 5.1; Python 3 with the `py` launcher (toolchain set-up; `nc.exe` does not use it) |
@@ -118,7 +118,7 @@ powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc
 .\start.bat -ToolchainDir C:\nc-tc -ModelDir D:\models\nano
 ```
 
-The first time, `start.bat` builds `nc.exe` (25 s on the development machine), loads the model (ready about 15 s
+The first time, `start.bat` builds `nc.exe` (about 30 s on the development machine), loads the model (ready about 15 s
 later), serves the chat page on 127.0.0.1:8080 and opens it. The folders are remembered: later, just `.\start.bat` or
 a double-click. Stop it with Ctrl+C or Q. The default build targets `x86-64-v3` and picks AVX-512 or AVX2 at start-up;
 to build the all-AVX-512 Zen 5 reference binary (or tune for your own CPU), set `$env:NC_MARCH = 'znver5'` (or
@@ -191,9 +191,9 @@ limited set. Details: [docs/CORRECTNESS.md](docs/CORRECTNESS.md).
 
 - One model (its consolidated safetensors release), text only, one request at a time; no tool calls, no images, no
   multi-token-prediction (speculative) drafting.
-- Windows and NVIDIA only; x86-64-v3 CPUs without AVX-512 use the AVX2 fallback kernel (bit-identical output, slower for
-  experts in RAM; end-to-end generation on AVX2-only hardware has not been benchmarked). Measured on one machine; a
-  research code base.
+- Windows and NVIDIA only; x86-64-v3 CPUs without AVX-512 use the AVX2 fallback kernel (bit-identical output; never
+  run on such a CPU: forced on the development machine it cost less than 1 % of the generation speed). Measured on one
+  machine; a research code base.
 - 32 GB of RAM is the binding constraint: time per token is uneven, a new topic starts slower, and the first tokens
   after a long prompt are slower (the pass borrows the expert slab's VRAM).
 - The model's configuration allows 1,048,576 positions; the engine is configured and validated for 262,144, and the
