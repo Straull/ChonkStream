@@ -92,8 +92,8 @@ static const char* const USAGE =
     "                          --rebalance-every N (promotions every N tokens, default 1)  --rebalance-sync (synchronous promotions on the\n"
     "                          engine thread, the earlier behaviour; default: prepared on an I/O thread, copied asynchronously)\n"
     "                          --promote-ratio X --promote-margin X (hysteresis: heat(RAM) > X * heat(VRAM) + margin; default 1.5, 3)\n"
-    "                          --demote ram|ssd (the displaced VRAM expert: downloaded back into RAM, or dropped; default ssd;\n"
-    "                          always kept in RAM while VRAM + RAM hold every expert; not used by --rebalance-sync, which swaps)\n"
+    "                          --demote ram|ssd|smart (the displaced VRAM expert: downloaded back into RAM, dropped, or kept if warmer\n"
+    "                          than the coldest RAM resident; default smart; always kept while VRAM + RAM hold every expert)\n"
     "                          --first-placement id|interleave (without usage history: blocks in ascending order, default, or an even share\n"
     "                          of VRAM / RAM per MoE block; measured slower on this model, src/tier/tier.h)\n"
     "                          --half-life N (tokens; how fast the expert placement follows the conversation, default 50)\n"
@@ -110,7 +110,8 @@ static const char* const USAGE =
     "                          file; a mismatch: re-read from the shards, file dropped)  --expfile-vram on|off (the start-up fill of the\n"
     "                          VRAM slab reads the file too; default on)  --expfile-spot N (records checked at open, default 6 + 2)\n"
     "                          --miss-split N (a miss alone on the SSD is read from the expert file as N concurrent pieces, 1..16;\n"
-    "                          default 12; reads from the shards are never split)\n"
+    "                          default 12; reads from the shards are never split)  --miss-offload on|off  --pf-split on|off\n"
+    "                          --io-placement on|off (pin I/O threads to the core left free by --thread-placement)\n"
     "            --lookahead P (routing lookahead: predict the next MoE block's routing at every MoE block and prefetch its top-P\n"
     "                          experts from the SSD; 0 = off; default 6)  --lookahead-depth 1|2 (2: also predict the block after the next;\n"
     "                          default 1)  --lookahead-p2 P (P of the second block ahead, default = P)  --la-stats on|off (recall counters)\n"
@@ -204,7 +205,7 @@ static Args parse_args() {
                                                  "rank-sum", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
                                                  "json", "force-ids", "save-session", "load-session", "save-at", "session-verify",
                                                  "port", "host", "api-key", "queue", "model-name", "full-pos", "topk",
-                                                 "expfile", "expfile-vram", "expfile-spot", "miss-split",
+                                                 "expfile", "expfile-vram", "expfile-spot", "miss-split", "miss-offload", "pf-split", "io-placement",
                                                  "ingest", "ingest-min", "ingest-segment", "ingest-seg-max", "gemm-order", "ingest-sets",
                                                  "ingest-source", "ingest-threads", "ingest-io", "ingest-keep-gb",
                                                  "thread-placement", "page"};
@@ -290,7 +291,7 @@ static const bool kDefaultPack12 = true;
 static const int kDefaultRebalance = 2;
 static const int kDefaultRebalanceStarved = 4;
 static const double kDefaultStarvedLoads = 20.0;
-static const char* const kDefaultDemote = "ssd";
+static const char* const kDefaultDemote = "smart";
 // initial VRAM / RAM placement by the number of conversations that used an expert (usage file v2) or by raw uses
 // (the earlier rule). See docs/DESIGN.md section 2 (placement by conversations) for the paired measurement that chose it.
 static const char* const kDefaultPlaceBy = "conv";
@@ -576,8 +577,39 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         to.promote_margin = (f32)a.num("promote-margin", to.promote_margin);
         {
             const std::string dm = a.str("demote", kDefaultDemote);
-            if (dm != "ram" && dm != "ssd") die("--demote must be ram or ssd");
+            if (dm != "ram" && dm != "ssd" && dm != "smart") die("--demote must be ram, ssd or smart");
             to.demote_keep = dm == "ram";
+            to.demote_selective = dm == "smart";
+        }
+        {
+            auto onoff_t = [&](const char* k, bool def) {
+                if (!a.has(k)) return def;
+                const std::string v = a.str(k);
+                if (v != "on" && v != "off") die("--%s must be on or off", k);
+                return v == "on";
+            };
+            to.miss_offload = onoff_t("miss-offload", false);
+            to.pf_split = onoff_t("pf-split", false);
+            const bool io_pl = onoff_t("io-placement", false);
+            if (io_pl && s.thread_placement && s.cpu && s.cpu->fast()) {
+                u64 used = 0;
+                for (int t = 0; t < s.cpu->threads(); t++) used |= s.cpu->thread_mask(t);
+                DWORD len = 0;
+                GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+                std::vector<char> buf(len ? len : 1);
+                if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len)) {
+                    for (DWORD off = 0; off < len;) {
+                        auto* p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
+                        if (p->Relationship == RelationProcessorCore && p->Processor.GroupMask[0].Group == 0) {
+                            const u64 cm = (u64)p->Processor.GroupMask[0].Mask;
+                            if (cm && (cm & used) == 0) { to.io_affinity = cm; break; }
+                        }
+                        off += p->Size;
+                    }
+                }
+                if (eo.verbose && to.io_affinity)
+                    fprintf(stderr, "tiers: I/O threads pinned to affinity mask 0x%llx\n", (unsigned long long)to.io_affinity);
+            }
         }
         {
             // initial placement statistic: conversations that routed the expert (usage file v2), or raw uses

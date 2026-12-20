@@ -302,6 +302,7 @@ CpuExperts::~CpuExperts() {
 
 int CpuExperts::threads() const { return fast_ ? impl_->pool->threads() : 1; }
 std::string CpuExperts::placement() const { return fast_ ? std::string(impl_->pool->placement()) : std::string(); }
+u64 CpuExperts::thread_mask(int t) const { return fast_ ? impl_->pool->thread_mask(t) : 0; }
 
 size_t CpuExperts::to_record(const u8* canonical, u8* record, bool streaming) const {
     if (fast_) return convert_fast(canonical, record, streaming && ((uintptr_t)record & 63) == 0);

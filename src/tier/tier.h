@@ -296,6 +296,9 @@ struct TierOptions {
 
     // ---- tuning (defaults are the measured choices; tests/t_tier.exe prints the RESULT lines they come from)
     int io_threads = 4;              // completion + conversion threads
+    u64 io_affinity = 0;             // optional affinity mask for I/O threads (0 = OS default)
+    bool miss_offload = false;       // offload real miss ReadFile calls to I/O threads via IOCP (KEY_START_REAL; measured -1.8%)
+    bool pf_split = false;           // split idle speculative reads from the expert file by miss_split (measured neutral)
     int load_inflight = 16;          // reads kept in flight by load_initial() (the SSD saturates at 2 in flight)
     double half_life_tokens = 2000;  // half-life of the decayed usage counter, in tokens
     f32 promote_ratio = 1.5f;        // rebalance hysteresis: heat(RAM) > ratio * heat(VRAM) + margin
@@ -305,6 +308,7 @@ struct TierOptions {
                                      // 4 conversations, 6 and 14 GB arenas): keeping it does not reduce the misses
                                      // (26.35 vs 26.12 per token at 6 GB, 8.98 vs 9.24 at 14 GB, 4 moves per token) and costs a
                                      // 3.3 MB download + a conversion per move: dropping it is 1-3 % faster
+    bool demote_selective = false;   // promote_async: keep victim V in RAM iff heat[v] > coldest evictable RAM resident
     int promote_jobs = 12;           // promote_async: at most this many promotions outstanding (prepared, copying or
                                      // converting); each holds one page-locked buffer of one record (two once it has
                                      // kept a victim)

@@ -47,6 +47,7 @@ struct CpuExperts {
     int    hidden() const { return hidden_; }
     int    threads() const;                                // 1 on the generic path
     std::string placement() const;                         // the pool's ek::Pool::placement(); "" on the generic path
+    u64    thread_mask(int t) const;                       // affinity mask of worker t (0 on generic path)
     size_t record_bytes() const { return rec_bytes_; }    // == expert_bytes(cfg) on both paths
 
     // canonical -> record. Returns the number of scale bytes equal to 255 (see above; always counted).

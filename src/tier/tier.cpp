@@ -23,6 +23,7 @@ namespace {
 constexpr u64 SECTOR = 4096;                 // alignment unit of every unbuffered read (multiple of the logical sector)
 constexpr ULONG_PTR KEY_QUIT = 0x51554954;
 constexpr ULONG_PTR KEY_START = 0x53545254;  // posted packet: "start the read of this request" (speculative reads)
+constexpr ULONG_PTR KEY_START_REAL = 0x53545252; // posted packet: start a real miss read (t0/io_infl/real_infl already set)
 constexpr ULONG_PTR KEY_PROMO = 0x50524F4D;  // posted packet: conversion work of an asynchronous promotion (Promo)
 constexpr u8 T_LOADING = 3;                  // internal tier state: SSD read in flight for the pending step
 constexpr u8 T_PREFETCH = 4;                 // internal tier state: RAM slot reserved, speculative read in flight
@@ -250,6 +251,7 @@ struct Tiers::Impl {
 
     // ------------------------------------------------------------------------------------------ I/O
     void worker() {
+        if (opt.io_affinity) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)opt.io_affinity);
         for (;;) {
             DWORD bytes = 0;
             ULONG_PTR key = 0;
@@ -261,6 +263,7 @@ struct Tiers::Impl {
                 continue;
             }
             if (key == KEY_START) { start_read((Req*)pov); continue; }     // posted by pump(): issue the read here
+            if (key == KEY_START_REAL) { start_read((Req*)pov, true); continue; } // real miss: t0/io_infl/real_infl already bumped
             if (key == KEY_PROMO) { promo_work((Promo*)pov); continue; }    // posted by promote_async()
             Req* q = ((Piece*)pov)->q;                                      // KEY_IO: one piece of a read
             if (!ok) { const DWORD e = GetLastError(); InterlockedCompareExchange(&q->err, (LONG)(e ? e : 1), 0); }
@@ -416,8 +419,11 @@ struct Tiers::Impl {
     }
     void start_real(Req* q) {
         q->real = true;
+        q->t0 = qpc();
+        io_infl.fetch_add(1, std::memory_order_acq_rel);
         real_infl.fetch_add(1, std::memory_order_acq_rel);
-        start_read(q);
+        if (opt.miss_offload && PostQueuedCompletionStatus(iocp, 0, KEY_START_REAL, &q->ov)) return;
+        start_read(q, true);
     }
     Req* issue(int g, int kind, int slot_, int user, bool nt, bool want_xf = true) {
         Req* q = alloc_req(g, kind, slot_, user, nt, want_xf);
@@ -530,6 +536,8 @@ struct Tiers::Impl {
             if (pf_slots.empty()) { st.pf_dropped++; continue; }
             const int s = pf_slots[0];
             Req* q = alloc_req(sp.g, K_RAM, s, -1, opt.miss_streaming);
+            if (opt.pf_split && q->xf && opt.miss_split > 1 && io_infl.load(std::memory_order_acquire) == 0)
+                q->nparts = opt.miss_split;
             q->eng_spec = true;
             q->rank = sp.rank;
             tier[(size_t)sp.g] = T_PREFETCH;
@@ -1684,6 +1692,16 @@ int Tiers::promote_async(int prepare) {
             else I.st.promo_late++;
         }
     std::sort(ready.begin(), ready.end(), [&](const Promo* a, const Promo* b) { return I.heat[(size_t)a->p] > I.heat[(size_t)b->p]; });
+    f32 min_ram_heat = 0.0f;
+    bool have_min_ram = false;
+    if (I.opt.demote_selective && !ready.empty()) {
+        for (int s = 0; s < I.n_ram; s++) {
+            const i32 g = I.ram_owner[(size_t)s];
+            if (g < 0 || I.ram_pin[(size_t)s] == I.epoch || I.ram_pf[(size_t)s] == PF_FRESH || I.tier[(size_t)g] != RAM || I.ram_prot[(size_t)s]) continue;
+            const f32 h = I.heat[(size_t)g];
+            if (!have_min_ram || h < min_ram_heat) { min_ram_heat = h; have_min_ram = true; }
+        }
+    }
     int issued = 0;
     for (Promo* j : ready) {
         const int p = j->p, ps = j->ps;
@@ -1721,7 +1739,8 @@ int Tiers::promote_async(int prepare) {
         // The victim is kept when asked for, and always when every managed expert can be resident (VRAM + RAM slots >=
         // experts): dropping it would put an expert on the SSD in a configuration that has none (a miss at its next
         // use, with the lookahead switched off because nothing was on the SSD), and P's old RAM slot is free for it.
-        const bool keep_v = v >= 0 && (I.opt.demote_keep || I.n_vram + I.n_ram >= I.n);
+        const bool keep_v = v >= 0 && (I.opt.demote_keep || I.n_vram + I.n_ram >= I.n ||
+                                       (I.opt.demote_selective && have_min_ram && I.heat[(size_t)v] > min_ram_heat));
         if (keep_v) {
             if (!j->bufB) j->bufB = (u8*)gpu::alloc_pinned(I.rec);
             gpu::slab_download_async(I.slab, vs, j->bufB);                   // V out first (stream order) ...
