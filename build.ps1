@@ -38,12 +38,13 @@ $obj = Join-Path $out 'obj'
 
 # ------------------------------------------------------------------------------------------------ targets
 $programs = [ordered]@{
-    'nc'         = 'src\main.cpp'
-    'pf_prefill' = 'src\prefill\pf_main.cpp'
-    'probe'      = 'probe\probe.cpp'
-    'flushprobe' = 'tools\flushprobe.cpp'
-    'pids'       = 'tools\pids.cpp'
-    'xf_expfile' = 'tools\expfile\xf_expfile.cpp'
+    'nc'           = 'src\main.cpp'
+    'pf_prefill'   = 'src\prefill\pf_main.cpp'
+    'probe'        = 'probe\probe.cpp'
+    'flushprobe'   = 'tools\flushprobe.cpp'
+    'pids'         = 'tools\pids.cpp'
+    'xf_expfile'   = 'tools\expfile\xf_expfile.cpp'
+    'bench_kernel' = 'tools\bench_kernel.cpp'
 }
 foreach ($f in Get-ChildItem (Join-Path $root 'tests') -Filter 't_*.cpp' | Sort-Object Name) { $programs[$f.BaseName] = "tests\$($f.Name)" }
 $testNames = @($programs.Keys | Where-Object { $_ -like 't_*' })
@@ -180,6 +181,12 @@ $extraSrc['t_cpucheck'] = $extraSrc['nc']            # the order test of the che
 $extraLink = @{ 'nc' = @('-Wl,--entry=nc_cpucheck_entry'); 't_cpucheck' = @('-Wl,--entry=nc_cpucheck_entry') }
 $baselineUnits = @{ ([System.IO.Path]::GetFullPath((Join-Path $root 'src\common\cpucheck.cpp'))) = 1 }
 $baseFlags = @($flags | Where-Object { $_ -notmatch '^-march=' -and $_ -notmatch '^-mtune=' }) + @('-march=x86-64')
+# Per-file ISA flags for dynamic-dispatch translation units:
+#   *_avx512.cpp: keep -march=znver5 unchanged (reference mode); otherwise add the 5 AVX-512 kernel sets.
+#   *_avx2.cpp  : always compiled for x86-64-v3 so forcing AVX2 on an AVX-512 build still executes pure AVX2 code.
+$avx2Flags = @($flags | Where-Object { $_ -notmatch '^-march=' -and $_ -notmatch '^-mtune=' }) + @('-march=x86-64-v3')
+$hasZnver5 = ($flags -contains '-march=znver5')
+$avx512Flags = if ($hasZnver5) { $flags } else { $flags + @('-mavx512f', '-mavx512bw', '-mavx512vl', '-mavx512vbmi', '-mavx512vnni') }
 $plan = @{}
 $units = @{}
 foreach ($n in $want) {
@@ -199,7 +206,10 @@ while (($queue.Count -gt 0 -and -not $timeUp) -or $running.Count -gt 0) {
     if ($StopAfter -gt 0 -and ((Get-Date) - $t0).TotalSeconds -ge $StopAfter) { $timeUp = $true }
     while ($queue.Count -gt 0 -and -not $timeUp -and $running.Count -lt [Math]::Max(1, $Jobs)) {
         $s = $queue.Dequeue(); $o = Get-ObjPath $s; $log = "$o.log"
-        $uf = if ($baselineUnits.ContainsKey($s)) { $baseFlags } else { $flags }
+        $uf = if ($baselineUnits.ContainsKey($s)) { $baseFlags }
+              elseif ($s -like '*_avx512.cpp') { $avx512Flags }
+              elseif ($s -like '*_avx2.cpp') { $avx2Flags }
+              else { $flags }
         $argl = @($uf) + @("`"$prefixMap`"") + @('-I', (Join-Path $root 'src'), '-I', (Join-Path $root 'src\prefill'), '-MMD', '-MF', "`"$o.d`"", '-c', "`"$s`"", '-o', "`"$o`"")
         $p = Start-Process -FilePath $env:NC_CXX -ArgumentList $argl -NoNewWindow -PassThru -RedirectStandardError $log
         $null = $p.Handle          # keeps the handle so that ExitCode is available after exit

@@ -109,23 +109,25 @@ if (-not $gpu) {
 # ---------------------------------------------------------------------------------------------- CPU
 $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
 $cpuName = if ($cpu) { $cpu.Name.Trim() } else { 'unknown CPU' }
+$avx2 = $null
 $avx512 = $null
 try {
     if (-not ('NcDoctor.Cpu' -as [type])) {
         Add-Type -Namespace NcDoctor -Name Cpu -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint f);' -ErrorAction Stop
     }
+    $avx2   = [NcDoctor.Cpu]::IsProcessorFeaturePresent(40)      # PF_AVX2_INSTRUCTIONS_AVAILABLE
     $avx512 = [NcDoctor.Cpu]::IsProcessorFeaturePresent(41)      # PF_AVX512F_INSTRUCTIONS_AVAILABLE
-} catch { $avx512 = $null }
+} catch { $avx2 = $null; $avx512 = $null }
 $cores = if ($cpu) { "$($cpu.NumberOfCores) cores" } else { '' }
-if ($avx512 -eq $false) {
-    Add-Check 'MISSING' 'CPU' "$cpuName ($cores): no AVX-512" 'The CPU expert kernel needs AVX-512 (F, BW, VL, VBMI, VNNI): AMD Zen 4 / Zen 5, or Intel Xeon / 11th-gen mobile with AVX-512. This PC cannot run ChonkStream as it is.' 0
-} else {
-    $zen5 = $cpuName -match 'Ryzen.*\b9\d{3}|Ryzen AI|EPYC.*9\d{2}5'
-    $avxTxt = if ($avx512) { 'AVX-512 present' } else { 'AVX-512 not checked' }
-    if ($zen5) { Add-Check 'OK' 'CPU' "$cpuName ($cores, $avxTxt)" }
-    elseif (-not $Quick) {
-        Add-Check 'WARNING' 'CPU' "$cpuName ($cores, $avxTxt); the default build targets AMD Zen 5" 'Before building, run  $env:NC_MARCH = ''native''  in the same PowerShell (untested on other CPUs). A Zen 5 build may not run on another CPU.' 4
+if ($avx2 -eq $false) {
+    Add-Check 'MISSING' 'CPU' "$cpuName ($cores): no AVX2" 'ChonkStream requires an x86-64-v3 processor (AVX2, FMA, BMI2). This PC cannot run ChonkStream.' 0
+} elseif ($avx512 -eq $false) {
+    if (-not $Quick) {
+        Add-Check 'OK' 'CPU' "$cpuName ($cores, AVX2 present; no AVX-512: will use the AVX2 fallback kernel, slower for experts in RAM)"
     }
+} else {
+    $avxTxt = if ($avx512) { 'AVX-512 present' } else { 'AVX2/AVX-512 not checked' }
+    if (-not $Quick) { Add-Check 'OK' 'CPU' "$cpuName ($cores, $avxTxt)" }
 }
 
 # ---------------------------------------------------------------------------------------------- RAM

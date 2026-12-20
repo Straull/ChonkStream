@@ -1,8 +1,9 @@
 // direct.cpp — DirectProvider and the plain CPU expert kernel (see direct.h).
 #include "direct.h"
+#include "direct_avx512.h"
+#include "direct_avx2.h"
+#include "../common/cpudispatch.h"
 #include "../cpu/canon.h"
-
-#include <immintrin.h>
 
 #include <atomic>
 #include <thread>
@@ -31,27 +32,9 @@ void check_scales(const u8* s, size_t n) {
 }
 
 // y[r] = sum_c W[r][c] x[c], W packed MXFP4 [rows][cols]; xe / xo = the even / odd columns of x (cols/2 each).
-void mv_mxfp4_avx512(const u8* codes, const u8* scales, int rows, int cols, const f32* xe, const f32* xo, f32* y) {
-    static f32 scale_tab[256];
-    static std::once_flag once;
-    std::call_once(once, [] { for (int b = 0; b < 256; b++) scale_tab[b] = e8m0_to_f32((u8)b); });
-    const __m512 tab = _mm512_setr_ps(0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f);
-    const __m512i m15 = _mm512_set1_epi32(15);
-    const int nb = cols / 32;
-    for (int r = 0; r < rows; r++) {
-        const u8* c = codes + (size_t)r * (size_t)(cols / 2);
-        const u8* s = scales + (size_t)r * (size_t)nb;
-        __m512 tot = _mm512_setzero_ps();
-        for (int b = 0; b < nb; b++) {
-            __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(c + (size_t)b * 16)));
-            __m512 lo = _mm512_permutexvar_ps(_mm512_and_si512(v, m15), tab);       // even columns (low nibbles)
-            __m512 hi = _mm512_permutexvar_ps(_mm512_srli_epi32(v, 4), tab);        // odd columns (high nibbles)
-            __m512 a = _mm512_mul_ps(lo, _mm512_loadu_ps(xe + (size_t)b * 16));
-            a = _mm512_fmadd_ps(hi, _mm512_loadu_ps(xo + (size_t)b * 16), a);
-            tot = _mm512_fmadd_ps(a, _mm512_set1_ps(scale_tab[s[b]]), tot);
-        }
-        y[r] = _mm512_reduce_add_ps(tot);
-    }
+void mv_mxfp4(const u8* codes, const u8* scales, int rows, int cols, const f32* xe, const f32* xo, f32* y) {
+    if (cpu_use_avx512()) mv_mxfp4_avx512(codes, scales, rows, cols, xe, xo, y);
+    else mv_mxfp4_avx2(codes, scales, rows, cols, xe, xo, y);
 }
 
 void split_even_odd(const f32* x, int n, std::vector<f32>& xe, std::vector<f32>& xo) {
@@ -89,10 +72,10 @@ void expert_eval(const u8* rec, int L, int F, f32 clamp, const f32* r, f32* h, f
     check_scales(v.s2, (size_t)L * (size_t)(F / 32));
     thread_local std::vector<f32> xe, xo;
     split_even_odd(r, L, xe, xo);
-    mv_mxfp4_avx512(v.c1, v.s1, F, L, xe.data(), xo.data(), h);
+    mv_mxfp4(v.c1, v.s1, F, L, xe.data(), xo.data(), h);
     for (int i = 0; i < F; i++) h[i] = clamped_relu2(h[i], clamp);
     split_even_odd(h, F, xe, xo);
-    mv_mxfp4_avx512(v.c2, v.s2, L, F, xe.data(), xo.data(), z);
+    mv_mxfp4(v.c2, v.s2, L, F, xe.data(), xo.data(), z);
 }
 
 // ------------------------------------------------------------------------------------------------ DirectProvider

@@ -83,7 +83,7 @@ static const char* const USAGE =
     "  nc help   this text\n"
     "common:     --ckpt DIR (default %NC_CKPT%)  --params FILE (when DIR has no params.json)\n"
     "            --provider tier|direct   tier (default for run / bench / serve / logits / score): experts tiered over VRAM /\n"
-    "                                     RAM / SSD, AVX-512 CPU kernel; direct (default for check): simple validation provider\n"
+    "                                     RAM / SSD, AVX-512 / AVX2 CPU kernel; direct (default for check): simple validation provider\n"
     "            tier options: --vram-gb X (VRAM for experts; default: what the dense model leaves free)  --ram-gb X (RAM arena;\n"
     "                          default: available RAM minus --reserve-gb, 3)  --usage FILE (usage statistics, default usage.bin next to nc.exe)\n"
     "                          --rebalance N (VRAM promotions per token, fixed; 0 = off; default: adaptive, 2 per token and 4 while more\n"
@@ -549,7 +549,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             s.thread_placement = tp == "on";
             s.n_experts = n_exp;
             s.cpu.reset(new CpuExperts(c, a.integer("threads", 0), s.thread_placement));
-            if (eo.verbose && s.cpu->fast()) fprintf(stderr, "cpu experts: %s\n", s.cpu->placement().c_str());
+            if (eo.verbose && s.cpu->fast())
+                fprintf(stderr, "cpu experts (%s): %s\n", s.cpu->kernel_name(), s.cpu->placement().c_str());
         }
         TierOptions to;
         MEMORYSTATUSEX ms;

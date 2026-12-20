@@ -4,8 +4,9 @@
 //
 // Two implementations behind one interface, chosen once by the constructor:
 //
-//   FAST    (ModelConfig with latent 768, exp_hidden 4096, act_clamp 16 = Mistral 5 Nano; needs AVX-512 VBMI/VNNI):
-//           the AVX-512 kernel of expert_kernel.h (namespace ek) on its pinned, spinning thread pool. A "record" is
+//   FAST    (ModelConfig with latent 768, exp_hidden 4096, act_clamp 16 = Mistral 5 Nano; AVX-512 or AVX2 fallback):
+//           the expert kernel of expert_kernel.h (namespace ek) on its pinned, spinning thread pool, selecting
+//           AVX-512 (F/BW/VL/VBMI/VNNI) or AVX2 (x86-64-v3) at run time via CPUID + XCR0. A "record" is
 //           ek's in-RAM layout: a lossless byte permutation of the canonical record, same size (3,342,336 bytes).
 //           to_record()/from_record() are vectorised re-implementations of ek::convert_expert / ek::unconvert_expert
 //           (bit-identical output, tested in t_cpuexp). Measured on real expert bytes, one thread, DRAM-cold source
@@ -42,7 +43,8 @@ struct CpuExperts {
     CpuExperts(const CpuExperts&) = delete;
     CpuExperts& operator=(const CpuExperts&) = delete;
 
-    bool   fast() const { return fast_; }                 // true: ek kernel, records in ek layout
+    bool   fast() const { return fast_; }                 // true: ek kernel (AVX-512 or AVX2), records in ek layout
+    const char* kernel_name() const;                      // "AVX-512", "AVX2", or "generic"
     int    latent() const { return latent_; }
     int    hidden() const { return hidden_; }
     int    threads() const;                                // 1 on the generic path

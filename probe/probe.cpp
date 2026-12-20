@@ -47,10 +47,19 @@ static void cpu_probe() {
                 SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << (nt <= 8 ? 2 * t : t));
                 size_t per = total / nt;
                 const uint8_t* p = buf + per * t;
+#if defined(__AVX512F__)
                 __m512i acc = _mm512_setzero_si512();
                 for (int r = 0; r < reps; r++)
                     for (size_t i = 0; i < per; i += 64) acc = _mm512_add_epi64(acc, _mm512_load_si512((const void*)(p + i)));
                 sink += (uint64_t)_mm512_reduce_add_epi64(acc);
+#else
+                __m256i acc = _mm256_setzero_si256();
+                for (int r = 0; r < reps; r++)
+                    for (size_t i = 0; i < per; i += 32) acc = _mm256_add_epi64(acc, _mm256_load_si256((const __m256i*)(p + i)));
+                alignas(32) uint64_t tmp[4];
+                _mm256_store_si256((__m256i*)tmp, acc);
+                sink += tmp[0] + tmp[1] + tmp[2] + tmp[3];
+#endif
             });
         }
         for (auto& x : th) x.join();

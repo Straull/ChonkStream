@@ -183,6 +183,8 @@ const char nc_build_target[] =
     "Intel Ice Lake (-march=icelake-...)";
 #elif defined(__tigerlake__)
     "Intel Tiger Lake (-march=tigerlake)";
+#elif !defined(__AVX512F__) && defined(__AVX2__) && defined(__FMA__) && defined(__BMI2__)
+    "x86-64-v3 (AVX2 + dynamic AVX-512)";
 #else
     "another processor (see NC_MARCH / NC_CXXFLAGS of the build)";
 #endif

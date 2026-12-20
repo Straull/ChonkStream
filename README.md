@@ -14,7 +14,7 @@ ChonkStream is a standalone C++20 and CUDA inference engine for Mistral 5 Nano (
 
 - Native MXFP4 experts and losslessly packed BF16 weights.
 - Dynamic expert placement across GPU, RAM and NVMe, learned from your own conversations.
-- Custom CUDA kernels (compiled at run time with NVRTC) and an AVX-512 kernel for the experts in RAM.
+- Custom CUDA kernels (compiled at run time with NVRTC) and an AVX-512 CPU kernel with an x86-64-v3 AVX2 fallback for the experts in RAM.
 - No PyTorch, cuBLAS or llama.cpp dependency.
 - A chat page with live engine statistics, served by the engine itself, and OpenAI-style chat completions.
 
@@ -90,7 +90,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Checkpo
 |---|---|
 | OS | Windows 11, 64-bit (Windows 10 never tried). No Linux or macOS |
 | GPU | NVIDIA, 16 GB of VRAM, a driver for CUDA 12.9 or later (tested: 621.47); no CUDA toolkit needed |
-| CPU | **AVX-512 is mandatory today** (F, BW, VL, VBMI, VNNI); there is no fallback. The default build targets AMD Zen 5; other AVX-512 processors need one setting and are untested |
+| CPU | **x86-64-v3** (AVX2, FMA, BMI2); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended. The default build selects AVX-512 or AVX2 automatically at start-up with bit-identical results; experts in RAM are slower on AVX2-only CPUs (unmeasured on end-to-end generation). Set `$env:NC_MARCH = 'znver5'` (or `'native'`) for the all-AVX-512 reference build |
 | RAM | 32 GB |
 | Disk | NVMe SSD. Everything on one drive: about **175 GB free** to start. The expert-file builder needs about 110 GB free when it starts, after the 63.3 GB download; afterwards 113 GB stay used |
 | Software | Windows PowerShell 5.1; Python 3 with the `py` launcher (toolchain set-up; `nc.exe` does not use it) |
@@ -120,8 +120,9 @@ powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc
 
 The first time, `start.bat` builds `nc.exe` (25 s on the development machine), loads the model (ready about 15 s
 later), serves the chat page on 127.0.0.1:8080 and opens it. The folders are remembered: later, just `.\start.bat` or
-a double-click. Stop it with Ctrl+C or Q. On a CPU other than AMD Zen 5, set `$env:NC_MARCH = 'native'` and add
-`-Rebuild`: a Zen 5 build stops at start-up with one line naming the missing instruction sets.
+a double-click. Stop it with Ctrl+C or Q. The default build targets `x86-64-v3` and picks AVX-512 or AVX2 at start-up;
+to build the all-AVX-512 Zen 5 reference binary (or tune for your own CPU), set `$env:NC_MARCH = 'znver5'` (or
+`'native'`) and add `-Rebuild`.
 
 **Expert file (recommended).** Built once from the weights (49.6 GB, about 5 minutes), it made generation 6 % faster
 at 17 GiB of RAM for experts and 16 % at 6 GiB in development measurements, with identical output:
@@ -190,14 +191,16 @@ limited set. Details: [docs/CORRECTNESS.md](docs/CORRECTNESS.md).
 
 - One model (its consolidated safetensors release), text only, one request at a time; no tool calls, no images, no
   multi-token-prediction (speculative) drafting.
-- Windows and NVIDIA only, and **AVX-512 is mandatory today**. Measured on one machine; a research code base.
+- Windows and NVIDIA only; x86-64-v3 CPUs without AVX-512 use the AVX2 fallback kernel (bit-identical output, slower for
+  experts in RAM; end-to-end generation on AVX2-only hardware has not been benchmarked). Measured on one machine; a
+  research code base.
 - 32 GB of RAM is the binding constraint: time per token is uneven, a new topic starts slower, and the first tokens
   after a long prompt are slower (the pass borrows the expert slab's VRAM).
 - The model's configuration allows 1,048,576 positions; the engine is configured and validated for 262,144, and the
   largest context reached in generation is 258,987 tokens.
 
-**What would widen support** (ideas, not promises): an AVX2 fallback kernel; a prebuilt Windows release (subject to
-its dependencies' redistribution terms); Linux support; an automated weights download; tool calls for coding agents.
+**What would widen support** (ideas, not promises): a prebuilt Windows release (subject to its dependencies'
+redistribution terms); Linux support; an automated weights download; tool calls for coding agents.
 
 ## Documentation
 

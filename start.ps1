@@ -381,7 +381,7 @@ function Show-EngineLine([string]$l) {
 }
 function Get-FailureHint([string[]]$lines, [int]$code) {
     $t = $lines -join "`n"
-    if ($code -eq -1073741795) { return "The engine was built for another CPU (the default build targets AMD Zen 5). Rebuild it for this CPU: run  `$env:NC_MARCH = 'native'  then  .\start.ps1 -Rebuild  ($Install, step 4)." }
+    if ($code -eq -1073741795) { return "The engine was built for another CPU. Rebuild it with the default portable target (`$env:NC_MARCH = 'x86-64-v3') or for this CPU (`$env:NC_MARCH = 'native'), then run  .\start.ps1 -Rebuild  ($Install, step 4)." }
     if ($t -match 'GPU out of memory') { return 'Not enough free VRAM. Close games, video or AI programs that use the GPU (see .\doctor.ps1), then start again.' }
     if ($t -match 'cannot pin the RAM arena') { return 'Not enough free RAM. Close large programs, or start with less RAM for the experts, for example:  .\start.ps1 -RamGB 8' }
     if ($t -match 'NVRTC not found|cannot load NVRTC') { return "The NVRTC library was not found: run tools\make_dist.ps1 or give -ToolchainDir ($Install, step 4)." }

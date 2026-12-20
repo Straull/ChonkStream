@@ -7,11 +7,12 @@ $env:NC_CXX   = Join-Path $env:NC_TC 'llvm-mingw\bin\clang++.exe'
 $env:NC_PY    = Join-Path $env:NC_TC 'venv\Scripts\python.exe'
 $env:NC_NVRTC = Join-Path $env:NC_TC 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll'
 # The model folder: set NC_CKPT before dot-sourcing this file, or pass --ckpt DIR to nc.exe. There is no default.
-# Common compiler flags: C++20, Zen 5 (AVX-512) by default, static so the exe is self-contained. For another CPU set
-# NC_MARCH (for example 'native') before dot-sourcing this file (the CPU kernel needs AVX-512); it is read again each
-# time, also in a window where this file was dot-sourced before. NC_CXXFLAGS set by hand replaces the whole line and
-# is kept. build.ps1 rebuilds every object when the flags change.
-$ncAutoFlags = "-O3 -march=$(if ($env:NC_MARCH) { $env:NC_MARCH } else { 'znver5' }) -std=c++20 -static -Wall -Wno-unused-function"
+# Common compiler flags: C++20, x86-64-v3 (AVX2 + dynamic AVX-512 dispatch) by default, static so the exe is
+# self-contained. For a Zen 5 / host-tuned all-AVX-512 build (benchmark reference), set NC_MARCH = 'znver5' or
+# 'native' before dot-sourcing this file; it is read again each time, also in a window where this file was
+# dot-sourced before. NC_CXXFLAGS set by hand replaces the whole line and is kept. build.ps1 rebuilds every object
+# when the flags change.
+$ncAutoFlags = "-O3 -march=$(if ($env:NC_MARCH) { $env:NC_MARCH } else { 'x86-64-v3' }) -std=c++20 -static -Wall -Wno-unused-function"
 if (-not $env:NC_CXXFLAGS -or $env:NC_CXXFLAGS -eq $env:NC_CXXFLAGS_AUTO) { $env:NC_CXXFLAGS = $ncAutoFlags; $env:NC_CXXFLAGS_AUTO = $ncAutoFlags }
 function Invoke-NcBuild {
     # Invoke-NcBuild <output exe name without path> <source files relative to the project root...>

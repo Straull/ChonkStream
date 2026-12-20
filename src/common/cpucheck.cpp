@@ -21,8 +21,9 @@
 // not checked, so that a build for a newer processor of the same family still runs where it can.
 //
 // TESTING on a processor that has everything: NC_CPUCHECK_TEST=lack:avx512vbmi,avxvnni (names as in the message)
-// treats those features as missing; NC_CPUCHECK_TEST=noos as if the operating system did not enable the AVX-512
-// registers; NC_CPUCHECK_TEST=report prints what was checked and continues.
+// treats those features as missing; NC_CPUCHECK_TEST=noos as if the operating system did not enable AVX / AVX-512
+// registers; NC_CPUCHECK_TEST=noos512 as if only AVX-512 state is disabled in XCR0; NC_CPUCHECK_TEST=report prints
+// what was checked and the selected CPU kernel, and continues.
 #if defined(__AVX__) || defined(__SSE4_1__) || defined(__SSSE3__) || defined(__SSE3__)
 #error "src/common/cpucheck.cpp must be compiled for baseline x86-64 (without -march): it runs before the CPU is known to support more"
 #endif
@@ -62,8 +63,14 @@ const Feat kFeat[] = {
     {"avx512vpopcntdq", 7, 0, ECX, 14, 2}, {"avx512bf16", 7, 1, EAX, 5, 2},   {"avxvnni", 7, 1, EAX, 4, 1},
 };
 const int kNumFeat = (int)(sizeof kFeat / sizeof kFeat[0]);
-// what the engine's own CPU kernel needs whatever the build (src/cpu/expert_kernel.h): without these, no build runs
-const char* const kKernel[] = {"avx512f", "avx512bw", "avx512vl", "avx512vbmi", "avx512vnni"};
+// Baseline x86-64-v3 instruction sets required by any build (AVX2 fallback kernel + general code).
+// Without one of these, no build of ChonkStream can run on this processor.
+const char* const kBaseline[] = {
+    "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "cx16", "movbe",
+    "f16c", "fma",   "avx",    "avx2",   "bmi",    "bmi2", "lzcnt",
+};
+// AVX-512 sets checked at runtime to select the AVX-512 kernel over the AVX2 fallback.
+const char* const kAvx512Kernel[] = {"avx512f", "avx512bw", "avx512vl", "avx512vbmi", "avx512vnni"};
 
 // ---- tiny string helpers (no C runtime)
 struct Line {
@@ -116,7 +123,9 @@ void cpucheck_run() {
     if (tl >= sizeof test) tl = 0;
     test[tl] = 0;
     const char* lack = prefix(test, "lack:") ? test + 5 : "";
-    const bool noos = same("noos", test, (int)tl), report = same("report", test, (int)tl);
+    const bool noos = same("noos", test, (int)tl);
+    const bool noos512 = same("noos512", test, (int)tl);
+    const bool report = same("report", test, (int)tl);
 
     const unsigned max_leaf = cpuid(0, 0, EAX), max_ext = cpuid(0x80000000u, 0, EAX);
     const unsigned max_sub7 = max_leaf >= 7 ? cpuid(7, 0, EAX) : 0;
@@ -127,31 +136,40 @@ void cpucheck_run() {
         __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
         xcr0 = ((unsigned long long)hi << 32) | lo;
     }
-    const bool os_avx = (xcr0 & 6) == 6;
-    const bool os_avx512 = !noos && os_avx && (xcr0 & 0xE0) == 0xE0;
+    const bool os_avx = !noos && (xcr0 & 6) == 6;
+    const bool os_avx512 = !noos && !noos512 && os_avx && (xcr0 & 0xE0) == 0xE0;
 
     Line miss, os_miss, rep;
     int n_miss = 0, n_os = 0, n_req = 0;
-    bool kernel_missing = false;
+    bool baseline_missing = false;
+    bool has_avx512_hw = os_avx512;
     for (int k = 0; k < kNumFeat; k++) {
-        if (!((nc_build_features >> k) & 1)) continue;
         const Feat& f = kFeat[k];
-        n_req++;
-        if (report) { rep.add(n_req > 1 ? " " : ""); rep.add(f.name); }
         bool has;
         if (f.leaf >= 0x80000000u) has = max_ext >= f.leaf;
         else has = max_leaf >= f.leaf && (f.leaf != 7 || f.sub <= max_sub7);
         has = has && ((cpuid(f.leaf, f.sub, f.reg) >> f.bit) & 1) && !listed(lack, f.name);
+        for (const char* kn : kAvx512Kernel) if (listed(kn, f.name) && !has) has_avx512_hw = false;
+        if (!((nc_build_features >> k) & 1)) continue;
+        n_req++;
+        if (report) { rep.add(n_req > 1 ? " " : ""); rep.add(f.name); }
         if (!has) {
             miss.add(n_miss++ ? ", " : "");
             miss.add(f.name);
-            for (const char* kn : kKernel) if (listed(kn, f.name)) kernel_missing = true;
+            for (const char* bn : kBaseline) if (listed(bn, f.name)) baseline_missing = true;
         } else if ((f.os == 1 && !os_avx) || (f.os == 2 && !os_avx512)) {
             os_miss.add(n_os++ ? ", " : "");
             os_miss.add(f.name);
         }
     }
     if (report) {
+        char kenv[64];
+        DWORD kl = GetEnvironmentVariableA("NC_CPU_KERNEL", kenv, sizeof kenv);
+        if (kl >= sizeof kenv) kl = 0;
+        kenv[kl] = 0;
+        const bool forced_avx2 = (kl == 4 &&
+            (kenv[0] == 'a' || kenv[0] == 'A') && (kenv[1] == 'v' || kenv[1] == 'V') &&
+            (kenv[2] == 'x' || kenv[2] == 'X') && kenv[3] == '2');
         Line l;
         l.add("cpucheck: this nc.exe was built for ");
         l.add(nc_build_target);
@@ -162,6 +180,10 @@ void cpucheck_run() {
         l.add(rep.b);
         l.add("): ");
         l.add(n_miss || n_os ? "NOT all usable" : "all present");
+        l.add("; CPU kernel: ");
+        if (has_avx512_hw && !forced_avx2) l.add("AVX-512");
+        else if (has_avx512_hw && forced_avx2) l.add("AVX2 (forced by NC_CPU_KERNEL)");
+        else l.add("AVX2 (fallback)");
         l.out();
     }
     if (!n_miss && !n_os) return;
@@ -172,11 +194,12 @@ void cpucheck_run() {
         miss.b[miss.n] = 0;
         l.add("; this CPU lacks ");
         l.add(miss.b);
-        if (kernel_missing)
-            l.add(". This processor is not supported: the engine's CPU kernel needs AVX-512 with F, BW, VL, VBMI and VNNI");
+        if (baseline_missing)
+            l.add(". This processor is not supported: ChonkStream requires an x86-64-v3 CPU (AVX2, FMA, BMI2)");
         else
-            l.add(". Rebuild nc.exe for this CPU: set $env:NC_MARCH = 'native' in a new PowerShell window, then build again "
-                  "from a clean build folder (docs/INSTALL.md, step 4)");
+            l.add(". Rebuild nc.exe with the default portable target ($env:NC_MARCH = 'x86-64-v3', or unset NC_MARCH) "
+                  "or for this CPU ($env:NC_MARCH = 'native') in a new PowerShell window, then build again from a clean "
+                  "build folder (docs/INSTALL.md)");
     } else {
         os_miss.b[os_miss.n] = 0;
         l.add("; the CPU has ");

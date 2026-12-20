@@ -5,7 +5,9 @@
 // Weights are MXFP4: 4-bit code (bit3 sign, bits2..0 index into {0,.5,1,1.5,2,3,4,6}) times 2^(s-127),
 // s = one unsigned byte shared by 32 consecutive INPUT elements of one output row.
 //
-// Requires AVX-512 F/BW/VL/VBMI/VNNI (build with -march=znver5 or equivalent). Windows only (thread pool).
+// Supports AVX-512 F/BW/VL/VBMI/VNNI and an x86-64-v3 AVX2 fallback (selected at runtime via CPUID + XCR0,
+// overridable with NC_CPU_KERNEL=avx2). Both kernels compute the exact same canonical arithmetic (canon.h)
+// bit for bit. Windows only (thread pool).
 //
 // ------------------------------------------------------------------------------------------------------------
 // IN-RAM EXPERT RECORD  (RECORD_BYTES = 3,342,336 = exactly the checkpoint size, no padding, lossless)
@@ -106,6 +108,7 @@ inline double act_ref(double z) {
 }
 // fp32, relative error about 3e-7, exactly 0 for z <= 0 (and for NaN, like the scalar max(z,0)).
 // tanh(u) = -expm1(-2u) / (2 + expm1(-2u)), expm1 by range reduction (no cancellation for small u).
+#if defined(__AVX512F__)
 inline __m512 act_ps(__m512 z) {
     const __m512 zero = _mm512_setzero_ps();
     __m512 a = _mm512_min_ps(_mm512_mul_ps(_mm512_max_ps(z, zero), _mm512_set1_ps(0.125f)), _mm512_set1_ps(40.0f)); // a = 2u, u = z/16
@@ -126,6 +129,7 @@ inline __m512 act_ps(__m512 z) {
     __m512 c = _mm512_mul_ps(t, _mm512_set1_ps(16.0f));
     return _mm512_mul_ps(c, c);
 }
+#endif
 
 // ---- straightforward scalar reference (double accumulation) on the canonical form -----------------------------
 // out[NO] = sum_e weights[e] * W2_e . act_ref(W1_e . x).  zero_count (optional) receives the number of hidden
@@ -170,6 +174,8 @@ struct Stats {
 //          four reference conversations at a 17 GiB arena (two paired series: -0.62 and -0.59), identical generated
 //          ids; the gain is the engine thread's move, a helper more or fewer changes nothing measurable
 //          (docs/DESIGN.md, "Thread placement" and "Review of the final step").
+enum class Kernel { Auto = 0, AVX512 = 1, AVX2 = 2 };
+
 class Pool {
 public:
     struct Options {
@@ -178,6 +184,7 @@ public:
         bool     pin_caller = true;   // pin the constructing thread too (restored by the destructor)
         unsigned spin_us    = 20000;  // idle workers spin this long before blocking (0 = block at once)
         bool     leave_first_core = false;   // see "Thread placement" above (nc: --thread-placement on|off, default on)
+        Kernel   kernel     = Kernel::Auto;  // Auto: CPUID + XCR0 (+ NC_CPU_KERNEL); AVX512 / AVX2: explicit (tests/bench)
     };
     Pool();
     explicit Pool(const Options& opt);
@@ -186,6 +193,8 @@ public:
     Pool& operator=(const Pool&) = delete;
 
     int threads() const;
+    // Active SIMD kernel name: "AVX-512" or "AVX2".
+    const char* kernel_name() const;
     // One line describing where the threads were placed (logical CPU numbers of processor group 0), for the load log.
     const char* placement() const;
     // Affinity mask the pool gave worker t (0 = the constructing thread), whether or not it was applied (tests).

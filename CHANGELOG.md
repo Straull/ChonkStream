@@ -1,5 +1,20 @@
 # Changes
 
+## Unreleased
+
+- **AVX2 fallback kernel and dynamic CPU dispatch.** A single `x86-64-v3` binary (the new default for `NC_MARCH`) now
+  starts on any x86-64-v3 processor (AVX2, FMA, BMI2) and selects either the AVX-512 kernel (when CPUID and XCR0 report
+  AVX-512 F, BW, VL, VBMI and VNNI) or a bit-exact AVX2 fallback kernel at start-up (`NC_CPU_KERNEL=avx2` forces the
+  AVX2 path for testing and benchmarking).
+- **Separate AVX-512 translation units (`*_avx512.cpp`) and AVX2 units (`*_avx2.cpp`)** for the CPU expert kernel,
+  record converter, `direct.cpp` and `sampler.cpp`. Setting `$env:NC_MARCH = 'znver5'` (or `'native'`) keeps the
+  all-AVX-512 reference build unchanged.
+- **Updated start-up check (`src/common/cpucheck.cpp`) and `doctor.ps1`** for x86-64-v3 baseline requirements and
+  clearer diagnostics distinguishing unsupported CPUs from rebuildable target mismatches.
+- **AVX2 test suite (`tests/t_avx2.cpp`) and kernel throughput benchmark (`tools/bench_kernel.cpp`)**: verifies
+  bit-for-bit identity against `canon::eval_canonical` (and against AVX-512 when available) on synthetic Nano experts
+  and adversarial inputs, tests `NC_CPU_KERNEL=avx2`, and measures experts/s at 1 and 7 threads.
+
 ## 1.0.1
 
 - **The fast ingestion pass now runs at default settings.** In 1.0 the layer-major pass required 2.5 GB of RAM to

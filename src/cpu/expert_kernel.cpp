@@ -5,16 +5,15 @@
 //           A task streams its W1 row groups (13 KB per block), applies act, multiplies by g_e, builds a
 //           32-bit "active" mask per block, then evaluates W2 for exactly those columns into a private
 //           768-float accumulator. No thread ever waits for another one; the caller sums the accumulators.
-//   W1    i24 (default): x is split once per call into 3 balanced base-256 digits per 32-block; per cache line
-//               1 load, 2 vpermb, 6 vpdpbusd; the integer dot products are exact, the only rounding is the
-//               24-bit quantisation of x per block (same order as fp32 rounding).
-//         fp32: per cache line 1 load, 7 shifts, 8 vpermps (16-entry table), 8 FMA with broadcast x.
-//   W2    touch pass (one plain 64-byte load per needed line), then per column and 32 outputs:
-//         vpmovzxbd, vpsrld, 2 vpermps with the table pre-multiplied by h_j*g_e, 2 adds; up to 8 columns per
-//         pass with the accumulators in registers; the last pass applies the block scales and adds into out.
+//   The SIMD loops live in separate translation units (expert_kernel_avx512.cpp and expert_kernel_avx2.cpp)
+//   and are chosen once at Pool construction via CPUID + XCR0 (overridable with NC_CPU_KERNEL=avx2).
 #define NOMINMAX
 #include "expert_kernel.h"
+#include "expert_kernel_internal.h"
+#include "expert_kernel_avx512.h"
+#include "expert_kernel_avx2.h"
 #include "canon.h"
+#include "../common/cpudispatch.h"
 
 #include <windows.h>
 #include <atomic>
@@ -100,56 +99,10 @@ void reference_evaluate(const float* x, const Canonical* experts, const float* w
 }
 
 // ====================================================================================================
-// SIMD kernels
+// input quantisation + thread placement helpers
 // ====================================================================================================
 namespace {
 
-constexpr int MAX_BPT = 8;                  // max blocks per task
-#define EK_INLINE inline __attribute__((always_inline))
-
-alignas(64) const float TBLF[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
-// u8 table for vpermb: entry k -> 12 + 2*value(k & 15); replicated 4x so that the two garbage index bits are harmless
-struct Tbl1 { alignas(64) uint8_t v[64]; constexpr Tbl1() : v() { const int m2[8] = {0, 1, 2, 3, 4, 6, 8, 12}; for (int k = 0; k < 64; k++) { const int c = k & 15; v[k] = (uint8_t)((c & 8) ? 12 - m2[c & 7] : 12 + m2[c & 7]); } } };
-constexpr Tbl1 TBL1{};
-
-// 16 scale bytes -> 2^(s-127) as fp32 (s == 0 -> the exact denormal 2^-127; s == 255 is not representable)
-EK_INLINE __m512 scale16(const uint8_t* p) {
-    const __m512i v = _mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)p)), 23);
-    return _mm512_castsi512_ps(_mm512_max_epu32(v, _mm512_set1_epi32(0x00400000)));
-}
-
-// ---- W1, fp32: one row group (16 rows x NI inputs) -> 16 pre-activations ------------------------------
-EK_INLINE __m512 w1_group_f32(const uint8_t* gp, const float* x) {
-    const __m512 T = _mm512_load_ps(TBLF);
-    __m512 z = _mm512_setzero_ps();
-    for (int b = 0; b < NB1; b++) {
-        const uint8_t* t = gp + w1_tile_off(b);
-        const float* xb = x + 32 * b;
-        __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
-        for (int q = 0; q < 4; q++) {
-            const __m512i v = _mm512_loadu_si512(t + 64 * q);
-            const float* xq = xb + 8 * q;
-            a0 = _mm512_fmadd_ps(_mm512_permutexvar_ps(v, T), _mm512_set1_ps(xq[0]), a0);
-            a1 = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(v, 8), T), _mm512_set1_ps(xq[1]), a1);
-            a2 = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(v, 16), T), _mm512_set1_ps(xq[2]), a2);
-            a3 = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(v, 24), T), _mm512_set1_ps(xq[3]), a3);
-            a0 = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(v, 4), T), _mm512_set1_ps(xq[4]), a0);
-            a1 = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(v, 12), T), _mm512_set1_ps(xq[5]), a1);
-            a2 = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(v, 20), T), _mm512_set1_ps(xq[6]), a2);
-            a3 = _mm512_fmadd_ps(_mm512_permutexvar_ps(_mm512_srli_epi32(v, 28), T), _mm512_set1_ps(xq[7]), a3);
-        }
-        // the block scale is a power of two: applying it to the 32-term partial sum is exact
-        z = _mm512_fmadd_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)), scale16(gp + w1_scale_off(b)), z);
-    }
-    return z;
-}
-
-// ---- W1, integer: x as 3 balanced base-256 digits per 32-block ----------------------------------------
-struct XDigits {
-    alignas(64) int8_t d[3][NI + 64];
-    alignas(64) int32_t corr[3][NB1];     // -12 * sum of the digits of the block (cancels the +12 table offset)
-    alignas(64) float half_step[NB1];     // 0.5 * quantisation step of the block
-};
 static void quantise_x(const float* x, XDigits& q) {
     const int M = 8355711;                // 127 * (1 + 256 + 65536)
     for (int b = 0; b < NB1; b++) {
@@ -168,6 +121,7 @@ static void quantise_x(const float* x, XDigits& q) {
         q.half_step[b] = (float)(step * 0.5);
     }
 }
+
 // the canonical quantisation of src/cpu/canon.h (power-of-two step per block), same XDigits layout
 static void quantise_x_p2(const float* x, XDigits& q) {
     for (int b = 0; b < NB1; b++) {
@@ -178,113 +132,6 @@ static void quantise_x_p2(const float* x, XDigits& q) {
             for (int i = 0; i < 32; i++) { q.d[t][32 * b + i] = d[t][i]; s += d[t][i]; }
             q.corr[t][b] = -12 * s;
         }
-    }
-}
-EK_INLINE __m512i bcast4(const int8_t* p) { int v; std::memcpy(&v, p, 4); return _mm512_set1_epi32(v); }
-EK_INLINE __m512 w1_group_i24(const uint8_t* gp, const XDigits& xq) {
-    const __m512i T1 = _mm512_load_si512(TBL1.v);
-    __m512 z = _mm512_setzero_ps();
-    for (int b = 0; b < NB1; b++) {
-        const uint8_t* t = gp + w1_tile_off(b);
-        __m512i l0 = _mm512_set1_epi32(xq.corr[0][b]), l1 = _mm512_set1_epi32(xq.corr[1][b]), l2 = _mm512_set1_epi32(xq.corr[2][b]);
-        __m512i h0 = _mm512_setzero_si512(), h1 = h0, h2 = h0;
-        for (int q = 0; q < 4; q++) {
-            const __m512i v = _mm512_loadu_si512(t + 64 * q);
-            const __m512i wl = _mm512_permutexvar_epi8(v, T1);                          // u8 = 12 + 2w, inputs 8q+0..3
-            const __m512i wh = _mm512_permutexvar_epi8(_mm512_srli_epi16(v, 4), T1);    //               inputs 8q+4..7
-            const int o = 32 * b + 8 * q;
-            l0 = _mm512_dpbusd_epi32(l0, wl, bcast4(xq.d[0] + o)); h0 = _mm512_dpbusd_epi32(h0, wh, bcast4(xq.d[0] + o + 4));
-            l1 = _mm512_dpbusd_epi32(l1, wl, bcast4(xq.d[1] + o)); h1 = _mm512_dpbusd_epi32(h1, wh, bcast4(xq.d[1] + o + 4));
-            l2 = _mm512_dpbusd_epi32(l2, wl, bcast4(xq.d[2] + o)); h2 = _mm512_dpbusd_epi32(h2, wh, bcast4(xq.d[2] + o + 4));
-        }
-        const __m512i D0 = _mm512_add_epi32(l0, h0), D1 = _mm512_add_epi32(l1, h1), D2 = _mm512_add_epi32(l2, h2);
-        const __m512 f = _mm512_fmadd_ps(_mm512_cvtepi32_ps(D2), _mm512_set1_ps(65536.0f), _mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_slli_epi32(D1, 8), D0)));
-        z = _mm512_fmadd_ps(_mm512_mul_ps(f, _mm512_set1_ps(xq.half_step[b])), scale16(gp + w1_scale_off(b)), z);
-    }
-    return z;
-}
-
-// ---- W2: one pass over N active columns of a block, all NO outputs --------------------------------------
-//   FIRST: the block accumulator starts at 0 (otherwise it is loaded from acc[])
-//   LAST : apply the block scales and add into out[] (otherwise store the partial sums to acc[])
-template <int N, bool FIRST, bool LAST>
-EK_INLINE void w2_pass(float* acc, float* out, const uint8_t* sc, const uint8_t* const* cols, const float* hv) {
-    const __m512 T = _mm512_load_ps(TBLF);
-    __m512 Th[N];
-    for (int n = 0; n < N; n++) Th[n] = _mm512_mul_ps(T, _mm512_set1_ps(hv[n]));       // table of code * h_j * g_e
-    for (int c = 0; c < W2_CHUNKS; c++) {
-        __m512 lo, hi;
-        if (FIRST) { lo = _mm512_setzero_ps(); hi = lo; }
-        else { lo = _mm512_load_ps(acc + 32 * c); hi = _mm512_load_ps(acc + 32 * c + 16); }
-        for (int n = 0; n < N; n++) {
-            const __m512i ix = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(cols[n] + 16 * c)));
-            lo = _mm512_add_ps(lo, _mm512_permutexvar_ps(ix, Th[n]));                         // outputs 32c .. 32c+15
-            hi = _mm512_add_ps(hi, _mm512_permutexvar_ps(_mm512_srli_epi32(ix, 4), Th[n]));   // outputs 32c+16 .. 32c+31
-        }
-        if (LAST) {
-            _mm512_store_ps(out + 32 * c, _mm512_fmadd_ps(lo, scale16(sc + 32 * c), _mm512_load_ps(out + 32 * c)));
-            _mm512_store_ps(out + 32 * c + 16, _mm512_fmadd_ps(hi, scale16(sc + 32 * c + 16), _mm512_load_ps(out + 32 * c + 16)));
-        } else {
-            _mm512_store_ps(acc + 32 * c, lo);
-            _mm512_store_ps(acc + 32 * c + 16, hi);
-        }
-    }
-}
-template <int N>
-EK_INLINE void w2_pass_n(bool first, bool last, float* acc, float* out, const uint8_t* sc, const uint8_t* const* cols, const float* hv) {
-    if (first) { if (last) w2_pass<N, true, true>(acc, out, sc, cols, hv); else w2_pass<N, true, false>(acc, out, sc, cols, hv); }
-    else       { if (last) w2_pass<N, false, true>(acc, out, sc, cols, hv); else w2_pass<N, false, false>(acc, out, sc, cols, hv); }
-}
-
-// dense read of [p, p+n): pulls the bytes into L1/L2 with maximal memory-level parallelism
-EK_INLINE __m512i touch_range(const uint8_t* p, size_t n, __m512i a) {
-    for (size_t k = 0; k < n; k += 64) a = _mm512_xor_si512(a, _mm512_loadu_si512(p + k));
-    return a;
-}
-
-struct alignas(64) Worker {
-    float out[NO];                 // private output accumulator of this thread
-    float acc[NO];                 // partial sums of the W2 block being decoded
-    float hg[MAX_BPT * 32];        // g_e * act(z) of the current task
-    uint32_t mask[MAX_BPT];        // active columns of each block of the current task
-    const uint8_t* pf_cur;         // software prefetch cursor into the next task's W1 stream
-    const uint8_t* pf_end;
-    uint64_t bytes;
-    uint32_t cols, blocks, sink;
-    bool dirty;                    // out[] holds contributions of the current call
-    // evaluate_each: this worker's task partials (its own memory: written here, read once by the reduce tasks)
-    float* lpart;
-    int lcap, lused;
-    char pad[64];
-};
-
-EK_INLINE void prefetch_step(Worker& w, int lines) {
-    const uint8_t* p = w.pf_cur;
-    const uint8_t* e = w.pf_end;
-    for (; lines > 0 && p < e; lines--, p += 64) _mm_prefetch((const char*)p, _MM_HINT_T0);
-    w.pf_cur = p;
-}
-
-EK_INLINE void w2_block(Worker& w, float* out, const uint8_t* blk, const float* hg, uint32_t mask) {
-    if (!mask) return;                                   // nothing active: not even the scales are read
-    const uint8_t* cols[32];
-    float hv[32];
-    int n = 0;
-    while (mask) { const int j = (int)_tzcnt_u32(mask); mask &= mask - 1; cols[n] = blk + NO + W2_COL_BYTES * j; hv[n] = hg[j]; n++; }
-    bool first = true;
-    for (int k = 0; k < n;) {
-        const int rem = n - k;
-        const int nc = rem >= 8 ? 8 : rem >= 4 ? 4 : rem >= 2 ? 2 : 1;
-        const bool last = (nc == rem);
-        prefetch_step(w, 4 * nc);
-        switch (nc) {
-        case 8:  w2_pass_n<8>(first, last, w.acc, out, blk, cols + k, hv + k); break;
-        case 4:  w2_pass_n<4>(first, last, w.acc, out, blk, cols + k, hv + k); break;
-        case 2:  w2_pass_n<2>(first, last, w.acc, out, blk, cols + k, hv + k); break;
-        default: w2_pass_n<1>(first, last, w.acc, out, blk, cols + k, hv + k); break;
-        }
-        k += nc;
-        first = false;
     }
 }
 
@@ -360,6 +207,12 @@ static std::string cpu_list(const std::vector<DWORD_PTR>& v) {
     return s;
 }
 
+static bool select_avx512(Kernel k) {
+    if (k == Kernel::AVX2) return false;
+    if (k == Kernel::AVX512) return nc::cpu_has_avx512();
+    return nc::cpu_use_avx512();
+}
+
 } // namespace
 
 // ====================================================================================================
@@ -373,7 +226,7 @@ struct Pool::Impl {
         const float* weights = nullptr;
         int n = 0, bpt = 2, tasks_per_expert = 0, total = 0, active = 0, next_pf = 0, w1_kernel = 0;
         bool touch_w2 = true;
-        // evaluate_each: per-task partials part[task][NO], then reduce tasks (expert, 128-output slice)
+        // evaluate_each: per-task partials part[task][NO], then reduce tasks (expert, 64-output slice)
         bool each = false;
         float* part = nullptr;         // unused since the partials live with their workers (kept for the layout comment)
         float** pptr = nullptr;        // [total] the partial of every task
@@ -381,6 +234,8 @@ struct Pool::Impl {
         int total2 = 0;
     } job;
     XDigits xq;
+    KernelOps ops{};
+    bool use_avx512 = false;
     size_t part_cap = 0;           // tasks the per-worker partial buffers hold
     std::vector<float*> pptr_mem;  // [part_cap] partial of every task of the current call
 
@@ -406,66 +261,10 @@ struct Pool::Impl {
     DWORD caller_tid = 0;
     DWORD_PTR caller_old_mask = 0;
 
-    void task_w1(Worker& w, const uint8_t* ex, float g, int b0, int b1);
-    void task_w2(Worker& w, const uint8_t* ex, int b0, int b1, float* out);
     void run_tasks(Worker& w);
     void worker_main(int tid);
     void park(uint64_t last);
 };
-
-// W1 for blocks [b0, b1) of one expert -> w.hg (already multiplied by g) and w.mask
-void Pool::Impl::task_w1(Worker& w, const uint8_t* ex, float g, int b0, int b1) {
-    const __m512 gv = _mm512_set1_ps(g), zero = _mm512_setzero_ps();
-    const float* x = job.x;
-    const bool i24 = job.w1_kernel == 1;
-    const bool each = job.each;
-    for (int B = b0; B < b1; B++) {
-        const uint8_t* gp = ex + (size_t)(2 * B) * W1_GROUP_BYTES;       // row groups 2B and 2B+1 = hidden units 32B .. 32B+31
-        __m512 z0, z1;
-        if (i24) { z0 = w1_group_i24(gp, xq); z1 = w1_group_i24(gp + W1_GROUP_BYTES, xq); }
-        else     { z0 = w1_group_f32(gp, x);  z1 = w1_group_f32(gp + W1_GROUP_BYTES, x); }
-        __m512 h0 = act_ps(z0), h1 = act_ps(z1);
-        if (!each) { h0 = _mm512_mul_ps(h0, gv); h1 = _mm512_mul_ps(h1, gv); }      // unweighted in evaluate_each
-        float* hg = w.hg + (B - b0) * 32;
-        _mm512_store_ps(hg, h0);
-        _mm512_store_ps(hg + 16, h1);
-        // "active" = contributes something: h*g != 0 (NaN counts as active so that it propagates)
-        const uint32_t m = (uint32_t)_mm512_cmp_ps_mask(h0, zero, _CMP_NEQ_UQ) | ((uint32_t)_mm512_cmp_ps_mask(h1, zero, _CMP_NEQ_UQ) << 16);
-        w.mask[B - b0] = m;
-        const uint32_t pc = (uint32_t)_mm_popcnt_u32(m);
-        w.cols += pc;
-        w.blocks += (m != 0);
-        w.bytes += 2 * W1_GROUP_BYTES + (m ? NO + W2_COL_BYTES * pc : 0);
-    }
-}
-
-// W2 for the active columns of blocks [b0, b1) -> w.out
-void Pool::Impl::task_w2(Worker& w, const uint8_t* ex, int b0, int b1, float* out) {
-    const uint8_t* w2 = ex + W1_BYTES;
-    if (job.touch_w2) {
-        // Touch pass: one plain load per needed cache line, nothing else in the loop. This fetches the task's
-        // W2 bytes at full memory-level parallelism; the decode below then runs out of L1/L2. Lines of a column
-        // are visited in the order 3,0,4,1,5,2 so that no two consecutive accesses are adjacent lines.
-        __m512i a = _mm512_setzero_si512();
-        for (int B = b0; B < b1; B++) {
-            uint32_t m = w.mask[B - b0];
-            if (!m) continue;
-            const uint8_t* blk = w2 + (size_t)B * W2_BLOCK_BYTES;
-            a = touch_range(blk, NO, a);
-            while (m) {
-                const int j = (int)_tzcnt_u32(m); m &= m - 1;
-                const uint8_t* c = blk + NO + W2_COL_BYTES * j;
-                for (int l = 0; l < W2_COL_LINES / 2; l++) {
-                    a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 64 * (W2_COL_LINES / 2 + l)));
-                    a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 64 * l));
-                }
-                if (W2_COL_LINES & 1) a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 64 * (W2_COL_LINES - 1)));
-            }
-        }
-        w.sink ^= (uint32_t)_mm512_cvtsi512_si32(a);
-    }
-    for (int B = b0; B < b1; B++) w2_block(w, out, w2 + (size_t)B * W2_BLOCK_BYTES, w.hg + (B - b0) * 32, w.mask[B - b0]);
-}
 
 void Pool::Impl::run_tasks(Worker& w) {
     const int bpt = job.bpt, tpe = job.tasks_per_expert, total = job.total;
@@ -481,14 +280,14 @@ void Pool::Impl::run_tasks(Worker& w) {
         } else if (!w.dirty) { std::memset(w.out, 0, sizeof(w.out)); w.dirty = true; }
         const int e = k / tpe, b0 = (k % tpe) * bpt, b1 = (b0 + bpt < NB2) ? b0 + bpt : NB2;
         const uint8_t* ex = job.experts[e];
-        task_w1(w, ex, each ? 1.0f : job.weights[e], b0, b1);
+        ops.task_w1(w, xq, job.x, ex, each ? 1.0f : job.weights[e], b0, b1, job.w1_kernel, each);
         // claim the next task now: its W1 stream is prefetched while this task's W2 is decoded
         const int kn = next.v.fetch_add(1, std::memory_order_relaxed);
         if (kn < total && job.next_pf > 0) {
             w.pf_cur = job.experts[kn / tpe] + (size_t)(2 * ((kn % tpe) * bpt)) * W1_GROUP_BYTES;
             w.pf_end = w.pf_cur + job.next_pf;
         } else w.pf_cur = w.pf_end = nullptr;
-        task_w2(w, ex, b0, b1, out);
+        ops.task_w2(w, ex, b0, b1, out, job.touch_w2);
         if (each) done.v.fetch_add(1, std::memory_order_release);
         k = kn;
     }
@@ -496,22 +295,9 @@ void Pool::Impl::run_tasks(Worker& w) {
     // phase 2: once every task is complete, outs[e][slice] = +0 + part[e][0] + part[e][1] + ... (task order)
     while (done.v.load(std::memory_order_acquire) < total) _mm_pause();
     const int total2 = job.total2;
-    // slices of 64 outputs (4 vectors); the partials of a slice sit 3 KB apart in other cores' caches: prefetch 4 ahead
     for (int k2 = next2.v.fetch_add(1, std::memory_order_relaxed); k2 < total2; k2 = next2.v.fetch_add(1, std::memory_order_relaxed)) {
         const int e = k2 / (NO / 64), sl = (k2 % (NO / 64)) * 64;
-        float* const* pp = job.pptr + (size_t)e * tpe;
-        for (int t = 0; t < 4 && t < tpe; t++)
-            for (int c = 0; c < 4; c++) _mm_prefetch((const char*)(pp[t] + sl + 16 * c), _MM_HINT_T0);
-        __m512 a[4];
-        for (int c = 0; c < 4; c++) a[c] = _mm512_setzero_ps();
-        for (int t = 0; t < tpe; t++) {
-            if (t + 4 < tpe)
-                for (int c = 0; c < 4; c++) _mm_prefetch((const char*)(pp[t + 4] + sl + 16 * c), _MM_HINT_T0);
-            const float* p = pp[t] + sl;
-            for (int c = 0; c < 4; c++) a[c] = _mm512_add_ps(a[c], _mm512_load_ps(p + 16 * c));
-        }
-        float* o = job.outs[e] + sl;
-        for (int c = 0; c < 4; c++) _mm512_storeu_ps(o + 16 * c, a[c]);
+        ops.reduce_each(job.pptr + (size_t)e * tpe, tpe, sl, job.outs[e] + sl);
     }
 }
 
@@ -520,8 +306,6 @@ void Pool::Impl::run_tasks(Worker& w) {
 void Pool::Impl::park(uint64_t last) {
     sleepers.v.fetch_add(1);
     if (gen.v.load() != last || quit.load()) {
-        // work arrived meanwhile: withdraw the announcement if it is still there; if the caller already
-        // took it, a semaphore count is on its way and must be consumed below.
         int32_t s = sleepers.v.load();
         while (s > 0) { if (sleepers.v.compare_exchange_weak(s, s - 1)) return; }
     }
@@ -559,12 +343,13 @@ Pool::Pool() : Pool(Options{}) {}
 
 Pool::Pool(const Options& opt) : impl_(new Impl) {
     Impl& I = *impl_;
+    I.use_avx512 = select_avx512(opt.kernel);
+    I.ops = I.use_avx512 ? kernel_ops_avx512() : kernel_ops_avx2();
     int phys = 1;
     I.masks = core_masks(phys);
     I.pin = opt.pin;
     std::string left;                                        // cores left to the system (placement on)
     if (!opt.leave_first_core) {
-        // fixed logical CPUs: worker k on masks[k] (first logical CPU of core k, then the second ones)
         I.nthreads = opt.threads > 0 ? opt.threads : phys;
         if (I.nthreads > 64) I.nthreads = 64;
         I.tmask.resize((size_t)I.nthreads);
@@ -620,6 +405,7 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
     for (int t = 1; t < I.nthreads; t++) I.threads.emplace_back([this, t] { impl_->worker_main(t); });
 }
 
+const char* Pool::kernel_name() const { return impl_->use_avx512 ? "AVX-512" : "AVX2"; }
 const char* Pool::placement() const { return impl_->where.c_str(); }
 uint64_t Pool::thread_mask(int t) const { return t >= 0 && t < impl_->nthreads ? (uint64_t)impl_->tmask[(size_t)t] : 0; }
 
@@ -646,7 +432,6 @@ void Pool::evaluate(const float* x, const uint8_t* const* experts, const float* 
         return;
     }
     if (I.in_call.test_and_set(std::memory_order_acquire)) { std::fputs("ek::Pool::evaluate: concurrent calls on one pool are not allowed\n", stderr); std::abort(); }
-    // ---- publish the job (no worker can be inside: closed == 1 and joined == 0 since the previous call returned)
     Impl::Job& J = I.job;
     J.x = x; J.experts = experts; J.weights = weights; J.n = n;
     J.bpt = tuning.blocks_per_task < 1 ? 1 : tuning.blocks_per_task > MAX_BPT ? MAX_BPT : tuning.blocks_per_task;
@@ -657,28 +442,17 @@ void Pool::evaluate(const float* x, const uint8_t* const* experts, const float* 
     J.w1_kernel = tuning.w1_kernel; J.touch_w2 = tuning.touch_w2;
     if (J.w1_kernel == 1) quantise_x(x, I.xq);
     I.next.v.store(0, std::memory_order_relaxed);
-    I.closed.v.store(0);                                     // open the call ...
-    I.gen.v.fetch_add(1);                                    // ... and announce it
+    I.closed.v.store(0);
+    I.gen.v.fetch_add(1);
     if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
 
-    I.run_tasks(I.workers[0]);                               // the caller is worker 0; returns when every task is claimed
+    I.run_tasks(I.workers[0]);
 
-    // ---- close the call and wait only for workers that are still inside it (never for an idle or descheduled one)
     I.closed.v.store(1);
     while (I.joined.v.load() != 0) _mm_pause();
 
-    // ---- reduce the private accumulators
-    __m512 acc[NO / 16];
-    for (int c = 0; c < NO / 16; c++) acc[c] = _mm512_setzero_ps();
     Stats st{0, 0, 0, 0};
-    for (int t = 0; t < I.nthreads; t++) {
-        Worker& w = I.workers[t];
-        if (!w.dirty) continue;
-        for (int c = 0; c < NO / 16; c++) acc[c] = _mm512_add_ps(acc[c], _mm512_load_ps(w.out + 16 * c));
-        st.weight_bytes += w.bytes; st.active_columns += w.cols; st.active_blocks += w.blocks; st.threads_used++;
-        w.bytes = 0; w.cols = 0; w.blocks = 0; w.dirty = false;
-    }
-    for (int c = 0; c < NO / 16; c++) _mm512_storeu_ps(out + 16 * c, acc[c]);
+    I.ops.reduce_eval(I.workers, I.nthreads, out, st);
     if (stats) *stats = st;
     I.in_call.clear(std::memory_order_release);
 }
@@ -701,7 +475,7 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, f
     J.each = true;
     J.outs = outs;
     J.total2 = n * (NO / 64);
-    if ((size_t)J.total > I.part_cap) {                      // per worker room for every task (a worker may run them all)
+    if ((size_t)J.total > I.part_cap) {
         I.part_cap = (size_t)J.total;
         I.pptr_mem.assign(I.part_cap, nullptr);
         for (int t = 0; t < I.nthreads; t++) {
@@ -722,7 +496,7 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, f
     I.gen.v.fetch_add(1);
     if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
 
-    I.run_tasks(I.workers[0]);                               // phase 1 + phase 2; returns when every reduce task is claimed
+    I.run_tasks(I.workers[0]);
 
     I.closed.v.store(1);
     while (I.joined.v.load() != 0) _mm_pause();

@@ -27,13 +27,13 @@ The model folder holds more than the seven files of the checkpoint. The engine l
 finds there: move every other weight file (for example a second copy of the model in another layout) out of it.
 
 **`fatal: this nc.exe was built for ...; this CPU lacks ...`.**
-The program was built for another processor (the default compiler flag is `-march=znver5`, AMD Zen 5); the start-up
-check stops it before it can crash. If the line says to rebuild: set `$env:NC_MARCH = 'native'` before `. .\env.ps1`
-and build again (the build notices the new flags and recompiles everything), or run `.\start.bat -Rebuild` with
-`NC_MARCH` set. If it says the processor is not supported, a required AVX-512 set is missing and no build can run.
-Builds for other processors have not been tested. A line ending with "the operating system has not enabled their
-registers (XCR0)" means the processor has the sets but Windows does not allow them (for example in some virtual
-machines).
+The program was built for another processor (for example with `$env:NC_MARCH = 'znver5'`); the start-up check stops it
+before it can crash. If the line says to rebuild: unset `NC_MARCH` (or set `$env:NC_MARCH = 'x86-64-v3'` for the
+portable dynamic AVX-512 / AVX2 build, or `'native'` for this CPU) before `. .\env.ps1` and build again (the build
+notices the new flags and recompiles everything), or run `.\start.bat -Rebuild`. If it says the processor is not
+supported, a required x86-64-v3 set (AVX2, FMA, BMI2, etc.) is missing and no build can run. A line ending with "the
+operating system has not enabled their registers (XCR0)" means the processor has the sets but Windows does not allow
+them (for example in some virtual machines).
 
 **`serve: cannot read --page ...`, or `--page ... is not valid UTF-8`.**
 The chat page file given to `nc serve --page` (by `start.ps1`: `web\chat.html`) is missing, empty, over 4 MB or not
@@ -153,8 +153,8 @@ to run on other configurations, but no speed can be promised.
 | **Less RAM (16 GB)** | A small arena and many misses. On the 32 GB machine a 6 GiB arena gave 32.15 tokens/s (prompt `code`, against 57.77 at 17 GiB; version 1.0); less RAM than that has not been tried. Close everything else and keep the expert file |
 | **A 24 GB or larger card** | More expert slots; less waiting for the CPU and the SSD. Not tried. A card that does not drive a screen could also use a smaller `--vram-reserve-mb` |
 | **A 12 GB card** | The dense weights need the same 6.1 GB whatever the card, so far fewer expert slots would remain, and more work would fall on the CPU and the SSD. Not tried. Below 12 GB the model is not expected to fit with a useful slab |
-| **A processor without AVX-512** | Not supported today: the CPU expert kernel needs AVX-512 F, BW, VL, VBMI and VNNI, and there is no AVX2 fallback yet. `nc.exe` says so in one line at start-up |
-| **Another AVX-512 processor** (other Zen generations, some Intel) | Build with `$env:NC_MARCH = 'native'` (see [above](#build-and-start-up)). Expect different speeds: the CPU evaluates the RAM experts |
+| **A processor without AVX-512 (x86-64-v3: AVX2, FMA, BMI2)** | Supported by the default `x86-64-v3` build through the AVX2 fallback kernel (chosen automatically at start-up via CPUID and XCR0; bit-identical to the canonical arithmetic and AVX-512 kernel). Experts evaluated in RAM will be slower than on an AVX-512 processor, because the AVX2 path processes half the vector width and lacks VNNI/VBMI; end-to-end generation speed on AVX2-only hardware has not been measured. Processors older than x86-64-v3 (lacking AVX2, FMA, or BMI2) are not supported and `nc.exe` says so in one line at start-up |
+| **Another AVX-512 processor** (other Zen generations, some Intel) | The default `x86-64-v3` build detects AVX-512 F/BW/VL/VBMI/VNNI at start-up and uses the AVX-512 kernel automatically. You can also build with `$env:NC_MARCH = 'native'` (or `'znver5'` for the Zen 5 benchmark reference). Expect different speeds: the CPU evaluates the RAM experts |
 | **Fewer cores** | Tested by restricting the process to 1 to 4 logical CPUs and to masks without CPU 0: the engine runs correctly and places its threads inside the mask; speed depends on the expert threads. Leave `--threads` at its default |
 | **A hybrid processor, two core complexes, more than 64 logical CPUs** | Untested. The engine thread goes to the last usable core, which may be an efficiency core or on the other core complex; try `--thread-placement off` and compare |
 | **A faster SSD, or two** | Misses are about 97 % SSD transfer time, so a faster drive helps directly. Two drives are not used by the engine today |
