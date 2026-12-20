@@ -96,7 +96,7 @@ function Invoke-ResumableDownload([string]$Url, [string]$PartPath, [long]$Expect
                             $el = [math]::Max(0.001, ($now - $t0).TotalSeconds)
                             $mbps = (($written - $have) / 1MB) / $el
                             $pct = if ($ExpectedBytes -gt 0) { 100.0 * $written / $ExpectedBytes } else { 0.0 }
-                            Write-Host ("`r  downloading {0:N1} / {1:N1} MB ({2,5:N1} %, {3:N1} MB/s)   " -f ($written / 1MB), ($ExpectedBytes / 1MB), $pct, $mbps) -NoNewline
+                            Write-Host ("`r  downloading {0:N1} / {1:N1} MB ({2,5:N1} %, {3:N1} MB/s)   " -f ($written / 1e6), ($ExpectedBytes / 1e6), $pct, $mbps) -NoNewline
                         }
                     }
                     Write-Host ''
