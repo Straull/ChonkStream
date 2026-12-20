@@ -1,26 +1,23 @@
 # Installing ChonkStream and chatting with Mistral 5 Nano on your PC
 
-This guide takes you from an empty folder to your first answer in the chat page. You do not need to know C++ or
-to have built a program before: every step gives the exact command, how long it takes, what it downloads or
-writes, what you should see, and what to do if you see something else.
+This guide takes you from an empty folder to your first answer in the chat page with a single PowerShell command
+(`install.ps1`). You do not need Python, Visual Studio, the CUDA toolkit, or administrator rights. Nothing is installed
+system-wide.
 
 ChonkStream is an independent project. It is not made, endorsed or supported by Mistral AI. It does not include the
-model: you download the model files yourself (step 2). The program you build and run is `nc.exe`: ChonkStream (nc.exe)
-is the same thing throughout this guide.
+model or NVIDIA's proprietary NVRTC libraries: `install.ps1` announces every external source, its size and its pinned
+SHA-256 hash, and asks for your confirmation before downloading anything. The program you run is `nc.exe`: ChonkStream
+(`nc.exe`) is the same thing throughout this guide.
 
 **Contents**
 
 - [What you need](#what-you-need)
-- [Step 1. Get ChonkStream and check your PC](#step-1-get-chonkstream-and-check-your-pc)
-- [Step 2. Download the model files](#step-2-download-the-model-files)
-- [Step 3. Set up the build tools](#step-3-set-up-the-build-tools)
-- [Step 4. Build the engine](#step-4-build-the-engine)
-- [Step 5. Build the expert file (recommended)](#step-5-build-the-expert-file-recommended)
-- [Step 6. Start and chat](#step-6-start-and-chat)
+- [One-command installation](#one-command-installation)
 - [Daily use](#daily-use)
 - [Updating](#updating)
 - [Uninstalling](#uninstalling)
 - [Troubleshooting](#troubleshooting)
+- [Appendix: Manual step-by-step installation](#appendix-manual-step-by-step-installation)
 
 ---
 
@@ -30,218 +27,80 @@ is the same thing throughout this guide.
 |---|---|---|
 | Operating system | Windows 11, 64-bit | Windows 10 has never been tried. Nothing else is supported. |
 | Graphics card | NVIDIA, **16 GB of VRAM**, recent driver | Tested on an RTX 5070 Ti. Smaller cards were never tried and will very likely not load the model. |
-| Processor | x86-64 with **AVX-512** (F, BW, VL, VBMI, VNNI) | **AVX-512 is mandatory today**: CPUs without it cannot run ChonkStream, and there is no fallback. The default build targets AMD Zen 5 (Ryzen 9000 series). Other AVX-512 CPUs (Zen 4, some Intel) need one extra setting (step 4); they are untested, and a Zen 5 build may not run on them. |
+| Processor | x86-64 (see README for ISA requirements) | Prebuilt release binaries select the best supported CPU kernel at start-up. |
 | Memory | **32 GB of RAM** | Less was never tried. More free RAM = faster answers. |
-| Disk | an **NVMe SSD** with about **175 GB free** if everything is on one drive | 63.3 GB for the model and about 1.3 GB for the build tools and the build; then the expert file's builder refuses to start unless the file's 49.6 GB plus a 60 GB margin (about 110 GB) are free on its drive. Afterwards the model and the expert file use 113 GB (the margin is given back). A hard disk (HDD) is far too slow. |
-| Internet | for the downloads only | 63.3 GB (model) + about 300 MB (build tools). ChonkStream (nc.exe) itself never connects to the internet. |
-| Python 3 | **required** | The build tools' installer (step 3) and the benchmark and test scripts need it; the engine itself does not. Get it from python.org and keep the "py launcher" option ticked. |
-
-You do not need Visual Studio, the CUDA toolkit or administrator rights. Nothing is installed system-wide.
+| Disk | an **NVMe SSD** with about **175 GB free** if everything is on one drive | 63.3 GB for the model; if you build from source, about 1.3 GB for the compiler and build; the optional expert-file builder needs 49.6 GB plus a 60 GB margin (about 110 GB) while building, then 113 GB stay used. A hard disk (HDD) is far too slow. |
+| Internet | for installation downloads only | 63.3 GB (model from Hugging Face) + 76 MB (NVIDIA NVRTC wheel) + 191 MB (compiler, only when building from source). ChonkStream (`nc.exe`) itself never connects to the internet. |
+| Software | Windows PowerShell 5.1 (built into Windows) | **No Python needed** to install or run ChonkStream. Python 3 is only required for the test suite, NumPy reference and benchmark plotting scripts. |
 
 **How to open PowerShell in a folder.** In File Explorer, open the folder, click in the address bar, type
 `powershell` and press Enter. A blue (or black) window opens in that folder. All commands below are typed there.
 
 **About scripts.** Windows does not run PowerShell scripts by default. Each command below either starts with
 `powershell -ExecutionPolicy Bypass -File ...`, or uses `start.bat` (which runs `start.ps1` the same way), or follows
-the line below; none of them changes a system setting. The line below lasts until you close the window:
-
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-```
+`Set-ExecutionPolicy -Scope Process Bypass`; none of them changes a system setting.
 
 ---
 
-## Step 1. Get ChonkStream and check your PC
+## One-command installation
 
-**Time:** 2 minutes. **Downloads:** a few MB.
-
-1. Download this repository (on its page: **Code > Download ZIP**), or clone it with git.
-2. Unpack it into a folder with a **short path**, for example `C:\nc`. Long paths (deep inside Downloads or
-   Documents) can break the build tools.
-3. Open PowerShell in `C:\nc` and run the doctor:
+1. **Get ChonkStream** into a folder with a **short path**, for example `C:\nc`:
+   - **Prebuilt release (fastest, no compiler needed):** download `ChonkStream-<version>-win-x64.zip` from the Releases
+     page and unpack it into `C:\nc`.
+   - **From source:** download the repository ZIP (**Code > Download ZIP**) or clone it with git into `C:\nc`.
+2. **Preview the plan (`-DryRun`)** in PowerShell inside `C:\nc` — downloads nothing and writes nothing:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\doctor.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano -DryRun
 ```
 
-**What you should see:** one line per check, each `OK`, `WARNING` or `MISSING`, then a line starting with
-`Next step:`. On a fresh PC it is normal to see `MISSING` for the model files, the build tools and the engine:
-the next steps add them. The doctor changes nothing on your PC; run it whenever you want.
+   Replace `D:\models\nano` with any folder on an NVMe SSD where you want the 63.3 GB model stored (if omitted, it
+   defaults to `C:\nc\models\nano`).
 
-**If you see** `This PC cannot run ChonkStream`: the lines marked `MISSING` say why (no NVIDIA GPU, no AVX-512, too little
-memory). There is no workaround for those today.
+3. **Run the installer:**
 
----
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
+```
 
-## Step 2. Download the model files
+**What `install.ps1` does (and resumes if interrupted):**
 
-**Time:** depends on your connection (63.3 GB: about 1.5 hours at 100 Mbit/s). **Writes:** 63.3 GB.
+1. **Hardware check** (`doctor.ps1`): verifies GPU, driver, CPU and RAM before downloading anything.
+2. **Upfront confirmation:** lists every external URL, exact size and pinned SHA-256 digest, reminds you of the
+   Mistral 5 Ecosystem Open-Weight License (`https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview`) and
+   NVIDIA's NVRTC terms, and asks `[y/N]` before any network request. No user data is sent.
+3. **Model download (63.3 GB):** downloads the 7 files of `mistralai/NemoChonk-Nano-95B-A7B-Preview` at pinned
+   revision `8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07` with HTTP `Range` resume (`.part` files) and SHA-256
+   verification on every file. Verified files are recorded in `install.state.json` next to the script so reruns do not
+   re-download or re-hash them; the model folder itself holds only the 7 model files.
+4. **NVIDIA NVRTC DLLs (76 MB, no Python):** calls `tools\get_nvrtc.ps1` to download NVIDIA's
+   `nvidia-cuda-nvrtc-cu12==12.9.86` wheel directly from PyPI, verifies its pinned SHA-256, and extracts
+   `nvrtc64_120_0.dll` and `nvrtc-builtins64_129.dll` into `dist\`.
+5. **Engine (`dist\nc.exe`):**
+   - If you downloaded a prebuilt release ZIP, `dist\nc.exe` and `dist\xf_expfile.exe` are already present — no
+     compiler is downloaded.
+   - If you downloaded the source repository, `install.ps1` downloads `llvm-mingw-20261215-ucrt-x86_64.zip` (191 MB,
+     pinned SHA-256) into `C:\nc-tc` (changeable with `-ToolchainDir`), builds `nc.exe` and `xf_expfile.exe`, and
+     copies `nc.exe` into `dist\`.
+6. **Optional expert file (`data\experts.ncx`, 49.6 GB, ~5 min on NVMe):** runs `xf_expfile selftest`, builds
+   `data\experts.ncx` (resumable if interrupted), and verifies its checksums. Pass `-SkipExpertFile` to skip it, or if
+   less than ~110 GB are free on its drive `install.ps1` skips it automatically and runs directly from the checkpoint.
+7. **Start and chat:** saves your folders in `start.settings.json`, launches `start.ps1`, loads the model (~15 s with
+   the expert file), and opens the chat page at `http://127.0.0.1:8080/` in your browser.
 
-The model is published by Mistral AI in the repository **`mistralai/NemoChonk-Nano-95B-A7B-Preview`**. You obtain
-the files yourself, under the model's own licence: read it on the repository page before you download. If the
-page asks you to accept conditions or to log in, do that first.
+**Useful options:**
 
-You need exactly these 7 files, all in **one folder** (for example `D:\models\nano`, on an NVMe SSD):
-
-| File | Size |
+| Option | Effect |
 |---|---|
-| `consolidated-00001-of-00004.safetensors` | 20.0 GB |
-| `consolidated-00002-of-00004.safetensors` | 20.0 GB |
-| `consolidated-00003-of-00004.safetensors` | 20.0 GB |
-| `consolidated-00004-of-00004.safetensors` | 3.3 GB |
-| `consolidated.safetensors.index.json` | 5.2 MB |
-| `params.json` | 4 KB |
-| `tekken.json` | 33.5 MB |
+| `-DryRun` | Show the complete plan (URLs, sizes, SHA-256 hashes, resume status) without downloading or changing anything |
+| `-ModelDir D:\models\nano` | Choose where the 63.3 GB model files live (or point to an existing download to verify & reuse it) |
+| `-ExpertFile E:\nc-data\experts.ncx` | Place the 49.6 GB expert file on another NVMe drive |
+| `-SkipExpertFile` | Skip building `data\experts.ncx` (starts sooner; 6 % to 16 % slower generation) |
+| `-ToolchainDir C:\nc-tc` | Where to install `llvm-mingw` when building from source (keep the path short) |
+| `-NoStart` | Complete installation and save `start.settings.json` without launching `start.ps1` |
+| `-HfToken <token>` | Optional Hugging Face token (also read from `$env:HF_TOKEN`); not needed for the public checkpoint |
 
-The repository may contain other files (for example another copy of the weights in a different format): do not
-put them in this folder. The engine loads every `.safetensors` file it finds there and stops if a tensor appears
-twice.
-
-**Two ways to download:**
-
-- **In the browser:** open the repository's file list and download the 7 files one by one into the folder.
-- **With Python** (resumes if interrupted). Install the downloader once, then download only the 7 files:
-
-```powershell
-py -3 -m pip install --user huggingface_hub
-py -3 -c "from huggingface_hub import snapshot_download; snapshot_download('mistralai/NemoChonk-Nano-95B-A7B-Preview', local_dir=r'D:\models\nano', allow_patterns=['consolidated*.safetensors', 'consolidated.safetensors.index.json', 'params.json', 'tekken.json'])"
-```
-
-  If it answers that you must be logged in, run `py -3 -c "from huggingface_hub import login; login()"`, paste
-  an access token from your account settings on the model site, and start the download again.
-
-**Check:** run the doctor with your folder. The `Model files` line must say `OK`:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir D:\models\nano
-```
-
-**If you see** `... is incomplete (N of M bytes)`: that file was cut short; download it again. `... is missing`:
-the file is not in that folder (check the name and the folder).
-
-ChonkStream only reads these files; it never changes them.
-
----
-
-## Step 3. Set up the build tools
-
-**Time:** about 5 minutes. **Downloads:** about 300 MB. **Writes:** about 1 GB in `C:\nc-tc`.
-
-ChonkStream is built from its source code on your PC. This script fetches the compiler (llvm-mingw release
-`20261215`, about 190 MB) and a small Python environment with numpy and NVIDIA's runtime kernel compiler
-(`nvidia-cuda-nvrtc-cu12==12.9.86`) into one folder; the parameters `-LlvmMingwTag` and `-NvrtcVersion` change these
-versions. It installs nothing system-wide.
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc
-```
-
-Keep `-Dir` short (`C:\nc-tc` is a good choice): Windows' 260-character path limit breaks pip and deep toolchain
-trees. It needs the `py` launcher of Python 3 (see "What you need") and Windows' built-in `tar`.
-
-**What you should see:** `downloading llvm-mingw-...zip (about 190 MB) ...`, then a `clang version ...` line,
-`creating the Python environment ...`, and finally `toolchain ready in C:\nc-tc`.
-
-**If you see** `py: The term 'py' is not recognized`: install Python 3 from python.org with the "py launcher"
-option, open a new PowerShell window and run the command again. A download error: check your connection and run
-the same command again (finished parts are kept).
-
----
-
-## Step 4. Build the engine
-
-**Time:** about 30 seconds on the development machine (8 cores; 33 files, two compiled at a time), longer on a
-smaller CPU. **Writes:** about 300 MB in `C:\nc\build` and `C:\nc\dist`.
-
-The simplest way is to let the start script do it: it notices that the engine is missing, says so, builds it, and
-then starts it. Go to step 6 and run `.\start.bat -ToolchainDir C:\nc-tc` (you give the folder once; it is
-remembered).
-
-To build by hand instead (same result):
-
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-$env:NC_TC = 'C:\nc-tc'
-. .\env.ps1
-& .\build.ps1 nc            # compiles the engine: build\nc.exe
-& tools\make_dist.ps1       # dist\ = nc.exe + the two NVRTC DLLs it needs
-```
-
-**What you should see:** a line per compiled file, `built build\nc.exe`, then a small table listing `nc.exe`,
-`nvrtc64_120_0.dll` and `nvrtc-builtins64_129.dll` in `dist\`.
-
-**If your CPU is not an AMD Zen 5** (the doctor says so in its `CPU` line), tell the compiler to target your own
-CPU before building. In the same PowerShell window, before `. .\env.ps1`:
-
-```powershell
-$env:NC_MARCH = 'native'
-```
-
-Then build (or run `.\start.bat -Rebuild`). Other CPUs than Zen 5 are untested. An engine built for Zen 5 stops at once
-on a CPU that lacks one of its instruction sets, with one line that names them and says how to rebuild. The build notices
-a new `NC_MARCH` by itself (every file is recompiled when the compiler flags change), also in a window where
-`. .\env.ps1` already ran.
-
-**If you see** `set NC_TC to the directory created by tools\setup_toolchain.ps1`: step 3 is not done, or you
-chose another folder: set `$env:NC_TC` to it. `COMPILE FAILED`: send the lines that follow it with your report.
-
----
-
-## Step 5. Build the expert file (recommended)
-
-**Time:** about 5 minutes on the development machine's NVMe SSD, longer on a slower one. **Writes:** 49.6 GB.
-**Needs:** about 110 GB free on that drive when it starts (the file's 49.6 GB plus a 60 GB margin; it refuses to
-start with less). Only the 49.6 GB stay used afterwards.
-
-The model has 14,336 "experts" (3.3 MB each); only a few are used per word, and those not already in memory are
-read from the SSD while the model writes. The expert file stores every expert once, already in the layout the
-engine computes with, so each read is one straight copy. The engine works without it, but it is faster with it:
-6 % faster with 17 GiB of RAM for the experts, 16 % faster with 6 GiB (measured on the development machine). It is
-made from your model files, on your PC, and is only valid for them.
-
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-$env:NC_TC   = 'C:\nc-tc'
-$env:NC_CKPT = 'D:\models\nano'          # your model folder
-. .\env.ps1
-& .\build.ps1 xf_expfile                 # the tool: build\xf_expfile.exe
-build\xf_expfile.exe selftest            # a few seconds; must end with "selftest: ok"
-New-Item -ItemType Directory -Force data | Out-Null   # the tool does not create folders
-build\xf_expfile.exe build               # writes data\experts.ncx (49.6 GB)
-build\xf_expfile.exe verify --checksums  # reads it back: about 8 s on the development machine
-```
-
-The file goes to `C:\nc\data\experts.ncx`, where the engine finds it by itself. To put it on another drive, create
-the folder first (`New-Item -ItemType Directory -Force E:\nc-data`), add `--out E:\nc-data\experts.ncx` to `build`
-and `--file E:\nc-data\experts.ncx` to `verify`, then start once with `.\start.bat -ExpertFile E:\nc-data\experts.ncx`
-(it is remembered). That drive needs the 110 GB free instead.
-
-**What you should see:** `build` prints the free space it found, then its progress; `verify --checksums` ends with
-`VERIFY OK`. The doctor's `Expert file` line then says `OK`.
-
-**If** `build` stops (power cut, window closed) or exits with code 3: run the same `build` command again, it
-resumes where it stopped. `refusing to start: not enough free space`: free space on that drive, or use `--out`
-with a folder on another drive. `cannot open ... (error 3)`: the target folder does not exist; create it as shown
-above. `verify` exits with code 4: the file is damaged; delete `data\experts.ncx` and build it again.
-
----
-
-## Step 6. Start and chat
-
-**Time:** about 15 seconds to load the model on the development machine, with the expert file (the window shows the
-progress).
-
-Double-click **`start.bat`** in `C:\nc`, or in PowerShell:
-
-```powershell
-.\start.bat
-```
-
-The first time, it asks for your model folder (type `D:\models\nano`, or wherever you put the files) and remembers
-it in `start.settings.json` next to the script. If you set up the build tools somewhere other than `C:\nc-tc`,
-add `-ToolchainDir <folder>` the first time.
-
-**What you should see** in the window (from the development machine; your figures differ):
+**What you should see** when `start.ps1` launches the engine (from the development machine; your figures differ):
 
 ```text
 ChonkStream: starting Mistral 5 Nano (model files: D:\models\nano)
@@ -268,21 +127,12 @@ Then your browser opens the chat page. Type a message and press Enter.
 - The chat page is a normal web page served by your own PC at `http://127.0.0.1:8080/`. Nothing leaves your
   computer. You can bookmark it.
 - **The first answers are slower.** The engine learns which experts your conversations use and keeps them in
-  memory next time (it records this in `usage.bin` next to `nc.exe`). On the development PC, with a 21 GiB arena and
-  a 256 MB VRAM reserve, generation ran at 63.21 tokens per second on ten new prompts from a fresh installation (the
-  expert file built, no usage file yet) and 70.30 once the engine had learnt from eight short conversations (256
-  tokens, one run per prompt; a token is about three quarters of a word). The speed also depends on the topic: 65.71
-  to 78.07 tokens per second over four kinds of prompt with learnt statistics (medians of 3 runs); at default settings
-  71.57 over the four. The first long prompt after building can take about 8 seconds more, once.
-- The strip above the conversation shows the engine's live statistics: the speed now and for the whole answer, the
-  time to the first token, the share of experts served from memory (VRAM or RAM) and the SSD reads per token.
-  To hide it, untick **Settings > Show the statistics strip**.
-- The model thinks before it answers. Its thinking appears folded ("Thinking"); click it to read it. In
-  **Settings** you choose how much it thinks (Light / Normal / Deep), the style (Precise / Balanced / Creative),
-  the answer length limit and optional instructions (for example "Answer in French").
-
-To check the whole installation without the browser, run `.\start.bat -SelfTest`: it starts the engine, sends a
-short question and a cancelled one through the chat page's address, prints `PASS` or `FAIL` for each, and stops.
+  memory next time (`usage.bin` next to `nc.exe`). On the development PC, with a 21 GiB arena and a 256 MB VRAM
+  reserve, generation ran at 63.21 tokens/s on ten new prompts from a fresh installation and 70.30 once the engine had
+  learnt from eight short conversations; at default settings 71.57 over the four benchmark prompts. The first long
+  prompt after a new build can take about 8 seconds more, once.
+- To check the whole installation without the browser, run `.\start.bat -SelfTest`: it starts the engine, sends a
+  short question and a cancelled one through the chat page's address, prints `PASS` or `FAIL` for each, and stops.
 
 ---
 
@@ -290,7 +140,7 @@ short question and a cancelled one through the chat page's address, prints `PASS
 
 | You want to | Do this |
 |---|---|
-| Start | double-click `start.bat` (or `.\start.bat` in PowerShell) |
+| Start | double-click `start.bat` (or `.\start.ps1` in PowerShell) |
 | Stop | press **Ctrl+C** in the engine window, or close it. The engine saves its statistics and exits. |
 | Reopen the chat page | press **O** in the engine window, or open `http://127.0.0.1:8080/` |
 | Start a new conversation | **New conversation** in the page (the current one is deleted) |
@@ -299,7 +149,7 @@ short question and a cancelled one through the chat page's address, prints `PASS
 | Give the experts less RAM (to keep RAM for other programs) | `.\start.bat -RamGB 12` (default: free RAM minus 3 GB; less is slower) |
 | Use all the memory (nothing else running) | `.\start.bat -RamGB 21 -EngineArgs '--vram-reserve-mb 256'`: read [USAGE.md, Using all the memory](USAGE.md#using-all-the-memory) first |
 | Use another port | `.\start.bat -Port 8090` |
-| See what start.bat would run | `.\start.bat -PrintOnly` |
+| See what `start.bat` would run | `.\start.bat -PrintOnly` |
 | See the engine's technical log | `.\start.bat -ShowLog`, or read `logs\engine.log` |
 | Forget the remembered folders | `.\start.bat -Forget` |
 | Use ChonkStream from another program | the server speaks the OpenAI chat API: base URL `http://127.0.0.1:8080/v1`, any API key. Details in [USAGE.md](USAGE.md#the-local-server). |
@@ -311,12 +161,13 @@ it starts and uses what it finds.
 
 ## Updating
 
-1. Replace the project files with the new version (download the ZIP again and unpack it over `C:\nc`, or
-   `git pull`). Your `start.settings.json`, `data\`, `dist\usage.bin` and `logs\` are not part of the download
+1. Replace the project files with the new version (unpack the new release ZIP over `C:\nc`, or `git pull`). Your
+   `start.settings.json`, `install.state.json`, `data\`, `dist\usage.bin` and `logs\` are not part of the download
    and stay.
-2. Rebuild the engine: `.\start.bat -Rebuild`.
+2. If using a source checkout, rebuild the engine: `.\start.bat -Rebuild`. (With a prebuilt release ZIP, `dist\nc.exe`
+   is already updated; re-run `.\install.ps1` only if NVRTC needs refreshing.)
 3. Keep the expert file. If a new version changes its layout, the engine says at start-up
-   `the expert file is not used: ...` and runs without it; then delete `data\experts.ncx` and redo step 5.
+   `the expert file is not used: ...` and runs without it; then delete `data\experts.ncx` and re-run `.\install.ps1`.
 
 ---
 
@@ -327,13 +178,10 @@ delete:
 
 | What | Where | Size |
 |---|---|---|
-| the project, with the built engine, the expert file, your usage statistics, the logs and the remembered settings | `C:\nc` | up to about 50 GB |
-| the build tools | `C:\nc-tc` | about 1 GB |
+| the project, with the engine, expert file, usage statistics, logs and remembered settings | `C:\nc` | up to about 50 GB |
+| the build tools (only if built from source) | `C:\nc-tc` | about 1 GB |
 | the model files | your model folder, e.g. `D:\models\nano` | 63.3 GB |
 | the saved conversation | in the chat page: **Settings > Delete the saved conversation** (before deleting the rest), or clear the site data of `127.0.0.1` in your browser | small |
-
-If you installed Python only for ChonkStream, remove it in **Windows Settings > Apps**. The Python download helper of step
-2 can be removed with `py -3 -m pip uninstall huggingface_hub`.
 
 ---
 
@@ -344,24 +192,125 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 
 | You see | Why | What to do |
 |---|---|---|
-| `running scripts is disabled on this system` | Windows blocks `.ps1` files by default | use `start.bat`, or `powershell -ExecutionPolicy Bypass -File .\start.ps1` |
-| `fatal: this nc.exe was built for ...; this CPU lacks ...` | the engine was built for another CPU (default: AMD Zen 5) | if the line says to rebuild: `$env:NC_MARCH = 'native'`, then `.\start.bat -Rebuild` (step 4); if it says the processor is not supported, it lacks AVX-512 and cannot run ChonkStream |
-| `fatal: GPU out of memory: wanted ... MB, ... MB free` | another program holds VRAM | close games, video and AI programs; run the doctor to see the VRAM in use |
+| `running scripts is disabled on this system` | Windows blocks `.ps1` files by default | use `start.bat`, or `powershell -ExecutionPolicy Bypass -File .\install.ps1` |
+| `SHA-256 mismatch for ...` during `install.ps1` | corrupted download or unexpected upstream file | re-run `install.ps1` to re-download the affected file; if it persists, check the model revision and your network |
+| `fatal: this nc.exe was built for ...; this CPU lacks ...` | the engine was built for another CPU | rebuild with `$env:NC_MARCH = 'native'` (or the portable target), then `.\start.bat -Rebuild` |
+| `fatal: GPU out of memory: wanted ... MB, ... MB free` | another program holds VRAM | close games, video and AI programs; run `.\doctor.ps1` to see the VRAM in use |
 | `fatal: tiers: cannot pin the RAM arena: ...` | not enough free RAM at start-up | close large programs, or `.\start.bat -RamGB 8` |
-| `fatal: NVRTC not found: put nvrtc64_*.dll ...` | the engine cannot find NVIDIA's kernel compiler DLLs | run `tools\make_dist.ps1` (step 4), or start with `-ToolchainDir C:\nc-tc` |
+| `fatal: NVRTC not found: put nvrtc64_*.dll ...` | the engine cannot find NVIDIA's kernel compiler DLLs | run `powershell -ExecutionPolicy Bypass -File tools\get_nvrtc.ps1 -OutDir dist` (or `.\install.ps1`) |
 | `fatal: nvcuda.dll not found: an NVIDIA driver is required` | no NVIDIA driver | install the current driver from nvidia.com |
 | `fatal: CUDA error ...` or `NVRTC compile failed` | driver too old or GPU in a bad state | update the NVIDIA driver; restart the PC |
-| `fatal: checkpoint: ... truncated download?`, `no *.safetensors file in ...`, `has no params.json` | model folder wrong or incomplete | run `powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir <folder>`; download what it lists (step 2) |
-| `no expert file found` / `the expert file is not used: ...` | step 5 not done, or the file does not match these model files | the engine runs anyway, a little slower; build or rebuild the file (step 5) |
+| `fatal: checkpoint: ... truncated download?`, `no *.safetensors file in ...`, `has no params.json` | model folder wrong or incomplete | run `powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir <folder>`, or re-run `.\install.ps1` to resume/verify |
+| `no expert file found` / `the expert file is not used: ...` | expert file not built yet, or does not match these model files | the engine runs anyway, a little slower; build or rebuild the file (`.\install.ps1` or manual step 5 below) |
 | `Port 8080 is used by another program` | another server uses that port | `.\start.bat -Port 8090` |
 | The page says **Server not reachable** or **The engine is not running** | the engine window was closed or the engine stopped | start it again; the conversation is kept in the page |
 | The page says **Loading the model...** | the engine is still loading | wait; the window shows the progress |
-| **This conversation is now longer than the model's context window** | the conversation exceeds the engine's context window (262,144 tokens, its default and the largest it is configured and validated for) | **New conversation** |
-| **The answer reached the length limit**, or "used the whole length limit for thinking" | the limit in Settings is too low for this question | raise **Answer length limit** or choose lighter **Thinking**, then **Regenerate** |
+| **This conversation is now longer than the model's context window** | the conversation exceeds 262,144 tokens | **New conversation** |
+| **The answer reached the length limit**, or "used the whole length limit for thinking" | the limit in Settings is too low | raise **Answer length limit** or choose lighter **Thinking**, then **Regenerate** |
 | **The engine is busy with other requests** | another program is using the same engine | wait a moment; the engine answers one request at a time |
-| `the Host header must name this machine (localhost)` | the page was opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/` |
-| Answers are much slower than usual | other programs use the GPU, RAM or SSD, or the first runs of a new kind of conversation | close them; keep `dist\usage.bin` (deleting it makes the engine start cold) |
-| The screen freezes or flickers after you lowered `--vram-reserve-mb` | the display needs the VRAM the engine leaves free (1 GB by default) | go back to the default; lower it only as in [USAGE.md](USAGE.md#using-all-the-memory) |
+| `the Host header must name this machine (localhost)` | opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/` |
+| Answers are much slower than usual | other programs use the GPU, RAM or SSD, or cold usage statistics | close them; keep `dist\usage.bin` |
+| The screen freezes or flickers after you lowered `--vram-reserve-mb` | the display needs the VRAM left free (1 GB by default) | go back to the default ([USAGE.md](USAGE.md#using-all-the-memory)) |
 
-Still stuck: run the doctor (step 1) and `.\start.bat -SelfTest`, and include their output and `logs\engine.log` when
+Still stuck: run `.\doctor.ps1` and `.\start.bat -SelfTest`, and include their output and `logs\engine.log` when
 you ask for help. Check first that they contain nothing you want to keep private (they show your folder names).
+
+---
+
+## Appendix: Manual step-by-step installation
+
+Every step of the original manual workflow remains fully supported if you prefer to download, build and assemble each
+piece yourself (or if you are setting up a development environment with Python and NumPy for `ref\ncref.py`, tests and
+benchmarks).
+
+### Step 1. Get ChonkStream and check your PC
+
+1. Clone or unpack this repository into a folder with a short path (for example `C:\nc`).
+2. Run the doctor (changes nothing):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\doctor.ps1
+```
+
+### Step 2. Download the model files
+
+The model is published by Mistral AI in **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (tested revision
+`8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07`). Read and accept the model's licence on its Hugging Face page before
+downloading. Put **only** these 7 files in one folder (for example `D:\models\nano`, on an NVMe SSD):
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `consolidated-00001-of-00004.safetensors` | 19,998,636,842 B (20.0 GB) | `f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e` |
+| `consolidated-00002-of-00004.safetensors` | 19,978,548,978 B (20.0 GB) | `6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e` |
+| `consolidated-00003-of-00004.safetensors` | 19,998,712,196 B (20.0 GB) | `c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5` |
+| `consolidated-00004-of-00004.safetensors` | 3,314,684,526 B (3.3 GB) | `259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54` |
+| `consolidated.safetensors.index.json` | 5,169,469 B (5.2 MB) | `9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c` |
+| `params.json` | 3,908 B (4 KB) | `71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297` |
+| `tekken.json` | 33,528,416 B (33.5 MB) | `27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c` |
+
+Do not place any other `.safetensors` file in the same folder. Check with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir D:\models\nano
+```
+
+### Step 3. Set up the build tools
+
+Without Python (enough to build and run `nc.exe`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc -NoPython
+```
+
+With Python + NumPy (needed to run `ref\ncref.py`, `bench\plot.py`, and Python-based tests; requires Python 3 with the
+`py` launcher):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc
+```
+
+Or to fetch only NVIDIA's NVRTC DLLs into `dist\` for a prebuilt `nc.exe` (no compiler, no Python):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\get_nvrtc.ps1 -OutDir dist
+```
+
+### Step 4. Build the engine
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+$env:NC_TC = 'C:\nc-tc'
+. .\env.ps1
+& .\build.ps1 nc            # compiles the engine: build\nc.exe
+& tools\make_dist.ps1       # dist\ = nc.exe + the two NVRTC DLLs it needs
+```
+
+Set `$env:NC_MARCH = 'native'` (or `'znver5'`) before `. .\env.ps1` if you want a CPU-specific build.
+
+### Step 5. Build the expert file (recommended)
+
+Needs ~110 GB free on its drive while building; 49.6 GB remain used afterwards (~5 min on NVMe, resumable if
+interrupted):
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+$env:NC_TC   = 'C:\nc-tc'
+$env:NC_CKPT = 'D:\models\nano'
+. .\env.ps1
+& .\build.ps1 xf_expfile
+build\xf_expfile.exe selftest
+New-Item -ItemType Directory -Force data | Out-Null
+build\xf_expfile.exe build
+build\xf_expfile.exe verify --checksums
+```
+
+To place the expert file on another drive, add `--out E:\nc-data\experts.ncx` to `build` and
+`--file E:\nc-data\experts.ncx` to `verify`, then start once with `.\start.bat -ExpertFile E:\nc-data\experts.ncx`.
+
+### Step 6. Start and chat
+
+```powershell
+.\start.bat -ToolchainDir C:\nc-tc -ModelDir D:\models\nano
+```
+
+Later, just `.\start.bat` or double-click it.

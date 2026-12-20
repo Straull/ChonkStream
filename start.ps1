@@ -105,7 +105,12 @@ if (-not $PrintOnly -and -not $SelfTest) { Save-Settings }
 $tc = if ($ToolchainDir) { $ToolchainDir } else { $saved.ToolchainDir }
 if (-not $tc -and $env:NC_TC) { $tc = $env:NC_TC }
 if (-not $tc -and (Test-Path 'C:\nc-tc\llvm-mingw')) { $tc = 'C:\nc-tc' }
-$tcNvrtc = if ($tc) { Join-Path $tc 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll' } else { '' }
+$tcNvrtc = ''
+if ($tc) {
+    $tcNvrtcDirect = Join-Path $tc 'nvrtc\nvrtc64_120_0.dll'
+    $tcNvrtcVenv = Join-Path $tc 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll'
+    $tcNvrtc = if (Test-Path -LiteralPath $tcNvrtcDirect) { $tcNvrtcDirect } else { $tcNvrtcVenv }
+}
 $tcClang = if ($tc) { Join-Path $tc 'llvm-mingw\bin\clang++.exe' } else { '' }
 
 function Find-Engine {
@@ -156,7 +161,7 @@ $dllNext = @(Get-ChildItem -LiteralPath (Split-Path $engine) -Filter 'nvrtc64_*.
 if ($dllNext.Count -eq 0) {
     if ($env:NC_NVRTC -and (Test-Path -LiteralPath $env:NC_NVRTC)) { $nvrtcEnv = $env:NC_NVRTC }
     elseif ($tcNvrtc -and (Test-Path -LiteralPath $tcNvrtc)) { $nvrtcEnv = $tcNvrtc }
-    elseif (-not $PrintOnly) { Stop-WithHint "The NVRTC library is neither next to $engine nor in a toolchain folder." "Run tools\make_dist.ps1 (it copies it next to nc.exe), or give -ToolchainDir ($Install, step 4)." }
+    elseif (-not $PrintOnly) { Stop-WithHint "The NVRTC library is neither next to $engine nor in a toolchain folder." "Run  powershell -ExecutionPolicy Bypass -File tools\get_nvrtc.ps1 -OutDir dist  (or .\install.ps1, or tools\make_dist.ps1)." }
 }
 
 # ---------------------------------------------------------------------------------------------- expert file
