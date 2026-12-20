@@ -98,9 +98,12 @@ jobs:
 
       - name: Stage release archive (strictly excluding NVIDIA DLLs and model weights)
         shell: powershell
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ('${{ inputs.tag }}') { '${{ inputs.tag }}' } else { 'dev' }
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { 'dev' }
+          if ($ver -notmatch '^[A-Za-z0-9._-]+$') { throw "invalid version label: $ver" }
           $stage = Join-Path $env:RUNNER_TEMP "ChonkStream-$ver-win-x64"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force (Join-Path $stage 'dist') | Out-Null
