@@ -2,10 +2,10 @@
 // instruction set the build allowed the compiler to use, and otherwise prints one line and exits with code 1 instead of
 // dying on an illegal instruction with no message.
 //
-// WHY A SEPARATE, BASELINE TRANSLATION UNIT. The engine is compiled with -march (default znver5: AVX-512 and the rest
-// of Zen 5's instruction sets), and the compiler may use those instructions anywhere in a file built with it, static
-// initialisers included. So this file is compiled for plain x86-64 (no -march; the #error below enforces it) and it
-// runs before any of that code:
+// WHY A SEPARATE, BASELINE TRANSLATION UNIT. The engine is compiled with -march (default x86-64-v3: AVX2, FMA, BMI2;
+// NC_MARCH = 'znver5' adds AVX-512 and the rest of Zen 5's instruction sets), and the compiler may use those
+// instructions anywhere in a file built with it, static initialisers included. So this file is compiled for plain
+// x86-64 (no -march; the #error below enforces it) and it runs before any of that code:
 //   * as the program's entry point: nc.exe is linked with -Wl,--entry=nc_cpucheck_entry, which runs the check and then
 //     hands over to the C runtime's own entry (mainCRTStartup), before the runtime initialises anything or runs a
 //     single static initialiser of the engine;
@@ -16,7 +16,10 @@
 // own flags and records the compiler's feature macros (__AVX512F__, ...) as constant data (no code). Every feature the
 // compiler may generate on its own is checked (SSE3 .. SSE4.2, POPCNT, LZCNT, BMI, BMI2, MOVBE, CX16, F16C, FMA, AVX,
 // AVX2, ADX, PRFCHW, GFNI, AVX-512 F / CD / BW / DQ / VL / IFMA / VBMI / VBMI2 / VNNI / BITALG / VPOPCNTDQ / BF16, AVX-VNNI),
-// and for AVX / AVX-512 that the operating system saves their registers (XCR0). Features reachable only through
+// and for AVX / AVX-512 that the operating system saves their registers (XCR0). The x86-64-v3 sets (kBaseline below) are
+// checked in every build, whatever its flags: the AVX2 fallback units are always compiled for them. The five AVX-512
+// sets of the CPU kernel are NOT required by a build that does not list them: src/common/cpudispatch.cpp selects the
+// AVX-512 or the AVX2 kernel at run time. Features reachable only through
 // explicit intrinsics that the engine does not use (AES, SHA, PCLMUL, VAES, VPCLMULQDQ, RDRAND, VP2INTERSECT, ...) are
 // not checked, so that a build for a newer processor of the same family still runs where it can.
 //
@@ -150,7 +153,12 @@ void cpucheck_run() {
         else has = max_leaf >= f.leaf && (f.leaf != 7 || f.sub <= max_sub7);
         has = has && ((cpuid(f.leaf, f.sub, f.reg) >> f.bit) & 1) && !listed(lack, f.name);
         for (const char* kn : kAvx512Kernel) if (listed(kn, f.name) && !has) has_avx512_hw = false;
-        if (!((nc_build_features >> k) & 1)) continue;
+        // The AVX2 fallback units (*_avx2.cpp) are compiled for x86-64-v3 whatever NC_MARCH says, and they run whenever
+        // the AVX-512 kernel is not usable: the baseline is required by every build, also by one whose general code was
+        // built for less (NC_MARCH = 'native' on an older processor, 'x86-64-v2', ...).
+        bool required = ((nc_build_features >> k) & 1) != 0;
+        for (const char* bn : kBaseline) if (listed(bn, f.name)) required = true;
+        if (!required) continue;
         n_req++;
         if (report) { rep.add(n_req > 1 ? " " : ""); rep.add(f.name); }
         if (!has) {
