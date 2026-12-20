@@ -738,10 +738,13 @@ const LogitCands* Engine::step_cands(int token, f32 delta) {
     return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
 }
 
-void Engine::borrow_vram_begin(size_t bytes) {
+bool Engine::borrow_vram_begin(size_t bytes) {
     gpu::sync();
     if (prov_) prov_->ingest_begin();
     ensure_free(bytes + opt_.vram_reserve);
+    // ensure_free gives what the slab can give: without a slab, with a provider that cannot vacate, or with the slab
+    // already empty, the memory is NOT there, and gpu::alloc would then take it from the reserve (the desktop's)
+    return gpu::mem_free() >= bytes + opt_.vram_reserve;
 }
 
 void Engine::borrow_vram_end() {

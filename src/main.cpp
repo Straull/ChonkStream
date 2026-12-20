@@ -2461,8 +2461,11 @@ struct EngineGenerator : Generator {
                 size_t max_vram = 0;
                 for (const auto& pi : pending) max_vram = std::max(max_vram, vision->vram_needed(pi.pre));
                 Timer tv;
-                eng.borrow_vram_begin(max_vram);
+                const bool vram_ok = eng.borrow_vram_begin(max_vram);
                 struct BorrowGuard { Engine& e; ~BorrowGuard() { e.borrow_vram_end(); } } bg{eng};
+                if (!vram_ok)       // never allocate into the reserve: the GPU also drives the display
+                    return sink.error(503, strf("not enough free VRAM for the vision encoder: %.0f MB needed besides the reserve, %.0f MB free",
+                                                max_vram / 1048576.0, gpu::mem_free() / 1048576.0), "vision_vram_unavailable");
                 for (const auto& pi : pending) {
                     if (sink.cancelled()) return;
                     vision::EncodedImage enc = vision->encode(pi.pre, [&sink] { return sink.cancelled(); });

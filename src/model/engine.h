@@ -337,7 +337,9 @@ class Engine {
     bool ingesting() const { return in_ingest_; }
     // Temporarily borrows VRAM from the expert slab (pauses background tier prefetch and shrinks the slab so at least
     // `bytes + vram_reserve` is free) and returns it afterwards. Used by the vision encoder between prefill passes.
-    void borrow_vram_begin(size_t bytes);
+    // borrow_vram_begin returns false when that much is NOT free afterwards (no slab, a provider that cannot vacate,
+    // slab already empty): the caller must then allocate nothing and call borrow_vram_end().
+    bool borrow_vram_begin(size_t bytes);
     void borrow_vram_end();
 
     const ModelConfig& cfg() const { return cfg_; }
