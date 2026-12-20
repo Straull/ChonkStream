@@ -93,40 +93,46 @@ powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Checkpo
 | CPU | **x86-64-v3** (AVX2, FMA, BMI2); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended. The default build selects the AVX-512 kernel or its AVX2 fallback at start-up, with bit-identical results. No processor without AVX-512 has been tried: the fallback was measured forced (`NC_CPU_KERNEL=avx2`) on the development machine, where the kernel alone is about 1.9 times slower on one thread and generation is less than 1 % slower ([details](docs/TROUBLESHOOTING.md#other-hardware)). Set `$env:NC_MARCH = 'znver5'` (or `'native'`) for a build targeted at one processor |
 | RAM | 32 GB |
 | Disk | NVMe SSD. Everything on one drive: about **175 GB free** to start. The expert-file builder needs about 110 GB free when it starts, after the 63.3 GB download; afterwards 113 GB stay used |
-| Software | Windows PowerShell 5.1; Python 3 with the `py` launcher (toolchain set-up; `nc.exe` does not use it) |
+| Software | Windows PowerShell 5.1 (built into Windows). No Python, Visual Studio or CUDA toolkit needed to install or run ChonkStream (Python 3 is only needed for the test suite, NumPy reference and chart scripts) |
 
 Tested on one machine. `doctor.ps1` checks a PC and changes nothing. Other hardware:
 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#other-hardware).
 
 ## Quick start
 
-Download or clone this repository into a folder with a short path, for example `C:\nc`, and open Windows PowerShell
-there. Paths are examples. Step by step, with what you should see: [docs/INSTALL.md](docs/INSTALL.md).
+Download a prebuilt Windows release ZIP from the Releases page when one is published (no compiler needed), or clone this repository into a
+folder with a short path, for example `C:\nc`, and open Windows PowerShell there. Paths are examples. Full guide and
+manual steps: [docs/INSTALL.md](docs/INSTALL.md).
+
+Preview the full installation plan first (downloads nothing, changes nothing):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\doctor.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano -DryRun
 ```
 
-**Weights (63.3 GB).** From `mistralai/NemoChonk-Nano-95B-A7B-Preview` on Hugging Face, put exactly these files in one
-folder, with no other weight file: `consolidated-0000{1..4}-of-00004.safetensors`,
-`consolidated.safetensors.index.json`, `params.json`, `tekken.json`.
-
-**Toolchain (300 MB download) and start.**
+Then run the single-command installer:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc
-.\start.bat -ToolchainDir C:\nc-tc -ModelDir D:\models\nano
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
 ```
 
-The first time, `start.bat` builds `nc.exe` (about 30 s on the development machine), loads the model (ready about 15 s
-later), serves the chat page on 127.0.0.1:8080 and opens it. The folders are remembered: later, just `.\start.bat` or
-a double-click. Stop it with Ctrl+C or Q. The default build targets `x86-64-v3` and picks AVX-512 or AVX2 at start-up;
-to build the all-AVX-512 Zen 5 reference binary (or tune for your own CPU), set `$env:NC_MARCH = 'znver5'` (or
-`'native'`) and add `-Rebuild`.
+`install.ps1` checks your PC, lists every external source with its exact size and pinned SHA-256 digest, asks for your
+confirmation (including the Mistral 5 Nano model licence), and then:
 
-**Expert file (recommended).** Built once from the weights (49.6 GB, about 5 minutes), it made generation 6 % faster
-at 17 GiB of RAM for experts and 16 % at 6 GiB in development measurements, with identical output:
-[docs/INSTALL.md, step 5](docs/INSTALL.md#step-5-build-the-expert-file-recommended).
+1. downloads the 7 model files (63.3 GB) from `mistralai/NemoChonk-Nano-95B-A7B-Preview` with HTTP resume and SHA-256
+   verification;
+2. fetches NVIDIA's two NVRTC DLLs directly from NVIDIA's PyPI wheel in PowerShell (no Python needed);
+3. builds `nc.exe` if you downloaded the source repository (skipped when using a prebuilt release ZIP);
+4. builds the optional 49.6 GB expert file (`data\experts.ncx`, resumable; pass `-SkipExpertFile` to skip);
+5. saves your folders in `start.settings.json`, starts the engine, and opens the chat page at `http://127.0.0.1:8080/`.
+
+If interrupted at any point, run the exact same command again: it resumes where it stopped. Later, start with
+`.\start.bat` (or double-click it) and stop with Ctrl+C or Q. To run every step by hand instead, see the
+[manual installation appendix](docs/INSTALL.md#appendix-manual-step-by-step-installation).
+
+Building `nc.exe` takes about 30 s on the development machine. The default build targets `x86-64-v3` and picks
+AVX-512 or AVX2 at start-up; to build the all-AVX-512 Zen 5 reference binary (or tune for your own CPU), set
+`$env:NC_MARCH = 'znver5'` (or `'native'`) and add `-Rebuild` to `.\start.bat`.
 
 **First-use costs.** The first conversations are slower while the engine learns which experts you use (63.21 against
 70.30 tokens/s on ten new prompts at the maximum configuration above; keep `usage.bin`). The first long prompt after a

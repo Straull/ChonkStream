@@ -244,30 +244,34 @@ $engine = ''
 foreach ($p in @($EnginePath, (Join-Path $Root 'dist\nc.exe'), (Join-Path $Root 'build\nc.exe'))) { if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { $engine = $p; break } }
 $clang = Join-Path $ToolchainDir 'llvm-mingw\bin\clang++.exe'
 $tcPy = Join-Path $ToolchainDir 'venv\Scripts\python.exe'
-$tcNvrtc = Join-Path $ToolchainDir 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll'
+$tcNvrtcDirect = Join-Path $ToolchainDir 'nvrtc\nvrtc64_120_0.dll'
+$tcNvrtcVenv = Join-Path $ToolchainDir 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll'
 $haveClang = Test-Path -LiteralPath $clang
-$haveNvrtcTc = Test-Path -LiteralPath $tcNvrtc
+$haveNvrtcTc = (Test-Path -LiteralPath $tcNvrtcDirect) -or (Test-Path -LiteralPath $tcNvrtcVenv)
 if (-not $Quick) {
-    if ($haveClang -and $haveNvrtcTc -and (Test-Path -LiteralPath $tcPy)) { Add-Check 'OK' 'Toolchain' "$ToolchainDir (compiler, NVRTC, Python)" }
-    elseif ($engine) { Add-Check 'OK' 'Toolchain' "not found in $ToolchainDir; not needed to run the engine that is already built" }
+    if ($haveClang -and $haveNvrtcTc) {
+        $tcDesc = if (Test-Path -LiteralPath $tcPy) { "$ToolchainDir (compiler, NVRTC, Python)" } else { "$ToolchainDir (compiler, NVRTC)" }
+        Add-Check 'OK' 'Toolchain' $tcDesc
+    }
+    elseif ($engine) { Add-Check 'OK' 'Toolchain' "not needed (engine already present: $engine)" }
     else {
-        $miss = @(); if (-not $haveClang) { $miss += 'compiler' }; if (-not $haveNvrtcTc) { $miss += 'NVRTC library' }; if (-not (Test-Path -LiteralPath $tcPy)) { $miss += 'Python environment' }
-        Add-Check 'MISSING' 'Toolchain' ("{0} not found in {1}" -f ($miss -join ', '), $ToolchainDir) 'Set up the toolchain once (about 300 MB download).' 3
+        $miss = @(); if (-not $haveClang) { $miss += 'compiler' }; if (-not $haveNvrtcTc) { $miss += 'NVRTC library' }
+        Add-Check 'MISSING' 'Toolchain' ("{0} not found in {1}" -f ($miss -join ', '), $ToolchainDir) 'Run .\install.ps1, or set up the toolchain manually (tools\setup_toolchain.ps1).' 3
     }
     $py = $null
     foreach ($cand in @($tcPy)) { if (Test-Path -LiteralPath $cand) { $py = $cand } }
     if (-not $py -and (Get-Command py -ErrorAction SilentlyContinue)) { $py = 'py' }
-    if ($py) { Add-Check 'OK' 'Python (for the chat page relay)' $py }
-    else { Add-Check 'WARNING' 'Python (for the chat page relay)' 'not found' 'Install Python 3 from python.org (with the "py launcher" option). Without it start.ps1 opens the engine''s simpler built-in page.' 3 }
+    if ($py) { Add-Check 'OK' 'Python (optional: tests/benchmarks)' $py }
+    else { Add-Check 'OK' 'Python (optional: tests/benchmarks)' 'not installed (not required to install or run ChonkStream)' }
 }
 if ($engine) {
     $dir = Split-Path $engine
     $dll = @(Get-ChildItem -LiteralPath $dir -Filter 'nvrtc64_*.dll' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '\.alt\.' })
     if ($dll.Count -gt 0) { if (-not $Quick) { Add-Check 'OK' 'Engine' "$engine (with its NVRTC DLLs)" } }
     elseif ($haveNvrtcTc -or $env:NC_NVRTC) { if (-not $Quick) { Add-Check 'OK' 'Engine' "$engine (NVRTC from the toolchain)" } }
-    else { Add-Check 'MISSING' 'Engine' "$engine has no NVRTC DLL next to it and no toolchain was found" 'Assemble dist\ (it copies the DLLs next to nc.exe).' 4 }
+    else { Add-Check 'MISSING' 'Engine' "$engine has no NVRTC DLL next to it and no toolchain was found" 'Run .\install.ps1 (or tools\get_nvrtc.ps1 -OutDir dist) to fetch NVIDIA''s NVRTC DLLs.' 4 }
 } elseif (-not $Quick) {
-    Add-Check 'MISSING' 'Engine' 'not built yet (no dist\nc.exe or build\nc.exe)' 'Build it (about 30 s on the development machine); start.ps1 also does it for you.' 4
+    Add-Check 'MISSING' 'Engine' 'not built yet (no dist\nc.exe or build\nc.exe)' 'Run .\install.ps1, or build it manually (start.ps1 also builds it if the toolchain is present).' 4
 }
 
 # ---------------------------------------------------------------------------------------------- free space
@@ -325,10 +329,10 @@ $firstStep = 99
 foreach ($r in $results) { if ($r.Status -eq 'MISSING' -and $r.Step -gt 0 -and $r.Step -lt $firstStep) { $firstStep = $r.Step } }
 if ($firstStep -eq 99 -and -not $expOk -and $ckptOk) { $firstStep = 5 }
 switch ($firstStep) {
-    2 { $next = "download the model files into one folder ($Install, step 2), then run this doctor again" }
-    3 { $next = "powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir $tcArg      ($Install, step 3)" }
-    4 { $next = ".\start.ps1      (it builds the engine first; $Install, step 4)" }
-    5 { $next = "build the expert file: $Install, step 5   (or skip it and run .\start.ps1)" }
+    2 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun      (single-command setup; $Install)" }
+    3 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or tools\setup_toolchain.ps1 -Dir $tcArg)" }
+    4 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or .\start.ps1)" }
+    5 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (builds data\experts.ncx; or run .\start.ps1 to skip it)" }
     default { $next = '.\start.ps1      (or double-click start.bat)' }
 }
 Write-Host "Next step: $next" -ForegroundColor Cyan

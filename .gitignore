@@ -6,9 +6,13 @@
 /data/
 *.ncx
 
-# created at run time by the easy-start layer: remembered local folders (start.ps1) and the engine / relay logs
+# created at run time by the easy-start layer: remembered local folders (start.ps1), installer state, and logs
 /start.settings.json
+/install.state.json
 /logs/
+/models/
+/release/
+*.part
 
 # benchmark outputs: run reports, logs, usage-file copies, session files, assembled long prompts, score dumps
 # (bench\run_bench.ps1 writes bench\results\<date-time>\, bench\fidelity\fidelity.ps1 bench\fidelity\results\<date-set>\)

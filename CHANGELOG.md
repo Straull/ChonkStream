@@ -19,6 +19,23 @@
 - **AVX2 test suite (`tests/t_avx2.cpp`) and kernel throughput benchmark (`tools/bench_kernel.cpp`)**: verifies
   bit-for-bit identity against `canon::eval_canonical` (and against AVX-512 when available) on synthetic Nano experts
   and adversarial inputs, tests `NC_CPU_KERNEL=avx2`, and measures experts/s at 1 and 7 threads.
+- **Single-command installer (`install.ps1`).** Chains hardware checks, resumable Hugging Face model download with
+  pinned SHA-256 verification (revision `8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07`), NVIDIA NVRTC DLL extraction,
+  optional engine build, optional resumable expert-file creation, and launching the chat page. Resumes cleanly where
+  it stopped, prints every external URL/size/SHA-256 upfront, asks for confirmation before downloading anything, and
+  supports `-DryRun` to inspect the full plan without downloading or writing anything.
+- **No Python required for end users (`tools\get_nvrtc.ps1`).** Downloads NVIDIA's `nvidia-cuda-nvrtc-cu12==12.9.86`
+  wheel directly in Windows PowerShell 5.1, verifies its pinned SHA-256, and extracts `nvrtc64_120_0.dll` and
+  `nvrtc-builtins64_129.dll` via .NET `System.IO.Compression`. `tools\setup_toolchain.ps1` also verifies the pinned
+  SHA-256 of `llvm-mingw-20261215-ucrt-x86_64.zip` and adds `-NoPython`.
+- **Prebuilt Windows x64 release workflow (`.github/workflows/release.yml`).** Builds `dist\nc.exe` and
+  `dist\xf_expfile.exe` for the default `x86-64-v3` target with `llvm-mingw`, so the prebuilt engine uses the runtime
+  AVX-512 / AVX2 dispatch above (the workflow stops if `src\common\cpudispatch.cpp` is missing), runs CPU-only checks,
+  and packages the release ZIP with
+  all required third-party static-runtime notices (`LICENSE`, `NOTICE`, MinGW-w64 runtime, winpthreads, LLVM) while
+  strictly excluding proprietary NVIDIA NVRTC DLLs and model weights.
+- **Documentation (`docs/INSTALL.md`, `README.md`).** Rewritten around the single-command installer; the manual
+  six-step installation path remains available in full in the appendix of `docs/INSTALL.md`.
 
 ## 1.0.1
 

@@ -5,7 +5,13 @@ $env:NC_ROOT  = $PSScriptRoot
 if (-not $env:NC_TC -or -not (Test-Path (Join-Path $env:NC_TC 'llvm-mingw\bin\clang++.exe'))) { throw 'set NC_TC to the directory created by tools\setup_toolchain.ps1' }
 $env:NC_CXX   = Join-Path $env:NC_TC 'llvm-mingw\bin\clang++.exe'
 $env:NC_PY    = Join-Path $env:NC_TC 'venv\Scripts\python.exe'
-$env:NC_NVRTC = Join-Path $env:NC_TC 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll'
+$ncNvrtcDirect = Join-Path $env:NC_TC 'nvrtc\nvrtc64_120_0.dll'
+$ncNvrtcVenv   = Join-Path $env:NC_TC 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll'
+$ncNvrtcDist   = Join-Path $PSScriptRoot 'dist\nvrtc64_120_0.dll'
+$env:NC_NVRTC  = if (Test-Path -LiteralPath $ncNvrtcDirect) { $ncNvrtcDirect }
+                 elseif (Test-Path -LiteralPath $ncNvrtcVenv) { $ncNvrtcVenv }
+                 elseif (Test-Path -LiteralPath $ncNvrtcDist) { $ncNvrtcDist }
+                 else { $ncNvrtcVenv }
 # The model folder: set NC_CKPT before dot-sourcing this file, or pass --ckpt DIR to nc.exe. There is no default.
 # Common compiler flags: C++20, x86-64-v3 (AVX2 + dynamic AVX-512 dispatch) by default, static so the exe is
 # self-contained. For a Zen 5 / host-tuned all-AVX-512 build (benchmark reference), set NC_MARCH = 'znver5' or

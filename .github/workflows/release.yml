@@ -1,0 +1,163 @@
+# Builds and packages a prebuilt Windows x64 release zip of ChonkStream:
+#   - dist\nc.exe and dist\xf_expfile.exe compiled with the dynamic x86-64-v3 (AVX2 + runtime AVX-512) target
+#   - install.ps1, start.bat, start.ps1, doctor.ps1, tools\get_nvrtc.ps1, web\chat.html, docs
+#   - LICENSE, NOTICE, and static-runtime third-party notices (MinGW-w64 runtime, winpthreads, LLVM)
+#
+# NVIDIA's proprietary NVRTC DLLs (nvrtc64_*.dll, nvrtc-builtins*.dll) and Mistral 5 Nano model weights are
+# NEVER included in the release archive; install.ps1 fetches NVRTC directly from PyPI and weights from Hugging Face
+# after explicit user confirmation.
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version label for the zip filename (e.g. v1.1.0)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-x64:
+    runs-on: windows-latest
+    env:
+      LLVM_MINGW_TAG: '20261215'
+      LLVM_MINGW_NAME: 'llvm-mingw-20261215-ucrt-x86_64'
+      LLVM_MINGW_SHA256: '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797'
+      NC_TC: 'C:\nc-tc'
+      NC_MARCH: 'x86-64-v3'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and verify llvm-mingw toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force $env:NC_TC | Out-Null
+          $zip = Join-Path $env:NC_TC "$env:LLVM_MINGW_NAME.zip"
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_TAG/$env:LLVM_MINGW_NAME.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:LLVM_MINGW_SHA256) {
+            throw "SHA-256 mismatch for $env:LLVM_MINGW_NAME.zip: expected $env:LLVM_MINGW_SHA256, got $got"
+          }
+          tar -xf $zip -C $env:NC_TC
+          Rename-Item (Join-Path $env:NC_TC $env:LLVM_MINGW_NAME) 'llvm-mingw'
+          Remove-Item $zip -Force
+          & (Join-Path $env:NC_TC 'llvm-mingw\bin\clang++.exe') --version
+
+      - name: Verify dynamic x86-64-v3 support is present
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path 'src\common\cpudispatch.cpp')) {
+            throw 'Dynamic AVX2/AVX-512 dispatch (src\common\cpudispatch.cpp) is required to build the portable x86-64-v3 release binary.'
+          }
+
+      - name: Build nc.exe, xf_expfile.exe, and CPU-only tests (x86-64-v3 dynamic dispatch)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targets = @('nc', 'xf_expfile', 't_cpucheck', 't_tok', 't_server')
+          if (Test-Path 'tests\t_avx2.cpp') { $targets += 't_avx2' }
+          & .\build.ps1 @targets -Jobs 4
+
+      - name: Run CPU-only verification tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:NC_CPUCHECK_TEST = 'report'
+          & build\t_cpucheck.exe
+          if ($LASTEXITCODE -ne 0) { throw "t_cpucheck failed ($LASTEXITCODE)" }
+          $env:NC_CPUCHECK_TEST = $null
+
+          & build\t_tok.exe
+          if ($LASTEXITCODE -ne 0) { throw "t_tok failed ($LASTEXITCODE)" }
+
+          & build\t_server.exe
+          if ($LASTEXITCODE -ne 0) { throw "t_server failed ($LASTEXITCODE)" }
+
+          & build\xf_expfile.exe selftest
+          if ($LASTEXITCODE -ne 0) { throw "xf_expfile selftest failed ($LASTEXITCODE)" }
+
+          if (Test-Path 'build\t_avx2.exe') {
+            & build\t_avx2.exe
+            if ($LASTEXITCODE -ne 0) { throw "t_avx2 failed ($LASTEXITCODE)" }
+          }
+
+          # Dry-run check of the installer (no downloads)
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -DryRun failed ($LASTEXITCODE)" }
+
+      - name: Stage release archive (strictly excluding NVIDIA DLLs and model weights)
+        shell: powershell
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { 'dev' }
+          if ($ver -notmatch '^[A-Za-z0-9._-]+$') { throw "invalid version label: $ver" }
+          $stage = Join-Path $env:RUNNER_TEMP "ChonkStream-$ver-win-x64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force (Join-Path $stage 'dist') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $stage 'tools') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $stage 'web') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $stage 'docs') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $stage 'licenses') | Out-Null
+
+          # Prebuilt binaries (statically linked; NO nvrtc*.dll)
+          Copy-Item 'build\nc.exe' (Join-Path $stage 'dist\nc.exe')
+          Copy-Item 'build\xf_expfile.exe' (Join-Path $stage 'dist\xf_expfile.exe')
+
+          # Scripts, web UI, documentation
+          foreach ($f in @('install.ps1', 'start.bat', 'start.ps1', 'doctor.ps1', 'README.md', 'LICENSE', 'NOTICE', 'CHANGELOG.md')) {
+            Copy-Item $f (Join-Path $stage $f)
+          }
+          Copy-Item 'tools\get_nvrtc.ps1' (Join-Path $stage 'tools\get_nvrtc.ps1')
+          Copy-Item 'web\chat.html' (Join-Path $stage 'web\chat.html')
+          foreach ($d in @('INSTALL.md', 'USAGE.md', 'TROUBLESHOOTING.md', 'HOW-IT-WORKS.md', 'CORRECTNESS.md')) {
+            if (Test-Path "docs\$d") { Copy-Item "docs\$d" (Join-Path $stage "docs\$d") }
+          }
+
+          # Mandatory third-party runtime notices for statically linked MinGW-w64 / winpthreads / LLVM
+          $mingwShare = Join-Path $env:NC_TC 'llvm-mingw\x86_64-w64-mingw32\share\mingw32'
+          Copy-Item (Join-Path $mingwShare 'COPYING.MinGW-w64-runtime.txt') (Join-Path $stage 'licenses\COPYING.MinGW-w64-runtime.txt')
+          Copy-Item (Join-Path $mingwShare 'COPYING.winpthreads.txt') (Join-Path $stage 'licenses\COPYING.winpthreads.txt')
+          Copy-Item (Join-Path $env:NC_TC 'llvm-mingw\LICENSE.TXT') (Join-Path $stage 'licenses\LLVM-LICENSE.TXT')
+
+          # Guard: assert no proprietary NVIDIA DLLs or weight files entered the archive
+          $forbidden = @(Get-ChildItem -Path $stage -Recurse -Include 'nvrtc*.dll','*.safetensors','tekken.json','*.ncx')
+          if ($forbidden.Count -gt 0) {
+            throw "Forbidden files found in release staging folder: $($forbidden.FullName -join ', ')"
+          }
+
+          $outDir = Join-Path $PWD 'release'
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          $zipPath = Join-Path $outDir "ChonkStream-$ver-win-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          "$sha  ChonkStream-$ver-win-x64.zip" | Set-Content -LiteralPath "$zipPath.sha256" -Encoding ASCII
+          Write-Host "Packaged $zipPath ($sha)"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chonkstream-win-x64
+          path: |
+            release/*.zip
+            release/*.sha256
+
+      - name: Publish GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*.zip
+            release/*.sha256
