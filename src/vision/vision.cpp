@@ -290,6 +290,7 @@ void read_bf16_matrix(const Checkpoint& ck, const std::string& name, int expect_
 bool VisionEncoder::available(const Checkpoint& ck) {
     return ck.has("vision_encoder.patch_conv.weight") &&
            ck.has("vision_encoder.ln_pre.weight") &&
+           ck.has("vision_encoder.transformer.layers.0.attention.wq.weight") &&
            ck.has("patch_merger.merging_layer.weight") &&
            ck.has("vision_language_adapter.w_in.weight") &&
            ck.has("vision_language_adapter.w_out.weight");
@@ -304,7 +305,7 @@ VisionConfig VisionEncoder::effective_config(const Checkpoint& ck) {
         vc.num_channels = (int)pc->shape[1];
         vc.patch_size = (int)pc->shape[2];
     }
-    if (const TensorInfo* w1 = ck.find("vision_encoder.transformer.0.feed_forward.w1.weight"); w1 && w1->shape.size() == 2) {
+    if (const TensorInfo* w1 = ck.find("vision_encoder.transformer.layers.0.feed_forward.w1.weight"); w1 && w1->shape.size() == 2) {
         vc.intermediate_size = (int)w1->shape[0];
     }
     if (const TensorInfo* pm = ck.find("patch_merger.merging_layer.weight"); pm && pm->shape.size() == 2 && vc.hidden_size > 0) {
@@ -313,7 +314,7 @@ VisionConfig VisionEncoder::effective_config(const Checkpoint& ck) {
         if (s * s == ratio && s > 0) vc.spatial_merge_size = s;
     }
     int layers = 0;
-    while (ck.has(strf("vision_encoder.transformer.%d.attention.wq.weight", layers))) layers++;
+    while (ck.has(strf("vision_encoder.transformer.layers.%d.attention.wq.weight", layers))) layers++;
     if (layers > 0) vc.num_layers = layers;
     if (vc.hidden_size % 128 == 0) {
         vc.head_dim = 128;
@@ -494,7 +495,7 @@ EncodedImage VisionEncoder::encode(const PreprocessedImage& img, const std::func
 
     for (int l = 0; l < cfg_.num_layers; l++) {
         if (cancel && cancel()) return EncodedImage();
-        const std::string pfx = strf("vision_encoder.transformer.%d.", l);
+        const std::string pfx = strf("vision_encoder.transformer.layers.%d.", l);   // the checkpoint's names (safetensors index)
 
         // Attention block
         upload_norm(pfx + "attention_norm.weight");
