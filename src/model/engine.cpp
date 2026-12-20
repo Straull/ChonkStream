@@ -1009,14 +1009,15 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
             bool cpu = false;
             route(b, gd_src, &n_gpu, &cpu);
             lap(PH_ROUTE);
+            const size_t kl = (size_t)c.top_k * (size_t)L;
+            f32* yrow = m.yc_h + (size_t)k.spec.moe_ord * kl;
+            const dptr yrow_d = m.yc_d + (dptr)((size_t)k.spec.moe_ord * kl * sizeof(f32));
+            if (cpu && rk && opt_.cpu_early) prov_->start_cpu(gd_src + c.n_experts, yrow);
             queue_experts(n_gpu);
             if (cpu && opt_.flush) gpu::flush();                  // the experts run while the host evaluates the CPU ones
             if (la_on) lookahead_host(b, gd_src);
             f32* zrow = m.zc_h + (size_t)k.spec.moe_ord * (size_t)L;
             const dptr zrow_d = m.zc_d + (dptr)((size_t)k.spec.moe_ord * (size_t)L * sizeof(f32));
-            const size_t kl = (size_t)c.top_k * (size_t)L;
-            f32* yrow = m.yc_h + (size_t)k.spec.moe_ord * kl;
-            const dptr yrow_d = m.yc_d + (dptr)((size_t)k.spec.moe_ord * kl * sizeof(f32));
             if (cpu) {
                 lap(PH_QUEUE);
                 if (rk) prov_->finish_y(gd_src + c.n_experts, yrow);     // CPU experts' rows, in place in mapped memory

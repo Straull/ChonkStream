@@ -70,6 +70,8 @@ struct ExpertProvider {
         die("ExpertProvider::begin_ranked: this provider does not implement the rank-order interface");
     }
     virtual void finish_y(const f32* r, f32* y) { (void)r; (void)y; die("ExpertProvider::finish_y: not implemented"); }
+    // Optional early launch of RAM-resident CPU hits while the engine finishes GPU queueing / lookahead.
+    virtual bool start_cpu(const f32* r, f32* y) { (void)r; (void)y; return false; }
 
     // ---- LAYER-MAJOR INGESTION (Engine::ingest, src/prefill). The pass evaluates the routed experts itself (pexp)
     // from canonical records; the provider only says where they are, and is told the prompt's routing afterwards.

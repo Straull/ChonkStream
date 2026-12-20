@@ -112,6 +112,7 @@ struct EngineOptions {
     // the completion order of the SSD reads, the promotions or the CPU thread count. false (or a provider without the
     // interface): the earlier path (z = z_gpu + z_cpu, sums in slot / completion order).
     bool rank_sum = true;
+    bool cpu_early = true;     // start CPU helper threads on RAM hits before queueing GPU experts / lookahead
     // reset() grows the expert slab back towards its initial size when VRAM is free again (regrow_slab)
     bool regrow = true;
 };

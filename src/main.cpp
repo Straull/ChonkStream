@@ -148,6 +148,7 @@ static const char* const USAGE =
     "            --rank-sum on|off (default on: every routed expert is evaluated UNWEIGHTED in the canonical arithmetic of\n"
     "                          src/cpu/canon.h on whichever tier holds it, and z = sum w_k y_k is formed once in the router's order:\n"
     "                          results independent of placement / SSD completion order; off = the earlier z_gpu + z_cpu)\n"
+    "            --cpu-early on|off (default on: start CPU helpers on RAM hits before queueing GPU experts / lookahead)\n"
     "            --no-flush (do not flush the driver queue before CPU work: measurement only)  --quiet (no load log)\n"
     "            prompt ingestion: --ingest auto|pass|steps (run / chat turns / bench / serve: auto = a prompt whose part\n"
     "                          before its last token has at least --ingest-min tokens (default 150) goes through the layer-major\n"
@@ -202,7 +203,7 @@ static Args parse_args() {
                                                  "lookahead", "lookahead-depth", "lookahead-p2", "lookahead-min", "la-stats", "pf-inflight", "pf-queue",
                                                  "pack12", "rebalance-every", "promote-ratio", "promote-margin", "demote", "first-placement",
                                                  "rebalance-starved", "starved-loads", "sched", "fuse", "fuse-db", "gpu-sample",
-                                                 "rank-sum", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
+                                                 "rank-sum", "cpu-early", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
                                                  "json", "force-ids", "save-session", "load-session", "save-at", "session-verify",
                                                  "port", "host", "api-key", "queue", "model-name", "full-pos", "topk",
                                                  "expfile", "expfile-vram", "expfile-spot", "miss-split", "miss-offload", "pf-split", "io-placement",
@@ -467,6 +468,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.fuse_db = onoff("fuse-db", true);
         g_gpu_sample = onoff("gpu-sample", true);
         eo.rank_sum = onoff("rank-sum", true);
+        eo.cpu_early = onoff("cpu-early", true);
         eo.regrow = onoff("regrow", true);
         eo.la_stats = onoff("la-stats", a.cmd == "bench");
     }

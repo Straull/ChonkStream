@@ -340,11 +340,11 @@ void CpuExperts::evaluate_each_canonical(const f32* r, const u8* const* canonica
     for (int k = 0; k < n; k++) canon::eval_canonical(canonical[k], latent_, hidden_, clamp_, r, y[k], h.data());
 }
 
-void CpuExperts::evaluate_each(const f32* r, const u8* const* records, int n, f32* const* y) {
+void CpuExperts::evaluate_each(const f32* r, const u8* const* records, int n, f32* const* y, bool reuse_xq) {
     if (n < 0) die("CpuExperts::evaluate_each: n = %d", n);
     if (fast_) {
         ek::Stats st{};
-        impl_->pool->evaluate_each(r, records, n, y, &st);
+        impl_->pool->evaluate_each(r, records, n, y, &st, reuse_xq);
         last_active_ = st.active_columns;
         return;
     }
@@ -354,6 +354,18 @@ void CpuExperts::evaluate_each(const f32* r, const u8* const* records, int n, f3
         for (int j = 0; j < hidden_; j++) active += impl_->h[(size_t)j] != 0.0f;
     }
     last_active_ = active;
+}
+
+void CpuExperts::evaluate_each_start(const f32* r, const u8* const* records, int n, f32* const* y, bool reuse_xq) {
+    if (n <= 0 || !fast_) return;
+    impl_->pool->evaluate_each_start(r, records, n, y, reuse_xq);
+}
+
+void CpuExperts::evaluate_each_join() {
+    if (!fast_) return;
+    ek::Stats st{};
+    impl_->pool->evaluate_each_join(&st);
+    last_active_ = st.active_columns;
 }
 
 void CpuExperts::evaluate(const f32* r, const u8* const* records, const f32* weights, int n, f32* z) {

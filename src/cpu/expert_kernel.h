@@ -108,6 +108,7 @@ inline double act_ref(double z) {
 // tanh(u) = -expm1(-2u) / (2 + expm1(-2u)), expm1 by range reduction (no cancellation for small u).
 inline __m512 act_ps(__m512 z) {
     const __m512 zero = _mm512_setzero_ps();
+    if (_mm512_cmp_ps_mask(z, zero, _CMP_GT_OQ) == 0) return zero;
     __m512 a = _mm512_min_ps(_mm512_mul_ps(_mm512_max_ps(z, zero), _mm512_set1_ps(0.125f)), _mm512_set1_ps(40.0f)); // a = 2u, u = z/16
     __m512 na = _mm512_sub_ps(zero, a);
     __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(na, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -138,7 +139,7 @@ struct Tuning {                      // defaults are the measured optimum on the
     int  active_threads   = 0;       // use only the first k pool threads (0 = all); for scaling studies
     int  blocks_per_task  = 2;       // 32-hidden-unit blocks per task (1..8): W1 for them, then W2 for the same columns
     bool touch_w2         = true;    // pull the needed W2 lines into L1/L2 with a dense pass of plain loads before decoding
-    int  next_w1_prefetch = 8192;    // bytes of the NEXT task's W1 stream software-prefetched while W2 is decoded (0 = off)
+    int  next_w1_prefetch = 26624;   // bytes of the NEXT task's W1 stream software-prefetched while W2 is decoded (0 = off)
     int  w1_kernel        = 1;       // 1 = integer VNNI on 3 base-256 digits of x ("i24", default), 0 = fp32 (vpermps + FMA)
 };
 struct Stats {
@@ -203,7 +204,11 @@ public:
     // the partials of an expert are added in task order by a second, parallel phase of the same call, so the result
     // does not depend on which thread ran which task. Always uses the i24 W1 kernel and 2 blocks per task (the
     // canonical task), whatever `tuning` says. The outs rows must not alias x or each other.
-    void evaluate_each(const float* x, const uint8_t* const* experts, int n, float* const* outs, Stats* stats = nullptr);
+    void evaluate_each(const float* x, const uint8_t* const* experts, int n, float* const* outs, Stats* stats = nullptr,
+                       bool reuse_xq = false);
+    // Split evaluate_each so helper threads start immediately while the caller finishes GPU queueing / lookahead.
+    void evaluate_each_start(const float* x, const uint8_t* const* experts, int n, float* const* outs, bool reuse_xq = false);
+    void evaluate_each_join(Stats* stats = nullptr);
 
     Tuning tuning;
 

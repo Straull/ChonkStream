@@ -218,6 +218,8 @@ struct Tiers::Impl {
     std::vector<Miss> miss;
     std::vector<std::pair<int, int>> dups;  // ranked steps: (position, miss index) of a duplicate of a miss
     bool ranked = false;                     // the pending step was opened by begin_ranked()
+    bool hits_started = false;               // start_hits_y() launched helper threads for I.hits
+    i64 hits_t0 = 0;
     std::vector<f32*> ev_out;
     std::vector<f32> ones;
     std::vector<const u8*> ev_rec;
@@ -1507,6 +1509,19 @@ void Tiers::finish(const f32* r, f32* z_cpu) {
     I.st.ms_finish += ticks_ms(qpc() - t0);
 }
 
+bool Tiers::start_hits_y(const f32* r, f32* y) {
+    Impl& I = *im;
+    if (!I.open || !I.ranked || !I.cpu.fast() || I.hits.empty() || I.hits_started) return false;
+    const size_t L = (size_t)I.latent;
+    I.ev_rec.clear();
+    I.ev_out.clear();
+    for (const Impl::Hit& h : I.hits) { I.ev_rec.push_back(I.ram_ptr(h.slot)); I.ev_out.push_back(y + (size_t)h.rank * L); }
+    I.hits_t0 = qpc();
+    I.cpu.evaluate_each_start(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data(), false);
+    I.hits_started = true;
+    return true;
+}
+
 void Tiers::finish_y(const f32* r, f32* y) {
     Impl& I = *im;
     const i64 t0 = qpc();
@@ -1514,13 +1529,20 @@ void Tiers::finish_y(const f32* r, f32* y) {
     if (!I.ranked) die("Tiers::finish_y: the pending step was opened by begin(), not begin_ranked()");
     I.open = false;
     const size_t L = (size_t)I.latent;
-    if (!I.hits.empty()) {
+    bool xq_ready = false;
+    if (I.hits_started) {
+        I.cpu.evaluate_each_join();
+        I.st.ms_eval += ticks_ms(qpc() - I.hits_t0);
+        I.hits_started = false;
+        xq_ready = true;
+    } else if (!I.hits.empty()) {
         I.ev_rec.clear();
         I.ev_out.clear();
         for (const Impl::Hit& h : I.hits) { I.ev_rec.push_back(I.ram_ptr(h.slot)); I.ev_out.push_back(y + (size_t)h.rank * L); }
         const i64 e0 = qpc();
-        I.cpu.evaluate_each(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
+        I.cpu.evaluate_each(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data(), false);
         I.st.ms_eval += ticks_ms(qpc() - e0);
+        xq_ready = true;
     }
     size_t remaining = I.miss.size();
     while (remaining) {
@@ -1557,7 +1579,8 @@ void Tiers::finish_y(const f32* r, f32* y) {
         if (remaining == 0) I.pump();
         const i64 e0 = qpc();
         // every expert's row is computed on its own (canonical arithmetic): the completion order changes nothing
-        I.cpu.evaluate_each(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
+        I.cpu.evaluate_each(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data(), xq_ready);
+        xq_ready = true;
         I.st.ms_eval += ticks_ms(qpc() - e0);
     }
     for (const auto& d : I.dups) memcpy(y + (size_t)d.first * L, y + (size_t)I.miss[(size_t)d.second].rank * L, L * sizeof(f32));

@@ -72,7 +72,10 @@ struct CpuExperts {
     // canon::eval_canonical on the record, which is canonical there) and to the GPU's gpu::experts_run_y. Deterministic:
     // the result of an expert does not depend on the other experts of the call, on the thread count or on scheduling.
     // n >= 0; the rows y[k] must not alias r or each other.
-    void evaluate_each(const f32* r, const u8* const* records, int n, f32* const* y);
+    void evaluate_each(const f32* r, const u8* const* records, int n, f32* const* y, bool reuse_xq = false);
+    // Split evaluate_each (fast path only; generic falls back to synchronous evaluate_each inside join).
+    void evaluate_each_start(const f32* r, const u8* const* records, int n, f32* const* y, bool reuse_xq = false);
+    void evaluate_each_join();
     // The same on CANONICAL records (any path; scalar canon::eval_canonical, ~1.3 ms per expert on one thread for Nano).
     void evaluate_each_canonical(const f32* r, const u8* const* canonical, int n, f32* const* y) const;
 

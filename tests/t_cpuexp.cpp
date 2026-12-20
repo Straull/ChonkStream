@@ -11,6 +11,7 @@
 
 #include "../src/cpu/cpuexp.h"
 #include "../src/cpu/expert_kernel.h"
+#include "../src/cpu/canon.h"
 #include "../src/load/dense.h"
 
 #include <algorithm>
@@ -509,6 +510,67 @@ static void test_real(CpuExperts& ce, const std::string& dir) {
     VirtualFree(rec2, 0, MEM_RELEASE);
 }
 
+static void test_canon_p2_exhaustive(CpuExperts& ce) {
+    const Dims d{768, 4096};
+    Rng g(0xC4101337ull);
+    std::vector<u8> can(d.bytes()), rec(d.bytes());
+    gen_expert(d, g, can.data(), 118, 12, 118, 12);
+    ce.to_record(can.data(), rec.data(), false);
+    const u8* rp = rec.data();
+    std::vector<f32> r(768), y_ref(768), y_got(768), y_split(768), htmp(4096);
+    f32* op_got = y_got.data();
+    f32* op_sp = y_split.data();
+    int bad = 0;
+    auto check_vec = [&](const char* tag) {
+        canon::eval_canonical(can.data(), 768, 4096, 16.0f, r.data(), y_ref.data(), htmp.data());
+        ce.evaluate_each(r.data(), &rp, 1, &op_got, false);
+        ce.evaluate_each_start(r.data(), &rp, 1, &op_sp, true);
+        ce.evaluate_each_join();
+        for (int i = 0; i < 768; i++) {
+            const u32 br = f32_bits(y_ref[(size_t)i]), bg = f32_bits(y_got[(size_t)i]), bs = f32_bits(y_split[(size_t)i]);
+            if (br != bg || br != bs) {
+                if (bad < 5) printf("  MISMATCH [%s] i=%d ref=%08x got=%08x split=%08x\n", tag, i, br, bg, bs);
+                bad++;
+            }
+        }
+    };
+    // edge cases: zeros, -0, subnormals, NaN, +-Inf, extremes
+    std::fill(r.begin(), r.end(), 0.0f);
+    check_vec("all_zero");
+    std::fill(r.begin(), r.end(), -0.0f);
+    check_vec("neg_zero");
+    for (int i = 0; i < 768; i++) {
+        switch (i % 16) {
+        case 0: r[(size_t)i] = 0.0f; break;
+        case 1: r[(size_t)i] = -0.0f; break;
+        case 2: r[(size_t)i] = bits_f32(0x00000001u); break; // smallest subnormal
+        case 3: r[(size_t)i] = bits_f32(0x807FFFFFu); break; // -largest subnormal
+        case 4: r[(size_t)i] = bits_f32(0x00800000u); break; // smallest normal
+        case 5: r[(size_t)i] = bits_f32(0x7F7FFFFFu); break; // FLT_MAX
+        case 6: r[(size_t)i] = bits_f32(0xFF7FFFFFu); break; // -FLT_MAX
+        case 7: r[(size_t)i] = bits_f32(0x7F800000u); break; // +Inf
+        case 8: r[(size_t)i] = bits_f32(0xFF800000u); break; // -Inf
+        case 9: r[(size_t)i] = bits_f32(0x7FC00000u); break; // qNaN
+        default: r[(size_t)i] = g.normal() * 0.5f; break;
+        }
+    }
+    check_vec("specials");
+    // mixed subnormal-only block + NaN-only block + normal block
+    std::fill(r.begin(), r.end(), 0.0f);
+    for (int i = 0; i < 32; i++) r[(size_t)i] = bits_f32(0x00000001u + (u32)i * 1024u) * ((i & 1) ? -1.0f : 1.0f);
+    for (int i = 32; i < 64; i++) r[(size_t)i] = bits_f32(0x7FC00001u);
+    for (int i = 64; i < 96; i++) r[(size_t)i] = 3.4e38f * ((i & 1) ? -1.0f : 1.0f);
+    for (int i = 96; i < 768; i++) r[(size_t)i] = g.normal();
+    check_vec("per_block_edge");
+    // 200 random vectors with diverse scales (incl. subnormals and large)
+    for (int it = 0; it < 200; it++) {
+        const f32 sc = (it % 20 == 0) ? 1e-40f : (it % 20 == 1) ? 1e20f : (it % 20 == 2) ? 1e-10f : 1.0f;
+        for (int i = 0; i < 768; i++) r[(size_t)i] = g.normal() * sc;
+        check_vec("random");
+    }
+    report("AVX-512 quantise_x_p2 + early start/join == canon bit-exact", bad == 0, strf("(%d mismatches over 203 vectors)", bad));
+}
+
 int main(int argc, char** argv) {
     bool real = true;
     for (int i = 1; i < argc; i++) {
@@ -524,6 +586,7 @@ int main(int argc, char** argv) {
             test_converter(ce);
             test_fast_random(ce);
             test_fast_scales(ce);
+            test_canon_p2_exhaustive(ce);
             if (real) {
                 const char* env = getenv("NC_CKPT");
                 test_real(ce, env && *env ? env : "<NC_CKPT not set>");

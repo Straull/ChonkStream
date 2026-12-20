@@ -386,6 +386,7 @@ class Tiers {
     // is computed on its own, so the completion order of the reads no longer changes any bit (it did with finish()).
     // A duplicated miss is read once and its row copied. finish() after begin_ranked() (or finish_y() after begin()) dies.
     void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks);
+    bool start_hits_y(const f32* r, f32* y);
     void finish_y(const f32* r, f32* y);
 
     // Hint: ordinal moe_ord will probably route ids[0..n) soon (most likely first; duplicates and residents are
