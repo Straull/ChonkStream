@@ -205,8 +205,8 @@ limited set. Details: [docs/CORRECTNESS.md](docs/CORRECTNESS.md).
 - The model's configuration allows 1,048,576 positions; the engine is configured and validated for 262,144, and the
   largest context reached in generation is 258,987 tokens.
 
-**What would widen support** (ideas, not promises): a prebuilt Windows release (subject to its dependencies'
-redistribution terms); Linux support; an automated weights download; tool calls for coding agents.
+**What would widen support** (ideas, not promises): a published prebuilt Windows release (the workflow exists; subject
+to its dependencies' redistribution terms); Linux support; tool calls for coding agents.
 
 ## Documentation
 

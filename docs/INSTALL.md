@@ -46,7 +46,8 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 
 1. **Get ChonkStream** into a folder with a **short path**, for example `C:\nc`:
    - **Prebuilt release (no compiler needed), when one is published for your version:** download
-     `ChonkStream-<version>-win-x64.zip` from the Releases page and unpack it into `C:\nc`.
+     `ChonkStream-<version>-win-x64.zip` from the Releases page and unpack it into `C:\nc`. Its `nc.exe` is the
+     default x86-64-v3 build: it chooses the AVX-512 or the AVX2 kernel at start-up, like a build from source.
    - **From source:** download the repository ZIP (**Code > Download ZIP**) or clone it with git into `C:\nc`.
 2. **Preview the plan (`-DryRun`)** in PowerShell inside `C:\nc` — downloads nothing and writes nothing:
 
