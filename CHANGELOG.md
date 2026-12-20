@@ -11,8 +11,9 @@
   wheel directly in Windows PowerShell 5.1, verifies its pinned SHA-256, and extracts `nvrtc64_120_0.dll` and
   `nvrtc-builtins64_129.dll` via .NET `System.IO.Compression`. `tools\setup_toolchain.ps1` also verifies the pinned
   SHA-256 of `llvm-mingw-20261215-ucrt-x86_64.zip` and adds `-NoPython`.
-- **Prebuilt Windows x64 release workflow (`.github/workflows/release.yml`).** Builds a portable dynamic-dispatch
-  `dist\nc.exe` and `dist\xf_expfile.exe` with `llvm-mingw`, runs CPU-only checks, and packages the release ZIP with
+- **Prebuilt Windows x64 release workflow (`.github/workflows/release.yml`).** Requires the AVX2/AVX-512 runtime
+  dispatch (`src\common\cpudispatch.cpp`) and stops without it. Builds `dist\nc.exe` and `dist\xf_expfile.exe` for
+  `x86-64-v3` with `llvm-mingw`, runs CPU-only checks, and packages the release ZIP with
   all required third-party static-runtime notices (`LICENSE`, `NOTICE`, MinGW-w64 runtime, winpthreads, LLVM) while
   strictly excluding proprietary NVIDIA NVRTC DLLs and model weights.
 - **Documentation (`docs/INSTALL.md`, `README.md`).** Rewritten around the single-command installer; the manual

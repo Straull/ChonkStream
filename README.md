@@ -100,7 +100,7 @@ Tested on one machine. `doctor.ps1` checks a PC and changes nothing. Other hardw
 
 ## Quick start
 
-Download a prebuilt Windows release ZIP from the Releases page (no compiler needed) or clone this repository into a
+Download a prebuilt Windows release ZIP from the Releases page when one is published (no compiler needed), or clone this repository into a
 folder with a short path, for example `C:\nc`, and open Windows PowerShell there. Paths are examples. Full guide and
 manual steps: [docs/INSTALL.md](docs/INSTALL.md).
 

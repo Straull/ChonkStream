@@ -27,7 +27,7 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 |---|---|---|
 | Operating system | Windows 11, 64-bit | Windows 10 has never been tried. Nothing else is supported. |
 | Graphics card | NVIDIA, **16 GB of VRAM**, recent driver | Tested on an RTX 5070 Ti. Smaller cards were never tried and will very likely not load the model. |
-| Processor | x86-64 (see README for ISA requirements) | Prebuilt release binaries select the best supported CPU kernel at start-up. |
+| Processor | x86-64 with **AVX-512** (F, BW, VL, VBMI, VNNI) | **AVX-512 is mandatory today**: CPUs without it cannot run ChonkStream, and there is no fallback. The default build targets AMD Zen 5 (Ryzen 9000 series). Other AVX-512 CPUs (Zen 4, some Intel) need one extra setting (manual step 4); they are untested. |
 | Memory | **32 GB of RAM** | Less was never tried. More free RAM = faster answers. |
 | Disk | an **NVMe SSD** with about **175 GB free** if everything is on one drive | 63.3 GB for the model; if you build from source, about 1.3 GB for the compiler and build; the optional expert-file builder needs 49.6 GB plus a 60 GB margin (about 110 GB) while building, then 113 GB stay used. A hard disk (HDD) is far too slow. |
 | Internet | for installation downloads only | 63.3 GB (model from Hugging Face) + 76 MB (NVIDIA NVRTC wheel) + 191 MB (compiler, only when building from source). ChonkStream (`nc.exe`) itself never connects to the internet. |
@@ -45,8 +45,8 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 ## One-command installation
 
 1. **Get ChonkStream** into a folder with a **short path**, for example `C:\nc`:
-   - **Prebuilt release (fastest, no compiler needed):** download `ChonkStream-<version>-win-x64.zip` from the Releases
-     page and unpack it into `C:\nc`.
+   - **Prebuilt release (no compiler needed), when one is published for your version:** download
+     `ChonkStream-<version>-win-x64.zip` from the Releases page and unpack it into `C:\nc`.
    - **From source:** download the repository ZIP (**Code > Download ZIP**) or clone it with git into `C:\nc`.
 2. **Preview the plan (`-DryRun`)** in PowerShell inside `C:\nc` — downloads nothing and writes nothing:
 
@@ -95,10 +95,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
 | `-DryRun` | Show the complete plan (URLs, sizes, SHA-256 hashes, resume status) without downloading or changing anything |
 | `-ModelDir D:\models\nano` | Choose where the 63.3 GB model files live (or point to an existing download to verify & reuse it) |
 | `-ExpertFile E:\nc-data\experts.ncx` | Place the 49.6 GB expert file on another NVMe drive |
-| `-SkipExpertFile` | Skip building `data\experts.ncx` (starts sooner; 6 % to 16 % slower generation) |
+| `-SkipExpertFile` | Skip building `data\experts.ncx` (in development measurements the file made generation 6 % faster at 17 GiB of RAM for experts and 16 % at 6 GiB) |
 | `-ToolchainDir C:\nc-tc` | Where to install `llvm-mingw` when building from source (keep the path short) |
 | `-NoStart` | Complete installation and save `start.settings.json` without launching `start.ps1` |
-| `-HfToken <token>` | Optional Hugging Face token (also read from `$env:HF_TOKEN`); not needed for the public checkpoint |
+| `-HfToken <token>` | Hugging Face access token (also read from `$env:HF_TOKEN`), sent only to `huggingface.co`. Needed only if the model page asks you to log in or accept conditions: do that on the page first, then pass a token of your account |
 
 **What you should see** when `start.ps1` launches the engine (from the development machine; your figures differ):
 
@@ -194,7 +194,7 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 |---|---|---|
 | `running scripts is disabled on this system` | Windows blocks `.ps1` files by default | use `start.bat`, or `powershell -ExecutionPolicy Bypass -File .\install.ps1` |
 | `SHA-256 mismatch for ...` during `install.ps1` | corrupted download or unexpected upstream file | re-run `install.ps1` to re-download the affected file; if it persists, check the model revision and your network |
-| `fatal: this nc.exe was built for ...; this CPU lacks ...` | the engine was built for another CPU | rebuild with `$env:NC_MARCH = 'native'` (or the portable target), then `.\start.bat -Rebuild` |
+| `fatal: this nc.exe was built for ...; this CPU lacks ...` | the engine was built for another CPU (default: AMD Zen 5) | if the line says to rebuild: `$env:NC_MARCH = 'native'`, then `.\start.bat -Rebuild`; if it says the processor is not supported, it lacks AVX-512 and cannot run ChonkStream |
 | `fatal: GPU out of memory: wanted ... MB, ... MB free` | another program holds VRAM | close games, video and AI programs; run `.\doctor.ps1` to see the VRAM in use |
 | `fatal: tiers: cannot pin the RAM arena: ...` | not enough free RAM at start-up | close large programs, or `.\start.bat -RamGB 8` |
 | `fatal: NVRTC not found: put nvrtc64_*.dll ...` | the engine cannot find NVIDIA's kernel compiler DLLs | run `powershell -ExecutionPolicy Bypass -File tools\get_nvrtc.ps1 -OutDir dist` (or `.\install.ps1`) |
@@ -285,7 +285,8 @@ $env:NC_TC = 'C:\nc-tc'
 & tools\make_dist.ps1       # dist\ = nc.exe + the two NVRTC DLLs it needs
 ```
 
-Set `$env:NC_MARCH = 'native'` (or `'znver5'`) before `. .\env.ps1` if you want a CPU-specific build.
+The default build targets AMD Zen 5 (`znver5`). On another AVX-512 processor set `$env:NC_MARCH = 'native'` before
+`. .\env.ps1`.
 
 ### Step 5. Build the expert file (recommended)
 
