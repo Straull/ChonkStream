@@ -1,0 +1,307 @@
+# Plan d'Optimisation ChonkStream & Architecture Hybride (C++/CUDA + Rust)
+
+> **Cible** : Passer ChonkStream (`nc.exe` 1.0.1, Mistral 5 Nano 95B-A7B) d'une baseline mesurée de **73,85 tok/s** vers **~95–110+ tok/s en `B = 1`** (100 % bit-identique), puis **~130–190+ tok/s avec MTP spéculatif lossless** (selon le taux d'acceptation mesuré en Phase 0).  
+> **Document de référence** : prêt à être exécuté séquentiellement par un orchestrateur d'ingénierie, avec portes de vérification strictes à chaque étape.
+
+---
+
+## 1. Contexte, Machine de Référence & Baseline Mesurée
+
+### Matériel & Environnement vérifiés
+- **OS** : Windows 11 Famille (build 26300), PowerShell 5.1 (pas de `&&`/`||`, utiliser `;` et `$ErrorActionPreference = 'Stop'` + `$LASTEXITCODE`).
+- **GPU** : NVIDIA GeForce **RTX 5070 Ti 16 Go** (`sm_120`, 70 SMs, **896 Go/s** GDDR7 pic, 48 Mo L2, pilote **621.47**, WDDM, conduit aussi l'affichage).
+- **CPU** : **AMD Ryzen 7 9800X3D** (8 cœurs / 16 threads, Zen 5, AVX-512 F/BW/VL/VBMI/VNNI, **96 Mo 3D V-Cache L3**, DDR5-6000 ~56–64 Go/s FCLK).
+- **RAM** : **31,1 GiB** utilisables.
+- **Stockage** :
+  - `D:\` : **Samsung SSD 990 PRO 1 To NVMe** (6,5–6,6 Go/s séquentiel, **`0,63 ms`** par miss isolé 3,34 Mo en 12 morceaux, **`0,88 ms`** non splitté).
+  - `C:\` : Sandisk PC SN5100S 1 To NVMe (système + toolchain `C:\nc-tc`).
+- **Toolchain** : `C:\nc-tc` (`llvm-mingw` clang **23.1.8** UCRT64, `-O3 -march=znver5 -std=c++20 -static`, NVRTC **12.9.86**, Python 3.14 venv avec `numpy`).
+  - Compilation + packaging `dist\` : **~12 s** :
+    ```powershell
+    $ErrorActionPreference = 'Stop'
+    Set-ExecutionPolicy -Scope Process Bypass
+    Set-Location d:\mistral
+    $env:NC_TC = 'C:\nc-tc'
+    . .\env.ps1
+    & .\build.ps1 nc -Jobs 8
+    & .\tools\make_dist.ps1
+    ```
+- **Modèle & fichiers dérivés** :
+  - Checkpoint : `D:\models\nano` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63,3 Go, identité `47fbbe6b05bf0f99`, layout `94407b9d27590a24`).
+  - Expert file : `d:\mistral\data\experts.ncx` (49,63 Go, **14 848 records** = 28 ordinaux trunk + **ordinal 28 MTP**, probe `67216ff1f8f09071`, `VERIFY OK`).
+  - Usage file chaud de référence (8 teaching runs) : `d:\mistral\bench\results\vs-pote-21gb-coldwarm\work\usage_warm.bin`.
+
+### Baseline mesurée (`vs-pote-21gb-gen`, `--ram-gb 21 --vram-reserve-mb 256`, 8 convs, 256 tokens)
+Configuration : `2 720` experts en VRAM, `6 746` en RAM épinglée (total `9 466 / 14 336`), `data\experts.ncx` actif, `--pack12 on`, `--kv fp8`, `--sched d`, `--rank-sum on`, `--lookahead 6`, `--miss-split 12`.
+
+| Prompt | Vitesse (tok/s) | `tot_ms` | `gpu_q` | `sync_a` | `route+la` | `cpu_exp` *(eval / wait)* | `logits` | Misses/tok | Hash déterminisme |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `code` | **69,02** `[68,79–69,25]` | 14,49 | 2,52 | 2,81 | 0,75 | 6,07 *(4,93 / 1,59)* | 2,08 | 4,8 | `9e07a74059013670` |
+| `fr` | **73,48** `[73,37–73,60]` | 13,61 | 2,37 | 2,88 | 0,60 | 5,33 *(4,31 / 1,08)* | 2,11 | 3,6 | `4d255390b10585ee` |
+| `math` | **74,03** `[73,85–74,21]` | 13,51 | 2,41 | 3,02 | 0,61 | 5,22 *(4,31 / 1,24)* | 2,07 | 3,7 | `b977da110b2a9deb` |
+| `story` | **78,30** `[78,12–78,68]` | 12,77 | 2,00 | 4,10 | 0,42 | 3,89 *(3,07 / 0,86)* | 2,12 | 2,7 | `7539f18f5f09271c` |
+| **Médiane globale** | **73,85** | **13,54** | — | — | — | — | — | **3,6** | *(p50 `13,00` / p99 `20,75` ms)* |
+
+*(Note : les sous-chiffres `ms_eval` + `ms_wait` proviennent de `provider.finish` dans les logs stdout sur l'ensemble prompt + génération.)*
+
+### Règles d'or & Invariants non négociables
+1. **Un seul flux CUDA FIFO (`Stream 0`)** pour tout le moteur et le tiering ([docs/DESIGN.md](docs/DESIGN.md)). L'ordre des copies promotion/éviction, la réutilisation des slots slab et la cohérence des tampons *host-mapped* reposent exclusivement sur cet invariant.
+2. **Arithmétique canonique (`src/cpu/canon.h` + `--rank-sum on`)** :
+   - **Phases 1 et 2** : toute optimisation DOIT rester **100 % bit-identique** (mêmes **4 hashs** `code/fr/math/story` que la baseline ci-dessus + `build.ps1 check` 11/11 PASS + `t_canon` / `t_gexpert` / `t_tier` / `nc check` selon les fichiers touchés).
+   - **Phase 3 (MTP)** : la vérification par le tronc DOIT être **100 % lossless** (même distribution cible que sans MTP ; sortie strictement identique token pour token en `--temp 0` entre `--mtp off` et `--mtp on`).
+3. **Protocole A/B strict** :
+   - Créer une branche Git dédiée (`git checkout -b perf/roadmap`) avant la première modification.
+   - **1 optimisation (ou lot cohérent et isolable) = 1 commit Git** + **drapeau CLI/option** permettant un rollback/A-B propre pour les changements structurels (`--cuda-graph on|off`, `--head-split on|off`, `--l3-warm on|off`, `--mtp on|off`).
+   - Mesurer systématiquement avant/après avec la commande canonique :
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File d:\mistral\bench\run_bench.ps1 `
+         -Profile standard -Engine d:\mistral\dist\nc.exe -Checkpoint D:\models\nano `
+         -ExpertFile d:\mistral\data\experts.ncx -Python C:\nc-tc\venv\Scripts\python.exe `
+         -RamGb 21 -RamMarginGb 1.5 -EngineArgs '--vram-reserve-mb 256' `
+         -Scenarios gen `
+         -UsageFile d:\mistral\bench\results\vs-pote-21gb-coldwarm\work\usage_warm.bin `
+         -OutDir d:\mistral\bench\results\<nom-du-run>
+     ```
+   - Rejeter ou `git revert` tout changement qui régresse la médiane ou apporte un gain inférieur au bruit de mesure (~1 %), sauf fix de bug prouvé.
+4. **Piste écartée (ne PAS poursuivre)** :
+   - **Pruning lossless des unités cachées all-zero** (mentionné dans `docs/PERFORMANCE.md`) : mesuré directement sur 448 vrais experts de `D:\models\nano` / `data\experts.ncx` → `W1` rows nulles `0,00 %`, `W2` cols nulles `15,9 %` en couche 0 mais **`~0,0 %` des couches 10 à 27**, soit seulement **1,89–2,03 %** au total (entropie MXFP4 : `3,89 / 4,0` bits, quasi incompressible). ROI insuffisant.
+
+---
+
+## 2. Analyse & Décision d'Architecture : Cœur C++/CUDA + Orchestration Rust
+
+### Question évaluée
+Faut-il migrer l'orchestration de ChonkStream en **Rust** en gardant les noyaux de calcul en **C++/CUDA** ?
+
+### Verdict technique : **NON dans le hot-path · OUI (en Phase 4 optionnelle) au niveau requête/session**
+
+| Critère | Hot-path (`Engine::step`, `Tiers`, `ek::Pool`, `gpu::*`) | Couche produit (`serve`, HTTP/OpenAI, SSE, tool calling, TUI, HF downloader) |
+|---|---|---|
+| **Gain de vitesse** | **0 %** — `rustc` et `clang++ 23.1.8` utilisent le **même backend LLVM** (`-march=znver5`). Chaque bloc MoE dure ~480 µs ; la FFI `extern "C"` casserait même l'inlining/LTO. | **0 %** (hors chemin critique : 1 appel FFI par token ou requête < 50 ns = **0,0004 %** d'un token). |
+| **Couplage système** | Très fort : `nvcuda.dll` + mémoire *host-mapped* (`wait_flag`) + Windows IOCP *overlapped* + `VirtualLock` + spin AVX-512 + point d'entrée PE custom (`-Wl,--entry=nc_cpucheck_entry`). | Faible : frontière propre `extern "C"` (~10 fonctions stables). |
+| **Sécurité / robustesse** | Risque élevé de régressions en réécrivant ~3 500 lignes déjà couvertes (`tier.cpp` 113 Ko, `t_tier.cpp` 243 Ko, `engine.cpp` 79 Ko), sans réduire le nombre de blocs `unsafe` (Win32 + CUDA + intrinsics). | **Très fort gain** : sûreté mémoire sur le parsing JSON/HTTP/UTF-8 hostile, écosystème `tokio`/`axum`/`serde`, gestion propre de l'annulation, auth, file de requêtes. |
+| **Toolchain & maintenance** | `cargo`/`rustup` non installés ; rupture totale de compatibilité avec les mises à jour upstream de `Straull/ChonkStream`. | Cible Rust **`x86_64-pc-windows-gnullvm`** réutilise directement `C:\nc-tc\llvm-mingw\bin\clang.exe` (**aucun Visual Studio MSVC requis**). |
+
+### Décision retenue
+1. **Phases 0 → 3 en 100 % C++20 / CUDA / AVX-512** pour capturer tout le gain de performance réel (CUDA Graphs, L3 3D V-Cache, Split-p12 head, MTP spéculatif `B=2..4`).
+2. **Phase 4 (optionnelle et découplée)** : une fois les perfs validées, exposer une API C grossière `chonk_core` et construire la couche produit en Rust (`x86_64-pc-windows-gnullvm`).
+
+---
+
+## 3. Phase 0 — Mesures Empiriques Préalables (Go/No-Go MTP, ~10 min)
+
+**Objectif** : connaître les **vrais** taux d'acceptation `E[a]`, le coût mesuré de `MtpHead`, et l'union réelle d'experts `U(B)` avant d'écrire une seule ligne de la Phase 3.
+
+1. **Compiler `t_mtp.exe`** :
+   ```powershell
+   $ErrorActionPreference = 'Stop'; Set-ExecutionPolicy -Scope Process Bypass; Set-Location d:\mistral
+   $env:NC_TC = 'C:\nc-tc'; . .\env.ps1
+   & .\build.ps1 t_mtp -Jobs 8
+   ```
+2. **Générer les fichiers `MTPG`** (256 tokens sur `code`, `fr`, `story`, `math`) dans `d:\mistral\build\mtp_eval\` via `build\t_mtp.exe --gen D:\models\nano <name> <effort> 256 <out.bin> @bench\prompts\<name>.txt`.
+3. **Mesurer l'acceptation & le coût du draft head** :
+   - `build\t_mtp.exe --accept D:\models\nano --kv fp8 --K 3 build\mtp_eval\code.bin build\mtp_eval\fr.bin build\mtp_eval\story.bin build\mtp_eval\math.bin`
+   - `build\t_mtp.exe --bench D:\models\nano ...`
+   - Relever : `a_1, a_2, a_3`, `G_1, G_2, G_3` (greedy + estimation `T=1, min_p=0.005`), la table du **confidence gate** `p(d1) >= {0.3, 0.5, 0.7, 0.9}`, et le coût de `draft(1..3)` et `catch-up`.
+4. **Mesurer l'union réelle d'experts `U(B)` (`B = 1, 2, 3, 4`)** :
+   - Enregistrer `--route-log` via `dist\nc.exe run` sur les 4 prompts (avec `usage_warm.bin` copié en scratch).
+   - Écrire un script Python dans `build\mtp_eval\union_stats.py` qui calcule par bloc MoE (et total /28 couches) le nombre moyen d'experts uniques demandés sur une fenêtre glissante de `B = 1, 2, 3, 4` tokens consécutifs (et estime les misses SSD uniques).
+5. **Critère Go/No-Go Phase 3** :
+   - Calculer la projection `G_d / C_d` pour `d = 1, 2, 3` (avec draft head rapide `0,14–0,55 ms/draft`, dense GPU `9,3 / 9,7 / 10,3 ms`, CPU/SSD multiplié par `U(B)/U(1)`).
+   - Choisir la profondeur par défaut `K` (probablement `2` ou `1`, avec ou sans confidence gate sur `p(d1)`) et consigner les chiffres en annexe de ce fichier.
+
+---
+
+## 4. Phase 1 — Quick Wins « Bugs & Gaspillage Pur » (100 % bit-identique)
+
+**Cible** : `73,85 → ~82–88 tok/s` (`−1,5 à −2,5 ms/tok`). Aucun changement d'algorithme ni de précision.
+
+### 1.1 Overhead hôte GPU & routage
+- **`src/gpu/small.cpp:303-397` (`resn_impl`, `add_rmsnorm`, `moe_sum_rmsnorm`)** :
+  - Actuellement, `strf(...)` et `std::vector<std::string>` sont construits **avant** le check du cache `get_fn()` → **~420 `vsnprintf` + ~500 `malloc/free` par token** dans `PH_QUEUE`.
+  - Remplacer par une clé entière compacte (struct POD / hash `uint64_t`) consultée en O(1) avant tout formatage de chaîne source.
+- **`src/gpu/linear.cpp:810, 965` (`auto_geom`, `mv_impl`)** :
+  - `p12_find()` (RB-tree `std::map` sur 121 matrices) est appelé **2 fois par `gpu::mv`** (~460 lookups/tok), et `geom_impl` (`linear.cpp:930-954`) recalcule à chaque appel `B > 1`.
+  - Mettre en cache `const P12*` / géométrie précalculée par `gpu::Mat` (1 seul check pointeur / tableau indexé).
+- **`src/gpu/small.cpp:195-200` (`to_host`)** :
+  - Remplacer la copie scalaire 32 bits vers mémoire *host-mapped* par une copie vectorisée **`float4` (128 bits)** (4× moins de transactions PCIe).
+- **`src/model/engine.cpp:987`** :
+  - Évaluer la lecture directe depuis `m.gd_h` (mémoire WB cached `write_combined = false`, jamais écrasée avant la fin du bloc MoE) au lieu de `memcpy(m.h_gd, m.gd_h, n_rd * 4)`.
+- **`src/model/engine.cpp:924-939` (`lookahead_host`)** :
+  - La boucle O(K·E) = 5 120 itérations de statistiques recall s'exécute inconditionnellement en production : la conditionner à un flag de stats/bench (ex. `opt_.stats_la` ou mode trace/bench).
+- **`src/model/engine.cpp:71-94` (`route_topk`)** :
+  - Vectoriser `sigmoid` + top-10 en AVX-512 (en garantissant strictement `NaN -> +inf` et tie-break par **index expert minimal**).
+
+### 1.2 Contention I/O, Samsung 990 PRO & Politique Tiering
+- **`src/tier/tier.cpp:1120` (threads I/O non épinglés)** :
+  - Épingler les 4 threads I/O de `Tiers` sur le **cœur 0** (CPU logiques 0 et 1, hors des cœurs 1..7 dédiés à `ek::Pool`) quand `--thread-placement on` pour supprimer la préemption d'`ek::Pool` par les `from_record` AVX-512 (`~0,60 ms` CPU + `13,4 Mo` DDR5/tok).
+- **`src/tier/tier.cpp:1428` (`begin_impl`, `ReadFile` synchrone)** :
+  - Sur un miss isolé, le thread moteur exécute jusqu'à **12 syscalls `ReadFile` synchrones** (~60–100 µs) avant même d'enfiler `queue_experts`.
+  - Déporter `start_real(q)` vers les threads I/O via `PostQueuedCompletionStatus(iocp, 0, KEY_START, ...)` (comme le fait déjà le prefetch à `tier.cpp:513-516`), ou répartir les 12 morceaux sur 2–4 threads I/O.
+- **`src/tier/tier.cpp:532` (`pump`, `miss_split` sur prefetch)** :
+  - `pump()` ne positionne jamais `q->nparts = opt.miss_split` sur les lectures spéculatives : **99,1 %** des prefetches utiles arrivent encore en vol (`0,88 ms` au lieu de `0,63 ms` sur 990 PRO), et en mettant `io_infl = 1` ils **désactivent `miss_split`** pour les vrais misses (`tier.cpp:1415`).
+  - Activer `nparts = opt.miss_split` sur les prefetches quand `io_infl == 0` (et valider par A/B).
+- **`src/tier/tier.cpp:1724-1747` (`promote_async`, défaut `--demote ssd`)** :
+  - À 21 GiB, `promote_async` sature à `2/tok` sur 100 % des tokens et jette **774 victimes VRAM** (rang ~#2 720, globalement très chaudes) **directement au SSD** tandis que des rangs ~#9 466 restent en RAM (`half_life = 50` efface le prior `usage.bin` en ~200 tokens).
+  - Implémenter un **demote sélectif** : garder `V` dans le slot RAM libéré `ps` dès que `heat[v] > coldest_ram_heat` (sinon SSD), et tester un plancher long terme basé sur `total[g]`/`conv[g]` ou des ratios `--promote-ratio`/`margin` plus conservateurs à 21 GiB.
+- **`src/tier/tier.cpp:790-799, 1764-1774, 1999`** :
+  - Remplacer les scans linéaires O(6 746) (`take_ram_slots`, `promote_async`) par un cache/tas indexé des mins/maxs.
+  - Déporter `save_usage` (`FlushFileBuffers` + `MOVEFILE_WRITE_THROUGH` synchrone tous les 512 tokens) sur un thread I/O à partir d'un snapshot.
+
+### 1.3 Démarrage anticipé CPU & Polish AVX-512
+- **`src/cpu/expert_kernel.{h,cpp}` + `src/model/engine.cpp:991-1005`** :
+  - Ajouter `ek::Pool::start_each(...)` / `join_each(...)` afin de **réveiller les 6 threads helpers dès que `begin_ranked` a classé les hits RAM**, avant que le thread moteur n'exécute `queue_experts(n_gpu)`, `gpu::flush()` et `lookahead_host(b)` ; worker 0 rejoint ensuite dans `finish_y`.
+- **`src/cpu/expert_kernel.cpp:172-182, 717` + `src/tier/tier.cpp:1514, 1552` (`quantise_x_p2`)** :
+  - Vectoriser `quantise_x_p2` en AVX-512 (remplacer 768 appels libm scalaires `std::ilogb`/`std::ldexp`/`std::rint` par manipulation de bits exacte + `_mm512_scalef_ps` / `_mm512_roundscale_ps`, en miroir de `src/gpu/expert.cpp:278-284`).
+  - Mettre `xq` en cache entre les vagues RAM + SSD du même vecteur `r` dans `Tiers::finish_y` (évite 2–4 requantifications identiques).
+- **`src/cpu/expert_kernel.cpp:210-280, 476-515`** :
+  - Supprimer `memset(out, 0, 3072)` + load de zéros dans `w2_pass` grâce à un flag `FIRST_BLOCK` sur le premier bloc actif ; si aucune colonne active dans la tâche, écrire `pptr[k] = nullptr` et ignorer en Phase 2 (bit-identique : `+0 + (+0) == +0`).
+  - Passer `nc = 8 → 16` dans `w2_block` (tient dans 20 ZMM sur 32 sans spill → une seule passe `FIRST=true, LAST=true` sans toucher `w.acc`).
+  - Corriger `next_w1_prefetch` (`expert_kernel.h:141`, `expert_kernel.cpp:261-279`) : passer de `8 Ko` à **`26 Ko`**, ne plus le déclencher uniquement à l'intérieur de `w2_block` (qui peut avoir 0 colonne active), et utiliser **`_MM_HINT_T1` (L2 1 Mo)** au lieu de `_MM_HINT_T0` (L1d 32 Ko).
+  - Phase 2 : passer de `12` à **`24` slices** pour `n <= 2` (équilibrage des misses isolés sur 7 threads), et remplacer la barrière globale Phase 1 → Phase 2 par des compteurs `done_exp[e]` par expert.
+  - Guard `_mm512_cmp_ps_mask(z, zero, _CMP_GT_OQ) == 0` autour du polynôme `act_ps` (`expert_kernel.h:109-128`) pour sauter les groupes de 16 unités entièrement négatifs.
+
+### 1.4 Micro-optimisations noyaux CUDA (`src/gpu/`)
+- **`src/gpu/expert.cpp:308, 380-432, 690`** :
+  - `ey_p1` : `red[RU1][32] → red[RU1][33]` (élimine un conflit de banques shared memory 4-way).
+  - `ey_p2` : augmenter `YR2 = 4 → 8` ou `16` (divise par 2–4 les 192 relectures de `g[4096]`), et **skip élément par élément des `hr[c] == 0.0f` issus de `ReLU²`** (100 % bit-identique à `canon.h`, car `lo` part de `+0.0f` et `+0.0f + (-0.0f) == +0.0f`).
+- **`src/gpu/gdp.cpp:107-113, 365`** :
+  - `gdp_step` lance seulement **24 blocs sur 70 SMs** (66 % du GPU dort) : découper `dv = 64` en 2–3 blocs/tête (`48–72` blocs).
+  - Transposer `conv[4][C]` et `hist[3][C]` (ring buffer : 1 seule frame écrite/step au lieu de 3).
+- **`src/gpu/attn.cpp:103, 212-238, 313, 474`** :
+  - `attn_append` FP8 : 1 warp par groupe (5 warps en parallèle) → **0 `__syncthreads()`** au lieu de 14.
+  - `attn_part` : permuter `sQ` pour éliminer le conflit 4-way.
+  - `attn_score` : séparer `IK8_S[max_ctx]` (1 B/tok) pour aligner `IK8_C` sur 128 B (`uint4` loads, −6,3 Mo VRAM à 256K).
+
+### 1.5 Prefill & Refill (`src/tier/`, `src/prefill/`)
+- **`src/tier/tprov.h:220-231` + `src/tier/tier.cpp:1809, 1822`** : supprimer le busy-spin de **30 880 tours** dans `ingest_end` (bloquer sur événement quand tous les `promos` sont occupés + trier les candidats une seule fois avant la boucle) et lever `req_cap = 5 → 16` pendant `ingest_end` (hors décodage).
+- **`src/tier/tier.cpp:1969-1970`** : pipeliner `shrink_vram` (`431 ms → ~90 ms`) avec `slab_download_async` double-bufférisé + conversions parallèles.
+- **`src/prefill/prefill.cpp:436, 535` + `src/model/engine.h:221`** : porter `host_threads` de `4` à `7` et réutiliser le pool de threads au lieu de `std::thread` recréés par micro-batch.
+
+**Porte de validation Phase 1** : `build.ps1 check -Jobs 8` (11/11 PASS) + `t_canon`, `t_gexpert --no-bench`, `t_tier --no-perf`, `t_cpuexp`, `nc check` + benchmark A/B 21 GiB (**4 hashs identiques à la baseline**).
+
+---
+
+## 5. Phase 2 — Optimisations Structurelles `B = 1` (100 % bit-identique)
+
+**Cible** : `~82–88 → ~95–110+ tok/s` (`−3,0 à −4,5 ms/tok`).
+
+### 2.1 CUDA Graphs Segmentés (`--cuda-graph on|off`)
+- **Principe** : Entre deux `wait_flag`, la suite de kernels est **100 % statique**. `nvcuda.dll` (driver 621.47) exporte déjà les fonctions Graph.
+- **Fichiers** : `src/gpu/cuda.{h,cpp}`, `src/gpu/small.{h,cpp}`, `src/gpu/attn.{h,cpp}`, `src/model/engine.cpp`.
+- **Implémentation** :
+  1. Binder dynamiquement via `GetProcAddress` dans `cuda.cpp` : `cuStreamBeginCapture_v2`, `cuStreamEndCapture`, `cuGraphInstantiateWithFlags` (ou `_v2`), `cuGraphLaunch`, `cuGraphExecDestroy`, `cuGraphDestroy`.
+  2. Déplacer les 3 mini-scalaires dynamiques vers un buffer *host-mapped* `m.dyn_d` lu par les kernels : `seq` (4 B, pour `to_host`), `pos0` (4 B, pour `attn_step` avec grid fixe `NBLKMAX`/`SBMAX` et early-return), et `{gpu_mask, w[10]}` (44 B, pour `moe_sum_rmsnorm`).
+  3. Capturer et mettre en cache :
+     - **Graph 0 (Prologue)** : `streams_init_read` + blocs 0, 1, 2 + bloc 3 pré-sync (**29–36 kernels → 1 launch**).
+     - **27 Graphes inter-MoE** : fin du bloc `b` + éventuel bloc `M` + pré-sync bloc `b+1` (**11–26 kernels → 1 launch chacun**).
+     - **Graph 28 (Épilogue)** : fin bloc 37 + blocs 38–39 + head `mv(out)` + `logits_cand` (**21 kernels → 1 launch**).
+     - Optionnellement, capturer `experts_run_y` lisant `PairListY*` depuis la mémoire *host-mapped* (**453–536 lancements → 29–85 appels**).
+  4. Variantes : `{dense, sparse} × {la_off, la_on}` × `{want_logits}`.
+  5. Attention : les adresses virtuelles VMM des caches KV restent fixes (`kv_commit` tourne avant le step) ; invalider/ré-instancier si `slab` ou adresses changent.
+- **Gain attendu** : `PH_QUEUE` **`~2,5 ms → ~0,4–0,6 ms`** (`−1,8 à −2,2 ms/tok` + moins de bulles GPU).
+
+### 2.2 Output Head Split-p12 en 2 Passes Exactes (`--head-split on|off`)
+- **Principe** : `output.weight` (`[262144, 3072]`) lit **1,233 Go** en `1,51 ms` (91 % du pic RTX 5070 Ti). Re-découper les **mêmes 12,25 bits/poids** coûte **0 Mo de VRAM supplémentaire** :
+  - **Array A (Coarse, 8,25 b/wt = 831,5 Mo)** : `1 sign + 4 delta-exp + 3 top mantissa` (1 B/wt = 805,3 Mo) + exposants de bloc `E` (25,2 Mo) + norme L2 d'erreur exacte par ligne `eps_row[262144]` (1,05 Mo, exceptions incluses).
+  - **Array B (Fine, 4 b/wt = 402,7 Mo)** + table CSR d'exceptions (1,3 Mo).
+- **Exécution** :
+  - **Passe 1 (`~1,01 ms`)** : calcule `y_coarse[r]` + borne exacte par Cauchy–Schwarz `err[r] = eps_row[r] * ||h||_2` → `M_lo = max_r(y_coarse[r] - err[r])`, filtre `y_coarse[r] + err[r] >= M_lo + delta` (**~0,1–0,6 % des lignes** survivent).
+  - **Passe 2 (`~15 µs`)** : recalcule en BF16/p12 exact **uniquement** les lignes survivantes (en vérifiant qu'aucun `eps_row` ne sous-estime l'arrondi).
+- **Gain attendu** : **`1,51 ms → ~1,05 ms`** (**−0,40 à −0,48 ms/tok**, 100 % bit-identique sur greedy et `min_p > 0`, et directement réutilisable comme draft head rapide en Phase 3 !).
+
+### 2.3 Pré-chauffage du 3D V-Cache L3 (96 Mo du 9800X3D) (`--l3-warm on|off`)
+- **Principe** : Un expert en **L3** s'exécute en **~11 µs** contre **~44 µs** en DDR5 (**4× plus vite**, `96 Mo` ≈ ~57 moitiés `W1`). Pendant `wait_flag` (`2,8–4,1 ms/tok`) et `logits` (`1,5–2,1 ms/tok`), les 6 helpers CPU et le bus DDR5 dorment.
+- **Implémentation** (`src/cpu/expert_kernel.{h,cpp}`, `src/model/engine.cpp`, `src/tier/tprov.h`) :
+  - Découpler la prédiction GPU de lookahead du gate SSD (la garder active pour alimenter le pré-chauffage RAM → L3 même quand les reads SSD sont en pause).
+  - Ajouter `ek::Pool::warm_l3_begin(const u8* ptrs[], int n, std::atomic<bool>& abort)` : les helpers streament les moitiés `W1` (`1,67 Mo`) des top experts **RAM** prédits en vérifiant `abort` tous les 4 Ko (`_mm_prefetch(..., _MM_HINT_T2)` ou loads vectoriels).
+  - `abort.store(true, release)` instantané dès sortie de `wait_flag` (< 1 µs de latence).
+- **Gain attendu** : **`−1,0 à −2,0 ms/tok`** (particulièrement fort sur `story` où `sync_a = 4,10 ms` !).
+
+**Porte de validation Phase 2** : `build.ps1 check -Jobs 8` (11/11 PASS) + `t_linear --no-bench` + `t_gsamp` + benchmark A/B 21 GiB (**4 hashs identiques à la baseline**).
+
+---
+
+## 6. Phase 3 — MTP Speculative Decoding Rentable (100 % lossless)
+
+**Cible** *(conditionnée par les résultats de la Phase 0)* : **`×1,4 à ×2,0`** sur le débit atteint en Phase 2 (**~130–190+ tok/s**).
+
+### 3.1 Correctifs bloquants `B > 1` et `n_moe = 29`
+- **Bug OOB latent (`src/model/engine.cpp:1343-1344`)** : `cnt_old`/`cnt_new` sont dimensionnés à `c.n_moe * c.n_experts` (**14 336**), alors que `Tiers::add_counts` (`src/tier/tier.cpp:1876-1877`) boucle jusqu'à `I.n` (**14 848** quand `n_moe = 29`). Dimensionner à `n_managed` (ou passer la longueur à `add_counts`).
+- **Strides `B > 1` cassés** :
+  - `fuse_db` (`engine.cpp:812-814`) entrelace `[qkvg[b] | db[b]]`, alors que `gdp_step` attend des tableaux contigus séparés → désactiver `fuse_db` pour `B > 1` ou ajouter un paramètre de stride dans `gdp_step`.
+  - `gate_down` (`engine.cpp:858, 915`) entrelace `[gate[b] | r[b]]` → ajouter `r_stride` aux noyaux experts.
+- **Généralisation `Engine::Impl` (`engine.cpp:474-543, 759`)** : remplacer `const int B = 1` par `step_batch(const int* ids, int B, ...)` jusqu'à `NC_MAX_B = 4`, redimensionner tous les buffers scratch/host-mapped, exposer `output_mat()` et `H[0..B-1]` (même sans `trace`).
+- **Batching `moe_sum_rmsnorm` et `logits_cand` (`src/gpu/small.{h,cpp}`)** : passer à `grid = B` (`mask[4]`, `w[4][32]`) et `B` buffers de candidats.
+
+### 3.2 Experts Groupés `B = 2..4` sur CPU & GPU (lecture unique des 3,34 Mo)
+- **CPU `ek::Pool` (`src/cpu/expert_kernel.{h,cpp}`)** :
+  - `XDigits xq[4]` (`10,4 Ko`, tient dans L1d 32 Ko de Zen 5).
+  - API groupée : `struct CpuGroup { const u8* rec; int m; int tok[4]; f32* out[4]; };`.
+  - `w1_group_i24` multi-vecteur : les loads poids + shifts + `vpermb` (`wl`, `wh`) sont **100 % partagés** entre les `m` tokens (`m=2` : 18 ZMM, `m=3` : 25 ZMM, `m=4` : 20 ZMM en fusionnant `l+h` dans le même accumulateur entier — **zéro spill, 100 % bit-identique à `canon.h`**).
+  - `task_w2` : union des masques `m_union = mask[0] | ... | mask[m-1]` pour ne charger les colonnes W2 partagées qu'une seule fois depuis la DDR5.
+- **GPU `experts_run_y` (`src/gpu/expert.{h,cpp}`)** :
+  - Étendre `PairListY` avec `batch[MAXP]` (ou `start[]`) + regroupement par slot VRAM unique afin de ne lire chaque slot de 3,34 Mo qu'une fois en GDDR7.
+- **Tier Manager `Tiers::begin_batch` / `finish_y_batch` (`src/tier/tier.{h,cpp}`)** :
+  - Dédupliquer `(moe_ord, e)` sur les `B` tokens du batch.
+  - Épingler tous les `<= B * top_k` slots RAM sous une même époque (porter le pool de requêtes de `16` à `max(48, 4 * top_k + 8)`).
+  - Envoyer **tous les misses uniques de la couche en un seul burst NVMe** (le Samsung 990 PRO passe de `0,63 ms` isolé à `~0,50–0,55 ms`/record en burst QD4+).
+
+### 3.3 Rollback GDP en O(1) (`0 µs`) & KV Batching
+- **`src/gpu/gdp.{h,cpp}`** : ajouter `gdp_step_verify` écrivant les `B <= 4` slots `S` (`+75,5 Mo`) + ring `hist` à 6 frames (`+6,5 Mo`, total **`+82 Mo`** ≈ 25 slots slab) → rollback par simple index hôte en `0 µs` (zéro `gdp_load`, zéro replay).
+- **`src/gpu/attn.{h,cpp}`** : réutiliser `gpu::attn_truncate(att, pos_new)` (déjà présent) + batcher `attn_score` pour lire `IK` **1 fois** au lieu de `B` fois sur les longs contextes (critique à 64K–256K).
+
+### 3.4 Draft Head Rapide & Intégration `MtpHead`
+- **`src/model/mtp.{h,cpp}`** :
+  - Ne plus payer `1,51 ms` à chaque draft sur `output.weight` : implémenter `--mtp-head full|split|int4|short64k` :
+    - `split` : Passe 1 seule du Split-p12 (**0 Mo VRAM**, `~1,01 ms/draft`).
+    - `int4` : copie **MXFP4/INT4** de `output.weight` (**428 Mo**, `~0,55 ms/draft`, >99 % d'accord top-1).
+    - `short64k` : **shortlist top-64K tokens fréquents en 4 bits** (**107 Mo** ≈ 32 slots slab, **`~0,14 ms/draft`** !).
+  - Migrer `MtpHead` vers Schedule D (`to_host` + `wait_flag` + `finish_y`).
+- **Coexistence dans `Tiers` (`src/main.cpp:424,566`, `src/tier/tier.cpp`)** :
+  - Passer `to.n_moe = c.n_moe + 1` (**29 ordinaux**).
+  - Réserver `~91 Mo` (`MtpHead`) + `~82 Mo` (rollback GDP) + draft head **avant** `slab_create`.
+  - **Plafonner la chaleur / les slots de l'ordinal 28** (sinon ses 4–5 appels/cycle contre 1 vérif tronc biaisent la politique LRU/LFU et la décroissance `I.inc`).
+  - Câbler `MtpHead::att()` et `h_P` dans `SessionSaveOpts::aux_att` (`src/model/session.h`) et alimenter `MtpHead` depuis `Engine::ingest` via `prefill::Request::h_out` (`src/prefill/prefill.h:148-150`).
+
+### 3.5 Boucle Spéculative Adaptative & Vérifieur Lossless
+- **`src/model/sampler.{h,cpp}` + `src/main.cpp`** (`nc run`, `nc bench`, `nc serve`) :
+  - Flags : `--mtp on|off`, `--draft-k 1..3` (défaut issu de la Phase 0), `--mtp-conf-thr 0.0..0.9`, `--mtp-head full|split|int4|short64k`.
+  - Vérifieur lossless (`docs/spec/06-mtp-and-generation.md` §5.2) : pour drafts greedy, `y ~ p_j` (via `Sampler::sample_cands`), accepter iff `y == d_{j+1}`, sinon émettre `y` et couper ; bonus `y ~ p_K` si tout accepté ; arrêt immédiat sur EOS accepté.
+  - Catch-up : réécrire les slots `P+1..P+a` avec `(d_j, H[j-1])` sans logits, tronquer la queue spéculative, avancer `P' = P + 1 + a`.
+  - Gérer la réutilisation de préfixe et l'annulation mi-round dans `nc serve`.
+
+**Porte de validation Phase 3** :
+1. `t_mtp` (`selftest` + `--check` réel) PASS.
+2. Greedy `--temp 0` : **100 % des token IDs identiques** entre `--mtp off` et `--mtp on` sur `code`, `fr`, `story`, `math` + un prompt long (`4K`).
+3. `bench\fidelity\fidelity.ps1 -Set quick` : aucune régression de perplexité.
+4. Benchmark A/B 21 GiB (`--mtp off` vs `--mtp on` à `K = 1, 2, 3`, `T = 0` et `T = 1, min_p = 0.005`) : mesurer le **vrai** gain `tok/s`, `E[a]`, et `ms/cycle`.
+
+---
+
+## 7. Phase 4 (Optionnelle) — Couche Produit Hybride en Rust
+
+À n'entreprendre **qu'après** la validation des Phases 0–3, si l'objectif devient la qualité produit (API/UI/tooling/sécurité réseau).
+
+1. **API C stable (`src/capi/chonk_capi.{h,cpp}`)** compilée en `libchonk_core.a` / `chonk_core.dll` via `C:\nc-tc\llvm-mingw` :
+   - Fonctions opaques minimales : `nc_ctx_create`, `nc_ctx_destroy`, `nc_ingest`, `nc_generate_stream` (callback token/thinking/stats), `nc_cancel`, `nc_get_stats`, `nc_save_session`, `nc_load_session`, `nc_last_error`.
+2. **Toolchain Rust sans MSVC** :
+   - Installer `rustup` avec la cible **`x86_64-pc-windows-gnullvm`** pointant son linker vers `C:\nc-tc\llvm-mingw\bin\clang.exe`.
+3. **Crates Rust hors hot-path** (`crates/chonk-server`, `crates/chonk-cli`) :
+   - Serveur OpenAI compatible (`tokio` + `axum` + SSE), file d'attente multi-clients, auth Bearer, timeouts stricts et durcissement mémoire.
+   - **Tool calling / function calling** et **grammaires structurées (JSON schema)** à partir du parseur de tokens Rust.
+   - Téléchargeur Hugging Face intégré (avec vérification de taille et build automatique d'`experts.ncx`).
+   - TUI / métriques en direct (VRAM/RAM/L3/MTP accept rate).
+
+---
+
+## 8. Matrice de Vérification & Commandes Utiles
+
+| Vérification | Commande | Critère de succès |
+|---|---|---|
+| Build engine + dist | `& .\build.ps1 nc -Jobs 8; & .\tools\make_dist.ps1` | 0 erreur, `dist\nc.exe` mis à jour |
+| Suite sans modèle | `& .\build.ps1 check -Jobs 8` | `11/11` `exit 0`, `check: every test passed` |
+| Tests noyau réel | `t_canon`, `t_cpuexp`, `t_gexpert --no-bench`, `t_linear --no-bench`, `t_tier --no-perf`, `t_mtp` | Tous `PASS`, `exit 0` |
+| Non-régression arithmétique | `nc check --provider tier --ref <dump.npz> --tol 1e-3 --usage scratch.bin` | `ALL: PASS` |
+| Benchmark canonique 21 GiB | `bench\run_bench.ps1 -Profile standard -Scenarios gen -RamGb 21 -RamMarginGb 1.5 -EngineArgs '--vram-reserve-mb 256' -UsageFile d:\mistral\bench\results\vs-pote-21gb-coldwarm\work\usage_warm.bin` | Gain mesuré + **4 hashs identiques** (`9e07a74059013670`, `4d255390b10585ee`, `b977da110b2a9deb`, `7539f18f5f09271c`) pour Phases 1–2 |
+| Benchmark MTP lossless | `nc run --temp 0 --mtp off` vs `--mtp on` sur `code/fr/story/math` | IDs **strictement identiques** + gain net `tok/s` |
