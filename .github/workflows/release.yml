@@ -84,8 +84,8 @@ jobs:
           & build\t_server.exe
           if ($LASTEXITCODE -ne 0) { throw "t_server failed ($LASTEXITCODE)" }
 
-          & build\xf_expfile.exe selftest
-          if ($LASTEXITCODE -ne 0) { throw "xf_expfile selftest failed ($LASTEXITCODE)" }
+          # xf_expfile selftest is not run here: it opens the model folder named by NC_CKPT, which the runner does
+          # not have. install.ps1 runs it on the user's PC before building the expert file.
 
           if (Test-Path 'build\t_avx2.exe') {
             & build\t_avx2.exe
