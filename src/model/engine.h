@@ -220,7 +220,7 @@ struct IngestOptions {
     int bank_sets = 1;         // sets of n_experts bank slots (1, or 2: next block's records staged during the current one)
     bool src_vram = true;      // provider with an ingestion source: slab residents read in place
     bool src_ram = true;       // ... RAM residents converted on the host instead of read from the SSD
-    int host_threads = 4;      // threads converting RAM residents
+    int host_threads = 7;      // threads converting RAM residents
     // SSD reader geometry (prefill::Options io_*; 0 = the module's default 4 / 12 / 16): 8 requests of at most 8 records in
     // flight, 24 buffers (642 MB pinned, as the module's default). Measured (docs/DESIGN.md section 2): 4K 5.37-5.40 s against
     // 5.57 s (scattered needed sets: more small requests in flight), 16K 9.26-9.66 against 9.44-9.77 s

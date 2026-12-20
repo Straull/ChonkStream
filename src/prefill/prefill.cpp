@@ -6,7 +6,10 @@
 #include "prefill.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #include "../model/engine.h"     // nc::route_topk: the engine's own routing function
@@ -95,6 +98,69 @@ struct Prefill::Impl {
     std::vector<f32> w_host;                               // [T][K]
     f32* emb_pin = nullptr;                                // [m][H] pinned
     std::vector<f32> hh_host;
+    // persistent host worker pool (reused across embedding reads and routing micro-batches)
+    struct LocalPool {
+        std::vector<std::thread> th;
+        std::mutex mu;
+        std::condition_variable cv, cv_done;
+        std::function<void(int)> fn;
+        int n = 0, active = 0, gen = 0, done_left = 0;
+        bool stop = false;
+        void ensure(int nw) {
+            while ((int)th.size() < nw) {
+                const int tid = (int)th.size() + 1;
+                th.emplace_back([this, tid] {
+                    int my_gen = 0;
+                    for (;;) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] { return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        const int stride = active, cnt = n;
+                        auto f = fn;
+                        lk.unlock();
+                        if (tid < stride)
+                            for (int i = tid; i < cnt; i += stride) f(i);
+                        lk.lock();
+                        if (--done_left == 0) cv_done.notify_one();
+                    }
+                });
+            }
+        }
+        template <class Fn>
+        void parallel_for(int count, int nt, Fn&& body) {
+            if (count <= 0) return;
+            if (nt <= 1 || count <= 1) {
+                for (int i = 0; i < count; i++) body(i);
+                return;
+            }
+            ensure(nt - 1);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fn = body;
+                n = count;
+                active = nt;
+                done_left = (int)th.size();
+                gen++;
+            }
+            cv.notify_all();
+            for (int i = 0; i < count; i += nt) body(i);
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return done_left == 0; });
+            fn = nullptr;
+        }
+        void join() {
+            if (th.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_all();
+            for (auto& t : th) t.join();
+            th.clear();
+        }
+        ~LocalPool() { join(); }
+    } lpool;
     // pacing
     std::vector<gpu::Event> ev;
     long long q = 0;
@@ -533,10 +599,7 @@ void Prefill::Impl::run(const Request& rq) {
             std::vector<std::vector<f32>> rows(uniq.size(), std::vector<f32>((size_t)H));
             {
                 const int nt = std::max(1, std::min(8, (int)uniq.size() / 16));
-                std::vector<std::thread> th;
-                for (int t = 0; t < nt; t++)
-                    th.emplace_back([&, t] { for (size_t i = (size_t)t; i < uniq.size(); i += (size_t)nt) read_embedding(P.ck_, uniq[i], rows[i].data()); });
-                for (auto& x : th) x.join();
+                lpool.parallel_for((int)uniq.size(), nt, [&](int i) { read_embedding(P.ck_, uniq[(size_t)i], rows[(size_t)i].data()); });
             }
             for (int i = 0; i < mr; i++) {
                 const size_t u = (size_t)(std::lower_bound(uniq.begin(), uniq.end(), rq.ids[s0 + r0 + i]) - uniq.begin());
@@ -576,14 +639,11 @@ void Prefill::Impl::run(const Request& rq) {
                     memcpy(lg, lgp[kk & 1], (size_t)mr * E * 4);
                     const int r0 = kk * m;
                     const int nt = std::max(1, std::min(o.route_threads, mr / 64));
-                    std::vector<std::thread> th;
-                    for (int t = 0; t < nt; t++)
-                        th.emplace_back([&, t] {
-                            for (int i = r0 + t; i < r0 + mr; i += nt)
-                                route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
-                                           w_host.data() + (size_t)i * K);
-                        });
-                    for (auto& x : th) x.join();
+                    lpool.parallel_for(mr, nt, [&](int j) {
+                        const int i = r0 + j;
+                        route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                                   w_host.data() + (size_t)i * K);
+                    });
                     if (o.fault == 15 && fb)
                         for (size_t i = (size_t)r0 * K; i < (size_t)(r0 + mr) * K; i++) w_host[i] = w_host[i] / c.routed_scale;
                     if (rq.route_hook)
@@ -661,14 +721,10 @@ void Prefill::Impl::run(const Request& rq) {
                 Timer tr;
                 const f32* bias = k.rbias && !k.rbias->empty() ? k.rbias->data() : nullptr;
                 const int nt = std::max(1, std::min(o.route_threads, Ts / 64));
-                std::vector<std::thread> th;
-                for (int t = 0; t < nt; t++)
-                    th.emplace_back([&, t] {
-                        for (int i = t; i < Ts; i += nt)
-                            route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
-                                       w_host.data() + (size_t)i * K);
-                    });
-                for (auto& x : th) x.join();
+                lpool.parallel_for(Ts, nt, [&](int i) {
+                    route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                               w_host.data() + (size_t)i * K);
+                });
                 if (o.fault == 15 && fb)
                     for (size_t i = 0; i < (size_t)Ts * K; i++) w_host[i] = w_host[i] / c.routed_scale;
                 if (rq.route_hook)
@@ -1038,6 +1094,7 @@ void Prefill::Impl::run(const Request& rq) {
     if (bank) { gpu::pexp_free(bank); bank = nullptr; }
     for (auto& e : ev) gpu::event_destroy(e);
     ev.clear();
+    lpool.join();
     gpu::free_pinned(emb_pin);
     free_all();
     gpu::gdp_prefill_release_scratch();

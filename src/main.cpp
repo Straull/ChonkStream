@@ -159,7 +159,7 @@ static const char* const USAGE =
     "                          mat-vec order: far closer to token steps, +6 % at 4K, +30 % at 16K; default mv)  --ingest-sets 1|2 (expert bank slot sets, default 1)\n"
     "                          --ingest-source tiers|vram|ssd (where the pass takes the experts: slab in place + RAM arena converted\n"
     "                          + SSD, default tiers; vram: slab + SSD; ssd: every expert from the SSD)  --ingest-threads N (RAM\n"
-    "                          records converted in parallel, default 4)  --ingest-verbose (one line per segment and block)\n"
+    "                          records converted in parallel, default 7)  --ingest-verbose (one line per segment and block)\n"
     "                          --ingest-keep-gb X (GB of RAM that must stay available while the pass runs, at least 0.5,\n"
     "                          default 1.5; with less, the prompt is fed by token steps, much slower, and a warning names the remedy)\n"
     "defaults:   --effort high, --max-tokens 512, --temp 1.0, --top-p 1.0, --min-p 0.005, --top-k 0 (off), --tokens 128\n";
@@ -491,7 +491,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         if (isrc != "tiers" && isrc != "vram" && isrc != "ssd") die("--ingest-source must be tiers, vram or ssd");
         g_ing.io.src_vram = isrc != "ssd";
         g_ing.io.src_ram = isrc == "tiers";
-        g_ing.io.host_threads = a.integer("ingest-threads", 4);
+        g_ing.io.host_threads = a.integer("ingest-threads", 7);
         if (g_ing.io.host_threads < 1 || g_ing.io.host_threads > 16) die("--ingest-threads must be in [1, 16]");
         g_ing.io.verbose = a.has("ingest-verbose");
         // RAM that must stay available while the pass runs (IngestOptions::host_keep_ram_gb, default 1.5)

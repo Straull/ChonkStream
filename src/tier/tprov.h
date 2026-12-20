@@ -222,13 +222,13 @@ class TierProvider : public ExpertProvider {
             // issue / complete what is ready first, then start new fills: a round that found every promotion job busy
             // must not end the loop when those jobs complete in the same round
             const int issued = t_.promote_async(0);
-            const int started = t_.refill_vram(64);
+            const int started = t_.refill_vram(64, true);
             last_ingest_fills_ += issued;
             started_all += started;
             iters++;
             if (started == 0 && t_.promote_outstanding() == 0) break;
             if (t.ms() > o_.ingest_refill_ms) break;
-            if (started == 0 && issued == 0) std::this_thread::yield();      // (a 1 ms sleep is 1-16 ms on Windows)
+            if (started == 0 && issued == 0) t_.wait_promo(5);
         }
         last_ingest_refill_ms_ = t.ms();
         if (o_.verbose) {

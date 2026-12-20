@@ -169,7 +169,7 @@ struct Tiers::Impl {
 
     // ---- I/O
     std::vector<HANDLE> files;
-    HANDLE iocp = nullptr, ev = nullptr;
+    HANDLE iocp = nullptr, ev = nullptr, promo_ev = nullptr;
     std::vector<std::thread> threads;
     u8* stage_mem = nullptr;
     size_t stage_one = 0, stage_total = 0;
@@ -309,6 +309,7 @@ struct Tiers::Impl {
             if (q->xf) cpu.from_record(q->stage, j->bufA);
             else memcpy(j->bufA, q->stage + q->skew, rec);
             j->done.store(1, std::memory_order_release);
+            if (promo_ev) SetEvent(promo_ev);
         } else if (q->kind == K_RAW) {
             if (q->xf) { cpu.from_record(q->stage, q->cbuf); q->canon = q->cbuf; }
             else q->canon = q->stage + q->skew;
@@ -836,6 +837,7 @@ struct Tiers::Impl {
         if (j->work == 1) cpu.from_record(ram_ptr(j->ps), j->bufA);
         else j->bad = cpu.to_record(j->bufB, ram_ptr(j->ps), opt.miss_streaming);
         j->done.store(1, std::memory_order_release);
+        if (promo_ev) SetEvent(promo_ev);
     }
     void promo_post(Promo* j, int work) {
         j->work = work;
@@ -1098,6 +1100,8 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     if (!I.iocp) die("Tiers: CreateIoCompletionPort failed (error %lu)", GetLastError());
     I.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!I.ev) die("Tiers: CreateEvent failed (error %lu)", GetLastError());
+    I.promo_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!I.promo_ev) die("Tiers: CreateEvent(promo) failed (error %lu)", GetLastError());
     for (int s = 0; s < ck.n_shards(); s++) {
         const std::string& path = ck.shard_path(s);
         HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -1160,6 +1164,7 @@ Tiers::~Tiers() {
     for (HANDLE h : I.files) CloseHandle(h);
     if (I.iocp) CloseHandle(I.iocp);
     if (I.ev) CloseHandle(I.ev);
+    if (I.promo_ev) CloseHandle(I.promo_ev);
     if (I.arena) VirtualFree(I.arena, 0, MEM_RELEASE);
     if (I.stage_mem) VirtualFree(I.stage_mem, 0, MEM_RELEASE);
     if (I.ws_changed) SetProcessWorkingSetSize(GetCurrentProcess(), I.ws_min0, I.ws_max0);
@@ -1837,7 +1842,7 @@ int Tiers::promote_async(int prepare) {
 // VRAM: RAM residents through the promotion path (from_record on an I/O thread), SSD experts by an unbuffered read whose
 // I/O thread copies the record into the job's page-locked buffer; promote_async() issues the uploads of the finished ones
 // into the free slots (stream order, no victim). Experts with no heat are not worth a slot.
-int Tiers::refill_vram(int max_prepare) {
+int Tiers::refill_vram(int max_prepare, bool ingest) {
     Impl& I = *im;
     if (I.pending) die("Tiers::refill_vram between begin() and finish()");
     if (!I.slab || I.n_vram == 0 || max_prepare <= 0) return 0;
@@ -1861,7 +1866,7 @@ int Tiers::refill_vram(int max_prepare) {
         if ((int)best.size() > want) best.pop_back();
     }
     int started = 0;
-    const int req_cap = (int)I.reqs.size() - I.top_k - I.opt.prefetch_inflight;     // a step of top_k misses always finds its requests
+    const int req_cap = ingest ? std::min((int)I.reqs.size(), 16) : ((int)I.reqs.size() - I.top_k - I.opt.prefetch_inflight);     // a step of top_k misses always finds its requests
     for (const auto& b : best) {
         const int g = b.second;
         if (I.tier[(size_t)g] == RAM) {
@@ -1891,6 +1896,10 @@ int Tiers::refill_vram(int max_prepare) {
         started++;
     }
     return started;
+}
+
+void Tiers::wait_promo(u32 timeout_ms) {
+    if (im->promo_ev) WaitForSingleObject(im->promo_ev, timeout_ms);
 }
 
 int Tiers::grow_vram(int n) {
@@ -1989,6 +1998,9 @@ int Tiers::shrink_vram(int keep) {
     }
     std::sort(cand.begin(), cand.end());
     size_t ci = 0;
+    struct Move { int vs, v, rs; };
+    std::vector<Move> moves;
+    moves.reserve(out.size());
     for (const auto& o : out) {
         const int vs = o.second;
         const int v = I.vram_owner[(size_t)vs];
@@ -2005,27 +2017,55 @@ int Tiers::shrink_vram(int keep) {
             if (I.ram_pf[(size_t)rs] == PF_STALE) { I.ram_pf[(size_t)rs] = 0; I.st.pf_wasted++; }
             I.st.vac_evictions++;
         }
-        bool to_ram = false;
         if (rs >= 0) {
-            if (!I.scratch[0]) { I.scratch[0] = (u8*)aligned_malloc(I.rec, 64); I.scratch[1] = (u8*)aligned_malloc(I.rec, 64); }
-            gpu::download(I.scratch[1], gpu::slab_slot_ptr(I.slab, vs), I.rec);       // canonical bytes out of VRAM
-            const size_t bad = I.cpu.to_record(I.scratch[1], I.ram_ptr(rs), false);
-            if (bad && I.cpu.fast()) {                       // the fast kernel cannot hold it: it becomes an SSD expert
-                I.ram_free.push_back(rs);                    // (a later routing dies as for any such expert)
-            } else {
-                I.tier[(size_t)v] = RAM;
-                I.slot[(size_t)v] = rs;
-                I.ram_owner[(size_t)rs] = v;
-                I.ram_pf[(size_t)rs] = 0;
-                to_ram = true;
-            }
-        }
-        if (!to_ram) {
+            moves.push_back({vs, v, rs});
+        } else {
             I.tier[(size_t)v] = SSD;
             I.slot[(size_t)v] = -1;
+            I.vram_owner[(size_t)vs] = -1;
+            I.st.vac_to_ssd++;
         }
-        I.vram_owner[(size_t)vs] = -1;
-        if (to_ram) I.st.vac_to_ram++; else I.st.vac_to_ssd++;
+    }
+    if (!moves.empty()) {
+        const int nb = moves.size() > 1 ? 2 : 1;
+        u8* buf[2] = {nullptr, nullptr};
+        gpu::Event ev[2] = {};
+        for (int b = 0; b < nb; b++) {
+            buf[b] = (u8*)gpu::alloc_pinned(I.rec);
+            ev[b] = gpu::event_create(false, false);
+        }
+        gpu::slab_download_async(I.slab, moves[0].vs, buf[0]);
+        gpu::record(ev[0]);
+        gpu::flush();
+        for (size_t i = 0; i < moves.size(); i++) {
+            if (i + 1 < moves.size()) {
+                const int nb_idx = (int)((i + 1) & 1);
+                gpu::slab_download_async(I.slab, moves[i + 1].vs, buf[nb_idx]);
+                gpu::record(ev[nb_idx]);
+                gpu::flush();
+            }
+            const int cb = (int)(i & 1);
+            gpu::event_wait(ev[cb]);
+            const Move& mv = moves[i];
+            const size_t bad = I.cpu.to_record(buf[cb], I.ram_ptr(mv.rs), false);
+            if (bad && I.cpu.fast()) {                       // the fast kernel cannot hold it: it becomes an SSD expert
+                I.ram_free.push_back(mv.rs);                 // (a later routing dies as for any such expert)
+                I.tier[(size_t)mv.v] = SSD;
+                I.slot[(size_t)mv.v] = -1;
+                I.st.vac_to_ssd++;
+            } else {
+                I.tier[(size_t)mv.v] = RAM;
+                I.slot[(size_t)mv.v] = mv.rs;
+                I.ram_owner[(size_t)mv.rs] = mv.v;
+                I.ram_pf[(size_t)mv.rs] = 0;
+                I.st.vac_to_ram++;
+            }
+            I.vram_owner[(size_t)mv.vs] = -1;
+        }
+        for (int b = 0; b < nb; b++) {
+            gpu::event_destroy(ev[b]);
+            gpu::free_pinned(buf[b]);
+        }
     }
     I.st.vac_slots += (u64)(I.n_vram - keep);
     I.st.vac_calls++;

@@ -445,7 +445,8 @@ class Tiers {
     // promote_async() uploads the finished ones into free slots, asynchronously on the engine's stream. An SSD expert
     // routed while its fill is in flight is an ordinary miss (the fill is dropped). Returns the jobs started. Between
     // tokens only (dies between begin() and finish()). Uses the promotion jobs (TierOptions::promote_jobs).
-    int refill_vram(int max_prepare);
+    int refill_vram(int max_prepare, bool ingest = false);
+    void wait_promo(u32 timeout_ms);
     // add_counts(counts[n_managed()], tokens, conversation): routing that happened outside begin() (e.g. a batched
     // ingestion of a prompt of `tokens` tokens): the decay clock advances by `tokens` tokens, then every expert's heat and
     // total grow by its count (uses). With `conversation` the counts belong to the CURRENT conversation, exactly like
