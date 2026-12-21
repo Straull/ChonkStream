@@ -58,6 +58,10 @@ void free_pinned(void* p);
 // Compile CUDA C++ source for this device. `defines` are passed as -DNAME=VALUE (give "NAME=VALUE").
 // Prints the NVRTC log and dies on a compile error. `name` is only used in diagnostics.
 Module* compile(const char* name, const char* source, const std::vector<std::string>& defines = {});
+// FNV-1a 64 over every source string given to compile() so far, in compile order (the defines are not part of it):
+// identifies the kernel sources of this build once the model is loaded. 0xcbf29ce484222325 before any compile.
+#define NC_HAVE_KERNEL_HASH 1
+u64 kernel_source_hash();
 Fn function(Module* m, const char* entry);                // extern "C" __global__ entry point
 
 // Queue one kernel launch. `args` is an array of pointers to the argument values, in declaration order

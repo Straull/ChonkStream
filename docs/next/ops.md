@@ -64,8 +64,8 @@ tools, retrieval, logs, tools.json, mcp.json). It loads no model.
 | `--config FILE\|off`, `--profile NAME` | `nc.toml` in the root folder |
 | `--game-mode off\|auto`, `--game-vram-gb N` | off, 2 |
 
-A build without a feature accepts that feature's options and ignores them. Only `--game-mode` has its value checked
-at parse time.
+A build without a feature accepts that feature's options and ignores them. Only `--game-mode` and `--game-vram-gb`
+have their values checked at parse time.
 
 ## Notes for the other lanes and the integrator
 
@@ -134,3 +134,70 @@ a GPU setting, and it does not touch what the engine computes. Without NVML the 
 - start.ps1 restarts the relay together with the engine, because the relay is given the engine's process id.
 - The api lane calls `hooks::on_busy()` on the engine thread around each job (contract E3). Until it does, keep-awake
   does nothing.
+
+## Game mode (give the GPU memory back while you play)
+
+`nc serve` can hand most of its VRAM back to a game and take it again later. The model stays loaded: the RAM tier
+keeps its experts, requests are still answered (slower, since more experts run on the CPU), and the generated tokens
+are exactly the same in every mode.
+
+| mode | what stays on the GPU |
+|---|---|
+| `normal` | everything, as at start-up (the expert slab grows back as long as `--vram-reserve-mb` stays free) |
+| `reduced` | the dense weights, the attention caches, and at most `vram_gb` GB of experts |
+| `freed` | the dense weights and the attention caches; no expert |
+
+The dense weights (about 6.1 GB with the official checkpoint) and the attention caches never leave the GPU, so a mode
+cannot take the engine below that.
+
+- By hand: `POST /api/admin/vram` with `{"mode":"reduced","vram_gb":2}`, `{"mode":"freed"}` or `{"mode":"normal"}`.
+  The switch runs between two requests. Freeing the whole slab takes about 1 s (every expert in VRAM is read back
+  into RAM); growing it back takes a few milliseconds, and the slots are filled again during the next answers.
+- Automatically: `--game-mode auto` (or `game-mode = "auto"` in nc.toml). Every 2 s the engine asks Windows whether a
+  full-screen application runs (a full-screen Direct3D game, or the "busy" state that Windows reports for full-screen
+  presentations and videos). When one does, it asks for `reduced` at `--game-vram-gb` (default 2). When none has run
+  for 30 s, it asks for `normal` again. If you chose a mode by hand in between, the automatic switch leaves your choice
+  alone.
+- `/health`: `"vram":{"mode":"normal","state":"steady","slab_bytes":8550144000,"target_bytes":8611584000,"auto":false}`.
+  `state` is `shrinking` or `growing` while a switch runs. `slab_bytes` is the expert slab now. `target_bytes` is what
+  the mode allows (normal: the start-up slab). `auto` is true with `--game-mode auto`. The member is present once the
+  model is loaded with the tier provider; `features.game_mode` is true then.
+- Safety: growing never takes VRAM below `--vram-reserve-mb` free; in `reduced` and `freed`, nothing grows the slab
+  past the mode's size (not a new conversation, not a long prompt, not a loaded session).
+- Not covered: if the game itself fills the GPU while a conversation grows very long, the attention caches may find no
+  room (as in 1.1.0 with any other program filling the GPU).
+- Test option: `nc run ... --vram-test "100:freed,180:reduced:2,250:regrow,350:normal"` switches after the given
+  generated tokens (`regrow` = the regrow of a new conversation, which must respect the mode). Checked once on the
+  official checkpoint: the code1 reference (seed 101, effort high, 500 tokens) with that plan gave the reference ids
+  hash `127858a998403ae7`; the slab went 2528 -> 0 -> 598 -> 598 -> 2550 slots.
+
+### Decisions (game mode)
+
+- `vram_gb` in `reduced` is the expert slab's budget, not the engine's whole VRAM: the contract (C4) says "at most
+  vram_gb in all", but the dense weights alone are about 6.1 GB, so with the default 2 GB every reduced mode would be
+  `freed`. GB are decimal (1e9 bytes), like `--vram-gb`.
+- The work is done through the engine's existing tested path (`Engine::slab_to`: the tier manager vacates the slots,
+  then the chunks are released, or the slab grows and the tier manager takes the new slots), not in a new
+  `Tiers::set_vram_mode`: the engine owns the slab and its accounting. The function is
+  `vmode::set_vram_mode(Engine&, Tiers*, mode, vram_gb)` in `src/tier/vmode.h/.cpp`; open_session puts it in
+  `hooks::vram_ctl()` for `nc serve` with the tier provider. Outstanding asynchronous promotions are drained first.
+- New in the GPU layer: `gpu::slab_set_limit` / `slab_limit` / `slab_stride` (src/gpu/expert.h). `slab_grow` never
+  goes past the limit; with no limit (the default) nothing changes.
+- The automatic trigger only queues requests through `hooks::request_vram()`. Without it (no api lane yet) it prints
+  one line and does nothing.
+
+### Notes for the other lanes and the integrator
+
+- api lane: the `POST /api/admin/vram` job calls `hooks::vram_ctl()(mode, vram_gb)` on the engine thread and answers
+  with the `"vram"` member, which `vmode::health_json()` also gives (it is registered as a health hook). The slot is
+  empty (501) with the direct provider or without an expert slab. `hooks::request_vram()` must queue the same job.
+- vmode.cpp registers an `on_busy` hook that refreshes `slab_bytes` at the end of every job (a reset may regrow the
+  slab).
+- Load phases (contract A2): open_session calls `hooks::set_load()` with `checkpoint` (dense weights and slab),
+  `experts` (initial fill of the slab and the RAM arena), `tiers`, then `kernels`; progress is -1. The api lane sets
+  `starting`, `warmup` and `ready` around it.
+- Build identity (contract A1): build.ps1 passes `-DNC_COMMIT="<git rev-parse --short=7 HEAD>"` and `-DNC_DIRTY=0|1`
+  (1 when tracked files differ from that commit; `unknown` / 0 without git) to the sources that include `version.h`
+  only, so the other objects are not rebuilt at every commit. It prints `build: commit abc1234 (dirty)`.
+- `gpu::kernel_source_hash()` and `NC_HAVE_KERNEL_HASH` are in src/gpu/cuda.h: FNV-1a 64 over every source string
+  given to `gpu::compile`, in compile order (not the defines).

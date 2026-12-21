@@ -372,8 +372,16 @@ struct CompileCwd {                              // sets the fixed folder for on
     CompileCwd& operator=(const CompileCwd&) = delete;
 };
 
+static std::mutex g_ksrc_mu;
+static u64 g_ksrc_hash = 0xCBF29CE484222325ull;
+u64 kernel_source_hash() { std::lock_guard<std::mutex> lk(g_ksrc_mu); return g_ksrc_hash; }
+
 Module* compile(const char* name, const char* source, const std::vector<std::string>& defines) {
     NC_CHECK(g_init, "gpu::init() not called");
+    {
+        std::lock_guard<std::mutex> lk(g_ksrc_mu);
+        for (const unsigned char* p = (const unsigned char*)source; *p; p++) g_ksrc_hash = (g_ksrc_hash ^ *p) * 0x100000001B3ull;
+    }
     nvrtcProgram prog;
     if (nvrtcCreateProgram(&prog, source, name, 0, nullptr, nullptr)) die("nvrtcCreateProgram failed for %s", name);
     std::vector<std::string> opts = {"--gpu-architecture=" + g_arch, "--std=c++17", "-default-device"};
