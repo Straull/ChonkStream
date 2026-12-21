@@ -1285,7 +1285,10 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
 .tl-table td { border-bottom: 1px solid var(--bd); padding: 3px 6px; vertical-align: top; overflow-wrap: anywhere; }
 .tl-mcp-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; font-size: 12.5px; }
 .pill.mcp-ready { color: var(--ok); border-color: var(--ok); }
-.pill.mcp-failed { color: var(--err); border-color: var(--err); }
+.pill.mcp-failed, .pill.mcp-changed { color: var(--err); border-color: var(--err); }
+.pill.mcp-new { color: var(--warn); border-color: var(--warn); }
+.mcp-review { border: 1px solid var(--warn); border-radius: 8px; padding: 8px 11px; margin: 4px 0; font-size: 12.5px; flex-basis: 100%; min-width: 0; }
+.mcp-review mark { background: rgba(249, 115, 22, 0.35); color: inherit; }
 .unc-wrap { display: flex; flex-direction: column; gap: 6px; }
 .unc-legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px; color: var(--mut); }
 .unc { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 14px; border-radius: 6px; }
@@ -1386,6 +1389,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
         <span class="status-dot" id="h-dot"></span>
         <span id="model-name">ChonkStream</span>
         <span class="pill vision" id="vision-pill" style="display:none;" title="Pixtral native vision encoder active">Vision</span>
+        <button class="btn" id="mcp-wait" hidden>MCP: review needed</button>
       </div>
       <div class="h-spacer"></div>
       <div class="h-controls">
@@ -1972,13 +1976,12 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
           <div class="field"><label for="tl-mem">Memory limit (MB)</label><input id="tl-mem" type="number" min="64" step="64"></div>
         </div>
         <h5 class="tl-h">MCP and audit</h5>
-        <div class="field"><label for="tl-trusted">MCP tools that never ask (one name per line, e.g. mcp__files__read)</label><textarea id="tl-trusted" rows="2"></textarea></div>
         <div class="check-row"><label for="tl-auditc">Keep the arguments in the audit log (the log itself is always on)</label><input type="checkbox" id="tl-auditc"></div>
       </div>
       <h4 class="tl-h">Tools offered to the model</h4>
       <div id="tl-list"></div>
       <h4 class="tl-h">MCP servers</h4>
-      <span class="hint-txt">Servers are configured by hand in mcp.json in the data folder and start only with nc serve --mcp on. The page cannot add or start them. A local server runs in the sandbox, without network, unless mcp.json marks it as needing the network. A server with network access can send out anything it can read, and the engine cannot limit where; it gets no folder unless mcp.json says so explicitly.</span>
+      <span class="hint-txt">Servers are configured by hand in mcp.json in the data folder and start only with nc serve --mcp on. The page cannot add one. A new server lists its tools once, without network and without folders, then waits here for your approval; one that changed since is stopped and shows what changed. A local server runs in the sandbox, without network, unless mcp.json marks it as needing the network. A server with network access can send out anything it can read, and the engine cannot limit where; it gets no folder unless mcp.json says so explicitly.</span>
       <div id="tl-mcp"></div>
       <h4 class="tl-h">Audit log</h4>
       <div><button class="btn" id="tl-audit-btn">Show the last 100 calls</button></div>
@@ -4850,6 +4853,7 @@ async function pollHealth() {
   if (j.model) { state.model = j.model; $("model-name").textContent = j.model; }
   state.vision = !!j.vision;
   $("vision-pill").style.display = state.vision ? "" : "none";
+  $("mcp-wait").hidden = !(j.mcp && j.mcp.to_review > 0);
   if (j.context_length) state.ctx = j.context_length;
   if (j.features) state.features = Object.assign({}, j.features, state.features.tokenize === false ? { tokenize: false } : {});
   // A 1.1.0 server has no "version" object in /health and none of the 1.2 extensions (continue, thinking budget,
@@ -5104,6 +5108,14 @@ const I18N = { fr: {
   "Server settings (tools.json)": "Réglages du serveur (tools.json)", "Tools enabled on the server": "Outils activés sur le serveur",
   "Folders the tools may use": "Dossiers que les outils peuvent utiliser", "Add a folder": "Ajouter un dossier", "Web access": "Accès web",
   "Running programs": "Exécution de programmes", "MCP and audit": "MCP et journal", "Tools offered to the model": "Outils proposés au modèle",
+  "MCP: review needed": "MCP : à vérifier", "What you approved": "Ce que vous avez approuvé", "Now": "Maintenant", "(nothing)": "(rien)",
+  "This server is no longer what you approved. It is stopped.": "Ce serveur n'est plus celui que vous avez approuvé. Il est arrêté.",
+  "New server. Nothing of it works until you approve it.": "Nouveau serveur. Rien n'en fonctionne avant votre accord.",
+  "Address:": "Adresse :", "Program:": "Programme :", "Arguments:": "Arguments :", "SHA-256 of the program:": "SHA-256 du programme :", "Code file:": "Fichier de code :",
+  "Folders of the program (it always reads them):": "Dossiers du programme (il les lit toujours) :", "Access after your approval:": "Accès après votre accord :",
+  "Headers it receives:": "En-têtes qu'il reçoit :", "Variables it receives:": "Variables qu'il reçoit :",
+  "Its tools, as the server describes them": "Ses outils, tels que le serveur les décrit", "It lists no tool.": "Il ne propose aucun outil.",
+  "hides text from the reader (removed)": "cache du texte au lecteur (retiré)", "Approve this server": "Approuver ce serveur", "Refuse": "Refuser",
   "MCP servers": "Serveurs MCP", "Audit log": "Journal d'audit", "Show the last 100 calls": "Afficher les 100 derniers appels",
   "Save server settings": "Enregistrer les réglages du serveur", "Compact this conversation": "Compacter cette discussion",
   "Drop old reasoning": "Retirer l'ancien raisonnement", "Summarise older turns": "Résumer les anciens échanges", "Make the copy": "Faire la copie",
@@ -6209,7 +6221,7 @@ async function openTools() {
     toolsFill(state.toolSettings);
   }
   toolsListRender();
-  mcpRender();
+  await mcpRender();
 }
 function toolsFill(s) {
   const w = s.web || {}, se = w.search || {}, ex = s.exec || {};
@@ -6229,7 +6241,6 @@ function toolsFill(s) {
   $("tl-phosts").value = (pid && w.project_hosts && w.project_hosts[pid] || []).join("\n");
   $("tl-tmo").value = ex.timeout_s || 30;
   $("tl-mem").value = ex.memory_mb || 1024;
-  $("tl-trusted").value = (s.mcp_trusted || []).join("\n");
   $("tl-auditc").checked = s.audit_content !== false;
   const box = $("tl-folders");
   box.textContent = "";
@@ -6269,7 +6280,6 @@ async function toolsSave() {
   s.exec = Object.assign({}, s.exec || {}, { powershell: $("tl-ps").checked, python: $("tl-py").checked,
     read_folders: $("tl-xread").checked, scratch_write: $("tl-xwrite").checked,
     timeout_s: Math.max(1, Math.floor(numOrNull($("tl-tmo").value) || 30)), memory_mb: Math.max(64, Math.floor(numOrNull($("tl-mem").value) || 1024)) });
-  s.mcp_trusted = lines($("tl-trusted").value);
   s.audit_content = $("tl-auditc").checked;
   $("tl-status").textContent = "Saving...";
   try {
@@ -6297,6 +6307,76 @@ async function toolsListRender() {
   }
   box.appendChild(tb);
 }
+// The review of an MCP server that is new or that changed since it was approved. Its text is the server's: text nodes only.
+function mcpDiffEl(c) {
+  const box = el("div", "ut-quote"), a = String((c && c.before) || ""), b = String((c && c.after) || "");
+  box.appendChild(el("b", "", String((c && c.what) || "?")));
+  let p = 0, q = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  while (q < a.length - p && q < b.length - p && a[a.length - 1 - q] === b[b.length - 1 - q]) q++;
+  const side = (label, s) => {
+    box.appendChild(el("div", "hint-txt", t(label)));
+    const pre = el("pre");
+    if (s) { pre.append(s.slice(0, p)); pre.appendChild(el("mark", "", s.slice(p, s.length - q))); pre.append(s.slice(s.length - q)); }
+    else pre.textContent = t("(nothing)");
+    box.appendChild(pre);
+  };
+  side("What you approved", a);
+  side("Now", b);
+  return box;
+}
+function mcpReviewEl(s) {
+  const r = s.review || {}, box = el("div", "mcp-review no-i18n"), arr = v => Array.isArray(v) ? v : [];
+  const line = (label, v) => { const d = el("div"); d.appendChild(el("b", "", t(label) + " ")); d.append(String(v)); box.appendChild(d); };
+  box.appendChild(el("b", "", t(r.kind === "changed" ? "This server is no longer what you approved. It is stopped." : "New server. Nothing of it works until you approve it.")));
+  if (r.url) line("Address:", r.url);
+  else {
+    line("Program:", r.program || "");
+    line("Arguments:", arr(r.args).length ? JSON.stringify(r.args) : t("(nothing)"));
+    line("SHA-256 of the program:", r.program_sha256 || "");
+    for (const f of arr(r.files)) line("Code file:", (f && f.path) + " · SHA-256 " + (f && f.sha256));
+    if (arr(r.program_folders).length) line("Folders of the program (it always reads them):", r.program_folders.join(", "));
+    line("Access after your approval:", r.access || "");
+  }
+  if (arr(r.names).length) line(r.url ? "Headers it receives:" : "Variables it receives:", r.names.join(", "));
+  for (const c of arr(r.changes)) box.appendChild(mcpDiffEl(c));
+  if (arr(r.flagged).length) {
+    box.appendChild(el("b", "", t("Passages that look like instructions to the model")));
+    for (const f of r.flagged) {
+      const q = el("div", "ut-quote");
+      q.appendChild(el("span", "", t(String((f && f.why) || "")) + " · " + String((f && f.tool) || "")));
+      q.appendChild(el("pre", "", String((f && f.text) || "")));
+      box.appendChild(q);
+    }
+    box.appendChild(el("div", "hint-txt", t(UNTRUSTED_NOTE)));
+  }
+  if (arr(r.tools).length) {
+    const d = el("details");
+    d.open = r.kind !== "changed";
+    d.appendChild(el("summary", "", t("Its tools, as the server describes them") + " (" + r.tools.length + ")"));
+    for (const x of r.tools) {
+      const q = el("div", "ut-quote");
+      q.appendChild(el("b", "", String((x && x.name) || "?")));
+      q.appendChild(el("pre", "", String((x && x.description) || "") + "\n\n" + JSON.stringify((x && x.parameters) || {}, null, 1)));
+      d.appendChild(q);
+    }
+    box.appendChild(d);
+  } else if (r.approval_id) box.appendChild(el("div", "", t("It lists no tool.")));
+  for (const n of arr(r.notes)) box.appendChild(el("div", "hint-txt", String(n)));
+  if (r.approval_id) {
+    const row = el("div", "tl-mcp-row");
+    const answer = async decision => {
+      try { await apiReq("POST", "/api/mcp/approvals/" + encodeURIComponent(r.approval_id), { decision }); $("tl-status").textContent = ""; }
+      catch (e) { $("tl-status").textContent = e.message; }
+      state.toolDefs = null;
+      setTimeout(mcpRender, decision === "approve" ? 2500 : 0);
+    };
+    row.appendChild(btn(t("Approve this server"), () => answer("approve"), "", "btn"));
+    row.appendChild(btn(t("Refuse"), () => answer("deny"), "", "btn"));
+    box.appendChild(row);
+  }
+  return box;
+}
 async function mcpRender() {
   const box = $("tl-mcp");
   box.textContent = "";
@@ -6316,6 +6396,7 @@ async function mcpRender() {
     for (const n of (s.notes || [])) row.appendChild(el("span", risky ? "msg-note bad" : "hint-txt", n));
     if (s.sandbox && (s.sandbox.folders_not_granted || []).length)
       row.appendChild(el("span", "hint-txt", "Not readable, because the server has network access: " + s.sandbox.folders_not_granted.join(", ")));
+    if (s.review) row.appendChild(mcpReviewEl(s));
     box.appendChild(row);
   }
 }
@@ -7269,6 +7350,7 @@ $("tl-on").onchange = () => { state.toolsOn = $("tl-on").checked; lsWrite("nc.to
   $("btn-tools").setAttribute("aria-pressed", state.toolsOn ? "true" : "false"); };
 $("btn-tools").onclick = openTools;
 $("tl-close").onclick = () => closeModal("tools-modal");
+$("mcp-wait").onclick = async () => { await openTools(); const c = document.querySelector("#tl-mcp .mcp-review"); if (c) c.scrollIntoView(); };
 $("tl-cancel").onclick = () => closeModal("tools-modal");
 $("tl-save").onclick = toolsSave;
 $("tl-add-folder").onclick = () => toolsFolderRow({}).focus();

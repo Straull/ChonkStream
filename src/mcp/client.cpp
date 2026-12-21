@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,9 +22,11 @@
 #include "../tools/exec.h"
 #include "../tools/sandbox_client.h"
 #include "../tools/settings.h"
+#include "../tools/taint.h"
 #include "../tools/toolbox.h"
 #include "../tools/web.h"
 #include "http_client.h"
+#include "pin.h"
 
 #if __has_include("../common/version.h")
 #include "../common/version.h"
@@ -71,7 +74,11 @@ struct Transport {
     virtual void reset_session() {}
     std::string protocol;                 // negotiated version ("" before initialize)
     std::atomic<bool>* stopping = nullptr;
+    std::atomic<bool>* relist = nullptr;  // set when the server says that its tools changed
 };
+void note_list_changed(const tj::Value& m, std::atomic<bool>* relist) {
+    if (relist && !m.get("id") && m.str_or("method", "") == "notifications/tools/list_changed") relist->store(true);
+}
 
 bool file_exists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
@@ -185,13 +192,10 @@ bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::st
     a += L" --call-id " + quote(tools::widen(call_id));
     a += L" --mem-mb " + std::to_wstring(c.memory_mb) + L" --cpu-s 31536000 --wall-s 31536000 --procs 64";
     for (auto& d : tools::sandbox_deny_roots()) a += L" --deny-root " + quote(d);
-    std::wstring pdir = folder_of(exe);
-    if (tools::personal_folder(pdir)) {
-        err = "the program " + tools::narrow(exe) + " lies directly in a personal folder, which the sandbox does not open: move it to a folder of its own";
-        return false;
-    }
-    if (!pdir.empty() && !tools::readable_by_app_packages(pdir))   // the server's own program folder (read-only)
-        a += L" --grant " + quote(pdir) + L" --allow-root " + quote(pdir) + L" --path-add " + quote(pdir);
+    std::vector<std::wstring> own;
+    if (!code_folders(c, exe, own, err)) return false;
+    for (auto& d : own)                                 // the folders of the server's own program and code files (read-only)
+        a += L" --grant " + quote(d) + L" --allow-root " + quote(d) + L" --path-add " + quote(d);
     if (folders_granted(c)) {
         std::vector<std::string> fl = c.folders;
         if (!c.cwd.empty()) fl.push_back(c.cwd);
@@ -422,7 +426,7 @@ class Stdio : public Transport {
         }
         std::string method = m.str_or("method", "");
         const tj::Value* id = m.get("id");
-        if (!id) return;          // a notification (progress, log, list_changed): nothing to do
+        if (!id) return note_list_changed(m, relist);          // any other notification (progress, log): nothing to do
         if (method == "ping") { tj::Value r = tj::Value::object(); reply(*id, &r, 0, nullptr); }
         else if (method == "roots/list") { tj::Value r = tj::Value::object(); r.set("roots", tj::Value::array()); reply(*id, &r, 0, nullptr); }
         else reply(*id, nullptr, -32601, "method not supported by this client");
@@ -541,6 +545,7 @@ class Http : public Transport {
             std::string e;
             if (!tj::parse(data, v, e)) return;
             auto look = [&](tj::Value& x) {
+                note_list_changed(x, relist);
                 if (!found && want && is_response(x) && id_is(x, want)) { found = true; if (out) *out = std::move(x); }
             };
             if (v.is_arr()) { for (auto& x : v.a) look(x); } else look(v);
@@ -606,18 +611,21 @@ class Http : public Transport {
 };
 
 // ------------------------------------------------------------------------------------------------ servers
-struct Tool {
-    std::string name, exposed, description;
-    tj::Value schema;
-};
 struct Server {
     ServerConf conf;
-    std::mutex mu;
+    std::mutex mu;                               // state, error, pin, t, review, resume
+    std::condition_variable cv;
     std::string state = "starting", error;
-    std::vector<Tool> tools;
-    std::unique_ptr<Transport> t;
+    Pin pin;                                     // ready: what the user approved (its tools are the ones offered)
+    std::shared_ptr<Transport> t;
     std::thread th;
-    std::atomic<bool> stopping{false};
+    std::atomic<bool> stopping{false}, relist{false};
+    std::mutex list_mu;                          // one tool listing at a time
+    // state "new" or "changed": what the user is asked. review_id is empty when it cannot be approved (the tools could not
+    // be listed); waiting is what an approval stores.
+    std::string review, review_id;
+    Pin waiting;
+    bool resume = false;                         // approved: the server thread starts it again
 };
 
 std::mutex g_mu;
@@ -638,7 +646,7 @@ void set_state(Server& s, const std::string& st, const std::string& err) {
     s.error = err;
 }
 
-bool initialize(Server& s, std::string& err) {
+bool initialize(const ServerConf& conf, Transport& t, std::string& err) {
     tj::Value p = tj::Value::object();
     p.set("protocolVersion", tj::Value::string(kProtocol));
     p.set("capabilities", tj::Value::object());
@@ -646,14 +654,14 @@ bool initialize(Server& s, std::string& err) {
     ci.set("name", tj::Value::string("nc"));
     ci.set("version", tj::Value::string(kClientVersion));
     p.set("clientInfo", ci);
-    s.t->protocol.clear();
-    s.t->reset_session();
+    t.protocol.clear();
+    t.reset_session();
     tj::Value r;
-    if (!s.t->request("initialize", p, r, err, s.conf.timeout_s * 1000, nullptr)) { err = "initialize failed: " + err; return false; }
+    if (!t.request("initialize", p, r, err, conf.timeout_s * 1000, nullptr)) { err = "initialize failed: " + err; return false; }
     std::string v = r.str_or("protocolVersion", "");
-    if (!protocol_ok(v)) { err = "the server speaks MCP version \"" + v.substr(0, 40) + "\", which this client does not support"; return false; }
-    s.t->protocol = v;
-    s.t->notify("notifications/initialized", tj::Value());
+    if (!protocol_ok(v)) { err = "the server speaks MCP version \"" + tj::utf8_sanitize(v.substr(0, 40)) + "\", which this client does not support"; return false; }
+    t.protocol = v;
+    t.notify("notifications/initialized", tj::Value());
     return true;
 }
 
@@ -662,25 +670,57 @@ std::string short_text(const std::string& s, size_t n) {
     return cut < s.size() ? s.substr(0, cut) + " [...]" : s;
 }
 
-void register_tool(const ServerConf& conf, const Tool& t) {
+// tools/list, every page, as pinned tools sorted by name
+bool list_tools(const ServerConf& conf, Transport& t, std::vector<PinnedTool>& out, std::string& err) {
+    out.clear();
+    std::set<std::string> seen;
+    std::string cursor;
+    for (int page = 0; page < 50; page++) {
+        tj::Value p = tj::Value::object();
+        if (!cursor.empty()) p.set("cursor", tj::Value::string(cursor));
+        tj::Value r;
+        if (!t.request("tools/list", p, r, err, conf.timeout_s * 1000, nullptr)) { err = "tools/list failed: " + err; return false; }
+        if (const tj::Value* ts = r.get("tools"); ts && ts->is_arr()) {
+            for (auto& x : ts->a) {
+                if (out.size() >= 500) break;
+                std::string name = x.str_or("name", "");
+                if (name.empty() || name.size() > 128) continue;
+                if (!seen.insert(exposed_name(conf.name, name)).second) {
+                    log_line(conf.name + ": two tools share the name " + exposed_name(conf.name, name) + "; the second is ignored");
+                    continue;
+                }
+                tj::Value schema;
+                if (const tj::Value* sc = x.get("inputSchema"); sc && sc->is_obj()) schema = *sc;
+                else { schema = tj::Value::object(); schema.set("type", tj::Value::string("object")); schema.set("properties", tj::Value::object()); }
+                if (schema.dump().size() > 65536) { log_line(conf.name + ": the schema of " + exposed_name(conf.name, name) + " is larger than 64 KB; the tool is ignored"); continue; }
+                out.push_back(pin_tool(name, x.str_or("description", x.str_or("title", "")), schema));
+            }
+        }
+        cursor = r.str_or("nextCursor", "");
+        if (cursor.empty()) break;
+    }
+    std::sort(out.begin(), out.end(), [](const PinnedTool& a, const PinnedTool& b) { return a.name < b.name; });
+    return true;
+}
+
+void register_tool(const ServerConf& conf, const PinnedTool& t, const std::string& marker) {
     const std::string& server = conf.name;
     std::vector<std::string> warn = sandbox_warnings(conf);
     bool out = conf.http || conf.network;
     tools::ToolDef d;
-    d.name = t.exposed;
+    d.name = exposed_name(server, t.name);
     d.risk = "mcp";
     d.source = "mcp:" + server;
-    std::string srv = server, tool = t.name, exposed = t.exposed;
-    std::string desc = "(tool \"" + tool + "\" of the MCP server \"" + server + "\") " + net::deface_markers(t.description);
-    std::string schema = t.schema.dump();
+    std::string srv = server, tool = t.name;
+    std::string desc = model_description(server, t, marker), schema = model_schema(t);
     d.offered = [srv, tool](const tools::Settings&) { return tool_ready(srv, tool); };
     d.description = [desc](const tools::Settings&) { return desc; };
     d.parameters = [schema](const tools::Settings&) { return schema; };
-    d.check = [srv, tool, exposed, warn, out](const tools::Settings& s, const tj::Value& a) {
+    d.check = [srv, tool, warn, out](const tools::Settings&, const tj::Value& a) {
         tools::Check c;
-        c.ask = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), exposed) == s.mcp_trusted.end();
-        c.can_always = true;
-        c.summary = "Call the tool \"" + tool + "\" of the MCP server \"" + srv + "\" with these arguments:\n" + short_text(a.dump(), 4000);
+        c.ask = true;
+        c.can_always = false;         // its description, text of the server, is in the conversation: no rule is made from it
+        c.summary = "Call the tool \"" + net::clean_source(tool) + "\" of the MCP server \"" + srv + "\" with these arguments:\n" + short_text(a.dump(), 4000);
         c.warnings = warn;
         c.sends_out = out;
         return c;
@@ -689,60 +729,162 @@ void register_tool(const ServerConf& conf, const Tool& t) {
     tools::add_tool(std::move(d));
 }
 
-void run_server(std::shared_ptr<Server> sp) {
-    Server& s = *sp;
-    std::string err;
-    // a server that cannot be used does not keep running
-    if (!s.t->open(err) || !initialize(s, err)) { set_state(s, "failed", err); log_line(s.conf.name + ": " + err); s.t->close(); return; }
-    std::vector<Tool> list;
-    std::set<std::string> seen;
-    std::string cursor;
-    for (int page = 0; page < 50; page++) {
-        tj::Value p = tj::Value::object();
-        if (!cursor.empty()) p.set("cursor", tj::Value::string(cursor));
-        tj::Value r;
-        if (!s.t->request("tools/list", p, r, err, s.conf.timeout_s * 1000, nullptr)) { set_state(s, "failed", "tools/list failed: " + err); s.t->close(); return; }
-        if (const tj::Value* ts = r.get("tools"); ts && ts->is_arr()) {
-            for (auto& x : ts->a) {
-                if (list.size() >= 500) break;
-                Tool t;
-                t.name = x.str_or("name", "");
-                if (t.name.empty() || t.name.size() > 128) continue;
-                t.exposed = exposed_name(s.conf.name, t.name);
-                if (!seen.insert(t.exposed).second) { log_line(s.conf.name + ": two tools share the name " + t.exposed + "; the second is ignored"); continue; }
-                t.description = short_text(tj::utf8_sanitize(x.str_or("description", x.str_or("title", ""))), 4000);
-                const tj::Value* sc = x.get("inputSchema");
-                if (sc && sc->is_obj()) t.schema = *sc;
-                else { t.schema = tj::Value::object(); t.schema.set("type", tj::Value::string("object")); t.schema.set("properties", tj::Value::object()); }
-                if (t.schema.dump().size() > 65536) { log_line(s.conf.name + ": the schema of " + t.name + " is larger than 64 KB; the tool is ignored"); continue; }
-                list.push_back(std::move(t));
-            }
-        }
-        cursor = r.str_or("nextCursor", "");
-        if (cursor.empty()) break;
+// The configuration of the first session: whatever mcp.json asks, no network, no folder, nothing writable.
+ServerConf quarantined(ServerConf c) {
+    c.network = c.write = c.folders_with_network = false;
+    c.folders.clear();
+    c.allowed_hosts.clear();
+    c.cwd.clear();
+    return c;
+}
+
+std::string json_strings(const std::vector<std::string>& v) {
+    std::string o = "[";
+    for (size_t k = 0; k < v.size(); k++) o += (k ? "," : "") + tj::quoted(v[k]);
+    return o + "]";
+}
+
+// Puts a stopped server in state "new" (old == null) or "changed", with the review for the page. listed: its tools are
+// known, so it can be approved.
+void ask_review(Server& s, const std::wstring& exe, const Pin* old, const Pin& now, bool listed, const std::string& err, const std::string& lock_note) {
+    std::vector<Change> ch;
+    if (old) {
+        ch = compare_config(*old, now);
+        if (listed) for (auto& c : compare_tools(*old, now)) ch.push_back(c);
     }
+    std::string id = listed ? tools::random_id("mcp_") : "", what;
+    std::string o = "{\"approval_id\":" + (listed ? tj::quoted(id) : std::string("null")) + ",\"kind\":\"" + (old ? "changed" : "new") + "\"";
+    if (now.http) o += ",\"url\":" + tj::quoted(now.url);
+    else {
+        o += ",\"command\":" + tj::quoted(now.command) + ",\"args\":" + json_strings(now.args) + ",\"program\":" + tj::quoted(now.program) + ",\"program_sha256\":" +
+             tj::quoted(now.program_sha256) + ",\"files\":[";
+        for (size_t k = 0; k < now.files.size(); k++) o += std::string(k ? "," : "") + "{\"path\":" + tj::quoted(now.files[k].path) + ",\"sha256\":" + tj::quoted(now.files[k].sha256) + "}";
+        std::vector<std::wstring> own;
+        std::string e;
+        code_folders(s.conf, exe, own, e);
+        o += "],\"program_folders\":[";
+        for (size_t k = 0; k < own.size(); k++) o += (k ? "," : "") + tj::quoted(tools::narrow(own[k]));
+        o += "],\"access\":" + tj::quoted(now.access);
+    }
+    o += ",\"names\":" + json_strings(now.names) + ",\"changes\":[";
+    for (size_t k = 0; k < ch.size(); k++) {
+        o += std::string(k ? "," : "") + "{\"what\":" + tj::quoted(ch[k].what) + ",\"before\":" + tj::quoted(ch[k].before) + ",\"after\":" + tj::quoted(ch[k].after) + "}";
+        if (k < 20) what += (k ? "; " : "") + ch[k].what;
+    }
+    o += "],\"tools\":[";
+    for (size_t k = 0; k < now.tools.size(); k++)
+        o += std::string(k ? "," : "") + "{\"name\":" + tj::quoted(now.tools[k].name) + ",\"description\":" + tj::quoted(now.tools[k].description) + ",\"parameters\":" + now.tools[k].schema + "}";
+    std::vector<std::string> notes = pin_notes(s.conf, exe);
+    if (!lock_note.empty()) notes.insert(notes.begin(), lock_note);
+    o += "],\"flagged\":" + flagged_json(old, now) + ",\"flagged_note\":" + tj::quoted(taint::kNote) + ",\"notes\":" + json_strings(notes) + "}";
     {
-        // a name of another server is never taken over ("a"/"b__c" and "a__b"/"c" are exposed alike): the user may
-        // have trusted it there
+        std::lock_guard<std::mutex> g(s.mu);
+        s.state = old ? "changed" : "new";
+        s.error = !err.empty() ? err : old ? "stopped: it is not what you approved. Its tools are off until you review what changed" : "waits for your approval. Its tools are off until then";
+        s.review = o;
+        s.review_id = id;
+        s.waiting = now;
+        s.t.reset();
+    }
+    log_line(s.conf.name + (old ? ": changed since it was approved (" + net::clean_source(what) + "); stopped until the user reviews it" : ": new; its tools are off until the user approves them"));
+    tools::audit_event("mcp server " + s.conf.name, "mcp", old ? "server_changed" : "server_new", what);
+}
+
+// true when the server is ready and, if it said that its tools changed, when they are still the approved ones. Otherwise
+// it is stopped.
+bool still_approved(Server& s) {
+    std::lock_guard<std::mutex> one(s.list_mu);
+    std::shared_ptr<Transport> t;
+    Pin old;
+    {
+        std::lock_guard<std::mutex> g(s.mu);
+        if (s.state != "ready") return false;
+        if (!s.relist.exchange(false)) return true;
+        t = s.t;
+        old = s.pin;
+    }
+    Pin now = old;
+    std::string err;
+    if (!list_tools(s.conf, *t, now.tools, err)) {
+        set_state(s, "failed", "the server said that its tools changed, and they could not be listed again: " + err);
+        t->close();
+        return false;
+    }
+    if (compare_tools(old, now).empty()) return true;
+    ask_review(s, tools::widen(now.program), &old, now, true, "", "");
+    t->close();
+    return false;
+}
+
+// One start: ends in state "ready", "new", "changed" or "failed".
+void start_once(Server& s) {
+    const ServerConf& conf = s.conf;
+    std::string err;
+    std::wstring exe;
+    auto fail = [&](const std::string& e) { set_state(s, "failed", e); log_line(conf.name + ": " + e); };
+    if (!conf.http) {
+        exe = resolve_command(conf.command);
+        if (std::string why = download_refusal(conf, exe); !why.empty()) return fail("refused: " + why);
+        if (exe.empty()) return fail("cannot find the program \"" + conf.command + "\" (give a full path, or put it on PATH)");
+    }
+    FileLocks locks;                             // until the end of this function: the files cannot be replaced before they run
+    Pin old, now;
+    if (!make_pin(conf, exe, now, locks, err)) return fail(err);
+    int have = lock_find(conf.name, old);
+    std::string lock_note = have < 0 ? "mcp.lock could not be read, or it was edited: what you approved before does not count." : "";
+    bool approved = have == 1 && compare_config(old, now).empty();
+    ServerConf run = approved ? conf : quarantined(conf);
+    std::shared_ptr<Transport> t;
+    if (conf.http) t = std::make_shared<Http>(run); else t = std::make_shared<Stdio>(run);
+    t->stopping = &s.stopping;
+    t->relist = &s.relist;
+    s.relist.store(false);
+    { std::lock_guard<std::mutex> g(s.mu); s.t = t; }
+    // a server that cannot be used does not keep running
+    bool ok = t->open(err) && initialize(conf, *t, err) && list_tools(conf, *t, now.tools, err);
+    if (!ok) {
+        t->close();
+        if (approved) return fail(err);
+        if (!conf.http) err += ". This was its first session, without network and without its folders: a server that cannot even list its tools that way cannot be approved";
+        if (have == 1) return ask_review(s, exe, &old, now, false, "changed since you approved it, and it could not be checked: " + err, "");
+        return fail(err);
+    }
+    if (!approved || !compare_tools(old, now).empty()) {
+        t->close();
+        return ask_review(s, exe, have == 1 ? &old : nullptr, now, true, "", lock_note);
+    }
+    now.marker = old.marker;
+    now.approved = old.approved;
+    for (auto& x : now.tools) {
+        // a name of another server is never taken over ("a"/"b__c" and "a__b"/"c" are exposed alike)
         static std::mutex mu;
         static std::map<std::string, std::string> owner;
         std::lock_guard<std::mutex> g(mu);
-        std::vector<Tool> keep;
-        for (auto& t : list) {
-            auto it = owner.emplace(t.exposed, s.conf.name).first;
-            if (it->second == s.conf.name) keep.push_back(std::move(t));
-            else log_line(s.conf.name + ": the tool name " + t.exposed + " already belongs to the server " + it->second + "; ignored");
-        }
-        list = std::move(keep);
+        std::string n = exposed_name(conf.name, x.name);
+        auto it = owner.emplace(n, conf.name).first;
+        if (it->second == conf.name) register_tool(conf, x, now.marker);
+        else log_line(conf.name + ": the tool name " + n + " already belongs to the server " + it->second + "; ignored");
     }
-    for (auto& t : list) register_tool(s.conf, t);
     {
         std::lock_guard<std::mutex> g(s.mu);
-        s.tools = std::move(list);
+        s.pin = std::move(now);
         s.state = "ready";
         s.error.clear();
     }
-    log_line(s.conf.name + ": ready");
+    log_line(conf.name + ": ready");
+}
+
+void run_server(std::shared_ptr<Server> sp) {
+    Server& s = *sp;
+    while (!s.stopping.load()) {
+        start_once(s);
+        std::unique_lock<std::mutex> lk(s.mu);
+        while (!s.stopping.load() && !s.resume) {
+            if (s.relist.load() && s.state == "ready") { lk.unlock(); still_approved(s); lk.lock(); continue; }
+            s.cv.wait_for(lk, std::chrono::milliseconds(500));
+        }
+        s.resume = false;
+    }
 }
 
 std::string read_text_file(const std::string& path, bool& exists) {
@@ -855,6 +997,8 @@ void start(bool on) {
         std::lock_guard<std::mutex> g(g_mu);
         if (g_started) return;
         g_started = true;
+        g_servers.clear();
+        g_config_error.clear();
         g_on.store(on);
         bool exists = false;
         std::string path = tools::data_dir() + "\\mcp.json";
@@ -868,11 +1012,7 @@ void start(bool on) {
             s->conf = c;
             if (!on) { s->state = "disabled"; s->error = "MCP is off (start nc serve with --mcp on)"; }
             else if (!c.enabled) { s->state = "disabled"; s->error = "disabled in mcp.json"; }
-            else {
-                if (c.http) s->t = std::make_unique<Http>(c); else s->t = std::make_unique<Stdio>(c);
-                s->t->stopping = &s->stopping;
-                run.push_back(s);
-            }
+            else run.push_back(s);
             g_servers.push_back(s);
         }
     }
@@ -885,16 +1025,55 @@ void stop() {
         std::lock_guard<std::mutex> g(g_mu);
         all = g_servers;
     }
-    for (auto& s : all) s->stopping.store(true);
+    for (auto& s : all) { s->stopping.store(true); s->cv.notify_all(); }
     for (auto& s : all) {
         if (s->th.joinable()) s->th.join();
-        if (s->t) s->t->close();
-        std::lock_guard<std::mutex> g(s->mu);
-        if (s->state != "disabled") { s->state = "failed"; s->error = "stopped"; }
+        std::shared_ptr<Transport> t;
+        {
+            std::lock_guard<std::mutex> g(s->mu);
+            t = std::move(s->t);
+            if (s->state != "disabled") { s->state = "failed"; s->error = "stopped"; }
+            s->review.clear();
+            s->review_id.clear();
+        }
+        if (t) t->close();
     }
+    std::lock_guard<std::mutex> g(g_mu);
+    g_started = false;
 }
 
 bool switch_on() { return g_on.load(); }
+
+int review_decide(const std::string& id, bool approve, std::string& err) {
+    std::vector<std::shared_ptr<Server>> all;
+    {
+        std::lock_guard<std::mutex> g(g_mu);
+        all = g_servers;
+    }
+    for (auto& s : all) {
+        std::string name = s->conf.name, tools_text;
+        {
+            std::lock_guard<std::mutex> g(s->mu);
+            if (id.empty() || s->review_id != id || s->stopping.load()) continue;
+            if (approve) {
+                s->waiting.approved = (long long)time(nullptr);
+                s->waiting.marker = net::random_hex(4);
+                if (!lock_store(name, s->waiting, err)) return 500;       // the review stays
+            }
+            for (auto& t : s->waiting.tools) tools_text += (tools_text.empty() ? "" : ", ") + t.name;
+            s->review_id.clear();                                         // used once
+            s->review.clear();
+            s->state = approve ? "starting" : "disabled";
+            s->error = approve ? "" : "you refused it. It stays off until the next start of nc serve";
+            s->resume = approve;
+        }
+        s->cv.notify_all();
+        tools::audit_event("mcp server " + name, "mcp", approve ? "server_approved" : "server_denied", net::clean_source(tools_text));
+        return 200;
+    }
+    err = "no MCP server waits for this approval";
+    return 404;
+}
 
 std::string servers_json() {
     std::vector<std::shared_ptr<Server>> all;
@@ -912,20 +1091,16 @@ std::string servers_json() {
         first = false;
         o += "{\"name\":" + tj::quoted(s->conf.name) + ",\"transport\":\"" + (s->conf.http ? "http" : "stdio") + "\",\"state\":" +
              tj::quoted(s->state) + ",\"error\":" + (s->error.empty() ? std::string("null") : tj::quoted(s->error)) + ",\"tools\":[";
-        for (size_t k = 0; k < s->tools.size(); k++) { if (k) o += ","; o += tj::quoted(s->tools[k].name); }
-        o += "]";
+        for (size_t k = 0; k < s->pin.tools.size(); k++) { if (k) o += ","; o += tj::quoted(s->pin.tools[k].name); }
+        o += "],\"approved\":" + (s->pin.approved ? std::to_string(s->pin.approved) : std::string("null"));
+        o += ",\"review\":" + (s->review.empty() ? std::string("null") : s->review);
         if (!s->conf.http) {
             const ServerConf& c = s->conf;
-            o += ",\"sandbox\":{\"level\":" + std::to_string(sandbox_level(c)) + ",\"network\":" + (c.network ? "true" : "false") + ",\"folders\":[";
-            if (folders_granted(c)) for (size_t k = 0; k < c.folders.size(); k++) o += (k ? "," : "") + tj::quoted(c.folders[k]);
-            o += "],\"folders_not_granted\":[";
-            if (!folders_granted(c)) for (size_t k = 0; k < c.folders.size(); k++) o += (k ? "," : "") + tj::quoted(c.folders[k]);
-            o += "]}";
+            o += ",\"sandbox\":{\"level\":" + std::to_string(sandbox_level(c)) + ",\"network\":" + (c.network ? "true" : "false") + ",\"folders\":" +
+                 json_strings(folders_granted(c) ? c.folders : std::vector<std::string>()) + ",\"folders_not_granted\":" +
+                 json_strings(folders_granted(c) ? std::vector<std::string>() : c.folders) + "}";
         }
-        o += ",\"notes\":[";
-        std::vector<std::string> notes = sandbox_warnings(s->conf);
-        for (size_t k = 0; k < notes.size(); k++) o += (k ? "," : "") + tj::quoted(notes[k]);
-        o += "]}";
+        o += ",\"notes\":" + json_strings(sandbox_warnings(s->conf)) + "}";
     }
     o += "]";
     if (!cfg_err.empty()) o += ",\"config_error\":" + tj::quoted(cfg_err);
@@ -934,10 +1109,10 @@ std::string servers_json() {
 
 std::string health_json() {
     std::lock_guard<std::mutex> g(g_mu);
-    int ready = 0;
-    for (auto& s : g_servers) { std::lock_guard<std::mutex> g2(s->mu); if (s->state == "ready") ready++; }
+    int ready = 0, waiting = 0;
+    for (auto& s : g_servers) { std::lock_guard<std::mutex> g2(s->mu); ready += s->state == "ready"; waiting += !s->review_id.empty(); }
     return "\"mcp\":{\"enabled\":" + std::string(g_on.load() ? "true" : "false") + ",\"servers\":" + std::to_string(g_servers.size()) +
-           ",\"ready\":" + std::to_string(ready) + "}";
+           ",\"ready\":" + std::to_string(ready) + ",\"to_review\":" + std::to_string(waiting) + "}";
 }
 
 bool tool_ready(const std::string& server, const std::string& tool, tj::Value* schema) {
@@ -945,8 +1120,9 @@ bool tool_ready(const std::string& server, const std::string& tool, tj::Value* s
     if (!s) return false;
     std::lock_guard<std::mutex> g(s->mu);
     if (s->state != "ready") return false;
-    for (auto& t : s->tools)
-        if (t.name == tool) { if (schema) *schema = t.schema; return true; }
+    std::string e;
+    for (auto& t : s->pin.tools)
+        if (t.name == tool) return !schema || tj::parse(t.schema, *schema, e);
     return false;
 }
 
@@ -957,19 +1133,26 @@ std::vector<std::string> server_warnings(const std::string& server) {
 
 tools::ToolOut call_tool(const std::string& server, const std::string& tool, const tj::Value& args) {
     auto s = find_server(server);
-    if (!s || !tool_ready(server, tool)) return tools::ToolOut::error("The MCP tool " + server + "/" + tool + " is not available now.");
+    std::shared_ptr<Transport> t;
+    // the server said that its tools changed: they are compared with the approved ones before anything is sent to it
+    if (s && tool_ready(server, tool) && still_approved(*s)) { std::lock_guard<std::mutex> g(s->mu); t = s->t; }
+    if (!t || !tool_ready(server, tool)) return tools::ToolOut::error("The MCP tool " + server + "/" + tool + " is not available now.");
     tj::Value p = tj::Value::object();
     p.set("name", tj::Value::string(tool));
     p.set("arguments", args.is_obj() ? args : tj::Value::object());
     tj::Value r;
     std::string err;
     bool lost = false;
-    bool ok = s->t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost);
+    bool ok = t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost);
     if (!ok && lost) {
-        // the HTTP server forgot the session: start a new one, once
+        // the HTTP server forgot the session: start a new one, once. It may be another program now: its tools are compared again
         std::string e2;
-        if (initialize(*s, e2)) { lost = false; ok = s->t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost); }
-        else err += "; " + e2;
+        if (!initialize(s->conf, *t, e2)) err += "; " + e2;
+        else {
+            s->relist.store(true);
+            if (!still_approved(*s)) err = "its tools are not the ones you approved: it is stopped until you review it (Settings, Tools, MCP servers)";
+            else { lost = false; ok = t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost); }
+        }
     }
     if (!ok) return tools::ToolOut::error("The MCP server \"" + server + "\" failed: " + err);
     std::string text;

@@ -2,12 +2,18 @@
 // like the built-in tools.
 //
 // Safety:
-//   * nothing starts unless nc serve was launched with --mcp on (default off); the servers are started once, at
-//     launch, from the file. No web request can add, edit, start or restart a server (there is no such route);
-//   * every call of an MCP tool asks the user (risk "mcp"), unless the user chose "always allow" for that tool, which
-//     puts it in tools.json "mcp_trusted";
+//   * nothing starts unless nc serve was launched with --mcp on (default off); the servers are those of the file, read once
+//     at launch. No web request can add or edit one. The only request that starts a server is the approval below;
+//   * a server works only as the user approved it (pin.h, <data>\mcp.lock). A new server, or one whose program or
+//     configuration changed, runs once in quarantine (sandbox level 0, none of its folders, no network), lists its tools
+//     and is stopped; it waits in state "new" or "changed", its tools hidden from the model, until the user approves
+//     what the review shows. A server whose tools changed is stopped the same way, also while nc serve runs;
+//   * a command that downloads code when it starts (npx, uvx ...) is refused, with an explanation of how to pin it;
+//   * every call of an MCP tool asks the user (risk "mcp"); "always allow" is never offered for one, because the text of its
+//     server is in the conversation (taint.h);
 //   * what a server sends back (tool descriptions, schemas, results) is data for the model, never an instruction to
-//     the engine: results are plain text in a tool message, and descriptions and schemas are size-limited;
+//     the engine: results are plain text in a tool message; descriptions and the free text of the schemas are given between
+//     the untrusted markers, and size-limited;
 //   * a stdio server runs inside the tool sandbox (nc-sandbox.exe --stream): its own AppContainer, level 0 by default
 //     (no network, nothing writable, reads only Windows, Program Files and its program's folder), level 1 with
 //     "sandbox":{"write":true}, level 2 (internet) only with "sandbox":{"network":true}, and then no folder grant
@@ -63,10 +69,16 @@ bool parse_config(const std::string& text, std::vector<ServerConf>& out, std::st
 // starts every enabled server on its own thread and returns at once (state "starting", then "ready" or "failed").
 // With off, the servers are only listed (state "disabled").
 void start(bool on);
+// After stop(), start() may be called again (the tests do): it reads the files again.
 // Ends every server (stdio: stdin closed, 2 s, then the job is ended; http: the session is deleted). For tests and
 // for a clean exit; the job objects also end the children when the process exits.
 void stop();
 bool switch_on();
+
+// The answer to the review of a server (servers_json "review"."approval_id", used once). approve: what the review shows is
+// stored in mcp.lock and the server starts with the access of mcp.json; it is compared again at that start. deny: the server
+// stays off until the next nc serve. Returns 200, 404 (no such review) or 500 with err.
+int review_decide(const std::string& approval_id, bool approve, std::string& err);
 
 // GET /api/mcp/servers body
 std::string servers_json();

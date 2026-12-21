@@ -5,8 +5,8 @@
 // decision, and sends the results back as tool messages. Nothing here touches the engine.
 //
 // Who asks: risk "none" and "read" never ask (the folder checks still apply); "write" and "exec" always ask and never
-// offer "always allow"; "network" asks unless the host is in web.allowed_hosts; "mcp" asks unless the tool is in
-// mcp_trusted. Once a conversation holds text from outside (taint.h), every call in it is in the STRICT tier: it asks,
+// offer "always allow"; "network" asks unless the host is in web.allowed_hosts; "mcp" always asks (mcp_trusted of
+// tools.json is kept in the file and has no effect). Once a conversation holds text from outside (taint.h), every call in it is in the STRICT tier: it asks,
 // whatever its risk, "always allow" neither applies nor is offered, and the card carries the sources and the passages
 // that look like instructions. Every result is marked as untrusted for the model (net::wrap_untrusted), except what the
 // engine wrote itself. Approvals live in memory for 5 minutes and are used once. Every finished call (done, denied, expired)
@@ -72,6 +72,8 @@ std::string tool_call(const std::string& call_id, const std::string& name, const
 std::string approval_decide(const std::string& approval_id, const std::string& decision, int& status);
 // GET /api/tools/approvals body
 std::string approvals_json();
+// A line of the audit log for a decision that is not a tool call (an MCP server that is new, changed, approved, refused).
+void audit_event(const std::string& what, const std::string& risk, const char* decision, const std::string& detail);
 // GET /api/tools/audit body (latest first)
 std::string audit_json(int limit);
 

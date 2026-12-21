@@ -79,6 +79,17 @@ TEST = r"""
     addNode(state.activeConv, { id: "n1", role: "tool", name: "web_fetch", content: EVIL, untrusted: src }, null);
     check("after outside text the full address is asked", click(answer().querySelector("a")) && asked.length === 1 && asked[0].includes("?d=private"), JSON.stringify(asked));
 
+    // the review of an MCP server
+    const rv = { name: EVIL, review: { approval_id: "mcp_1", kind: "changed", program: EVIL, args: [EVIL], files: [{ path: EVIL, sha256: "0" }, null], access: EVIL, names: [EVIL],
+                 changes: [{ what: EVIL, before: "Echo a text.", after: "Echo a " + EVIL }, null], flagged: [{ tool: EVIL, text: EVIL, why: EVIL }, null],
+                 tools: [{ name: EVIL, description: EVIL, parameters: { type: "object", properties: { [EVIL]: { description: EVIL } } } }, null], notes: [EVIL] } };
+    const re = show(mcpReviewEl(rv));
+    inert("MCP review", re);
+    check("the diff marks the part that changed", re.querySelectorAll("mark").length === 2 && !re.querySelectorAll("mark")[1].textContent.startsWith("Echo") && re.querySelectorAll("mark")[1].textContent.includes("PWNED"));
+    check("two answers, none focused", re.querySelectorAll("button").length === 2 && !re.contains(document.activeElement));
+    rv.review.approval_id = null;
+    check("a server whose tools are not known cannot be approved", mcpReviewEl(rv).querySelectorAll("button").length === 0);
+
     // the approval card in the strict tier
     const ctl = new AbortController();
     const p = askApproval({ approval_id: "a", risk: "read", summary: EVIL, can_always: false, tier: "strict", expires_in: 300, warnings: [EVIL],

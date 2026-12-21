@@ -311,21 +311,32 @@ int main(int argc, char** argv) {
     printf("--- start (--mcp on)\n");
     caps::start_mcp(true);
     tj::Value list;
-    auto t0 = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30)) {
-        list = J(route("GET", "/api/mcp/servers").body);
-        bool starting = false;
-        for (auto& s : list.get("data")->a) if (s.str_or("state", "") == "starting") starting = true;
-        if (!starting) break;
-        Sleep(200);
+    auto settle = [&] {
+        auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30)) {
+            list = J(route("GET", "/api/mcp/servers").body);
+            bool starting = false;
+            for (auto& s : list.get("data")->a) if (s.str_or("state", "") == "starting") starting = true;
+            if (!starting) break;
+            Sleep(200);
+        }
+    };
+    settle();
+    CHECK(server_entry(list, "ps")->str_or("state", "") == "new" && server_entry(list, "web")->str_or("state", "") == "new", "new servers wait: %s", list.dump().c_str());
+    CHECK(!J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__echo") && !J(route("GET", "/api/tools").body).get("meta")->get("web_search"), "nothing offered before the approval");
+    for (const char* n : {"ps", "web"}) {
+        const tj::Value* rv = server_entry(list, n)->get("review");
+        std::string id = rv ? rv->str_or("approval_id", "") : "";
+        CHECK(route("POST", "/api/mcp/approvals/" + id, "{\"decision\":\"approve\"}").status == 200, "%s", n);
     }
+    settle();
     printf("  %s\n", list.dump().c_str());
     const tj::Value* ps = server_entry(list, "ps");
     const tj::Value* web = server_entry(list, "web");
     const tj::Value* ncs = server_entry(list, "nc");
     const tj::Value* off = server_entry(list, "off");
     const tj::Value* bad = server_entry(list, "bad");
-    CHECK(ps && ps->str_or("state", "") == "ready" && ps->str_or("transport", "") == "stdio" && tool_names(ps) == "echo,add,fail,picture", "ps");
+    CHECK(ps && ps->str_or("state", "") == "ready" && ps->str_or("transport", "") == "stdio" && tool_names(ps) == "add,echo,fail,picture", "ps");
     CHECK(web && web->str_or("state", "") == "ready" && web->str_or("transport", "") == "http" && tool_names(web) == "search", "web");
     CHECK(ncs && ncs->str_or("state", "") == "failed" && ncs->str_or("error", "").find("the sandbox refused to start") != std::string::npos, "a program of the engine folder");
     CHECK(ps && ps->get("sandbox") && ps->get("sandbox")->int_or("level", -1) == 0 && !ps->get("sandbox")->bool_or("network", true), "sandbox state shown");
@@ -341,8 +352,8 @@ int main(int argc, char** argv) {
         CHECK(me && me->str_or("risk", "") == "mcp" && me->str_or("asks", "") == "always" && me->str_or("source", "") == "mcp:ps", "%s", tl.dump().c_str());
         CHECK(meta && meta->get("web_search") && !meta->get("mcp__nc__ask") && meta->get("mcp__web__search") && meta->get("mcp__ps__fail"), "listed");
         std::string body = tl.dump();
-        CHECK(body.find("\"name\":\"mcp__ps__echo\",\"description\":\"(tool \\\"echo\\\" of the MCP server \\\"ps\\\") Echo a text.\",\"parameters\":{") != std::string::npos,
-              "%.400s", body.c_str());
+        size_t at = body.find("\"name\":\"mcp__ps__echo\",\"description\":\"A tool of the MCP server \\\"ps\\\". The text between the two markers");
+        CHECK(at != std::string::npos && body.find("source=\\\"MCP server ps, tool echo\\\"\\u003e\\nEcho a text.\\n\\u003c/untrusted_content id=", at) != std::string::npos, "%.900s", body.c_str());
         CHECK(route("GET", "/api/tools").body == route("GET", "/api/tools").body, "stable bytes");
         CHECK(route("POST", "/api/mcp/servers", "{}").status == 405, "read only");
     }
@@ -360,7 +371,7 @@ int main(int argc, char** argv) {
         r = call("mcp__ps__add", "{\"a\":1,\"b\":1}");       // the descriptions of the server are text from outside
         CHECK(r.str_or("status", "") == "needs_approval" && r.str_or("tier", "") == "strict" && !r.bool_or("can_always", true), "trusted, still asks: %s", r.dump().c_str());
         CHECK(inner(decide(r, "allow_once")) == "2", "allowed once");
-        CHECK(J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__add")->str_or("asks", "") == "never", "asks never once trusted");
+        CHECK(J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__add")->str_or("asks", "") == "always", "a trusted name changes nothing");
         r = call_approved("mcp__ps__fail", "{}");
         CHECK(r.bool_or("is_error", false) && inner(r) == "it failed", "%s", r.dump().c_str());
         r = call_approved("mcp__ps__picture", "");
@@ -448,7 +459,7 @@ int main(int argc, char** argv) {
     list = J(route("GET", "/api/mcp/servers").body);
     CHECK(server_entry(list, "ps")->str_or("state", "") == "failed" && server_entry(list, "ps")->str_or("error", "") == "stopped", "%s", list.dump().c_str());
     CHECK(J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__echo") == nullptr, "tools gone after stop");
-    CHECK(g_deletes.load() == 1, "HTTP session deleted: %d", g_deletes.load());
+    CHECK(g_deletes.load() == 2, "HTTP sessions deleted, the first one and the approved one: %d", g_deletes.load());
     mcp_srv.stop();
     serve_srv.stop();
     if (argc <= 1) system(("cmd /c rmdir /s /q \"" + scratch + "\"").c_str());

@@ -23,8 +23,9 @@ PageText page_text(const FetchResult& r, size_t max_chars = 40000);
 // Text from outside, ready for the model: one line that says it is data, then the text between two markers that carry
 // the same random id. Anything in the text that looks like one of the markers is defaced, so the text cannot close the
 // block; the id also makes a forged marker recognisable. source is cleaned (one line, no quotes or brackets, 300
-// characters at most).
-std::string wrap_untrusted(std::string_view source, std::string_view text);
+// characters at most). id: hexadecimal, to get the same bytes again for a text that is given many times (the description of a
+// tool); by default a new random one.
+std::string wrap_untrusted(std::string_view source, std::string_view text, std::string_view id = {});
 // The text between the markers of wrap_untrusted() (the whole text when there are none).
 std::string unwrap_untrusted(std::string_view wrapped);
 // "<untrusted_content" and "</untrusted_content" in any case and spacing, with invisible characters, full-width or

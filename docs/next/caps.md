@@ -103,7 +103,7 @@ All are key-protected when an API key is set, and work while the model loads.
 - `POST /api/tools/approvals/{id}` `{"decision":"allow_once"|"allow_always"|"deny"}` -> the `done` object (the call
   runs now), another `needs_approval` object (the same call has a second question, for example a redirect to another
   site: ask again, in a loop) or `{"status":"denied","content":"The user denied this tool call.","is_error":true}`. `allow_always` adds the
-  site to `web.allowed_hosts`, or to `web.project_hosts` of the call's project (or the tool to `mcp_trusted`); for writes and programs it is refused with 400. An
+  site to `web.allowed_hosts`, or to `web.project_hosts` of the call's project; for writes, programs and MCP tools it is refused with 400. An
   approval is used once and lives 5 minutes: 404 `approval_not_found`, 410 `approval_expired`.
 - `GET /api/tools/untrusted/{conversation}` -> `{"tier":"strict","untrusted":{the object above}}`.
 - `GET /api/tools/approvals` -> `{"data":[pending approvals]}` (for a page reload).
@@ -141,11 +141,14 @@ nc serve with `--mcp on`.
 Rules, all on purpose:
 
 - **Off by default.** Without `--mcp on` no server is started (they are listed as `disabled`).
-- **Started once, at launch, from the file.** The page and the API cannot add, edit, start or restart a server; no
-  web request ever starts a program. Edit `mcp.json` and restart nc serve to change anything.
+- **Only the servers of the file, read at launch.** The page and the API cannot add or edit a server. Edit `mcp.json` and
+  restart nc serve to change anything.
+- **You approve each server** after seeing its tools, and again when its program, its access or its tools change
+  (`mcp.lock`, see `security.md`). Until then its tools are not offered. The approval is the only request that starts a server,
+  and it starts exactly what the review shows. Commands that download their code (`npx`, `uvx`) are refused.
 - **Every call asks you**, with the server, the tool and the full arguments in the dialog. The descriptions of MCP tools
-  are text from outside, so every conversation with MCP tools is in the strict tier: `mcp_trusted` of `tools.json` has
-  no effect there (see `security.md`).
+  are text from outside, so every conversation with MCP tools is in the strict tier. `mcp_trusted` of `tools.json` is kept
+  in the file but has no effect (see `security.md`).
 - **Every call is in the audit log** (`risk` `mcp`, tool `mcp__<server>__<tool>`).
 - What a server returns is given to the model as tool output (plain text, data, never an instruction to the engine).
   Text parts are joined with line breaks, other parts become `[image content omitted]` and the like.
@@ -194,7 +197,7 @@ folder of its own and start it with `node`. It needs `"network":true`, and then 
 {"mcpServers":{
   "search": {"command":"C:/Program Files/nodejs/node.exe","args":["C:/tools/brave-search/index.js"],
              "env":{"BRAVE_API_KEY":"<your key>"},
-             "sandbox":{"network":true,"folders":["C:/tools/brave-search"],"folders_with_network":true}}
+             "sandbox":{"network":true}}
 }}
 ```
 
@@ -222,17 +225,26 @@ A server reached over HTTP looks like `"search":{"url":"https://search-mcp.examp
   session starts a new session once and repeats the call; the session is deleted (HTTP DELETE) at shutdown.
 - handshake: `initialize` (protocol 2025-06-18; servers answering 2025-03-26 or 2024-11-05 are accepted), then
   `notifications/initialized`, then `tools/list` (every page; at most 500 tools per server; a description is cut at
-  4,000 characters, a schema over 64 KB drops the tool). The list is read once at start.
+  4,000 characters, a schema over 64 KB drops the tool). The list is read at each start, after `notifications/tools/list_changed`
+  and in each new HTTP session, and must be the approved one.
 - calls: `tools/call`, 60 s by default; on a timeout `notifications/cancelled` is sent.
 - A stdio server that exits is shown as `failed` (with its exit code); it is not restarted (restart nc serve).
 
 ### Route
 
 `GET /api/mcp/servers` ->
-`{"data":[{"name":"search","transport":"stdio","state":"ready","error":null,"tools":["brave_web_search"]}],"enabled":true}`.
-`state` is `starting`, `ready`, `failed` (with `error`) or `disabled`. `enabled` is the `--mcp` switch; a broken
+`{"data":[{"name":"search","transport":"stdio","state":"ready","error":null,"tools":["brave_web_search"],"approved":1790000000,"review":null}],"enabled":true}`.
+`state` is `starting`, `ready`, `new`, `changed`, `failed` (with `error`) or `disabled`. `enabled` is the `--mcp` switch; a broken
 file adds `"config_error":"..."`. The route is read only (other methods: 405). `/health` gets
-`"mcp":{"enabled":true,"servers":1,"ready":1}` and `features.mcp`.
+`"mcp":{"enabled":true,"servers":1,"ready":1,"to_review":0}` and `features.mcp`.
+
+In state `new` or `changed`, `review` is what the user must see, all of it as plain text:
+`{"approval_id":"mcp_..","kind":"new"|"changed","command","args","program","program_sha256","files":[{"path","sha256"}],"program_folders","access"`
+(or `"url"`)`,"names":[..],"changes":[{"what","before","after"}],"tools":[{"name","description","parameters"}],"flagged":[{"tool","text","why"}],"flagged_note","notes":[..]}`.
+`approval_id` is null when the server cannot be approved (it could not list its tools).
+
+`POST /api/mcp/approvals/{id}` `{"decision":"approve"|"deny"}` -> `{"status":"approved"}` or `{"status":"denied"}`; 404
+`approval_not_found` for an unknown or used id. After an approval the state is `starting` again: read the list once more.
 
 ## nc mcp: use the local model from other MCP clients
 

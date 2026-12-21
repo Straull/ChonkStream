@@ -253,7 +253,7 @@ void record_descriptions(const std::string& conversation, const Settings& s) {
     for (auto& d : defs) {
         if (!offered_now(d, s)) continue;
         std::string& t = by_server[d.source.substr(4)];
-        t += (d.description ? d.description(s) : "") + "\n\n";
+        t += net::unwrap_untrusted(d.description ? d.description(s) : "") + "\n\n";      // without the words of the engine
         tj::Value v;
         std::string e, a;
         if (d.parameters && tj::parse(d.parameters(s), v, e)) args_text(v, a);
@@ -268,9 +268,7 @@ Check default_check(const ToolDef& d, const Settings& s) {
     Check c;
     if (d.risk == "write" || d.risk == "exec") { c.ask = true; c.summary = "Run " + d.name + " (" + d.risk + ")"; }
     else if (d.risk == "mcp") {
-        bool trusted = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), d.name) != s.mcp_trusted.end();
-        c.ask = !trusted;
-        c.can_always = true;
+        c.ask = true;                             // never a rule: text of its server is in the conversation
         c.summary = "Call " + d.name + " (" + d.source + ")";
     } else if (d.risk == "network") { c.ask = true; c.can_always = false; c.summary = "Run " + d.name + " (network)"; }
     return c;
@@ -313,11 +311,9 @@ std::string tools_list_json() {
         first = false;
         tools += "{\"type\":\"function\",\"function\":{\"name\":" + tj::quoted(d.name) + ",\"description\":" +
                  tj::quoted(d.description ? d.description(s) : "") + ",\"parameters\":" + pv.dump() + "}}";
-        bool trusted = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), d.name) != s.mcp_trusted.end();
         std::string asks = d.risk == "none" || d.risk == "read" ? "never"
                          : d.risk == "write" || d.risk == "exec" ? "always"
-                         : d.risk == "network" ? "unless_allowed"
-                         : trusted ? "never" : "always";
+                         : d.risk == "network" ? "unless_allowed" : "always";
         meta += tj::quoted(d.name) + ":{\"risk\":" + tj::quoted(d.risk) + ",\"asks\":" + tj::quoted(asks) + ",\"source\":" + tj::quoted(d.source) + "}";
     }
     return "{\"tools\":" + tools + "],\"meta\":" + meta + "}}";
@@ -492,6 +488,12 @@ std::string approvals_json() {
              std::to_string(std::max(0LL, left)) + "}";
     }
     return o + "]}";
+}
+
+void audit_event(const std::string& what, const std::string& risk, const char* decision, const std::string& detail) {
+    CallCtx c;
+    c.call_id = random_id("evt_");
+    audit(settings_get(), c, what, risk, decision, detail, 0, false, 0);
 }
 
 std::string audit_json(int limit) {
@@ -697,9 +699,8 @@ void register_builtins() {
         if (s.search_provider == "mcp") {
             size_t sl = s.search_tool.find('/');
             std::string srv = s.search_tool.substr(0, sl), tool = s.search_tool.substr(sl + 1);
-            c.trust = mcp::exposed_name(srv, tool);
-            c.ask = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), c.trust) == s.mcp_trusted.end();
-            c.can_always = true;
+            c.ask = true;
+            c.can_always = false;                     // like every MCP tool: see mcp/client.cpp
             c.sends_out = true;
             c.summary = "Search the web for " + tj::quoted(q) + " through the tool \"" + tool + "\" of the MCP server \"" + srv + "\" (network)";
             c.warnings = mcp::server_warnings(srv);

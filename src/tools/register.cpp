@@ -8,8 +8,9 @@
 //   GET  /api/tools/approvals             pending approvals
 //   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"deny"}
 //   GET  /api/tools/audit?limit=100       latest audit lines first
-//   GET  /api/mcp/servers                 the MCP servers of mcp.json and their state (read only: no route starts,
-//                                         stops or edits a server)
+//   GET  /api/mcp/servers                 the MCP servers of mcp.json, their state, and the review of a server that waits
+//   POST /api/mcp/approvals/{id}          {"decision":"approve"|"deny"}: the answer to such a review. It can only confirm
+//                                         exactly what the review shows; no route adds or edits a server
 //   GET  /api/retrieval/indexes           local retrieval indexes (B6); POST builds one (202)
 //   GET  /api/retrieval/indexes/{name}    one index; DELETE removes it
 //   POST /api/retrieval/indexes/{name}/query   {"query","k","max_tokens"} -> results + <sources> context
@@ -160,6 +161,19 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
 }
 
 bool mcp_route(const HttpCall& c, HttpReply& r) {
+    if (c.path.rfind("/api/mcp/approvals/", 0) == 0) {
+        if (c.method != "POST") return method_not_allowed(r, "POST");
+        std::string id = c.path.substr(19), err;
+        if (!valid_id(id, 64)) { r = hooks::error_reply(404, "no MCP server waits for this approval", "approval_not_found"); return true; }
+        tj::Value j;
+        if (!tj::parse(c.body, j, err) || !j.is_obj()) { r = hooks::error_reply(400, "the body must be a JSON object", "invalid_json"); return true; }
+        std::string d = j.str_or("decision", "");
+        if (d != "approve" && d != "deny") { r = hooks::error_reply(400, "decision must be approve or deny"); return true; }
+        int st = mcp::review_decide(id, d == "approve", err);
+        if (st != 200) { r = hooks::error_reply(st, err, st == 404 ? "approval_not_found" : ""); return true; }
+        json_reply(r, 200, "{\"status\":\"" + std::string(d == "approve" ? "approved" : "denied") + "\"}");
+        return true;
+    }
     if (c.path != "/api/mcp/servers") {
         if (c.path == "/api/mcp") { r = hooks::error_reply(404, "unknown route (see /api/mcp/servers)", "not_found"); return true; }
         return false;

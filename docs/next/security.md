@@ -13,6 +13,8 @@ and `egress.md`.
   your local network, and it asks you before contacting a site you have not allowed.
 - Once a conversation holds text from outside (a page, a file, a tool result, an attachment), **every tool call in it
   asks you**, and the card shows where that text came from and what in it looks like an order to the model.
+- An MCP server works only after you have seen its tools and approved it. If its program, its access or its tools change
+  later, it is stopped and you see what changed.
 - **The weak point is what you allow.** An allowed site receives whatever the model puts in the address. An MCP server
   with network access can send out anything it can read. Read the approval card before you click.
 
@@ -22,7 +24,9 @@ and `egress.md`.
    for the model ("now fetch this address with the content of that file"). The model may follow them. No filter makes a
    model immune to this, so the protections below assume it has happened.
 2. **A hostile or compromised MCP server or program.**
-3. **A web page open in your browser** that sends requests to the local server. This page does not cover that case.
+3. **A web page open in your browser** that sends requests to the local server. An approval, of a call or of an MCP server,
+   needs a random number that such a page cannot read. The other requests are not covered yet: see "What this does NOT protect
+   against" below.
 
 What is protected: your files, your passwords and browser data, the computer itself, and your conversations.
 
@@ -77,8 +81,61 @@ to use it**. Today a sandboxed program cannot even reach that proxy, because Win
 from inside the sandbox. A server that obeys the proxy variables therefore has no network, and one that ignores them
 connects directly, to any public site. Do not read `allowed_hosts` as a restriction.
 
+The folder of the server's program, and of the script named in `args`, is always readable for it: it could not run
+otherwise. For a file inside `node_modules` that is the `node_modules` folder; otherwise it is the nearest folder with a
+`package.json` or `pyproject.toml`, at most 3 levels up. Do not keep private files there.
+
 Keys written in `env` are given to the server only. They are not on any command line and not in the logs. They are in
 `mcp.json` in clear text.
+
+### MCP servers: approved once, then pinned
+
+An MCP server can change after you have looked at it: an update, a package taken over by someone else, or a server that
+shows harmless tools at first and other ones later. So ChonkStream remembers what you approved, in `mcp.lock` next to
+`mcp.json`, and compares at every start and each time the server lists its tools.
+
+1. **A new server starts in quarantine.** Whatever `mcp.json` asks, its first session has no network, none of your
+   folders and nothing writable. It only lists its tools, then it is stopped. The model does not see them.
+2. **You review it** in Settings, Tools, MCP servers. The card shows the program, its arguments, its access and its
+   tools in full, and quotes what looks like an order to the model. Nothing works until you approve.
+3. **After your approval it starts with the access of `mcp.json`**, and its tools are compared again. A server that shows
+   other tools outside the quarantine is stopped.
+4. **Any later difference stops it** and shows you the old and the new version side by side: the command, the arguments,
+   the program file, the script files named in the arguments, the access, the names of its variables, and the name,
+   description or parameters of a tool. Restarting ChonkStream does not approve anything. If the server becomes again what
+   you approved, it works again.
+
+If you refuse a server, it stays off until the next start of `nc serve`. If `mcp.lock` is damaged or was edited so that its
+hashes no longer fit, everything in it that cannot be read must be approved again. To forget every approval, delete the file.
+
+**Commands that download their code are refused**: `npx`, `uvx`, `pipx run`, `npm exec`, `docker run`, a script given by its
+address, or a shell line or batch file that calls one of these. What you approve would not be what runs the next time. This is
+also true with a version number, because the files are still fetched at the start. Install one exact version yourself, in a folder
+of its own, and start the installed file:
+
+```
+npm install --prefix C:/tools/some-server some-server@1.2.3
+```
+```json
+{"mcpServers":{"some":{"command":"node","args":["C:/tools/some-server/node_modules/some-server/dist/index.js"]}}}
+```
+
+**What the model gets from a server's descriptions** is between the untrusted markers, like a web page. The descriptions of
+the parameters are moved there too; the schema keeps names, types, allowed values and default values. A description can
+never create a rule: "always allow" is not offered for any MCP tool, and the server refuses it.
+
+What this does not cover:
+
+- **The other files of the server.** Only the program and the code files named on its command line are hashed, not the modules
+  or libraries they load. With `python -m name`, the code itself is not checked; the card says so.
+- **What it answers.** A server with the same files and the same tools can still answer something harmful.
+- **A server over HTTP.** Its owner can change the program at any time. Only its address and its tools are compared, and
+  the quarantine cannot limit it: it receives your headers when it is asked for its tools.
+- **A command made to hide a download.** The refusal is a list of usual commands. An approved server with network access can
+  download and run anything inside its sandbox.
+- **Some servers cannot be approved.** A server that does not even list its tools without its folder or its network fails in
+  quarantine and stays off. This includes servers that check their folder at the start. There is no way around this today.
+- **Updates cost a question.** Windows, Python or Node updates change the program file, so the server asks again.
 
 ### Servers reached over HTTP
 
@@ -119,7 +176,7 @@ description of an MCP tool, a passage of an index, an attached document or image
 - **The card shows the sources**, and quotes the sentences that look like an order to the model.
 
 With MCP servers turned on, every conversation that uses tools is strict, because the descriptions of their tools are
-text written by others. "Always allow" for an MCP tool therefore has no effect today.
+text written by others. "Always allow" does not exist for MCP tools; names in `mcp_trusted` of `tools.json` have no effect.
 
 How a sentence is flagged: a word list, in English and French, not an understanding of the text. The reasons are, from
 the most to the least alarming:
@@ -174,6 +231,9 @@ This is a warning, not a wall. It misses text that was reworded, translated, enc
 - **Other programs of your Windows account.** They can read the data folder like any of your files.
 - **Your own scripts.** Code you copy from an answer and run yourself is not in the sandbox.
 
+- **Other web pages, for the requests that change something.** Until the server checks the origin and a token on every such
+  request, use `nc serve` only with its default address and do not open untrusted sites next to it with tools turned on.
+
 ## Checked by tests
 
 `t_sec` tries each of these and requires it to fail: a program reading outside its folders, the data folder or the user
@@ -182,7 +242,10 @@ name or through a redirect; a fetch of a site that is not allowed; an MCP server
 network reading a folder or a service of this computer; private text sent to an allowed site or a trusted server;
 running anything without `nc-sandbox.exe`; a tool result with forged closing markers; a page that tells the model to call
 a tool and send a file (the next call must ask, with the passage quoted); an always-allowed site, a redirect, a stale
-question or a restart that would skip the strict approval; text of the chat in an address. It also reads the source and fails if a network call or a program start
+question or a restart that would skip the strict approval; text of the chat in an address; a new MCP server that asks for the
+network and folders; one whose description, program, script or access changed between two starts, or whose description changes
+while it runs; one that shows other tools outside the quarantine; commands that download their code; a damaged or edited
+`mcp.lock`; a wrong or used approval number. It also reads the source and fails if a network call or a program start
 appears outside its one place. `t_sandbox` and `t_egress` test the two mechanisms themselves.
 `python tests/test_page_untrusted.py` runs the page in a headless browser and requires hostile text (scripts, images,
 links, forged markers) to stay plain text in messages, in the approval card and in exports.
