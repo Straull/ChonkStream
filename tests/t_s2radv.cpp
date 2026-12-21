@@ -27,8 +27,8 @@
 //   T4  a VRAM hand-over forced by the cache growth of the ingestion itself (simulated pressure): the slab shrinks inside
 //       Engine::ingest before the pass plans; the state equals the twin's.
 //   T7  the --ingest-keep-gb option of nc (child processes of build\nc.exe on tk; skipped when nc.exe is not built,
-//       --no-t7): default 1.5 in the run report and the pass runs; 0.5 accepted; 0.4 and nan rejected at start; a
-//       value larger than the RAM refuses the pass (token steps) with the warning that names the remedy; nc help lists it.
+//       --no-t7; --nc PATH runs another nc.exe): default 1.5 in the run report and the pass runs; 0.5 accepted;
+//       0.4 and nan rejected at start; a value larger than the RAM refuses the pass (token steps) with the warning that names the remedy; nc help lists it.
 // Prints "ALL: PASS" and returns 0.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -146,6 +146,7 @@ struct Rig {
         const ModelConfig& c = ck.cfg;
         EngineOptions eo;
         eo.verbose = false;
+        eo.ffn1 = getenv("NC_TEST_FFN1") != nullptr;     // the whole suite on the single-launch FFN (column-stored matrices)
         eo.max_ctx = ro.ctx;
         eo.kv_fp8 = m.kv8;
         eo.iq_fp8 = m.iq8;
@@ -298,8 +299,11 @@ int main(int argc, char** argv) {
     if (!root) die("NC_ROOT not set (dot-source env.ps1)");
     const std::string g_root = root;
     const std::string scratch = argc >= 2 ? argv[1] : g_root + "\\build\\s2r";
+    if (getenv("NC_TEST_FFN1") && !(argc >= 2 && !strcmp(argv[1], "--child-fit")))
+        printf("NC_TEST_FFN1 is set: every engine of this run uses the single-launch FFN (EngineOptions::ffn1)\n");
     int n_seeds = 3;
     bool skip_t4 = false, only_t5 = false, skip_t5 = false, skip_t7 = false;
+    std::string nc_arg;          // --nc <path>: the nc.exe T7 runs (default build\\nc.exe)
     // T5 child: an engine whose VRAM reserve leaves exactly (the pass's planned VRAM + slack) free; the ingestion must
     // either run or be refused (token steps), never die.   --child-fit <ckpt dir> <tokens> <slack KB> [<tier>]
     if (argc >= 5 && !strcmp(argv[1], "--child-fit")) {
@@ -324,6 +328,7 @@ int main(int argc, char** argv) {
         Checkpoint ck = Checkpoint::open(dir);
         EngineOptions eo;
         eo.verbose = false;
+        eo.ffn1 = getenv("NC_TEST_FFN1") != nullptr;
         eo.max_ctx = 512;
         eo.kv_grow = true;
         eo.slab_chunk_slots = 4;
@@ -361,6 +366,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--only-t5")) only_t5 = true;
         else if (!strcmp(argv[i], "--no-t5")) skip_t5 = true;
         else if (!strcmp(argv[i], "--no-t7")) skip_t7 = true;
+        else if (!strcmp(argv[i], "--nc") && i + 1 < argc) nc_arg = argv[++i];
     }
     gpu::init();
     // ---------------------------------------------------------------------------------------------- T5 plan vs allocation
@@ -740,7 +746,7 @@ int main(int argc, char** argv) {
     gpu::sync();
 
     // ---------------------------------------------------------------------------------------------- T7 --ingest-keep-gb
-    const std::string nc_exe = g_root + "\\build\\nc.exe";
+    const std::string nc_exe = nc_arg.empty() ? g_root + "\\build\\nc.exe" : nc_arg;
     if (skip_t7) {
         printf("T7 skipped (--no-t7)\n");
     } else if (GetFileAttributesA(nc_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {

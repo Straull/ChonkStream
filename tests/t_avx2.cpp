@@ -8,7 +8,12 @@
 //   5. Thread-count (1 / 3 / 7) and batch-order independence of AVX2 evaluate_each
 //   6. direct.cpp (mv_mxfp4_avx2 vs scalar tolerance + vs mv_mxfp4_avx512 bit-for-bit on AVX-512 CPUs)
 //   7. sampler.cpp (argmax + filter + sample: AVX2 vs scalar reference + vs AVX-512 bit-for-bit on AVX-512 CPUs)
-//   8. Forcing the AVX2 path via NC_CPU_KERNEL=avx2 (in-process and in a child process from cold startup)
+//   8. Forcing the AVX2 path via NC_CPU_KERNEL=avx2 (in-process and in a child process from cold startup); the kernel
+//      is kept by CpuExperts::reset_pool; the compact records (AVX-512 only) are refused on the AVX2 path
+//   9. The pool's start / join split (ek::Pool::evaluate_each_start / _join, used by the doorbell and the early start of
+//      the CPU experts): AVX2 and AVX-512, 1 / 3 / 7 threads, other work between start and join, against
+//      canon::eval_canonical, against the one-call evaluate_each and across the two kernels, bit for bit; the same
+//      through CpuExperts::evaluate_each_start / _join
 //
 // No GPU and no checkpoint files needed. Prints "ALL: PASS" and exits 0 on success.
 //   build: & .\build.ps1 t_avx2   ->  build\t_avx2.exe
@@ -21,6 +26,7 @@
 #include "../src/cpu/cpuexp.h"
 #include "../src/cpu/cpuexp_avx2.h"
 #include "../src/cpu/cpuexp_avx512.h"
+#include "../src/cpu/compact.h"
 #include "../src/cpu/expert_kernel.h"
 #include "../src/cpu/expert_kernel_avx2.h"
 #include "../src/model/direct.h"
@@ -467,7 +473,7 @@ static int run_child_force_avx2() {
         return 2;
     }
     CpuExperts ce(nano_cfg(), 2);
-    if (!ce.fast() || strcmp(ce.kernel_name(), "AVX2") != 0) {
+    if (!ce.fast() || strcmp(ce.kernel_name(), "AVX2") != 0 || ce.avx512()) {
         fprintf(stderr, "child: expected fast AVX2, got fast=%d kernel=%s\n", (int)ce.fast(), ce.kernel_name());
         return 3;
     }
@@ -500,6 +506,10 @@ static void test_force_avx2_env(const char* argv0) {
         CpuExperts ce(nano_cfg(), 1);
         report("NC_CPU_KERNEL=avx2 forces AVX2 in CpuExperts (in-process)", ok_inproc && ce.fast() && strcmp(ce.kernel_name(), "AVX2") == 0,
                strf("(hw_avx512=%d, forced=%d, kernel=%s)", (int)cpu_has_avx512(), (int)cpu_avx2_forced(), ce.kernel_name()));
+        report("forced AVX2: no compact records (CpuExperts::avx512() false)", !ce.avx512());
+        report("cx::alt_kernel() exists iff the processor has AVX-512", (nc::cx::alt_kernel() != nullptr) == cpu_has_avx512());
+        ce.reset_pool(2, false);
+        report("forced AVX2: reset_pool keeps the AVX2 kernel", ce.fast() && strcmp(ce.kernel_name(), "AVX2") == 0 && !ce.avx512());
     }
     _putenv_s("NC_CPU_KERNEL", saved.c_str());
     cpu_refresh_dispatch();
@@ -527,6 +537,81 @@ static void test_force_avx2_env(const char* argv0) {
            strf("(exit=%lu)", (unsigned long)code));
 }
 
+// ------------------------------------------------------------------------------------------------ 9. pool start / join
+static void test_start_join() {
+    const int L = ek::NI, F = ek::NH, N = 5;
+    std::mt19937_64 rng(9191);
+    std::vector<std::vector<u8>> can;
+    can.push_back(rand_record(L, F, rng, 0, 3));
+    can.push_back(rand_record(L, F, rng, 61, 126));
+    can.push_back(rand_record(L, F, rng, 120, 135));
+    can.push_back(rand_record(L, F, rng, 0, 254));
+    can.push_back(can[1]);                                            // a duplicate in the call
+    std::vector<u8*> recs((size_t)N);
+    std::vector<const u8*> rp((size_t)N);
+    for (int k = 0; k < N; k++) {
+        recs[(size_t)k] = (u8*)aligned_malloc(ek::RECORD_BYTES, 64);
+        convert_fast_avx2(can[(size_t)k].data(), recs[(size_t)k], true);
+        rp[(size_t)k] = recs[(size_t)k];
+    }
+    auto xs = make_adversarial_inputs(L, rng);
+    std::vector<std::vector<f32>> ref(xs.size(), std::vector<f32>((size_t)N * L));
+    for (size_t xi = 0; xi < xs.size(); xi++)
+        for (int k = 0; k < N; k++) canon::eval_canonical(can[(size_t)k].data(), L, F, 16.0f, xs[xi].data(), ref[xi].data() + (size_t)k * L);
+    std::vector<ek::Kernel> kernels = {ek::Kernel::AVX2};
+    if (cpu_has_avx512()) kernels.push_back(ek::Kernel::AVX512);
+    std::vector<std::vector<f32>> by_kernel;                          // [kernel] all inputs' rows, 3 threads
+    for (ek::Kernel kn : kernels) {
+        const char* kname = kn == ek::Kernel::AVX2 ? "AVX2" : "AVX-512";
+        int bad_ref = 0, bad_one = 0, bad_flag = 0;
+        std::string det;
+        std::vector<f32> keep;
+        for (int th : {1, 3, 7}) {
+            ek::Pool::Options po; po.threads = th; po.pin = false; po.kernel = kn;
+            ek::Pool p(po);
+            for (size_t xi = 0; xi < xs.size(); xi++) {
+                std::vector<f32> ys((size_t)N * L, -7.0f), y1((size_t)N * L, -9.0f);
+                std::vector<f32*> os((size_t)N), o1((size_t)N);
+                for (int k = 0; k < N; k++) { os[(size_t)k] = ys.data() + (size_t)k * L; o1[(size_t)k] = y1.data() + (size_t)k * L; }
+                p.evaluate_each_start(xs[xi].data(), rp.data(), nullptr, nullptr, N, os.data());
+                bad_flag += !p.started();
+                volatile double sink = 0;                             // other work on the caller between start and join
+                for (int i = 0; i < 20000 * (int)(xi % 4); i++) sink = sink + std::sqrt((double)i);
+                ek::Stats st{};
+                p.evaluate_each_join(&st);
+                bad_flag += p.started();
+                p.evaluate_each(xs[xi].data(), rp.data(), N, o1.data());
+                const long d = first_diff(ref[xi].data(), ys.data(), ys.size());
+                if (d >= 0 && bad_ref++ == 0) det = strf("(%d threads, input %zu, idx %ld)", th, xi, d);
+                bad_one += first_diff(y1.data(), ys.data(), ys.size()) >= 0;
+                if (th == 3) keep.insert(keep.end(), ys.begin(), ys.end());
+            }
+        }
+        report(strf("%s start/join == canon::eval_canonical (1/3/7 threads)", kname).c_str(), bad_ref == 0, det);
+        report(strf("%s start/join == evaluate_each, started() flag", kname).c_str(), bad_one == 0 && bad_flag == 0);
+        by_kernel.push_back(keep);
+    }
+    if (by_kernel.size() == 2)
+        report("start/join AVX2 == AVX-512 (bit-for-bit)", by_kernel[0].size() == by_kernel[1].size() &&
+               first_diff(by_kernel[0].data(), by_kernel[1].data(), by_kernel[0].size()) < 0);
+    else printf("%-64s SKIP (no AVX-512 on this CPU)\n", "start/join AVX2 == AVX-512 (bit-for-bit)");
+    // CpuExperts::evaluate_each_start / _join on the dispatched kernel (this process's NC_CPU_KERNEL)
+    {
+        CpuExperts ce(nano_cfg(), 3);
+        int bad = 0;
+        for (size_t xi = 0; xi < xs.size(); xi++) {
+            std::vector<f32> ys((size_t)N * L, -7.0f);
+            std::vector<f32*> os((size_t)N);
+            for (int k = 0; k < N; k++) os[(size_t)k] = ys.data() + (size_t)k * L;
+            ce.evaluate_each_start(xs[xi].data(), rp.data(), nullptr, nullptr, N, os.data());
+            ce.evaluate_each_join();
+            bad += first_diff(ref[xi].data(), ys.data(), ys.size()) >= 0;
+        }
+        report(strf("CpuExperts start/join (%s) == canon::eval_canonical", ce.kernel_name()).c_str(), bad == 0);
+    }
+    for (u8* q : recs) aligned_free(q);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "--child-force-avx2") == 0) return run_child_force_avx2();
     printf("CPU dispatch: hw_avx512=%d, active=%s, forced_avx2=%d\n",
@@ -537,6 +622,7 @@ int main(int argc, char** argv) {
     test_direct();
     test_sampler();
     test_force_avx2_env(argv[0]);
+    test_start_join();
     printf("%d checks, %d failed\n%s\n", g_checks, g_fail, g_fail ? "ALL: FAIL" : "ALL: PASS");
     return g_fail ? 1 : 0;
 }

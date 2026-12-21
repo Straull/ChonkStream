@@ -113,6 +113,74 @@ struct EngineOptions {
     bool rank_sum = true;
     // reset() grows the expert slab back towards its initial size when VRAM is free again (regrow_slab)
     bool regrow = true;
+    // ---- early submission of a MoE block's post-expert kernels (schedule D). Once provider.finish has written the CPU
+    // experts' rows, the engine queues the routed sum + latent norm, the up projection and the FFN write fused with the
+    // next block's reads. The driver batches launches in user mode (engine.cpp "driver queue flush"), so without
+    // early_flush they reach the GPU only with the next block's router, mixer and shared expert at that block's flush
+    // before its router wait. early_flush submits them at once (gpu::flush) in every MoE block that had CPU work. Same
+    // kernels, same order, same stream: only the time of the submission changes, every result is bit-identical.
+    bool early_flush = false;
+    // ---- measurement: the GPU idle time around the post-expert kernels (schedule D, MoE blocks with CPU work). Timing
+    // events behind the GPU experts (A), in front of the post-expert kernels (B), behind them (C) and in front of the next
+    // kernel (R); host clock from the end of provider.finish to the next submission of the queue. EngineStats::gap.
+    // Adds 4 event records and 1 event query per such block: for measurement only.
+    bool gap_probe = false;
+    // ---- two-pass certified output head (src/gpu/head2.h, docs/DESIGN.md "Two-pass certified output head"). With 12-bit
+    // packing on, the head is stored as two complementary planes (same VRAM as its packed copy); step_cands then runs a
+    // coarse pass over the 8-bit plane with a proven per-row error bound, re-scores exactly every row that can still
+    // matter to the sampler and returns those rows' exact logits (the bits of the full pass). Every other use of the
+    // logits (step, fetch_logits, trace) runs the full pass on the two planes, bit-identical to the packed mat-vec.
+    // Falls back to the full pass + gpu::logits_cand when the selection is void (non-finite hidden state, bound not
+    // finite) or holds more than 65,536 rows. Such a step (and one with more than cand_cap candidates) has paid the
+    // coarse pass for nothing, so the next 1, 2, 4 .. 32 candidate steps with the same delta run the full pass directly
+    // (the same result either way) until a step's candidates come from the two passes again. false, or packing off, or
+    // a head that is not eligible: the earlier path.
+    bool head2 = false;
+    // check every two-pass step against the full pass (die() on any difference): the re-scored logits bit for bit, the
+    // maximum, and that every row the candidate rule keeps on the full row was selected. Slower (one more full pass).
+    bool head2_verify = false;
+    // ---- single-launch FFN (src/gpu/linear.h "SINGLE-LAUNCH FFN"): the second matrix of every FP8 dense FFN and
+    // shared expert is uploaded by columns (same VRAM, no second copy) and each such FFN runs as ONE launch that does
+    // not read the columns whose hidden unit is +0. Bit-identical outputs (every token, every batch size); the
+    // layer-major ingestion pass reads a row-major copy of the current block's matrix, made in its decode buffer.
+    // Fixed at construction. false: the two-launch kernels on row-major matrices, as before.
+    bool ffn1 = false;
+    // ---- doorbell with queue-ahead (engine.cpp "doorbell", docs/DESIGN.md "Doorbell"). Schedule D, rank-order sum,
+    // flush on, outside trace mode and time_attn: in a MoE block with CPU work that is followed by another MoE block in
+    // the step, with only blocks without feed-forward in between (Nano: every such pair; a dense feed-forward block in
+    // between keeps the order without the doorbell), the engine queues and submits, BEFORE provider.finish_y, the kernels
+    // that follow it up to that MoE block's shared expert (routed sum + latent norm behind a GPU gate, up projection,
+    // FFN write, the blocks in between, the next router, its readback, mixer and shared expert), while the CPU pool
+    // already evaluates the RAM residents (ExpertProvider::start_y). When finish_y returns the host releases the gate
+    // with one store. Same kernels, same arguments, same order, same stream: only the submission time changes; every
+    // result is bit-identical. A gate that is not released within bell_limit_us gives up: the kernels behind it that
+    // change state do nothing (gpu::set_run_if) and the host queues the same kernels again without the gate. Changeable
+    // between steps (set_bell).
+    bool bell = false;
+    int bell_limit_us = 4000;  // longest wait of one gate on the GPU (1 .. 100000)
+    int bell_sleep_ns = 0;     // GPU sleep between two polls of the doorbell (0 = poll back to back)
+    int bell_blocks = 0;       // which MoE blocks with CPU work take the doorbell: 0 = all, 1 = only those without a demand
+                               // read (ExpertProvider::pending_misses() == 0), 2 = only those with one (measurement)
+    bool bell_one_submit = true;   // the GPU experts and the gated batch in ONE submission (one flush after the batch); false:
+                                   // the experts are submitted first (flush) and the batch in a second submission
+    // fault injection (tests only), applied to every bell_fault_every-th gated block: 1 = the doorbell is written
+    // bell_fault_ms after provider.finish_y returned; 2 = it is never written; 3 = std::runtime_error is thrown between
+    // the queueing and the release; 4 = the process exits (code 3) there; 5 = bell_fault_ms of host delay BEFORE
+    // finish_y (CPU experts or a demand read that take that much longer). NEGATIVE CONTROLS of the tests (they must
+    // change results): 6 = never written AND the batch queued without the run-if word (the kernels behind a gate that
+    // gave up run on stale data); 7 = written BEFORE finish_y (the gate may pass before the CPU rows are there);
+    // 8 = never written AND the shared expert's output kept in one buffer. 9 = the process exits (code 3) right after
+    // the batch was submitted, before finish_y: a gate is armed and the CPU pool's helpers are evaluating
+    int bell_fault = 0;
+    double bell_fault_ms = 0;
+    int bell_fault_every = 1;
+    // ---- early start of the CPU experts (schedule D, rank-order sum). In a MoE block with CPU work, the CPU pool's
+    // helpers start on the block's RAM residents (ExpertProvider::start_y) right after the routing, before the GPU experts
+    // are queued and submitted and before the lookahead's host part; without it they start where the doorbell starts
+    // them (bell on, gated blocks) or inside provider.finish_y. provider.finish_y joins them as before. Every row is
+    // computed by the same canonical arithmetic into the same place: results are bit-identical. Changeable between steps
+    // (set_early_cpu). EngineStats::early_cpu counts the blocks.
+    bool early_cpu = false;
 };
 
 // Candidates of the last step_cands (gpu::logits_cand): every id whose logit is >= max + delta - slack, ascending.
@@ -174,9 +242,50 @@ struct EngineStats {
     // GPU candidate path: steps that used it, those that needed the full row afterwards, candidates downloaded
     u64 launches = 0;
     u64 cand_steps = 0, cand_fit = 0, cand_full = 0, cand_total = 0;
+    // two-pass head: steps that ran the coarse pass, rows re-scored exactly, full-pass fallbacks (more selected rows
+    // than the selection holds / void selection), steps checked by head2_verify, candidate steps that ran the full pass
+    // directly after a fallback (not counted in h2_steps); h2_hist[k]: steps with 2^(k-1) < rows <= 2^k re-scored
+    // (k = 0: 1 row)
+    u64 h2_steps = 0, h2_rows = 0, h2_full_cap = 0, h2_full_flag = 0, h2_verified = 0, h2_skipped = 0;
+    static constexpr int H2H = 20;
+    u64 h2_hist[H2H] = {};
     int sched = 1;
     bool fuse = true, fuse_db = false;
+    bool ffn1 = false;                       // some FFN runs as one launch on a column-stored W2 (EngineOptions::ffn1)
     u64 ranked_blocks = 0;                   // MoE block evaluations done with the rank-order sum
+    u64 early_cpu = 0;                       // MoE blocks whose CPU experts were started right after the routing (EngineOptions::early_cpu)
+    // EngineOptions::gap_probe: per MoE block with CPU work (schedule D), GPU clock from timing events, host clock from
+    // QueryPerformanceCounter. "late": the GPU had finished everything queued before the routed sum (event A done) when
+    // provider.finish returned.
+    struct GapStats {
+        u64 blocks = 0, late = 0;            // blocks measured; of which late
+        double idle_before_us = 0;           // GPU idle between A (GPU experts done) and B (post-expert kernels start)
+        double idle_before_late_us = 0;      // ... of which in late blocks
+        double post_us = 0;                  // GPU time of the post-expert kernels (B -> C)
+        double idle_after_us = 0;            // GPU idle between C (post-expert kernels done) and R (the next kernel starts)
+        double host_delay_us = 0;            // host: provider.finish returned -> the next submission of the queue
+        double host_delay_late_us = 0;       // ... of which in late blocks
+        // host time inside the submissions of MoE blocks (schedule D): the flush before the router wait, the flush after
+        // the GPU experts, the early flush (every MoE block of the probed steps, not only the measured ones)
+        u64 n_flush_wait = 0, n_flush_experts = 0, n_flush_early = 0;
+        double flush_wait_us = 0, flush_experts_us = 0, flush_early_us = 0;
+        static constexpr int NH = 6;         // idle_before per block: < 5, < 10, < 20, < 50, < 200, >= 200 us
+        u64 hist[NH] = {};
+        u64 bell_blocks = 0;                 // measured blocks that were behind a doorbell gate (their idle_before includes
+                                             // the gate's wait, their post time excludes it; host delay = finish -> doorbell)
+    } gap;
+    // EngineOptions::bell
+    struct BellStats {
+        u64 gates = 0;                       // gated batches (MoE blocks with CPU work followed by a MoE block in the step)
+        u64 given_up = 0;                    // gates that reached their time limit; the batch was queued again without a gate
+        u64 faults = 0;                      // injected faults (EngineOptions::bell_fault)
+        double spin_us = 0;                  // GPU time the gates waited for the doorbell
+        static constexpr int NH = 7;         // wait per gate: < 2, < 5, < 20, < 50, < 200, < 1000, >= 1000 us
+        u64 hist[NH] = {};
+        double queue_us = 0;                 // host time queueing and submitting the gated batches (the CPU pool works meanwhile)
+        double release_us = 0;               // host: provider.finish_y returned -> doorbell written
+        double redo_us = 0;                  // host time queueing the batches again after a gate gave up
+    } bell;
     double total() const { double s = 0; for (double v : sec) s += v; return s; }
 };
 // Per-token breakdown (ms per token for every phase, total, total without provider.finish, pair counters).
@@ -215,6 +324,7 @@ struct IngestOptions {
     int seg_max = 65536;
     int gemm_order = 1;        // 0 = seq (one fma chain per output), 1 = mv (the token engine's mat-vec order; the default:
                                // far closer to token steps, docs/DESIGN.md section 2)
+    size_t col_cap = (size_t)16 << 20;   // prefill::Options::col_cap (EngineOptions::ffn1: row copy of a column-stored matrix)
     int bank_sets = 1;         // sets of n_experts bank slots (1, or 2: next block's records staged during the current one)
     bool src_vram = true;      // provider with an ingestion source: slab residents read in place
     bool src_ram = true;       // ... RAM residents converted on the host instead of read from the SSD
@@ -223,6 +333,15 @@ struct IngestOptions {
     // flight, 24 buffers (642 MB pinned, as the module's default). Measured (docs/DESIGN.md section 2): 4K 5.37-5.40 s against
     // 5.57 s (scattered needed sets: more small requests in flight), 16K 9.26-9.66 against 9.44-9.77 s
     int io_inflight = 8, io_buffers = 24, io_run_records = 8;
+    // Graded reader (`nc --ingest-budget graded`, the nc default; false = the fixed reader above, exactly the earlier
+    // engine). Only when the reader above is the default 8 / 24 / 8: if the RAM available does not leave host_keep_ram_gb
+    // next to what the pass plans (both host checks below), the smaller readers 8 / 16 / 8, 8 / 12 / 4 and 4 / 8 / 2
+    // (reads in flight / buffers / records per buffer: 0.60, 0.40, 0.15 and 0.05 GiB of pinned ring for canonical
+    // records of 3.34 MB) are planned in that order and the first that fits runs; the pass is refused only when none
+    // does. The reader changes where and when records are read, never what the pass computes: identical results.
+    // IngestStats::io_* report the reader that ran (or the last one tried when the pass was refused).
+    bool io_graded = false;
+    double debug_ram_avail_gb = 0;   // tests only: > 0 replaces the measured available RAM in the host checks
     // free VRAM required ON TOP of the pass's plan (Plan::vram_needed = its buffers + the reserve) before it
     // runs: the driver rounds every allocation up and the desktop shares the GPU, and an allocation of the pass that
     // does not fit above the reserve is fatal (engine.cpp "DEFECT FIXED"). 128 MB = a little more than one slab chunk.
@@ -240,12 +359,16 @@ struct IngestStats {
     int status = 0;            // 1 = ingested, 0 = not run (reason in note: the caller feeds the tokens by step()), -1 = cancelled
     std::string note;
     int tokens = 0, segments = 0, segment = 0, bank_sets = 0;
+    // SSD reader of the pass (the last one planned): reads in flight, buffers, records per buffer; io_level = its index in
+    // the graded list (0 = the default reader; -1 = a reader fixed by the caller other than the default)
+    int io_inflight = 0, io_buffers = 0, io_records = 0, io_level = -1;
     double sec = 0;            // whole call
     double sec_prepare = 0;    // quiesce + cache commit + plan + slab shrink
     double sec_pass = 0;       // Prefill::run
     double sec_after = 0;      // slab regrow + provider (counts, refill)
     double sec_wait_reads = 0;
     double sec_decode = 0, sec_route = 0, sec_host = 0;   // pass parts: packed-12 decode, host routing, RAM-record conversions (sum)
+    u64 col_copies = 0;        // row-major copies of column-stored FFN matrices made by the pass (prefill::Stats::col_copies)
     double sec_gpu_idle_reads = 0;                        // part of sec_wait_reads with the GPU idle
     u64 bytes_read = 0;        // from the SSD (sector supersets)
     u64 rec_ssd = 0, rec_ram = 0, rec_vram = 0;      // expert records taken from the SSD, from the RAM arena, read in place in VRAM
@@ -334,6 +457,9 @@ class Engine {
 
     const ModelConfig& cfg() const { return cfg_; }
     const EngineOptions& options() const { return opt_; }
+    // two-pass output head (EngineOptions::head2): in use, or why not ("off", "packing off", the eligibility reason)
+    bool head2_active() const { return h2_on_; }
+    const std::string& head2_status() const { return h2_why_; }
     int n_run() const { return n_run_; }               // number of blocks actually run
     EngineStats& stats() { return stats_; }
     void reset_stats();
@@ -357,6 +483,29 @@ class Engine {
     // registrations, other processes). Returns the slots given up.
     int ensure_free(size_t bytes = 0);
 
+    // ---- options that may change between steps of a loaded engine (measurement: `nc abbench`); everything else is
+    // fixed at construction. None of them changes a result (see EngineOptions).
+    void set_sched(int sched);                         // 0 = old, 1 = D
+    void set_fuse(bool on) { opt_.fuse = on; stats_.fuse = on; }
+    void set_flush(bool on) { opt_.flush = on; }
+    void set_early_flush(bool on) { opt_.early_flush = on; }
+    void set_bell(bool on) { opt_.bell = on; }           // EngineOptions::bell
+    void set_early_cpu(bool on) { opt_.early_cpu = on; } // EngineOptions::early_cpu
+    void set_bell_limit_us(int us);                      // EngineOptions::bell_limit_us (1 .. 100000)
+    void set_bell_fault(int mode, double ms, int every);   // EngineOptions::bell_fault* (tests)
+    void set_bell_one_submit(bool on) { opt_.bell_one_submit = on; }
+    void set_bell_blocks(int which) { if (which < 0 || which > 2) die("engine: bell_blocks = %d (0, 1, 2)", which); opt_.bell_blocks = which; }
+    void set_gap_probe(bool on);
+    // P of the routing lookahead (depth 1), 1 .. the P the engine was built with (its buffers); 0 is not allowed here:
+    // set_lookahead(false) pauses it. The second prediction's P (lookahead_depth 2) stays the lookahead2 given at
+    // construction, or follows p when none was given (< 0), whatever calls came before
+    void set_lookahead_p(int p);
+    int  lookahead_p_max() const;
+    // brings the expert slab to exactly n slots (a chunk boundary, at most its size at construction): vacated and released
+    // as by a hand-over, or grown while vram_reserve stays free (then the provider takes the new slots: set_vram_grow).
+    // Between steps. Returns the slots now (less than n when the VRAM did not allow the growth).
+    int  slab_to(int n);
+
     // ---- validation
     void set_trace(bool on) { opt_.trace = on; }       // switch trace mode between steps (the checker's untraced pass)
     void set_time_attn(bool on) { opt_.time_attn = on; }   // EngineOptions::time_attn between steps (measurement)
@@ -373,6 +522,8 @@ class Engine {
     struct Impl;
     int next_reads(int b, bool want_logits, void* reads);    // up to 4 reads (2 + folded lookahead reads)
     const f32* step_impl(int token, bool want_logits, bool cands, f32 delta);
+    void head_full_();                  // the logits row of the current hidden state into the device logits buffer
+    void h2_verify_(f32 delta);         // EngineOptions::head2_verify
     void tr(const std::string& key, unsigned long long src, size_t n);
     void reset_state();
     void kv_commit(int tokens);                        // commit the caches for `tokens` rows (may hand VRAM over)
@@ -397,6 +548,11 @@ class Engine {
     KvStats kv_;
     LogitCands cands_;
     int logits_state_ = 0;     // 0 = the last step has no logits, 1 = on the host (h_logits), 2 = on the GPU only (step_cands)
+    bool h2_on_ = false;
+    std::string h2_why_ = "off";
+    bool h2_partial_ = false;  // logits_state_ 2 after a two-pass step: the device logits row is NOT computed (fetch_logits runs the full pass)
+    int h2_skip_ = 0, h2_backoff_ = 0;   // candidate steps left that skip the coarse pass / the length of the last skip (0, 1, 2 .. 32)
+    f32 h2_skip_delta_ = 0.0f;           // the delta those steps were counted for (another delta starts afresh)
     bool in_ingest_ = false;   // inside the pass: a slab hand-over must not happen (dies)
 };
 

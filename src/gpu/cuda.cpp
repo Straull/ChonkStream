@@ -3,6 +3,8 @@
 #include <immintrin.h>
 #include <type_traits>
 #include <atomic>
+#include <mutex>
+#include <stdlib.h>
 
 namespace nc::gpu {
 
@@ -85,8 +87,92 @@ static void ck(CUresult r, const char* what) {
 }
 #define CK(call) ck((call), #call)
 
+// ---- driver kernel cache (cuda.h, set_kernel_cache)
+static std::vector<std::string> g_kc_cand;   // candidate folders, UTF-8; empty = leave the driver's default
+static u64 g_kc_max = 0;
+static std::string g_kc_dir, g_kc_desc = "driver default (not configured)";
+
+void set_kernel_cache(const std::vector<std::string>& candidates, u64 max_bytes) {
+    NC_CHECK(!g_init, "gpu::set_kernel_cache() must be called before gpu::init()");
+    g_kc_cand = candidates;
+    g_kc_max = max_bytes;
+}
+std::string kernel_cache_dir() { return g_kc_dir; }
+std::string kernel_cache_desc() { return g_kc_desc; }
+
+static std::wstring kc_wide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+static std::string kc_env(const wchar_t* name) {     // the process environment as the driver will see it; "" = not set
+    wchar_t buf[2048];
+    const DWORD n = GetEnvironmentVariableW(name, buf, 2048);
+    if (n == 0 || n >= 2048) return n >= 2048 ? std::string("(long value)") : std::string();
+    const int len = WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)(len > 0 ? len : 0), '\0');
+    if (len > 0) WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, s.data(), len, nullptr, nullptr);
+    return s;
+}
+static void kc_setenv(const wchar_t* name, const std::wstring& value) {
+    SetEnvironmentVariableW(name, value.c_str());     // the process environment block (read by the driver)
+    _wputenv_s(name, value.c_str());                  // and this module's C runtime copy
+}
+// creates the folder and its parents, then checks that a file can be written in it
+static bool kc_usable(const std::string& dir) {
+    std::wstring w = kc_wide(dir);
+    while (!w.empty() && (w.back() == L'\\' || w.back() == L'/')) w.pop_back();
+    if (w.empty()) return false;
+    for (size_t i = 1; i <= w.size(); i++) {
+        if (i < w.size() && w[i] != L'\\' && w[i] != L'/') continue;
+        const std::wstring part = w.substr(0, i);
+        if (part.size() == 2 && part[1] == L':') continue;                    // drive letter
+        if (part.back() == L'\\' || part.back() == L'/') continue;               // repeated separator
+        if (!CreateDirectoryW(part.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            if (i == w.size()) return false;
+        }
+    }
+    const DWORD at = GetFileAttributesW(w.c_str());
+    if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    const std::wstring probe = w + L"\\.write_test_" + std::to_wstring(GetCurrentProcessId());
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+// before nvcuda.dll is loaded: point the driver's cache to the first usable candidate (cuda.h)
+static void kc_apply() {
+    if (g_kc_cand.empty()) { g_kc_desc = "driver default"; return; }
+    const std::string user_path = kc_env(L"CUDA_CACHE_PATH");
+    if (!user_path.empty()) { g_kc_desc = "CUDA_CACHE_PATH from the environment: " + user_path + " (left as set)"; return; }
+    std::string chosen, refused;
+    for (const std::string& c : g_kc_cand) {
+        if (c.empty()) continue;
+        if (kc_usable(c)) { chosen = c; break; }
+        refused += (refused.empty() ? "" : ", ") + c;
+    }
+    if (chosen.empty()) { g_kc_desc = "driver default (no writable folder: " + refused + ")"; return; }
+    while (chosen.size() > 3 && (chosen.back() == '\\' || chosen.back() == '/')) chosen.pop_back();
+    kc_setenv(L"CUDA_CACHE_PATH", kc_wide(chosen));
+    std::string limit;
+    const std::string user_max = kc_env(L"CUDA_CACHE_MAXSIZE");
+    if (!user_max.empty()) limit = "limit CUDA_CACHE_MAXSIZE=" + user_max + " from the environment";
+    else if (g_kc_max > 0) {
+        kc_setenv(L"CUDA_CACHE_MAXSIZE", std::to_wstring(g_kc_max));
+        limit = strf("limit %llu MB", (unsigned long long)(g_kc_max >> 20));
+    } else limit = "driver's size limit";
+    g_kc_dir = chosen;
+    g_kc_desc = chosen + " (engine folder, " + limit + ")";
+    if (!refused.empty()) g_kc_desc += "; not writable: " + refused;
+    const std::string dis = kc_env(L"CUDA_CACHE_DISABLE");
+    if (!dis.empty() && dis != "0") g_kc_desc += "; CUDA_CACHE_DISABLE=" + dis + " in the environment: the driver keeps nothing";
+}
+
 void init(const char* nvrtc_dll) {
     if (g_init) return;
+    kc_apply();
     HMODULE cu = LoadLibraryA("nvcuda.dll");
     if (!cu) die("nvcuda.dll not found: an NVIDIA driver is required");
     BIND(cu, cuInit); BIND(cu, cuDeviceGet); BIND(cu, cuDeviceGetName); BIND(cu, cuDeviceGetAttribute); BIND(cu, cuCtxCreate_v2);
@@ -197,6 +283,61 @@ void sync() { CK(cuCtxSynchronize()); }
 void* alloc_pinned(size_t bytes) { void* p = nullptr; CK(cuMemAllocHost_v2(&p, bytes ? bytes : 16)); return p; }
 void free_pinned(void* p) { if (p) CK(cuMemFreeHost(p)); }
 
+// ---- the working directory of an NVRTC compilation
+// NVRTC keeps its own on-disk cache of compiled programs next to the driver's (CUDA_CACHE_PATH), and its key depends on
+// the process's current directory at the time of nvrtcCompileProgram: a process started from a folder never used
+// before compiled every module again (about 8.6 s of CPU for run / bench with the ingestion pass: ~1 s in the warm-up
+// token, 6 to 7 s in the first long prompt), even with a filled cache folder. So every compilation runs with the current
+// directory set to one fixed folder: the engine's kernel-cache folder (set_kernel_cache), else a CUDA_CACHE_PATH given in
+// the environment, else the folder of the executable. It is restored right after the call, also when it fails. The
+// current directory is process-wide: compilations are serialised, and no other thread of the engine opens a relative
+// path while one runs (the engine's files are opened by absolute path or before the first compilation).
+static std::mutex g_compile_mu;
+static std::wstring g_compile_cwd;              // "" = not chosen yet
+static bool g_compile_cwd_done = false;
+static std::wstring compile_cwd() {
+    if (g_compile_cwd_done) return g_compile_cwd;
+    g_compile_cwd_done = true;
+    std::wstring d = kc_wide(g_kc_dir);
+    if (d.empty()) {
+        const std::string e = kc_env(L"CUDA_CACHE_PATH");
+        if (!e.empty() && e != "(long value)") d = kc_wide(e);
+    }
+    if (!d.empty()) {
+        const DWORD at = GetFileAttributesW(d.c_str());
+        if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) d.clear();
+    }
+    if (d.empty()) {
+        wchar_t buf[MAX_PATH * 4];
+        const DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof buf / sizeof buf[0]));
+        if (n > 0 && n < sizeof buf / sizeof buf[0]) {
+            d.assign(buf, n);
+            const size_t k = d.find_last_of(L"\\/");
+            d = k == std::wstring::npos ? std::wstring() : d.substr(0, k);
+        }
+    }
+    g_compile_cwd = d;
+    return d;
+}
+struct CompileCwd {                              // sets the fixed folder for one compilation, restores the earlier one
+    std::wstring old;
+    bool set = false;
+    explicit CompileCwd(const std::wstring& dir) {
+        if (dir.empty()) return;
+        const DWORD n = GetCurrentDirectoryW(0, nullptr);
+        if (n == 0) return;
+        old.assign((size_t)n, L'\0');
+        const DWORD m = GetCurrentDirectoryW(n, old.data());
+        if (m == 0 || m >= n) return;
+        old.resize(m);
+        if (_wcsicmp(old.c_str(), dir.c_str()) == 0) return;          // already there
+        set = SetCurrentDirectoryW(dir.c_str()) != 0;
+    }
+    ~CompileCwd() { if (set) SetCurrentDirectoryW(old.c_str()); }
+    CompileCwd(const CompileCwd&) = delete;
+    CompileCwd& operator=(const CompileCwd&) = delete;
+};
+
 Module* compile(const char* name, const char* source, const std::vector<std::string>& defines) {
     NC_CHECK(g_init, "gpu::init() not called");
     nvrtcProgram prog;
@@ -205,7 +346,12 @@ Module* compile(const char* name, const char* source, const std::vector<std::str
     for (auto& d : defines) opts.push_back("-D" + d);
     std::vector<const char*> copts;
     for (auto& o : opts) copts.push_back(o.c_str());
-    int cr = nvrtcCompileProgram(prog, (int)copts.size(), copts.data());
+    int cr;
+    {
+        std::lock_guard<std::mutex> lk(g_compile_mu);
+        CompileCwd cwd(compile_cwd());                     // see "the working directory of an NVRTC compilation" above
+        cr = nvrtcCompileProgram(prog, (int)copts.size(), copts.data());
+    }
     size_t ls = 0;
     nvrtcGetProgramLogSize(prog, &ls);
     if (ls > 1) {
@@ -441,6 +587,10 @@ void* alloc_mapped(size_t bytes, dptr* dev, bool write_combined) {
     CK(cuMemHostGetDevicePointer_v2(dev, p, 0));
     return p;
 }
+
+static thread_local dptr g_run_if = 0;
+void set_run_if(dptr p) { g_run_if = p; }
+dptr run_if() { return g_run_if; }
 
 u64 spin_u32(const volatile u32* p, u32 value, double timeout_s) {
     u64 n = 0;

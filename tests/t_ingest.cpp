@@ -107,6 +107,7 @@ struct Rig {
         const ModelConfig& c = ck.cfg;
         EngineOptions eo;
         eo.verbose = false;
+        eo.ffn1 = getenv("NC_TEST_FFN1") != nullptr;     // the whole suite on the single-launch FFN (column-stored matrices)
         eo.max_ctx = 512;
         eo.kv_fp8 = m.kv8;
         eo.iq_fp8 = m.iq8;
@@ -193,6 +194,7 @@ int main(int argc, char** argv) {
     if (!root) die("NC_ROOT not set (dot-source env.ps1)");
     const std::string g_root = root;
     const std::string scratch = argc >= 2 ? argv[1] : g_root + "\\build\\s2";
+    if (getenv("NC_TEST_FFN1")) printf("NC_TEST_FFN1 is set: every engine of this run uses the single-launch FFN (EngineOptions::ffn1)\n");
     gpu::init();
     const Mode modes[3] = {{false, false, "fp32/fp32"}, {true, false, "fp8/fp32"}, {true, true, "fp8/fp8"}};
     const Mode F32 = modes[0];
@@ -462,6 +464,136 @@ int main(int argc, char** argv) {
             }
             check(!rs.empty() && rs == ri, "%zu routing records (token-major) from the pass %s the token steps'", rs.size() / (size_t)(1 + c.top_k),
                   rs == ri ? "identical to" : "DIFFERENT from");
+        }
+
+        // ---------------------------------------------------------------- I8 graded SSD reader
+        printf("I8 graded SSD reader (IngestOptions::io_graded; available RAM given by debug_ram_avail_gb):\n");
+        {
+            const int n = variant ? 60 : 100;
+            std::vector<int> ids = rand_ids(n + K_CONT, V, 8008);
+            const int nv = std::max(4, n_exp / 3 / 4 * 4), nr = std::max(c.top_k + 2, n_exp / 3);
+            const int lv[4][3] = {{8, 24, 8}, {8, 16, 8}, {8, 12, 4}, {4, 8, 2}};
+            const double GiB = 1073741824.0, keep = 1.5;
+            // one engine per run: ingest(n) with the options, then the continuation
+            auto run = [&](const IngestOptions& io, IngestStats* st, std::vector<std::vector<f32>>* cont, std::vector<u8>* state) {
+                Rig t(dir, F32, true, nv, nr);
+                const int slab0 = t.eng->slab_slots();
+                const int got = t.eng->ingest(ids.data(), n, io, st);
+                if (state) *state = state_bytes(*t.eng);
+                *cont = t.steps(ids, got == n ? (size_t)n : 0, n);
+                return got == n ? 1 : (got == 0 && t.eng->slab_slots() == slab0) ? 0 : -1;
+            };
+            std::vector<std::vector<f32>> c_ref, cc;
+            std::vector<u8> s_ref, ss;
+            size_t planned[4] = {};
+            std::string detail;
+            bool all = true;
+            for (int l = 0; l < 4; l++) {          // every reader, fixed: the same state and continuation
+                IngestOptions io;
+                io.io_inflight = lv[l][0]; io.io_buffers = lv[l][1]; io.io_run_records = lv[l][2];
+                IngestStats st;
+                const int r = run(io, &st, l ? &cc : &c_ref, l ? &ss : &s_ref);
+                planned[l] = st.host_planned;
+                const bool ok = r == 1 && (l == 0 || (ss == s_ref && cc == c_ref)) && st.io_buffers == lv[l][1] && st.io_level == (l ? -1 : 0);
+                all = all && ok;
+                detail += strf(" %dx%dx%d %.3f MB%s;", lv[l][0], lv[l][1], lv[l][2], planned[l] / 1048576.0, ok ? "" : " [FAILED]");
+            }
+            const bool mono = planned[0] > planned[1] && planned[1] > planned[2] && planned[2] > planned[3];
+            check(all && mono, "readers fixed by the caller: state bytes and continuation identical, host plan decreasing:%s", detail.c_str());
+            // graded: available RAM just above (+1 KB) / just below (-1 KB) what level l needs beside the keep
+            detail.clear();
+            all = true;
+            for (int l = 0; l < 4; l++)
+                for (int side : {1, -1}) {
+                    IngestOptions io;
+                    io.io_graded = true;
+                    io.host_keep_ram_gb = keep;
+                    io.debug_ram_avail_gb = keep + ((double)planned[l] + side * 1024.0) / GiB;
+                    IngestStats st;
+                    const int r = run(io, &st, &cc, &ss);
+                    const int want = side > 0 ? l : l + 1;           // the level that must run (4 = refused)
+                    bool ok;
+                    if (want < 4) ok = r == 1 && st.io_level == want && ss == s_ref && cc == c_ref;
+                    else ok = r == 0 && st.status == 0 && st.note.find("smallest") != std::string::npos && st.io_level == 3;
+                    all = all && ok;
+                    detail += strf(" level %d %s1 KB: %s;%s", l, side > 0 ? "+" : "-", r == 1 ? strf("ran level %d", st.io_level).c_str() : "refused",
+                                   ok ? "" : " [FAILED]");
+                }
+            check(all, "graded selection at the thresholds (ran: state and continuation identical to the default reader; refused: slab back, steps):%s",
+                  detail.c_str());
+            {   // the fixed budget refuses where graded runs a smaller reader (the earlier behaviour)
+                IngestOptions io;
+                io.io_graded = false;
+                io.host_keep_ram_gb = keep;
+                io.debug_ram_avail_gb = keep + ((double)planned[1] + 1024.0) / GiB;
+                IngestStats st;
+                const int r = run(io, &st, &cc, nullptr);
+                std::vector<std::vector<f32>> c_steps;
+                {
+                    Rig t(dir, F32, true, nv, nr);
+                    c_steps = t.steps(ids, 0, n);
+                }
+                check(r == 0 && st.note.find("the slab was not touched") != std::string::npos && cc == c_steps,
+                      "fixed budget with RAM for 8x16x8 only: refused before the slab shrink (%s), the prompt fed by steps: logits %s", st.note.c_str(),
+                      cc == c_steps ? "identical to token steps" : "DIFFER");
+            }
+        }
+
+        // ---------------------------------------------------------------- I9 heat weighting after the pass
+        printf("I9 heat weighting after the pass (TierProviderOptions::heat_mode):\n");
+        {
+            const int n = variant ? 60 : 100;
+            std::vector<int> ids = rand_ids(n + K_CONT, V, 9009);
+            const int nv = std::max(4, n_exp / 3 / 4 * 4), nr = std::max(c.top_k + 2, n_exp / 3);
+            const std::string snap = scratch + "\\s2_t_ingest_heat.txt";
+            struct Res { std::vector<f32> heat; std::vector<std::vector<f32>> cont; std::vector<u64> total; bool snap = false; };
+            auto run = [&](int mode, double alpha, bool by_steps, bool with_snap) {
+                Rig t(dir, F32, true, nv, nr);
+                TierProviderOptions o = t.tp->options();
+                o.heat_mode = mode == 0 ? IngestHeat::legacy : mode == 1 ? IngestHeat::exact : IngestHeat::mix;
+                o.heat_alpha = alpha;
+                o.heat_snapshot = with_snap ? snap : "";
+                t.tp->set_options(o);
+                DeleteFileA(snap.c_str());
+                Res r;
+                // a short conversation first: the earlier heat that the prompt's weighting must decay
+                t.steps(ids, (size_t)n, 1 << 30);
+                t.eng->reset();
+                if (by_steps) t.steps(std::vector<int>(ids.begin(), ids.begin() + n), 0, 1 << 30);
+                else {
+                    IngestOptions io;
+                    IngestStats st;
+                    if (t.eng->ingest(ids.data(), n, io, &st) != n) die("t_ingest: I9: ingest refused (%s)", st.note.c_str());
+                }
+                for (int g = 0; g < t.tiers->n_managed(); g++) { r.heat.push_back(t.tiers->heat_of(g)); r.total.push_back(t.tiers->total_of(g)); }
+                r.snap = GetFileAttributesA(snap.c_str()) != INVALID_FILE_ATTRIBUTES;
+                DeleteFileA(snap.c_str());
+                r.cont = t.steps(ids, (size_t)n, n);
+                return r;
+            };
+            const Res steps = run(0, 0, true, false), legacy = run(0, 0, false, false), exact = run(1, 0, false, true);
+            const Res mix0 = run(2, 0.0, false, false), mix1 = run(2, 1.0, false, false), mix75 = run(2, 0.75, false, false);
+            auto err = [&](const Res& a) {      // largest difference to the heat token steps leave, relative to the largest heat
+                double e = 0, top = 0;
+                for (size_t g = 0; g < a.heat.size(); g++) { e = std::max(e, (double)std::fabs(a.heat[g] - steps.heat[g])); top = std::max(top, (double)steps.heat[g]); }
+                return e / std::max(top, 1e-30);
+            };
+            const double e_exact = err(exact), e_legacy = err(legacy);
+            check(e_exact < 1e-5 && e_legacy > 100 * e_exact, "exact: the heat token steps leave, within %.1e of the largest (legacy: %.1e)", e_exact, e_legacy);
+            const bool same_cont = legacy.cont == exact.cont && exact.cont == mix75.cont && mix0.cont == mix1.cont && legacy.cont == mix0.cont;
+            const bool same_tot = legacy.total == exact.total && exact.total == mix75.total && legacy.total == steps.total;
+            check(same_cont && same_tot, "continuation logits identical for legacy / exact / mix 0, 0.75, 1: %s; totals of uses identical (and to token steps): %s",
+                  same_cont ? "yes" : "NO", same_tot ? "yes" : "NO");
+            bool mass = true;
+            const int E = c.n_experts;
+            for (int o = 0; o < c.n_moe && mass; o++) {
+                double a = 0, b = 0;
+                for (int e = 0; e < E; e++) { a += mix1.heat[(size_t)o * E + e]; b += exact.heat[(size_t)o * E + e]; }
+                mass = std::fabs(a - b) <= 1e-5 * b;
+            }
+            check(mix0.heat == exact.heat && mass && mix1.heat != exact.heat,
+                  "mix with alpha 0 = exact bit for bit; alpha 1 keeps the total heat of every ordinal (%s) and differs from exact", mass ? "yes" : "NO");
+            check(exact.snap && !legacy.snap, "heat snapshot written only when a file is given");
         }
     }
     printf("\n%d passed, %d failed\nALL: %s\n", g_pass, g_fail, g_fail ? "FAIL" : "PASS");

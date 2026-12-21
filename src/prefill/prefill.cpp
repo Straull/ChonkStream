@@ -60,6 +60,24 @@ int route_follow(const f32* logits, const f32* bias, int n_experts, int top_k, f
 namespace {
 inline dptr rowp(dptr base, size_t row, size_t cols) { return base + (dptr)(row * cols * sizeof(f32)); }
 inline size_t al256(size_t b) { return (b + 255) & ~(size_t)255; }
+// Row-major copies of column-stored FFN matrices (gpu::mat_upload_cols): a matrix of at most `cap` bytes
+// (Options::col_cap) is copied whole once per block visit; a larger one (the dense FFN's) is copied `cap` at a time,
+// rows chunk by rows chunk, for every product (a byte transpose: the products are unchanged). The cap keeps the pass's
+// own VRAM small.
+inline int cols_chunk_rows(const Mat& W, size_t cap) {
+    if (gpu::mat_cols_rows_bytes(W) <= cap) return W.rows;
+    const size_t per_row = (size_t)W.cols + (size_t)W.cols / 32;
+    const int r = cap > 256 ? (int)std::min<size_t>((cap - 256) / per_row, (size_t)W.rows) / 32 * 32 : 0;
+    return std::max(32, std::min(r, W.rows));
+}
+// bytes of the largest row-major copy (0 when there is no column-stored matrix)
+inline size_t cols_row_bytes(const ModelRef& M, size_t cap) {
+    size_t b = 0;
+    for (const BlockRef& k : M.blk)
+        for (const Mat* W : {&k.w2, &k.sw2})
+            if (W->w && gpu::mat_is_cols(*W)) b = std::max(b, al256(gpu::mat_cols_rows_bytes(*W, cols_chunk_rows(*W, cap))));
+    return b;
+}
 // SSD reader geometry: 0 = the schedule's default (schedule 0: 8 records per request, 2 in flight, 8 buffers = 214 MB
 // pinned; schedule 1: 16 records, 4 in flight, 12 buffers = 642 MB pinned, measured best at 16K: docs/PREFILL-DESIGN.md 13)
 struct IoCfg { int run_records, inflight, buffers; };
@@ -86,6 +104,13 @@ struct Prefill::Impl {
     dptr dec = 0;
     size_t dec_bytes = 0;
     std::vector<std::pair<dptr, gpu::MatF32>> decoded;     // key: Mat::w
+    // column-stored second FFN matrix of the current block (engine option ffn1): its row-major copy, made by
+    // decode_block into colbuf, is what the GEMMs read (a byte transpose: the products are unchanged)
+    dptr colbuf = 0;
+    size_t col_bytes = 0;
+    dptr col_src = 0;
+    bool col_whole = false;     // col_rows holds the whole matrix (else ffn() copies it chunk by chunk)
+    Mat col_rows{};
     gpu::PexpBank* bank = nullptr;
     std::vector<int> slot_block;
     ExpertReader* reader = nullptr;
@@ -147,6 +172,20 @@ struct Prefill::Impl {
     // ---- products: plain / FP8 row views, decoded packed matrices
     void decode_block(const BlockRef& k) {
         decoded.clear();
+        col_src = 0;
+        col_whole = false;
+        for (const Mat* W : {&k.w2, &k.sw2})
+            if (W->w && gpu::mat_is_cols(*W)) {
+                const int cr = cols_chunk_rows(*W, o.col_cap);
+                if (col_src || !colbuf || gpu::mat_cols_rows_bytes(*W, cr) > col_bytes) die("prefill: no buffer for the row copy of a column-stored FFN matrix");
+                col_src = W->w;
+                col_whole = cr == W->rows;
+                if (!col_whole) continue;                 // copied chunk by chunk in ffn()
+                Timer t;
+                col_rows = gpu::mat_cols_to_rows(*W, colbuf);
+                st->col_copies++;
+                st->sec_decode += t.sec();
+            }
         if (!o.decode_packed || !dec || o.gemm_order == 1) return;
         size_t off = 0;
         Timer t;
@@ -193,8 +232,18 @@ struct Prefill::Impl {
     void prod(const Mat& W, dptr X, dptr Y, int Mr) { prod(W, 0, W.rows, X, W.cols, Y, W.rows, Mr); }
     void ffn(const Mat& W1, const Mat& W2, dptr X, dptr tmp, dptr Y, int Mr) {   // = gemm.cpp ffn_batch, through prod
         if (W2.cols != W1.rows) die("prefill: FFN shapes");
+        const bool cs = gpu::mat_is_cols(W2);
+        if (cs && W2.w != col_src) die("prefill: column-stored FFN matrix without its row copy (decode_block not run for this block)");
         prod(W1, 0, W1.rows, X, W1.cols, tmp, W1.rows, Mr, gpu::GEMM_ACT, c.act_clamp);
-        prod(W2, 0, W2.rows, tmp, W2.cols, Y, W2.rows, Mr);
+        if (!cs || col_whole) { prod(cs ? col_rows : W2, 0, W2.rows, tmp, W2.cols, Y, W2.rows, Mr); return; }
+        // output rows chunk by chunk: each output is formed by one product over its row, as for the whole matrix
+        const int cr = cols_chunk_rows(W2, o.col_cap);
+        for (int r0 = 0; r0 < W2.rows; r0 += cr) {
+            const int nr = std::min(cr, W2.rows - r0);
+            const Mat v = gpu::mat_cols_to_rows(W2, colbuf, r0, nr);
+            st->col_copies++;
+            prod(v, 0, nr, tmp, W2.cols, Y + (dptr)((size_t)r0 * 4), W2.rows, Mr);
+        }
     }
 
     // ---- reader callbacks
@@ -309,6 +358,7 @@ Plan Prefill::plan(int n, int pos0) const {
                 if (W->w && gpu::mat_is_p12(*W)) s += al256(gpu::mat_f32_bytes(*W));
             dec = std::max(dec, s);
         }
+    dec += cols_row_bytes(m_, o_.col_cap);                       // row-major copy of a column-stored FFN matrix (gpu::mat_upload_cols)
     size_t gdp_scr = 0;
     for (const BlockRef& k : m_.blk) if (k.gdp) { gdp_scr = 1024 * gpu::gdp_prefill_bytes_per_token(k.gdp); break; }
     size_t att_scr = 0;
@@ -346,7 +396,7 @@ Plan Prefill::plan(int n, int pos0) const {
         else die("prefill: bank_sets = %d (0, 1 or 2)", o_.bank_sets);
     }
     p.segment = T; p.micro = m; p.pexp_chunk = C; p.n_segments = (n + T - 1) / T; p.bank_sets = sets;
-    p.terms = {{"micro-batch arena", arena(m)}, {"segment buffers S + R + Z", (size_t)T * seg_row}, {"decode-once buffer", dec},
+    p.terms = {{"micro-batch arena", arena(m)}, {"segment buffers S + R + Z", (size_t)T * seg_row}, {"decode-once buffer + row copy of a column-stored FFN matrix", dec},
                {"gdp_prefill scratch", gdp_scr}, {"attn_prefill scratch + selection capture", att_scr},
                {strf("pexp bank (%d x %d slots + rows + outputs + ring)", sets, c.n_experts), pexp_bytes(C, sets)},
                {"(attention cache rows still to reserve; not in vram_total)", att_grow}};
@@ -428,6 +478,8 @@ void Prefill::Impl::run(const Request& rq) {
             dec_bytes = std::max(dec_bytes, s);
         }
     if (dec_bytes) dec = alloc(dec_bytes, "decode-once buffer");
+    col_bytes = cols_row_bytes(M, o.col_cap);
+    if (col_bytes) colbuf = alloc(col_bytes, "row-major copy of a column-stored FFN matrix");
     sets = pl.bank_sets;
     st->bank_sets = sets;
     if (has_moe) {

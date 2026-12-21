@@ -70,6 +70,15 @@ struct ExpertProvider {
         die("ExpertProvider::begin_ranked: this provider does not implement the rank-order interface");
     }
     virtual void finish_y(const f32* r, f32* y) { (void)r; (void)y; die("ExpertProvider::finish_y: not implemented"); }
+    //   start_y(r, y): optional, between begin_ranked() and finish_y() with the same r and y, only when has_cpu_work():
+    //     the provider may start computing rows now on other threads and return at once (the engine then queues GPU work
+    //     before it calls finish_y, which completes every row). It must not change any row's value; the default does
+    //     nothing (finish_y computes everything). The engine calls it right after begin_ranked() with
+    //     EngineOptions::early_cpu, else (doorbell) after queueing the GPU experts; prefetch() for later ordinals may be
+    //     called while the rows are being computed.
+    virtual void start_y(const f32* r, f32* y) { (void)r; (void)y; }
+    // demand reads the open step waits for (blocks with a "miss"); 0 when the provider does not know or has none
+    virtual int pending_misses() const { return 0; }
 
     // ---- LAYER-MAJOR INGESTION (Engine::ingest, src/prefill). The pass evaluates the routed experts itself (pexp)
     // from canonical records; the provider only says where they are, and is told the prompt's routing afterwards.
@@ -79,9 +88,14 @@ struct ExpertProvider {
     //   ingest_slot(moe_ord, e): the slab slot holding the expert's canonical record (read in place), -1 = none.
     //   ingest_host(moe_ord, e): the expert can be produced from host memory by ingest_host_fill (thread-safe, const).
     //   ingest_recent_tokens(): the last N prompt tokens whose routing the placement policy should see as recent.
+    //   ingest_routes(n, moe_ord, t0, nt, ids, k): during the pass, on the pass's thread: the routing of prompt tokens
+    //     t0 .. t0 + nt - 1 (of n) at MoE ordinal moe_ord, ids[i * k + j] (valid during the call only). Every (token,
+    //     ordinal) pair of the pass is reported once, in any order of ordinals and segments.
     //   ingest_end(old, n_old, recent, n_recent): counts[moe_ord * n_experts + e] of the routing of the n_old earlier and
-    //     the n_recent last tokens of the ingested prompt (null when the pass was cancelled); placement work may resume.
+    //     the n_recent last tokens of the ingested prompt (null when the pass was cancelled or refused); placement work
+    //     may resume.
     virtual void ingest_begin() {}
+    virtual void ingest_routes(int n, int moe_ord, int t0, int nt, const i32* ids, int k) { (void)n; (void)moe_ord; (void)t0; (void)nt; (void)ids; (void)k; }
     virtual bool ingest_source() const { return false; }
     virtual int ingest_slot(int moe_ord, int e) const { (void)moe_ord; (void)e; return -1; }
     virtual bool ingest_host(int moe_ord, int e) const { (void)moe_ord; (void)e; return false; }

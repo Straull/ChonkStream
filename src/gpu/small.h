@@ -38,6 +38,28 @@ void add_rmsnorm(dptr a, dptr b, dptr gain, dptr z_out, dptr y, int B, int n, f3
 // z_out optional (tracing). 0 <= k <= 32 (k = 0: z = 0), 1 <= n <= 65536.
 void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps);
 
+// DOORBELL. moe_sum_rmsnorm behind a gate, so that the kernels which consume a MoE block's CPU rows can be queued (and
+// submitted) BEFORE the host has computed those rows. One thread polls the host-mapped doorbell word (bell_d) until it
+// holds `want` (the host writes it with a release store after the last CPU row), at most limit_us of GPU time, with a
+// sleep of sleep_ns between polls. Then, in order:
+//   *run_d = 1 if the doorbell was seen, 0 if the time limit was reached ("given up");
+//   *spin  = the time it waited, microseconds (spin: device address of a host-mapped u32, may be 0);
+//   *res_d = 2 * want + (given up ? 1 : 0) (device address of a host-mapped u32: how the host learns the outcome).
+// Released: exactly moe_sum_rmsnorm (same expressions, same order; the yc rows are read with system-scope loads after
+// the acquire). Given up: nothing else is written, and every kernel queued behind it under set_run_if(run_d) (cuda.h)
+// that changes engine state does nothing; the host then queues the same kernels again without the gate.
+// The polling thread block holds one SM for at most limit_us; the limit must be 1 .. 100,000 us (the engine uses a few
+// milliseconds: docs/DESIGN.md "Doorbell").
+struct Bell {
+    dptr bell_d = 0;          // host-mapped u32 the host writes (device address)
+    dptr run_d = 0;           // device u32: the run-if word of the kernels behind the gate
+    dptr res_d = 0;           // host-mapped u32 the gate writes (device address)
+    u32 limit_us = 4000;
+    int sleep_ns = 0;
+};
+void moe_sum_rmsnorm_gated(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps, const Bell& bell,
+                           u32 want, dptr spin);
+
 // Start of a token. Replaces   streams_init(S, e, B, H) ; residual(S, B, H, 0, 0, 0, 0, reads, n_reads, eps)
 // by one launch: S[b][s][c] = e[b][c] for s = 0..2, then the n_reads (0..4) reads of linear.h's residual() taken from
 // those streams. e must not overlap S; outputs must not overlap S, e, gains or each other.

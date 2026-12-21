@@ -430,7 +430,8 @@ extern "C" __global__ void decx(const u32* __restrict__ XP, const u32* __restric
 
 // ------------------------------------------------------------------------------------------------ element-wise
 // RES_SRC and NORM_SRC are VERBATIM copies of linear.cpp's residual / RMSNorm kernels (same source, same defines,
-// same block-size rule => the same machine code and the same reduction order, hence bit-identical rows).
+// same block-size rule => the same machine code and the same reduction order, hence bit-identical rows), except that
+// linear.cpp's residual kernel also takes the run-if word of cuda.h "CONDITIONAL LAUNCHES" (no arithmetic change).
 const char* RES_SRC = R"KS(
 #define WARPSUM(t) for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
 extern "C" __global__ void resid(float* __restrict__ S, const float* __restrict__ u, const float* __restrict__ u2,
@@ -775,6 +776,7 @@ WOp make_op(const Mat& W, const char* who) {
     if (W.kind != MatKind::FP8 && W.kind != MatKind::BF16) die("%s: unknown matrix kind %d", who, (int)W.kind);
     if (W.rows <= 0 || W.cols <= 0 || W.cols % 32) die("%s: bad matrix shape %d x %d (cols must be a positive multiple of 32)", who, W.rows, W.cols);
     if (!W.w || (W.w & 15)) die("%s: weight pointer 0x%llx is null or not 16-byte aligned", who, W.w);
+    if (mat_is_cols(W)) die("%s: the %d x %d matrix is column-stored (linear.h mat_upload_cols): use mat_cols_to_rows first", who, W.rows, W.cols);
     WOp o{};
     o.rows = W.rows; o.cols = W.cols; o.w = W.w;
     if (W.kind == MatKind::FP8) {

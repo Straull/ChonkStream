@@ -51,6 +51,7 @@ struct CpuExperts::Impl {
     ek::Pool* pool = nullptr;
     bool use_avx512 = false;
     std::vector<f32> h, y;
+    std::vector<u8> ones;          // evaluate_each_alt without a per-record mask
 };
 
 CpuExperts::CpuExperts(const ModelConfig& cfg, int threads, bool leave_first_core) : impl_(new Impl) {
@@ -64,6 +65,7 @@ CpuExperts::CpuExperts(const ModelConfig& cfg, int threads, bool leave_first_cor
                  (size_t)latent_ * (hidden_ / 32);
     // Both AVX-512 and AVX2 (x86-64-v3) support the fast path for Nano dimensions.
     fast_ = latent_ == ek::NI && latent_ == ek::NO && hidden_ == ek::NH && clamp_ == 16.0f;
+    leave_first_core_ = leave_first_core;
     if (fast_) {
         NC_ASSERT(rec_bytes_ == ek::RECORD_BYTES);
         impl_->use_avx512 = cpu_use_avx512();
@@ -83,7 +85,21 @@ CpuExperts::~CpuExperts() {
     delete impl_;
 }
 
+bool CpuExperts::avx512() const { return fast_ && impl_->use_avx512; }
 const char* CpuExperts::kernel_name() const { return fast_ ? impl_->pool->kernel_name() : "generic"; }
+
+void CpuExperts::reset_pool(int threads, bool leave_first_core) {
+    if (!fast_) return;
+    delete impl_->pool;          // joins the helpers and gives the calling thread its earlier affinity back
+    impl_->pool = nullptr;
+    ek::Pool::Options po;
+    po.threads = threads > 0 ? threads : 0;
+    po.leave_first_core = leave_first_core;
+    po.kernel = impl_->use_avx512 ? ek::Kernel::AVX512 : ek::Kernel::AVX2;   // the kernel chosen by the constructor
+    impl_->pool = new ek::Pool(po);
+    leave_first_core_ = leave_first_core;
+}
+
 int CpuExperts::threads() const { return fast_ ? impl_->pool->threads() : 1; }
 std::string CpuExperts::placement() const { return fast_ ? std::string(impl_->pool->placement()) : std::string(); }
 
@@ -146,6 +162,46 @@ void CpuExperts::evaluate_each(const f32* r, const u8* const* records, int n, f3
     last_active_ = active;
 }
 
+
+void CpuExperts::evaluate_each_alt(const f32* r, const u8* const* records, const u8* alt, const ek::AltKernel* ak, int n, f32* const* y) {
+    if (n < 0) die("CpuExperts::evaluate_each_alt: n = %d", n);
+    if (!fast_ || !ak || !impl_->use_avx512)
+        die("CpuExperts::evaluate_each_alt: the second record layout needs the fast kernel with AVX-512 (Nano dimensions) and its kernel");
+    if (!alt) {                                      // every record is of the second layout
+        if (impl_->ones.size() < (size_t)n) impl_->ones.assign((size_t)n, 1);
+        alt = impl_->ones.data();
+    }
+    ek::Stats st{};
+    impl_->pool->evaluate_each(r, records, alt, ak, n, y, &st);
+    last_active_ = st.active_columns;
+}
+void CpuExperts::evaluate_each_start(const f32* r, const u8* const* records, const u8* alt, const ek::AltKernel* ak, int n, f32* const* y) {
+    if (n < 1) die("CpuExperts::evaluate_each_start: n = %d (at least 1)", n);
+    if (started_) die("CpuExperts::evaluate_each_start: the previous start was not joined");
+    if (fast_) {
+        if (ak && !impl_->use_avx512) die("CpuExperts::evaluate_each_start: the second record layout needs the AVX-512 kernel");
+        if (ak && !alt) {                                // every record is of the second layout
+            if (impl_->ones.size() < (size_t)n) impl_->ones.assign((size_t)n, 1);
+            alt = impl_->ones.data();
+        }
+        impl_->pool->evaluate_each_start(r, records, alt, ak, n, y);
+    } else {
+        if (ak) die("CpuExperts::evaluate_each_start: the second record layout needs the fast kernel (Nano dimensions, AVX-512)");
+        st_r_ = r; st_rec_ = records; st_n_ = n; st_y_ = y;     // the generic path evaluates everything in the join
+    }
+    started_ = true;
+}
+void CpuExperts::evaluate_each_join() {
+    if (!started_) die("CpuExperts::evaluate_each_join without evaluate_each_start");
+    started_ = false;
+    if (fast_) {
+        ek::Stats st{};
+        impl_->pool->evaluate_each_join(&st);
+        last_active_ = st.active_columns;
+        return;
+    }
+    evaluate_each(st_r_, st_rec_, st_n_, st_y_);
+}
 void CpuExperts::evaluate(const f32* r, const u8* const* records, const f32* weights, int n, f32* z) {
     if (n < 0) die("CpuExperts::evaluate: n = %d", n);
     if (fast_) {

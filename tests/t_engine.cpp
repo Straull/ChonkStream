@@ -19,6 +19,7 @@
 #include <memory>
 #include <windows.h>
 #include "../src/gpu/attn.h"
+#include "../src/gpu/linear.h"
 
 using namespace nc;
 
@@ -734,8 +735,11 @@ struct Churn : ExpertProvider {
 
 static void test_schedules(const std::string& root) {
     printf("schedules and fusions: bit-identical logits in every combination:\n");
-    struct Cfg { int sched; bool fuse, fuse_db; };
-    const Cfg cfgs[] = {{0, false, false}, {1, false, false}, {0, true, false}, {0, false, true}, {1, true, true}, {1, true, false}, {0, true, true}};
+    // early: EngineOptions::early_flush (the post-expert kernels submitted as soon as provider.finish returns); probe:
+    // EngineOptions::gap_probe (timing events around them): neither may change a bit
+    struct Cfg { int sched; bool fuse, fuse_db, early = false, probe = false; };
+    const Cfg cfgs[] = {{0, false, false}, {1, false, false}, {0, true, false}, {0, false, true}, {1, true, true}, {1, true, false}, {0, true, true},
+                        {1, true, true, true, false}, {1, false, false, true, true}, {1, true, true, false, true}};
     for (const char* model : {"te_a", "te_k"}) {
         Checkpoint ck = Checkpoint::open(root + "\\build\\" + model);
         const ModelConfig& c = ck.cfg;
@@ -755,6 +759,8 @@ static void test_schedules(const std::string& root) {
                     eo.sched = g.sched;
                     eo.fuse = g.fuse;
                     eo.fuse_db = g.fuse_db;
+                    eo.early_flush = g.early;
+                    eo.gap_probe = g.probe;
                     eo.lookahead = la;
                     eo.lookahead_depth = la ? 2 : 1;
                     Engine eng(ck, eo);
@@ -799,7 +805,10 @@ static void test_schedules(const std::string& root) {
                         bool same = rows.size() == base.size();
                         for (size_t t = 0; same && t < rows.size(); t++) same = memcmp(rows[t].data(), base[t].data(), rows[t].size() * 4) == 0;
                         if (!same) n_bad++;
-                        detail += strf(" %s%s%s:%s %.1f", g.sched ? "D" : "old", g.fuse ? "+fuse" : "", g.fuse_db ? "+db" : "", same ? "same" : "DIFF", lpt);
+                        detail += strf(" %s%s%s%s%s:%s %.1f", g.sched ? "D" : "old", g.fuse ? "+fuse" : "", g.fuse_db ? "+db" : "", g.early ? "+early" : "",
+                                       g.probe ? "+probe" : "", same ? "same" : "DIFF", lpt);
+                        // the probe measured something whenever a MoE block had CPU work (CPU-only, mixed and churn providers)
+                        if (g.probe && g.sched == 1 && pv != 1 && st.gap.blocks == 0) { n_bad++; detail += " [gap probe: no block measured]"; }
                     }
                     if (!cand_ok) { n_bad++; detail += " [step_cands disagrees with the host sampler]"; }
                     n_cfg++;
@@ -807,6 +816,68 @@ static void test_schedules(const std::string& root) {
                 }
                 check(n_bad == 0, "%s, lookahead %d, %s: %d configurations vs old unfused (%.1f launches per token):%s", model, la,
                       pv == 0 ? "CPU-only" : pv == 1 ? "GPU-only" : pv == 2 ? "mixed" : "churn", n_cfg, base_launch, detail.c_str());
+                // the same configurations switched between sequences on ONE engine (Engine::set_sched / set_fuse /
+                // set_early_flush / set_gap_probe / set_lookahead_p, as `nc abbench` does), fuse_db fixed at construction
+                if (pv != 3) {
+                    EngineOptions eo;
+                    eo.verbose = false;
+                    eo.vram_slots = c.n_moe * c.n_experts;
+                    eo.max_ctx = 64;
+                    eo.fuse_db = false;
+                    eo.lookahead = la;
+                    eo.lookahead_depth = la ? 2 : 1;
+                    Engine eng(ck, eo);
+                    DirectOptions d;
+                    d.rule = pv == 0 ? GpuRule::NONE : pv == 1 ? GpuRule::ALL : GpuRule::EVEN;
+                    DirectProvider p(ck, d, eng.slab());
+                    eng.set_provider(&p);
+                    int bad = 0, n_sw = 0;
+                    for (int rep = 0; rep < 2; rep++)
+                        for (const Cfg& g : cfgs) {
+                            if (g.fuse_db) continue;
+                            eng.reset();
+                            eng.set_sched(g.sched);
+                            eng.set_fuse(g.fuse);
+                            eng.set_early_flush(g.early);
+                            eng.set_gap_probe(g.probe);
+                            if (la) eng.set_lookahead_p(rep == 0 ? la : 1 + (la - 1) / 2);
+                            bool same = true;
+                            for (size_t t = 0; t < ids.size(); t++) {
+                                const f32* lg = eng.step((int)ids[t], true);
+                                same = same && memcmp(lg, base[t].data(), (size_t)c.vocab * 4) == 0;
+                            }
+                            bad += !same;
+                            n_sw++;
+                        }
+                    eng.set_provider(nullptr);
+                    check(bad == 0, "%s, lookahead %d, %s: %d sequences on one engine with the options switched between them: %d differ", model, la,
+                          pv == 0 ? "CPU-only" : pv == 1 ? "GPU-only" : "mixed", n_sw, bad);
+                }
+                // set_lookahead_p leaves no trace of earlier calls: the second prediction's P is the one given at
+                // construction (here 1 + (la - 1) / 2, different from la), or follows P when none was given. The sequence
+                // P = lookahead2, then P = la again made a derivation from the current pair return lookahead2 = la.
+                if (la > 1 && pv == 1) {
+                    const int p2 = 1 + (la - 1) / 2;
+                    int got[2] = {0, 0};
+                    bool mid[2] = {false, false};
+                    for (int given = 0; given < 2; given++) {
+                        EngineOptions eo;
+                        eo.verbose = false;
+                        eo.vram_slots = c.n_moe * c.n_experts;
+                        eo.max_ctx = 64;
+                        eo.lookahead = la;
+                        eo.lookahead_depth = 2;
+                        eo.lookahead2 = given ? p2 : -1;
+                        Engine eng(ck, eo);
+                        eng.set_lookahead_p(p2);
+                        mid[given] = eng.options().lookahead == p2 && eng.options().lookahead2 == p2;
+                        eng.set_lookahead_p(la);
+                        got[given] = eng.options().lookahead2;
+                    }
+                    check(mid[0] && mid[1] && got[0] == la && got[1] == p2 && p2 != la,
+                          "%s, lookahead %d: set_lookahead_p(%d) then (%d): lookahead2 follows P when it was not given (%d), stays the given one (%d) "
+                          "otherwise", model, la, p2, la, got[0], got[1]);
+                }
             }
         }
     }
@@ -896,7 +967,7 @@ extern "C" __global__ void lagk(float* p, int iters) {
                     p.reset(new DirectProvider(ck, d, eng.slab()));
                     return p.get();
                 };
-                auto options = [&](int sched, bool fuse, bool fuse_db) {
+                auto options = [&](int sched, bool fuse, bool fuse_db, bool early = false) {
                     EngineOptions eo;
                     eo.verbose = false;
                     eo.vram_slots = pv == 3 ? 6 : c.n_moe * c.n_experts;
@@ -904,6 +975,8 @@ extern "C" __global__ void lagk(float* p, int iters) {
                     eo.sched = sched;
                     eo.fuse = fuse;
                     eo.fuse_db = fuse_db;
+                    eo.early_flush = early;          // variant 3
+                    eo.gap_probe = early;
                     eo.lookahead = la;
                     eo.lookahead_depth = la ? 2 : 1;
                     return eo;
@@ -921,12 +994,13 @@ extern "C" __global__ void lagk(float* p, int iters) {
                 // variant 0: defaults (D + fusions), rows every 4th token and the last through step_cands + fetch_logits
                 // variant 1: D unfused, only the last token has logits (the whole sequence is one unsynchronised prompt)
                 // variant 2 (CPU-only and churn, lookahead 0): defaults, one router wait of more than 2 s
+                // variant 3: as variant 0 with the early flush of the post-expert kernels and the gap probe
                 int n_bad = 0, n_rows = 0, n_var = 0;
                 u64 fillers = 0;
                 std::string detail;
-                for (int var = 0; var < 3; var++) {
+                for (int var = 0; var < 4; var++) {
                     if (var == 2 && (la != 0 || pv == 2)) continue;
-                    Engine eng(ck, options(1, var != 1, var != 1));
+                    Engine eng(ck, options(1, var != 1, var != 1, var == 3));
                     std::unique_ptr<DirectProvider> p;
                     std::unique_ptr<Churn> ch;
                     Lag lag(make(eng, p, ch), fn, buf, iters_for(1.5), iters_for(3.0));
@@ -939,7 +1013,7 @@ extern "C" __global__ void lagk(float* p, int iters) {
                         Timer ts;
                         const f32* lg = nullptr;
                         if (!want) eng.step((int)ids[t], false);
-                        else if (var == 0) { eng.step_cands((int)ids[t], -5.3f); lg = eng.fetch_logits(); }
+                        else if (var == 0 || var == 3) { eng.step_cands((int)ids[t], -5.3f); lg = eng.fetch_logits(); }
                         else lg = eng.step((int)ids[t], true);
                         longest = std::max(longest, ts.sec());
                         if (want) {
@@ -950,7 +1024,8 @@ extern "C" __global__ void lagk(float* p, int iters) {
                     gpu::sync();
                     eng.set_provider(nullptr);
                     if (var == 2 && longest < 2.0) { bad++; detail += strf(" [the long wait lasted only %.2f s: blocking path not reached]", longest); }
-                    detail += strf(" %s: %d of %d rows differ%s", var == 0 ? "D+fuse+db/cands" : var == 1 ? "D/last row only" : "D+fuse+db/2.3 s wait", bad, rows,
+                    detail += strf(" %s: %d of %d rows differ%s", var == 0 ? "D+fuse+db/cands" : var == 1 ? "D/last row only" : var == 2 ? "D+fuse+db/2.3 s wait"
+                                                                                                                     : "D+fuse+db+early+probe/cands", bad, rows,
                                    var == 2 ? strf(" (longest step %.2f s)", longest).c_str() : "");
                     n_bad += bad;
                     n_rows += rows;
@@ -1839,15 +1914,403 @@ static void test_session(const std::string& root) {
     DeleteFileA(tmp.c_str());
 }
 
+// ------------------------------------------------------------------------------------------------ two-pass output head
+// EngineOptions::head2 (with 12-bit packing): two engines on the same tokens, one with the packed head and
+// gpu::logits_cand, one with the two-plane head. step_cands must return the same candidates (count, maximum, ids, values
+// bit for bit, or "do not fit" in both), fetch_logits and step() the same rows: after a two-pass step, after a step
+// whose candidates do not fit (cand_cap 8: the full pass runs as well), while the coarse pass is skipped after such a
+// step, and when the delta changes. Some candidate steps are not followed by fetch_logits, so that the next step starts
+// from a device row that holds the coarse bounds.
+static void test_head2(const std::string& root) {
+    printf("two-pass output head in the engine (12-bit packing on):\n");
+    const bool pack0 = gpu::linear_pack12();
+    const long long min0 = gpu::linear_tune.p12_min_weights;
+    gpu::linear_set_pack12(true);
+    gpu::linear_tune.p12_min_weights = 0;
+    for (const char* model : {"te_a", "te_k"}) {
+        Checkpoint ck = Checkpoint::open(root + "\\build\\" + model);
+        const ModelConfig& c = ck.cfg;
+        Npz ref(root + "\\build\\" + model + ".npz");
+        const std::vector<i64> ids = ref.read_int("ids");
+        for (int cap : {4096, 8}) {
+            EngineOptions eo;
+            eo.verbose = false;
+            eo.vram_slots = c.n_moe * c.n_experts;
+            eo.max_ctx = 64;
+            eo.cand_cap = cap;
+            EngineOptions e2 = eo;
+            e2.head2 = true;
+            Engine a(ck, eo), b(ck, e2);
+            DirectOptions d;
+            d.rule = GpuRule::EVEN;
+            DirectProvider pa(ck, d, a.slab()), pb(ck, d, b.slab());
+            a.set_provider(&pa);
+            b.set_provider(&pb);
+            const f32 deltas[] = {0.0f, -5.3f, -1e-3f, -5.3f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -0.5f, -40.0f, 0.0f, -2.0f, -2.0f, -2.0f, -2.0f};
+            const int nd = (int)(sizeof deltas / sizeof deltas[0]);
+            int bad_c = 0, bad_r = 0, n_c = 0, n_fit = 0, n_multi = 0, n_rows = 0, n_distinct = 0;
+            std::vector<int> prev_ids;
+            for (int t = 0; t < 60; t++) {
+                const int tok = (int)ids[(size_t)t % ids.size()];
+                if (t % 5 == 4) {
+                    const f32* la = a.step(tok, true);
+                    const std::vector<f32> ra(la, la + c.vocab);
+                    const f32* lb = b.step(tok, true);
+                    n_rows++;
+                    bad_r += memcmp(ra.data(), lb, (size_t)c.vocab * 4) != 0;
+                    continue;
+                }
+                const f32 delta = deltas[t % nd];
+                const LogitCands* ca = a.step_cands(tok, delta);
+                const LogitCands* cb = b.step_cands(tok, delta);
+                n_c++;
+                bool same = (ca == nullptr) == (cb == nullptr);
+                if (same && ca) {
+                    same = ca->n == cb->n && memcmp(&ca->max, &cb->max, 4) == 0 && memcmp(ca->id, cb->id, (size_t)ca->n * sizeof(int)) == 0 &&
+                           memcmp(ca->val, cb->val, (size_t)ca->n * 4) == 0;
+                    n_fit++;
+                    n_multi += ca->n >= 2;
+                    const std::vector<int> now(ca->id, ca->id + ca->n);
+                    n_distinct += now != prev_ids;
+                    prev_ids = now;
+                }
+                bad_c += !same;
+                if (t % 3 != 1) {           // two of three candidate steps: the whole row as well
+                    const f32* la = a.fetch_logits();
+                    const std::vector<f32> ra(la, la + c.vocab);
+                    const f32* lb = b.fetch_logits();
+                    n_rows++;
+                    bad_r += memcmp(ra.data(), lb, (size_t)c.vocab * 4) != 0;
+                }
+            }
+            const EngineStats& sa = a.stats();
+            const EngineStats& sb = b.stats();
+            check(b.head2_active() && !a.head2_active() && bad_c == 0 && bad_r == 0 && sb.h2_steps > 0 && sa.h2_steps == 0 && n_distinct > 3,
+                  "%s, cand_cap %d: head \"%s\"; %d candidate steps (%d fit, %d with several candidates, %d candidate lists differ from the step before): %d differ; "
+                  "%d full rows: %d differ; two-pass steps %llu, %llu full passes, %llu skipped", model, cap, b.head2_status().c_str(), n_c, n_fit, n_multi, n_distinct, bad_c,
+                  n_rows, bad_r, (unsigned long long)sb.h2_steps, (unsigned long long)(sb.h2_full_cap + sb.h2_full_flag), (unsigned long long)sb.h2_skipped);
+            if (cap == 8)
+                check(sb.h2_skipped > 0 && sb.h2_steps + sb.h2_skipped == (u64)n_c, "%s, cand_cap 8: the coarse pass is skipped after steps whose candidates do not fit (%llu of %d candidate steps)",
+                      model, (unsigned long long)sb.h2_skipped, n_c);
+            else
+                check(sb.h2_skipped == 0 && sb.h2_steps == (u64)n_c, "%s, cand_cap 4096: no step skipped (%llu two-pass steps of %d)", model, (unsigned long long)sb.h2_steps, n_c);
+            a.set_provider(nullptr);
+            b.set_provider(nullptr);
+        }
+    }
+    gpu::linear_set_pack12(pack0);
+    gpu::linear_tune.p12_min_weights = min0;
+}
+
+// EngineOptions::ffn1: the second FFN matrices column-stored, every dense FFN / shared expert one launch. Token steps
+// and the layer-major ingestion pass (both accumulation orders; the row copy of a column-stored matrix made whole, and
+// by row ranges with a small IngestOptions::col_cap) must give the logits of the two-launch engine bit for bit.
+static void test_ffn1(const std::string& root) {
+    printf("single-launch FFN in the engine (EngineOptions::ffn1):\n");
+    for (const char* model : {"te_a", "te_k"}) {
+        Checkpoint ck = Checkpoint::open(root + "\\build\\" + model);
+        const ModelConfig& c = ck.cfg;
+        Npz ref(root + "\\build\\" + model + ".npz");
+        const std::vector<i64> ids0 = ref.read_int("ids");
+        int n_ffn = 0;
+        for (int b = 0; b < c.n_blocks; b++) n_ffn += c.blocks[(size_t)b].ffn != 0;
+        u64 copies_whole = 0;
+        for (int part = 0; part < 5; part++) {        // 0: token steps only; 1, 2: ingestion pass (order seq, mv) then steps;
+                                                      // 3, 4: the same with the row copies made 32 rows at a time
+            EngineOptions eo;
+            eo.verbose = false;
+            eo.max_ctx = 256;
+            eo.vram_slots = 0;
+            EngineOptions e2 = eo;
+            e2.ffn1 = true;
+            Engine a(ck, eo), b(ck, e2);
+            DirectProvider pa(ck, DirectOptions()), pb(ck, DirectOptions());
+            a.set_provider(&pa);
+            b.set_provider(&pb);
+            std::vector<int> ids;
+            for (int t = 0; t < 70; t++) ids.push_back((int)ids0[(size_t)t % ids0.size()]);
+            int p0 = 0;
+            if (part > 0) {
+                IngestOptions io;
+                io.gemm_order = (part - 1) % 2;
+                if (part >= 3) io.col_cap = 4096;
+                IngestStats sa, sb;
+                const int ga = a.ingest(ids.data(), 40, io, &sa), gb = b.ingest(ids.data(), 40, io, &sb);
+                check(ga == 40 && gb == 40, "%s: ingest of 40 tokens (order %s): %d / %d (%s / %s)", model, io.gemm_order == 0 ? "seq" : "mv", ga, gb, sa.note.c_str(), sb.note.c_str());
+                // the two-launch engine makes no row copy; a small cap makes the pass copy by row ranges (more copies)
+                if (part < 3) copies_whole = sb.col_copies;
+                check(sa.col_copies == 0 && sb.col_copies > 0 && (part < 3 || sb.col_copies > copies_whole),
+                      "%s: row copies of column-stored matrices: %llu (two-launch engine %llu%s)", model, (unsigned long long)sb.col_copies,
+                      (unsigned long long)sa.col_copies, part >= 3 ? ", by row ranges" : "");
+                p0 = 40;
+            }
+            a.reset_stats();
+            b.reset_stats();
+            int bad = 0, rows = 0;
+            for (int t = p0; t < (int)ids.size(); t++) {
+                const f32* la = a.step(ids[(size_t)t], true);
+                const std::vector<f32> ra(la, la + c.vocab);
+                const f32* lb = b.step(ids[(size_t)t], true);
+                bad += memcmp(ra.data(), lb, (size_t)c.vocab * 4) != 0;
+                rows++;
+            }
+            const EngineStats& sa = a.stats();
+            const EngineStats& sb = b.stats();
+            const double la_t = (double)sa.launches / (double)std::max<u64>(1, sa.tokens), lb_t = (double)sb.launches / (double)std::max<u64>(1, sb.tokens);
+            check(bad == 0 && rows > 0 && sb.ffn1 && !sa.ffn1 && std::fabs(la_t - lb_t - n_ffn) < 1e-9,
+                  "%s, %s: %d logit rows, %d differ; launches per token %.1f -> %.1f (%d FFN blocks)", model,
+                  part == 0 ? "token steps" : part == 1 ? "after the ingestion pass (seq order)" : part == 2 ? "after the ingestion pass (mv order)"
+                  : part == 3 ? "after the ingestion pass (seq order, row copies by ranges)" : "after the ingestion pass (mv order, row copies by ranges)",
+                  rows, bad, la_t, lb_t, n_ffn);
+            if (part == 0) {
+                const gpu::FfnColsStats fs = gpu::ffn_cols_stats();
+                u64 rd = 0, tot = 0;
+                for (size_t i = 0; i + 1 < fs.slots.size(); i += 2) { rd += fs.slots[i]; tot += fs.slots[i + 1]; }
+                check(fs.wait_errors == 0 && tot > 0 && rd <= tot, "%s: kernel counters: %llu of %llu hidden units read, %llu expired waits", model,
+                      (unsigned long long)rd, (unsigned long long)tot, (unsigned long long)fs.wait_errors);
+            }
+            a.set_provider(nullptr);
+            b.set_provider(nullptr);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ doorbell
+// EngineOptions::bell: the kernels behind a MoE block's CPU experts are queued before provider.finish_y behind a GPU
+// gate released by one host store. Reference: the same engine options with the doorbell off. Checked, for both tiny
+// models, lookahead off / depth 2, CPU-only / mixed / two churning rank-order providers:
+//   (a) logits of every token bit-identical with the doorbell on (step / step_cands), gates counted, none given up;
+//   (b) with a lagging GPU (filler kernels in begin_ranked / end_token, most steps without logits);
+//   (c) faults: the doorbell written 1 ms, 10 ms, 100 ms late; never written; 50 ms of host delay before finish_y; a
+//       2 ms time limit with the doorbell 10 ms late; every one bit-identical, and every gate that could not be released
+//       in time counted as given up (the batch queued again without the gate);
+//   (d) an exception between the queueing and the release: caught; the queued work completes within the time limit; the
+//       same engine after reset() gives the reference rows again; an engine destroyed right after such an exception
+//       returns within the time limit;
+//   (e) the doorbell switched on and off between sequences on one engine, and with the gap probe;
+//   (f) negative controls (must DIFFER): the gate never released with the run-if word not set (the kernels behind it run
+//       on stale data); the doorbell written before finish_y; the gate never released with the shared expert's output
+//       in one buffer.
+static void test_bell(const std::string& root) {
+    printf("doorbell with queue-ahead: bit-identical logits, faults, negative controls:\n");
+    static const char* SRC = R"KS(
+extern "C" __global__ void lagb(float* p, int iters) {
+    float a = p[threadIdx.x];
+    for (int i = 0; i < iters; ++i) a = a * 0.999999f + 1e-6f;
+    p[threadIdx.x] = a;
+}
+)KS";
+    gpu::Fn fn = gpu::function(gpu::compile("t_engine_bell_lag", SRC), "lagb");
+    gpu::dptr buf = gpu::alloc(4096);
+    gpu::fill8(buf, 0, 4096);
+    double ns_it = 0;
+    for (int r = 0; r < 2; r++) {
+        int it = 2000000;
+        gpu::sync();
+        Timer t;
+        gpu::launch1(fn, 1, 32, buf, it);
+        gpu::sync();
+        ns_it = t.sec() * 1e9 / (double)it;
+    }
+    auto iters_for = [&](double ms) { return (int)std::min(2.0e9, std::max(1.0, ms * 1e6 / ns_it)); };
+    for (const char* model : {"te_a", "te_k"}) {
+        Checkpoint ck = Checkpoint::open(root + "\\build\\" + model);
+        const ModelConfig& c = ck.cfg;
+        Npz ref(root + "\\build\\" + model + ".npz");
+        std::vector<i64> ids = ref.read_int("ids");
+        const size_t T = ids.size();
+        for (int la : {0, 4}) {
+            for (int pv : {0, 2, 3, 4}) {           // 0 CPU-only, 2 even, 3 / 4 rank-order churn (two seeds)
+                const char* pname = pv == 0 ? "CPU-only" : pv == 2 ? "mixed" : pv == 3 ? "churn A" : "churn B";
+                auto options = [&](bool bell) {
+                    EngineOptions eo;
+                    eo.verbose = false;
+                    eo.vram_slots = pv >= 3 ? 5 : c.n_moe * c.n_experts;
+                    eo.max_ctx = 64;
+                    eo.lookahead = la;
+                    eo.lookahead_depth = la ? 2 : 1;
+                    eo.bell = bell;
+                    return eo;
+                };
+                auto make = [&](Engine& eng, std::unique_ptr<DirectProvider>& p, std::unique_ptr<RankChurn>& ch) -> ExpertProvider* {
+                    if (pv >= 3) { ch.reset(new RankChurn(ck, eng.slab(), 300 + pv)); return ch.get(); }
+                    DirectOptions d;
+                    d.rule = pv == 0 ? GpuRule::NONE : GpuRule::EVEN;
+                    p.reset(new DirectProvider(ck, d, eng.slab()));
+                    return p.get();
+                };
+                // the reference: doorbell off
+                std::vector<std::vector<f32>> base;
+                {
+                    Engine eng(ck, options(false));
+                    std::unique_ptr<DirectProvider> p;
+                    std::unique_ptr<RankChurn> ch;
+                    eng.set_provider(make(eng, p, ch));
+                    for (size_t t = 0; t < T; t++) { const f32* lg = eng.step((int)ids[t], true); base.emplace_back(lg, lg + c.vocab); }
+                    eng.set_provider(nullptr);
+                }
+                // one run of the sequence; fault = {mode, ms, every}, limit_us; lag = filler kernels; cands = step_cands rows
+                struct Run { bool same = false; u64 gates = 0, given_up = 0, faults = 0; double sec = 0; };
+                auto run = [&](int mode, double ms, int every, int limit_us, bool lag, bool cands, bool probe) {
+                    Run r;
+                    EngineOptions eo = options(true);
+                    eo.bell_limit_us = limit_us;
+                    eo.gap_probe = probe;
+                    Engine eng(ck, eo);
+                    eng.set_bell_fault(mode, ms, every);
+                    std::unique_ptr<DirectProvider> p;
+                    std::unique_ptr<RankChurn> ch;
+                    ExpertProvider* inner = make(eng, p, ch);
+                    Lag lg(inner, fn, buf, lag ? iters_for(1.5) : 0, lag ? iters_for(3.0) : 0);
+                    eng.set_provider(lag ? (ExpertProvider*)&lg : inner);
+                    std::vector<std::vector<f32>> rows;
+                    Timer t;
+                    bool ok = true;
+                    for (size_t s = 0; s < T; s++) {
+                        const bool want = !lag || s % 4 == 3 || s + 1 == T;
+                        if (!want) { eng.step((int)ids[s], false); continue; }
+                        const f32* l = nullptr;
+                        if (cands && s % 3 == 2) { eng.step_cands((int)ids[s], -5.3f); l = eng.fetch_logits(); }
+                        else l = eng.step((int)ids[s], true);
+                        if (!l) { ok = false; break; }
+                        if (memcmp(l, base[s].data(), (size_t)c.vocab * 4) != 0) ok = false;
+                        rows.emplace_back(l, l + c.vocab);
+                    }
+                    gpu::sync();
+                    r.sec = t.sec();
+                    r.same = ok && !rows.empty();
+                    r.gates = eng.stats().bell.gates;
+                    r.given_up = eng.stats().bell.given_up;
+                    r.faults = eng.stats().bell.faults;
+                    eng.set_provider(nullptr);
+                    return r;
+                };
+                std::string detail;
+                int bad = 0;
+                auto note = [&](const char* what, const Run& r, bool cond) {
+                    detail += strf(" %s: %s gates %llu gave up %llu faults %llu;", what, r.same ? "same" : "DIFF", (unsigned long long)r.gates,
+                                   (unsigned long long)r.given_up, (unsigned long long)r.faults);
+                    if (!cond) { bad++; detail += " [FAILED]"; }
+                };
+                // (a) plain, with step_cands rows
+                { Run r = run(0, 0, 1, 4000, false, true, false); note("on", r, r.same && r.gates > 0 && r.given_up == 0); }
+                // (b) lagging GPU, steps without logits
+                { Run r = run(0, 0, 1, 4000, true, true, false); note("lagging", r, r.same && r.gates > 0); }
+                // (e) gap probe
+                { Run r = run(0, 0, 1, 4000, false, false, true); note("probe", r, r.same && r.gates > 0); }
+                // (c) faults
+                { Run r = run(1, 1, 1, 4000, false, false, false); note("late 1 ms", r, r.same && r.faults > 0 && r.given_up == 0); }
+                { Run r = run(1, 10, 2, 4000, false, false, false); note("late 10 ms", r, r.same && r.faults > 0 && r.given_up == r.faults); }
+                { Run r = run(1, 100, 7, 4000, false, false, false); note("late 100 ms", r, r.same && r.faults > 0 && r.given_up == r.faults); }
+                { Run r = run(2, 0, 3, 4000, false, false, false); note("never", r, r.same && r.faults > 0 && r.given_up == r.faults); }
+                { Run r = run(2, 0, 1, 1000, true, false, false); note("never, lagging", r, r.same && r.faults > 0 && r.given_up == r.faults); }
+                { Run r = run(5, 50, 5, 4000, false, false, false); note("50 ms before finish", r, r.same && r.faults > 0 && r.given_up == r.faults); }
+                { Run r = run(1, 10, 1, 2000, false, false, false); note("limit 2 ms, late 10 ms", r, r.same && r.given_up == r.faults && r.faults == r.gates); }
+                // (f) negative controls: these must differ (on a model / provider where a gate has CPU rows behind it)
+                if (pv == 0 || pv == 3) {
+                    Run n6 = run(6, 0, 1, 1000, false, false, false);
+                    Run n7 = run(7, 0, 1, 4000, false, false, false);
+                    Run n8 = run(8, 0, 1, 1000, false, false, false);
+                    detail += strf(" negative controls: no run-if %s, early doorbell %s, one shared buffer %s;", n6.same ? "SAME" : "differs",
+                                   n7.same ? "SAME" : "differs", n8.same ? "SAME" : "differs");
+                    if (n6.same || n7.same || n8.same) { bad++; detail += " [a negative control did not change the result]"; }
+                }
+                check(bad == 0, "%s, lookahead %d, %s:%s", model, la, pname, detail.c_str());
+                // (d) an exception between the queueing and the release; then the same engine after reset(); then an engine
+                // destroyed right after the exception
+                if (pv == 0 || pv == 3) {
+                    bool caught = false, again = true;
+                    double sync_s = 0, dtor_s = 0;
+                    {
+                        Engine eng(ck, options(true));
+                        eng.set_bell_fault(3, 0, 2);
+                        std::unique_ptr<DirectProvider> p;
+                        std::unique_ptr<RankChurn> ch;
+                        eng.set_provider(make(eng, p, ch));
+                        try {
+                            for (size_t s = 0; s < T; s++) eng.step((int)ids[s], true);
+                        } catch (const std::exception&) { caught = true; }
+                        Timer ts;
+                        gpu::sync();
+                        sync_s = ts.sec();
+                        eng.set_bell_fault(0, 0, 1);
+                        eng.reset();
+                        if (pv >= 3) { ch.reset(new RankChurn(ck, eng.slab(), 300 + pv)); eng.set_provider(ch.get()); }
+                        for (size_t s = 0; s < T; s++) {
+                            const f32* l = eng.step((int)ids[s], true);
+                            again = again && memcmp(l, base[s].data(), (size_t)c.vocab * 4) == 0;
+                        }
+                        eng.set_provider(nullptr);
+                    }
+                    {
+                        std::unique_ptr<Engine> eng(new Engine(ck, options(true)));
+                        eng->set_bell_fault(3, 0, 1);
+                        std::unique_ptr<DirectProvider> p;
+                        std::unique_ptr<RankChurn> ch;
+                        eng->set_provider(make(*eng, p, ch));
+                        bool c2 = false;
+                        try {
+                            for (size_t s = 0; s < T; s++) eng->step((int)ids[s], true);
+                        } catch (const std::exception&) { c2 = true; }
+                        Timer td;
+                        eng->set_provider(nullptr);
+                        eng.reset();                     // destructor: gpu::sync() with the gate armed (never released)
+                        dtor_s = td.sec();
+                        caught = caught && c2;
+                    }
+                    check(caught && again && sync_s < 1.0 && dtor_s < 1.0,
+                          "%s, lookahead %d, %s: exception between queueing and release caught (%s); queue drained in %.3f s; same engine after reset() "
+                          "bit-identical (%s); engine destroyed with a gate armed in %.3f s", model, la, pname, caught ? "yes" : "NO", sync_s,
+                          again ? "yes" : "NO", dtor_s);
+                }
+            }
+            // (e) switched on and off between sequences on one engine
+            {
+                EngineOptions eo;
+                eo.verbose = false;
+                eo.vram_slots = c.n_moe * c.n_experts;
+                eo.max_ctx = 64;
+                eo.lookahead = la;
+                eo.lookahead_depth = la ? 2 : 1;
+                Engine eng(ck, eo);
+                DirectOptions d;
+                d.rule = GpuRule::EVEN;
+                DirectProvider p(ck, d, eng.slab());
+                eng.set_provider(&p);
+                std::vector<std::vector<std::vector<f32>>> seqs;
+                u64 gates = 0;
+                for (int rep = 0; rep < 4; rep++) {
+                    eng.reset();
+                    eng.set_bell(rep % 2 == 1);
+                    const u64 g0 = eng.stats().bell.gates;
+                    std::vector<std::vector<f32>> rows;
+                    for (size_t s = 0; s < T; s++) { const f32* l = eng.step((int)ids[s], true); rows.emplace_back(l, l + c.vocab); }
+                    if (rep % 2 == 1) gates += eng.stats().bell.gates - g0;
+                    seqs.push_back(rows);
+                }
+                bool same = true;
+                for (size_t q = 1; q < seqs.size(); q++)
+                    for (size_t s = 0; s < T; s++) same = same && memcmp(seqs[q][s].data(), seqs[0][s].data(), (size_t)c.vocab * 4) == 0;
+                eng.set_provider(nullptr);
+                check(same && gates > 0, "%s, lookahead %d: the doorbell switched off / on / off / on between sequences on one engine: bit-identical (%llu gates)",
+                      model, la, (unsigned long long)gates);
+            }
+        }
+    }
+    gpu::sync();
+    gpu::release(buf);
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool no_python = false, sched_only = false, rank_only = false, session_only = false;
+    bool no_python = false, sched_only = false, rank_only = false, session_only = false, bell_only = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-python")) no_python = true;
         else if (!strcmp(argv[i], "--sched-only")) sched_only = true;
      // only the schedule tests (needs build\te_a, te_k from a full run)
         else if (!strcmp(argv[i], "--rank-only")) rank_only = true;      // only the rank-order test (needs build\te_a, te_k)
         else if (!strcmp(argv[i], "--session-only")) session_only = true;   // only the session test (needs build\te_a, te_k)
+        else if (!strcmp(argv[i], "--bell-only")) bell_only = true;         // only the doorbell test (needs build\te_a, te_k)
         else { printf("unknown option %s\n", argv[i]); return 2; }
     }
     const char* root_e = getenv("NC_ROOT");
@@ -1857,6 +2320,14 @@ int main(int argc, char** argv) {
     if (session_only) {
         gpu::init();
         test_session(root);
+        gpu::sync();
+        printf("%d checks, %d failed\n", g_checks, g_fails);
+        printf("ALL: %s\n", g_fails ? "FAIL" : "PASS");
+        return g_fails ? 1 : 0;
+    }
+    if (bell_only) {
+        gpu::init();
+        test_bell(root);
         gpu::sync();
         printf("%d checks, %d failed\n", g_checks, g_fails);
         printf("ALL: %s\n", g_fails ? "FAIL" : "PASS");
@@ -1874,6 +2345,9 @@ int main(int argc, char** argv) {
         gpu::init();
         test_schedules(root);
         test_sched_lag(root);
+        test_head2(root);
+        test_ffn1(root);
+        test_bell(root);
         gpu::sync();
         printf("%d checks, %d failed\n", g_checks, g_fails);
         printf("ALL: %s\n", g_fails ? "FAIL" : "PASS");
@@ -1893,7 +2367,10 @@ int main(int argc, char** argv) {
         test_engine_modes(root);
         test_schedules(root);
         test_sched_lag(root);
+        test_ffn1(root);
+        test_head2(root);
         test_rank_order(root);
+        test_bell(root);
         test_session(root);
         test_lookahead(root);
         test_wrong_model(root);

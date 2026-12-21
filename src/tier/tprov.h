@@ -18,12 +18,27 @@
 // rebalance_async = false the synchronous Tiers::rebalance (a move costs ~1 ms on the engine thread and synchronises
 // with the GPU). A call that finds nothing to move costs one scan of the slot tables (t_tier: RESULT rebalance_noop_us).
 #pragma once
+#include <cmath>
+#include <cstdio>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "../model/provider.h"
 #include "tier.h"
 
 namespace nc {
+
+// How the routing of a prompt ingested by the layer-major pass counts in the heat (the placement statistic) used after it.
+//   legacy: Tiers::add_counts twice: the counts of all tokens but the last ingest_recent_tokens() as if routed at once,
+//     decayed by the length of the recent part, then the recent counts at full weight.
+//   exact: the heat that token steps would have left: every routed pair weighs 2^-(age / half-life) with its age in
+//     tokens and ordinals exactly as Tiers::begin counts it (a use at token t of n and ordinal o of L is
+//     (n - 1 - t) + (L - 1 - o) / L tokens old), and the earlier heat decays by n tokens.
+//   mix: (1 - alpha) x exact + alpha x the prompt's counts spread evenly over its tokens (same total weight per expert as
+//     if every token had the prompt's average routing), with the ordinal factor and the decayed earlier heat of exact.
+// Placement only: the generated tokens do not depend on it.
+enum class IngestHeat { legacy, exact, mix };
 
 struct TierProviderOptions {
     int rebalance_moves = 1;      // promotions per rebalance call; 0 = never rebalance
@@ -64,6 +79,11 @@ struct TierProviderOptions {
     // refilled at once with the prompt's hottest experts (refill_vram + promote_async in a loop, on the engine thread)
     // for at most this many milliseconds; 0 = only the per-token refill above (refill_per_token per token).
     int ingest_refill_ms = 3000;
+    IngestHeat heat_mode = IngestHeat::legacy;    // weighting of an ingested prompt's routing (IngestHeat above)
+    double heat_alpha = 0.75;     // IngestHeat::mix: the share of the even spread, in [0, 1]
+    // diagnostic: after every ingestion pass (before the heat is changed and before the refill) this file is overwritten
+    // with "CHS1 n managed vram_slots ram_slots half_life" and one line "tier heat" per expert (tier: 0 SSD, 1 RAM, 2 VRAM)
+    std::string heat_snapshot;
     bool verbose = false;         // one line on stderr after the refill of an ingestion
 };
 
@@ -76,7 +96,8 @@ class TierProvider : public ExpertProvider {
             die("TierProvider: rebalance_moves_starved = %d (>= 0) / rebalance_starved_loads = %g (>= 0)", o_.rebalance_moves_starved, o_.rebalance_starved_loads);
         if (!(o_.lookahead_off_loads >= 0) || !(o_.lookahead_on_loads >= o_.lookahead_off_loads))
             die("TierProvider: lookahead_off_loads = %g / lookahead_on_loads = %g (0 <= off <= on)", o_.lookahead_off_loads, o_.lookahead_on_loads);
-        ema_ = 2.0 * o_.lookahead_on_loads;       // start running: a new conversation loads a lot; a warm one pauses after ~20 tokens
+        if (!(o_.heat_alpha >= 0.0 && o_.heat_alpha <= 1.0)) die("TierProvider: heat_alpha = %g (0 .. 1)", o_.heat_alpha);
+        ema_ = 2.0 * o_.lookahead_on_loads;      // start running: a new conversation loads a lot; a warm one pauses after ~20 tokens
     }
 
     void begin(int moe_ord, const int* ids, const f32* weights, int k, std::vector<int>& gpu_slots, std::vector<f32>& gpu_weights) override {
@@ -89,8 +110,10 @@ class TierProvider : public ExpertProvider {
         t_.begin_ranked(moe_ord, ids, k, gpu_slots, gpu_ranks);
     }
     void finish_y(const f32* r, f32* y) override { t_.finish_y(r, y); }
+    void start_y(const f32* r, f32* y) override { t_.start_y(r, y); }
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
+    int pending_misses() const override { return t_.pending_misses(); }
     bool wants_prefetch() const override { return want_; }
     void end_token() override {
         tokens_++;
@@ -119,7 +142,7 @@ class TierProvider : public ExpertProvider {
         const u64 loads = s.misses + s.pf_used_inflight + s.pf_used_ready;
         const double x = loads >= last_loads_ ? (double)(loads - last_loads_) : (double)loads;      // the counters were reset in between
         last_loads_ = loads;
-        ema_ += (x - ema_) / 16.0;
+        ema_ += (x - ema_) / 16.0;                // (cmd_abbench in src/main.cpp shifts a restored average by this rule)
         if (want_ && ema_ < o_.lookahead_off_loads) { want_ = false; switches_++; }
         else if (!want_ && ema_ > o_.lookahead_on_loads) { want_ = true; switches_++; }
     }
@@ -142,6 +165,13 @@ class TierProvider : public ExpertProvider {
                      t_.expfile_active() ? "in use" : "not in use", (unsigned long long)s.xf_reads, (unsigned long long)s.xf_fallbacks,
                      (unsigned long long)s.xf_verified, s.ms_xf_verify, (unsigned long long)s.miss_steps, (unsigned long long)s.misses_alone,
                      s.misses_alone ? s.ms_io_alone / (double)s.misses_alone : 0.0, (unsigned long long)s.split_reads);
+        if (t_.compact_arena())
+            line += strf("\ncompact arena: %d records in slots of %zu bytes; compact file %s; %llu reads from it (misses, prefetches, fills), %llu re-read "
+                         "from the version-1 file or the shards after a failed read; %llu records checked (%.1f ms); %llu records encoded (%.3f ms "
+                         "each), %llu expanded (%.3f ms each)", t_.n_ram_slots(), t_.ram_stride(), t_.expfile2_active() ? "in use" : "not in use",
+                         (unsigned long long)s.xf2_reads, (unsigned long long)s.xf2_fallbacks, (unsigned long long)s.xf2_checked, s.ms_xf2_check,
+                         (unsigned long long)s.cx_encodes, s.cx_encodes ? s.ms_cx_encode / (double)s.cx_encodes : 0.0, (unsigned long long)s.cx_expands,
+                         s.cx_expands ? s.ms_cx_expand / (double)s.cx_expands : 0.0);
         if (s.promo_prepared || s.ms_promo > 0)
             line += strf("\npromotions (asynchronous, %s): %llu prepared, %llu issued (%llu into free VRAM slots), %llu cancelled at issue, "
                          "%llu issue calls found a preparation still running; victims %llu back to RAM, %llu to SSD, %llu routed while "
@@ -193,6 +223,7 @@ class TierProvider : public ExpertProvider {
     // ---- layer-major ingestion (provider.h "LAYER-MAJOR INGESTION"): VRAM residents are read in place by the pass,
     // RAM residents are converted back to canonical bytes on the pass's reader threads, the rest is read from the SSD.
     void ingest_begin() override {
+        doc_n_ = 0;
         t_.promote_drain();
         t_.prefetch_wait();
         if (!t_.quiescent()) die("TierProvider::ingest_begin: the tier manager is not quiescent after promote_drain / prefetch_wait");
@@ -206,11 +237,58 @@ class TierProvider : public ExpertProvider {
     bool ingest_host(int moe_ord, int e) const override { return t_.ram_resident(moe_ord * t_.experts_per_ordinal() + e); }
     void ingest_host_fill(int moe_ord, int e, u8* dst) const override { t_.ram_canonical(moe_ord * t_.experts_per_ordinal() + e, dst); }
     int ingest_recent_tokens() const override { return (int)std::ceil(4.0 * t_.half_life_tokens()); }
+    // IngestHeat exact / mix: the prompt's routing weighted by token, accumulated during the pass (the pass's thread)
+    void ingest_routes(int n, int moe_ord, int t0, int nt, const i32* ids, int k) override {
+        if (o_.heat_mode == IngestHeat::legacy) return;
+        const int E = t_.experts_per_ordinal(), L = t_.n_managed() / E;
+        if (doc_n_ == 0) {
+            doc_n_ = n;
+            const double h = t_.half_life_tokens();
+            doc_w_.resize((size_t)n);
+            doc_mass_ = 0;
+            for (int t = 0; t < n; t++) {                    // 2^-((n - 1 - t) / h): the weight of a use at token t
+                doc_w_[(size_t)t] = std::exp2(-(double)(n - 1 - t) / h);
+                doc_mass_ += doc_w_[(size_t)t];
+            }
+            doc_hits_.assign((size_t)L * (size_t)E, 0.0);
+        }
+        if (n != doc_n_ || moe_ord < 0 || moe_ord >= L || t0 < 0 || nt < 0 || t0 + nt > n)
+            die("TierProvider::ingest_routes: tokens %d + %d of %d (pass of %d), ordinal %d of %d", t0, nt, n, doc_n_, moe_ord, L);
+        double* row = doc_hits_.data() + (size_t)moe_ord * (size_t)E;
+        for (int i = 0; i < nt; i++) {
+            const double w = doc_w_[(size_t)(t0 + i)];
+            for (int j = 0; j < k; j++) {
+                const int e = ids[(size_t)i * (size_t)k + (size_t)j];
+                if (e < 0 || e >= E) die("TierProvider::ingest_routes: expert %d", e);
+                row[e] += w;
+            }
+        }
+    }
     void ingest_end(const u32* counts_old, int n_old, const u32* counts_recent, int n_recent) override {
+        const int n = (counts_old ? n_old : 0) + (counts_recent ? n_recent : 0), M = t_.n_managed();
+        if (n > 0 && !o_.heat_snapshot.empty()) write_heat_snapshot(n);
+        // exact / mix: the new heat from the earlier heat (read before add_counts moves the decay clock) and the weights
+        // gathered by ingest_routes; a pass that reported no routing (no MoE block run) keeps the legacy counting
+        std::vector<f32> next;
+        if (n > 0 && o_.heat_mode != IngestHeat::legacy && doc_n_ > 0) {
+            if (doc_n_ != n) die("TierProvider::ingest_end: %d prompt tokens, the routing of %d reported", n, doc_n_);
+            const int E = t_.experts_per_ordinal(), L = M / E;
+            const double h = t_.half_life_tokens(), decay = std::exp2(-(double)n / h);
+            const double a = o_.heat_mode == IngestHeat::mix ? o_.heat_alpha : 0.0;
+            next.resize((size_t)M);
+            for (int g = 0; g < M; g++) {
+                const double tail = std::exp2(-((double)(L - 1 - g / E) / (double)L) / h);    // the ordinal's age
+                const u32 cnt = (counts_old && n_old > 0 ? counts_old[g] : 0u) + (counts_recent && n_recent > 0 ? counts_recent[g] : 0u);
+                const double even = doc_mass_ * (double)cnt / (double)n;
+                next[(size_t)g] = (f32)(decay * (double)t_.heat_of(g) + tail * ((1.0 - a) * doc_hits_[(size_t)g] + a * even));
+            }
+        }
+        doc_n_ = 0;
         // the prompt's routing: earlier tokens first (their heat decays by the recent part's length), then the recent ones,
         // both in the CURRENT conversation (counted once with what begin() routes afterwards)
         if (counts_old && n_old > 0) t_.add_counts(counts_old, n_old, true);
         if (counts_recent && n_recent > 0) t_.add_counts(counts_recent, n_recent, true);
+        if (!next.empty()) t_.set_heat(next.data());
         refill_due_ = true;
         last_ingest_fills_ = 0;
         last_ingest_refill_ms_ = 0;
@@ -244,7 +322,40 @@ class TierProvider : public ExpertProvider {
     u64 tokens() const { return tokens_; }
     u64 tokens_starved() const { return tokens_starved_; }      // end_token() calls that used rebalance_moves_starved
 
+    // ---- measurement (`nc abbench`): the provider's own state (token counter, lookahead gate, refill flag) and its
+    // options, read and set between tokens. With Tiers::snapshot / restore this brings the provider back to the state
+    // it had at a snapshot; the options may then differ from run to run (promotion rate, lookahead gate, refill, save).
+    struct State {
+        u64 tokens = 0, tokens_starved = 0, last_loads = 0, tokens_on = 0, switches = 0;
+        bool want = true, used = false, refill_due = true;
+        double ema = 0;
+    };
+    State state() const { return State{tokens_, tokens_starved_, last_loads_, tokens_on_, switches_, want_, used_, refill_due_, ema_}; }
+    void set_state(const State& s) {
+        tokens_ = s.tokens; tokens_starved_ = s.tokens_starved; last_loads_ = s.last_loads; tokens_on_ = s.tokens_on; switches_ = s.switches;
+        want_ = s.want; used_ = s.used; refill_due_ = s.refill_due; ema_ = s.ema;
+    }
+    const TierProviderOptions& options() const { return o_; }
+    void set_options(const TierProviderOptions& o) {
+        if (o.rebalance_moves < 0 || o.rebalance_every < 1 || o.rebalance_moves_starved < 0 || !(o.rebalance_starved_loads >= 0) ||
+            !(o.lookahead_off_loads >= 0) || !(o.lookahead_on_loads >= o.lookahead_off_loads) || o.refill_per_token < 0 || o.save_every < 0 ||
+            !(o.heat_alpha >= 0.0 && o.heat_alpha <= 1.0))
+            die("TierProvider::set_options: invalid options");
+        o_ = o;
+    }
+
   private:
+    void write_heat_snapshot(int n) const {
+        FILE* f = fopen(o_.heat_snapshot.c_str(), "wb");
+        if (!f) die("cannot write the heat snapshot %s", o_.heat_snapshot.c_str());
+        fprintf(f, "CHS1 %d %d %d %d %.17g\n", n, t_.n_managed(), t_.n_vram_slots(), t_.n_ram_slots(), t_.half_life_tokens());
+        for (int g = 0; g < t_.n_managed(); g++) {
+            const Tiers::Tier t = t_.tier_of(g);
+            fprintf(f, "%d %.9g\n", t == Tiers::VRAM ? 2 : t == Tiers::RAM ? 1 : 0, (double)t_.heat_of(g));
+        }
+        const bool bad = ferror(f) != 0;
+        if (fclose(f) != 0 || bad) die("cannot write the heat snapshot %s", o_.heat_snapshot.c_str());
+    }
     std::string rate_text() const {
         if (o_.rebalance_moves_starved <= 0) return strf("%d per token", o_.rebalance_moves);
         return strf("%d per token, %d while the load average exceeds %g SSD loads per token: %llu of %llu tokens since start", o_.rebalance_moves,
@@ -261,6 +372,11 @@ class TierProvider : public ExpertProvider {
     u64 last_loads_ = 0, tokens_on_ = 0, switches_ = 0;
     int last_ingest_fills_ = 0;         // VRAM slots filled by the refill after the last ingestion
     double last_ingest_refill_ms_ = 0;
+    // IngestHeat exact / mix during a pass: prompt length (0 = nothing reported yet), per-token weights, their sum, and
+    // the weighted uses per managed expert
+    int doc_n_ = 0;
+    std::vector<double> doc_w_, doc_hits_;
+    double doc_mass_ = 0;
 };
 
 } // namespace nc

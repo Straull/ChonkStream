@@ -145,6 +145,26 @@ struct Tuning {                      // defaults are the measured optimum on the
     int  next_w1_prefetch = 8192;    // bytes of the NEXT task's W1 stream software-prefetched while W2 is decoded (0 = off)
     int  w1_kernel        = 1;       // 1 = integer VNNI on 3 base-256 digits of x ("i24", default), 0 = fp32 (vpermps + FMA)
 };
+// The input x split into 3 balanced base-256 digits per 32-input block (the i24 W1 kernel). evaluate_each fills it with
+// the canonical quantisation of src/cpu/canon.h; AltKernel tasks receive it as it is.
+struct XDigits {
+    alignas(64) int8_t d[3][NI + 64];
+    alignas(64) int32_t corr[3][NB1];     // -12 * sum of the digits of the block (cancels the +12 table offset)
+    alignas(64) float half_step[NB1];     // 0.5 * quantisation step of the block
+};
+// A second record layout evaluated by the same pool inside evaluate_each (the compact record of src/cpu/compact.h,
+// cx::alt_kernel()). For such a record the canonical task (record, u) computes out[NO] from +0, the partial of hidden
+// units 64u .. 64u+63, exactly as the raw record's task (expert, blocks 2u and 2u+1) does; the partials are then added
+// in task order by the pool's own second phase, so a call may mix both layouts and every row is bit-identical to what
+// the layout's own kernel gives.
+struct AltKernel {
+    // pf .. pf_end: the next task's W1 stream, to prefetch while this task decodes W2 (null: nothing)
+    void (*task)(const XDigits& xq, const uint8_t* rec, int u, float* out, void* scratch, const uint8_t* pf, const uint8_t* pf_end, bool touch_w2);
+    const uint8_t* (*w1_stream)(const uint8_t* rec, int u);   // start of task u's W1 codes (the caller's prefetch)
+    void (*hint_next)(const uint8_t* rec, int u);             // optional: claimed as the next task (extra prefetch), may be null
+    size_t scratch_bytes;                                     // private scratch per worker (64-byte aligned)
+};
+
 struct Stats {
     uint64_t weight_bytes;           // weight bytes the kernel read in this call (hardware-prefetch overshoot not counted)
     uint32_t active_columns;         // hidden activations != 0, summed over the experts
@@ -213,6 +233,19 @@ public:
     // does not depend on which thread ran which task. Always uses the i24 W1 kernel and 2 blocks per task (the
     // canonical task), whatever `tuning` says. The outs rows must not alias x or each other.
     void evaluate_each(const float* x, const uint8_t* const* experts, int n, float* const* outs, Stats* stats = nullptr);
+    // The same, where alt[k] != 0 marks experts[k] as a record of the second layout evaluated by `ak` (AltKernel above).
+    // alt == nullptr: exactly evaluate_each above. Stats count the raw records only.
+    void evaluate_each(const float* x, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs,
+                       Stats* stats = nullptr);
+    // The same call in two halves (n >= 1): start publishes the call and wakes the helpers, which begin the tasks at once,
+    // and returns; join makes the caller work as worker 0 on what is left, waits, and completes the call. Between the
+    // two the caller may do other work (the engine queues GPU kernels); x, experts, alt and the out rows must stay valid
+    // and unchanged until join returns. Every task still writes its own partial and the partials are added in task
+    // order, so the rows are bit-identical to evaluate_each's. A start must be followed by its join before any other
+    // call on the pool.
+    void evaluate_each_start(const float* x, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs);
+    void evaluate_each_join(Stats* stats = nullptr);
+    bool started() const;
 
     Tuning tuning;
 

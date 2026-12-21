@@ -5,7 +5,8 @@
 //   VRAM  a slot of a gpu::ExpertSlab (canonical checkpoint bytes). The ENGINE evaluates it with gpu::experts_run;
 //         the manager only says which slots (begin()).
 //   RAM   a slot of the arena: one VirtualAlloc of fixed-size records in the CPU kernel's layout
-//         (CpuExperts::to_record), evaluated by CpuExperts::evaluate inside finish().
+//         (CpuExperts::to_record), evaluated by CpuExperts::evaluate inside finish(); or, with the compact file in use,
+//         COMPACT records in slots of the largest compact record (see "COMPACT ARENA" under "I/O").
 //   SSD   everything else. A routed SSD expert ("miss") is read straight from its byte range in the safetensors
 //         shard with unbuffered overlapped I/O, converted into a RAM slot chosen by the eviction policy, evaluated,
 //         and stays in RAM. With the expert file in use it is read, already converted, straight into the RAM slot
@@ -195,6 +196,39 @@
 //   What is NOT guaranteed without expfile_verify: a record whose bytes were damaged on the disk after the build, in a
 //   place spot_check did not read, is used as it is (t_tier S1-9n). expfile_verify costs 0.14 ms of I/O-thread time per
 //   record (measured: docs/DESIGN.md section 2, the derived expert file); `xf_expfile verify --checksums` checks the whole file in 8 s.
+// COMPACT ARENA. With TierOptions::expfile2_path (nc --expfile2, default auto) the RAM arena holds COMPACT records
+// (src/cpu/compact.h; the version-2 file data\experts2.ncx, docs/EXPFILE.md section 12) instead of raw ones: the same
+// experts with their dead hidden units removed and their scale bytes stored with per-unit palettes, an exact
+// transformation (every row of every input bit-identical, docs/EXPFILE.md 12.2). One slot size: the largest compact
+// record of the managed ordinals rounded up to a sector (Nano trunk: 3,203,072 bytes against 3,342,336), so the arena
+// stays a fixed-stride array with the global-coldest eviction, and a 17 GiB arena holds 5,698 records instead of 5,461
+// (+4.3 %). Several size classes were measured on paper first (docs/DESIGN.md, compact records): 4 classes would hold
+// 5,799 (about +0.3 GiB of raw capacity more, 0.1 ms per token by the measured price curve) at the cost of separate pools
+// whose evictions are no longer the global coldest. The CPU kernel evaluates a compact record directly
+// (cx::alt_kernel() on the raw kernel's pool, CpuExperts::evaluate_each_alt).
+//   Reads: a miss, a speculative read and the start-up fill of the arena read the record straight into its slot (one
+//   unbuffered read of the record's length rounded up to a sector, split as SPLIT READS says), and the I/O thread runs
+//   cx::validate on it (3 us: a compact record holds offsets, so a damaged one could make the kernel read outside its slot)
+//   and checks its header against the table entry; with expfile2_verify also its XXH64. Reads for the VRAM (start-up fill
+//   of the slab, refill_vram) take the version-1 file when it is in use (canonical bytes exactly as before), else the
+//   compact file (cx::expand, then from_record).
+//   Fallbacks, in order: compact file -> version-1 file -> checkpoint shards. A compact file refused at open (missing,
+//   partial, foreign identity, other layout version or encoder, incomplete, truncated, damaged head or spot-checked record,
+//   or the CPU cannot run the compact kernel) leaves the arena raw: the engine runs exactly as without the option. A read
+//   of the compact file that fails at run time (error, short read, structural check, checksum with expfile2_verify) is
+//   re-issued from the version-1 file (or the shards) by the I/O thread, the compact file is dropped for the rest of the
+//   run (one warning line), and since the arena is compact the raw record is then encoded into the slot on the I/O thread
+//   (cx::encode, ~0.5 ms; from the shards to_record first). Never wrong bytes: a compact record reaches the kernel only
+//   from the success path.
+//   Conversions in compact mode (I/O threads; rebalance(): engine thread): promotion RAM -> VRAM = cx::expand + from_record;
+//   victim kept in RAM / shrink_vram / rebalance = to_record + cx::encode; the ingestion pass's RAM source (ram_canonical)
+//   = cx::expand + from_record on the pass's reader threads. A record expanded from a compact one is NOT the checkpoint's
+//   bytes in its dead units (W1 row of zero codes with scale byte 127, W2 column of +0 codes): every canonical evaluation
+//   gives the same bits (docs/EXPFILE.md 12.2), and so do the batched ingestion products (src/gpu/pexp.h): a dead unit's
+//   activation is finite for every input and its W2 codes are zeros, so its term in a row's fma chain is a signed zero,
+//   which can only change the sign of a row element that is zero; Z = +0 + sum w * y absorbs that (Z is never -0).
+//   finish() (the weighted path, rank-order sum off) evaluates compact records as unweighted rows and adds w * y in the
+//   order of the step: not the raw kernel's summation order (that path is not reproducible run to run anyway).
 // SPLIT READS (TierOptions::miss_split): a miss that is the only one of its step while nothing else is in flight is read
 // FROM THE EXPERT FILE as miss_split concurrent pieces of whole sectors; every read is issued as pieces internally (Piece
 // in tier.cpp; the I/O thread that receives the last piece processes the request). A read from the SHARDS is
@@ -272,6 +306,7 @@
 // the engine queues its kernels on (one stream; measured: a second stream brings nothing under WDDM).
 // Tested with queued kernels in tests/t_tier X10.
 #pragma once
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -353,6 +388,19 @@ struct TierOptions {
     // corrupted after the read (one byte flipped: what expfile_verify must catch)
     u64 debug_xf_fail_at = 0;
     int debug_xf_fail_mode = 1;
+    // tests / fault injection only: finish_y() of a step with at least one miss waits this many milliseconds more before
+    // it waits for the reads (a demand read that takes that much longer). 0 = off.
+    int debug_miss_delay_ms = 0;
+
+    // ---- compact records in the RAM arena (the version-2 file; see "COMPACT ARENA" above)
+    std::string expfile2_path;       // "" = raw records in the arena (the earlier engine, exactly)
+    int expfile2_spot = 6;           // records checked against their checksum and structure at open (+ the first and the last)
+    bool expfile2_verify = false;    // XXH64 of every compact record read (cx::validate runs on every one anyway)
+    // tests only: the n-th read from the compact file (1-based) fails: 1 = past the end (an error), 2 = straddling the end
+    // (a short read), 3 = 64 bytes corrupted after the read (caught by expfile2_verify only), 4 = its header corrupted
+    // (caught by the structural check)
+    u64 debug_xf2_fail_at = 0;
+    int debug_xf2_fail_mode = 1;
 };
 
 class Tiers {
@@ -375,6 +423,7 @@ class Tiers {
     void begin(int moe_ord, const int* ids, const f32* weights, int k, std::vector<int>& gpu_slots, std::vector<f32>& gpu_weights);
     void finish(const f32* r, f32* z_cpu);
     bool has_cpu_work() const;       // the step opened by the last begin() has RAM hits or misses: finish() is required
+    int pending_misses() const;      // reads from the SSD the open step waits for (its demand misses; 0 when no step is open)
     // the rank-order variant (src/model/provider.h "RANK-ORDER interface"): same classification, misses,
     // statistics and prefetch handling as begin(); gpu_ranks[i] = position in ids of the VRAM pair gpu_slots[i].
     // finish_y(r, y) writes, for every non-VRAM position i, row i of y (latent floats) = the UNWEIGHTED canonical output
@@ -383,6 +432,11 @@ class Tiers {
     // A duplicated miss is read once and its row copied. finish() after begin_ranked() (or finish_y() after begin()) dies.
     void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks);
     void finish_y(const f32* r, f32* y);
+    // Optional, between begin_ranked() and finish_y() with the SAME r and y: starts the evaluation of the RAM residents of
+    // the pending step on the CPU pool's helpers and returns at once (CpuExperts::evaluate_each_start); finish_y() then
+    // joins it before it waits for the misses. The calling thread may meanwhile do other work that does not touch this
+    // manager (the engine queues GPU kernels). Same rows, bit for bit. Does nothing when the step has no RAM resident.
+    void start_y(const f32* r, f32* y);
 
     // Hint: ordinal moe_ord will probably route ids[0..n) soon (most likely first; duplicates and residents are
     // ignored). Never blocks; legal at any time after load_initial(), also between begin() and finish(). See "prefetch".
@@ -449,6 +503,10 @@ class Tiers {
     // begin() counts once; `nc usage` closes each recorded file with conversation_end()). conversation = false: uses and heat only.
     // Never touches the tiers (refill_vram / promote_async act on the new heat). Between steps.
     void add_counts(const u32* counts, int tokens, bool conversation);
+    // set_heat(heat[n_managed()]): replaces every expert's decayed counter by the given value, in "uses" as heat_of()
+    // returns it (finite, >= 0); totals, conversation counts and the tiers are untouched. Between steps (dies inside a
+    // pending step).
+    void set_heat(const f32* heat);
     // The current conversation is over (Engine::reset -> ExpertProvider::sequence_reset): the next routing starts a new
     // one for the conversation counts.
     void conversation_end();
@@ -472,6 +530,36 @@ class Tiers {
     u64  conv_of(int g) const;           // conversations that routed expert g (usage file + this process)
     u64  conversations() const;          // conversations counted
     bool usage_loaded() const;       // the constructor found a matching usage file
+
+    // ---- state snapshot (measurement: `nc abbench` replays a conversation from the same tier state every time)
+    // The state of the manager = every table that decides where an expert lives and what the manager does next: tier and
+    // slot of every expert, the owner of every RAM and VRAM slot, the free lists, the usage totals and conversation
+    // counts, the decayed heat and its scale, the prefetch marks and protections, the step counter and the pin epoch;
+    // plus the CONTENT of the slots, which is the record of their owner. Statistics (Stats) are not part of it.
+    // snapshot(): between tokens, quiescent() (after promote_drain() and prefetch_wait()); dies otherwise.
+    // restore(s): the same conditions, with the VRAM tier at the snapshot's size (the slab must have grown back: dies
+    // otherwise) and the expert files in the state they had (a file dropped after a failed read since the snapshot:
+    // dies, the reads would not be those of the snapshot's engine). Every RAM slot and every VRAM slot whose owner
+    // differs from the snapshot's is read again into place, from the same sources and through the same paths as
+    // load_initial() (a slot whose owner is unchanged keeps its bytes: the same expert's record), then the tables are
+    // copied back. Afterwards the manager behaves exactly as at the snapshot: a replayed sequence of steps routes,
+    // misses, evicts and promotes the same experts into the same slots (tests/t_tsnap).
+    struct State;
+    struct RestoreInfo {
+        int ram_reads = 0, vram_reads = 0;   // slots read again
+        u64 bytes = 0;                       // bytes requested from the SSD
+        double ms = 0;
+    };
+    std::shared_ptr<const State> snapshot() const;
+    RestoreInfo restore(const State& s);
+    // true when s and the current state are equal (tables and slot owners; the slots' bytes are not compared)
+    bool state_equal(const State& s, std::string* why = nullptr) const;
+    // TierOptions::promote_ratio / promote_margin / demote_keep between tokens (measurement: `nc abbench`); dies while
+    // promotions are outstanding (promote_drain() first)
+    void set_promotion_policy(f32 ratio, f32 margin, bool demote_keep);
+    f32  promote_ratio() const;
+    f32  promote_margin() const;
+    bool demote_keep() const;
 
     struct Stats {
         u64 steps = 0;               // begin() calls
@@ -539,6 +627,16 @@ class Tiers {
         double ms_io_alone = 0;      // ... their read time (issued -> completion)
         u64 split_reads = 0;         // ... of which read in miss_split pieces
         u64 miss_steps = 0;          // steps with at least one miss issued by begin()
+        // ---- compact arena
+        u64 xf2_reads = 0;           // reads served by the compact file (misses, prefetches, fills; load_initial excluded)
+        u64 load_xf2 = 0;            // load_initial(): experts read from the compact file
+        u64 xf2_fallbacks = 0;       // compact-file reads that failed and were re-read from the version-1 file / the shards
+        u64 xf2_checked = 0;         // compact records checked after their read (structure; + checksum with expfile2_verify)
+        double ms_xf2_check = 0;     // ... I/O-thread time of those checks
+        u64 cx_encodes = 0;          // raw records encoded into compact slots (fallback reads, demotions, shrink_vram, rebalance)
+        double ms_cx_encode = 0;
+        u64 cx_expands = 0;          // compact records expanded (promotions, refills and fills from the compact file, ingestion)
+        double ms_cx_expand = 0;
     };
     Stats stats() const;
     void reset_stats();              // keeps the load_* and vac_* fields
@@ -568,6 +666,11 @@ class Tiers {
     // expert file: in use now (opened, verified, and no read has failed since); the one-line status printed at start
     bool expfile_active() const;
     std::string expfile_status() const;
+    // compact arena: the arena holds compact records (decided at construction, for the life of the object); the compact
+    // file is in use now (no read has failed since); its one-line status ("" when no compact file was given)
+    bool compact_arena() const;
+    bool expfile2_active() const;
+    std::string expfile2_status() const;
 
   private:
     void begin_impl(int moe_ord, const int* ids, const f32* weights, int k, std::vector<int>& gpu_slots, std::vector<f32>* gpu_weights,

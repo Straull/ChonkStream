@@ -187,6 +187,8 @@ static void synthetic(int L, int F, f32 clamp, int n, u64 seed, bool use_gpu) {
 }
 
 // thread-count independence of the fast kernel
+static double now_us() { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e6 / (double)f.QuadPart; }
+static int g_start_join = 0, bad_sj = 0;
 static void threads_check(const Checkpoint* ck) {
     ModelConfig c = dims_cfg(768, 4096, 16.0f);
     std::mt19937_64 rng(99);
@@ -209,10 +211,25 @@ static void threads_check(const Checkpoint* ck) {
             if (first.empty()) first = y;
             else if (first_diff(first.data(), y.data(), y.size()) >= 0) bad++;
         }
+        // the two-half form (CpuExperts::evaluate_each_start / _join): the helpers start alone, the caller joins after
+        // 0, 20 or 200 us of other work, on 1, 3 and 10 of the experts (rows of the others untouched)
+        for (int wait_us : {0, 20, 200})
+            for (int n : {1, 3, 10}) {
+                std::fill(y.begin(), y.end(), -7.0f);
+                cpu.evaluate_each_start(x.data(), rp.data(), nullptr, nullptr, n, outs.data());
+                const double t0 = now_us();
+                while (now_us() - t0 < wait_us) _mm_pause();
+                cpu.evaluate_each_join();
+                g_start_join++;
+                if (first_diff(first.data(), y.data(), (size_t)n * 768) >= 0) bad_sj++;
+                for (size_t i = (size_t)n * 768; i < y.size(); i++) if (y[i] != -7.0f) { bad_sj++; break; }
+            }
     }
     (void)ck;
     EXPECT(bad == 0, "CPU evaluate_each depends on the thread count or the run (%d of 19 repetitions differ)", bad);
-    printf("thread count 1 / 3 / 8 / all, 5 repetitions each: %s\n", bad ? "DIFFERENT" : "bit-identical");
+    EXPECT(bad_sj == 0, "CPU evaluate_each_start / _join differs from evaluate_each in %d of %d calls", bad_sj, g_start_join);
+    printf("thread count 1 / 3 / 8 / all, 5 repetitions each: %s; start / join (%d calls): %s\n", bad ? "DIFFERENT" : "bit-identical", g_start_join,
+           bad_sj ? "DIFFERENT" : "bit-identical");
 }
 
 static void real_experts(const Checkpoint& ck, bool use_gpu) {

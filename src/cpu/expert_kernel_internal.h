@@ -6,11 +6,7 @@ namespace ek {
 
 constexpr int MAX_BPT = 8;                  // max blocks per task
 
-struct XDigits {
-    alignas(64) int8_t d[3][NI + 64];
-    alignas(64) int32_t corr[3][NB1];       // -12 * sum of the digits of the block (cancels the +12 table offset)
-    alignas(64) float half_step[NB1];       // 0.5 * quantisation step of the block
-};
+// XDigits (the input as 3 base-256 digits per 32-input block) is declared in expert_kernel.h.
 
 struct alignas(64) Worker {
     float out[NO];                          // private output accumulator of this thread
@@ -25,6 +21,8 @@ struct alignas(64) Worker {
     // evaluate_each: this worker's task partials (its own memory: written here, read once by the reduce tasks)
     float* lpart;
     int lcap, lused;
+    void* alt_scratch;                      // AltKernel::scratch_bytes, allocated by the first call that needs it
+    size_t alt_cap;
     char pad[64];
 };
 

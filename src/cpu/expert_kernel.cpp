@@ -232,6 +232,8 @@ struct Pool::Impl {
         float** pptr = nullptr;        // [total] the partial of every task
         float* const* outs = nullptr;
         int total2 = 0;
+        const uint8_t* alt = nullptr;  // evaluate_each: alt[e] != 0 = experts[e] is evaluated by altk
+        const AltKernel* altk = nullptr;
     } job;
     XDigits xq;
     KernelOps ops{};
@@ -248,6 +250,7 @@ struct Pool::Impl {
     PadAtomicI32 sleepers;     // workers blocked (or about to block) on `sem`
     std::atomic<bool> quit{false};
     std::atomic_flag in_call = ATOMIC_FLAG_INIT;   // guards against concurrent evaluate() on one pool
+    bool started = false;                          // evaluate_each_start returned, evaluate_each_join not yet called
 
     int nthreads = 1;
     Worker* workers = nullptr;
@@ -280,11 +283,32 @@ void Pool::Impl::run_tasks(Worker& w) {
         } else if (!w.dirty) { std::memset(w.out, 0, sizeof(w.out)); w.dirty = true; }
         const int e = k / tpe, b0 = (k % tpe) * bpt, b1 = (b0 + bpt < NB2) ? b0 + bpt : NB2;
         const uint8_t* ex = job.experts[e];
+        if (job.alt && job.alt[e]) {                         // a record of the second layout (evaluate_each only: bpt == 2)
+            const int kn = next.v.fetch_add(1, std::memory_order_relaxed);
+            const uint8_t* pf = nullptr;
+            const uint8_t* pfe = nullptr;
+            if (kn < total && job.next_pf > 0) {
+                const int en = kn / tpe;
+                if (job.alt[en]) {
+                    pf = job.altk->w1_stream(job.experts[en], kn % tpe);
+                    if (job.altk->hint_next) job.altk->hint_next(job.experts[en], kn % tpe);
+                } else pf = job.experts[en] + (size_t)(2 * ((kn % tpe) * bpt)) * W1_GROUP_BYTES;
+                pfe = pf + job.next_pf;
+            }
+            job.altk->task(xq, ex, k % tpe, out, w.alt_scratch, pf, pfe, job.touch_w2);
+            done.v.fetch_add(1, std::memory_order_release);
+            k = kn;
+            continue;
+        }
         ops.task_w1(w, xq, job.x, ex, each ? 1.0f : job.weights[e], b0, b1, job.w1_kernel, each);
         // claim the next task now: its W1 stream is prefetched while this task's W2 is decoded
         const int kn = next.v.fetch_add(1, std::memory_order_relaxed);
         if (kn < total && job.next_pf > 0) {
-            w.pf_cur = job.experts[kn / tpe] + (size_t)(2 * ((kn % tpe) * bpt)) * W1_GROUP_BYTES;
+            const int en = kn / tpe;
+            if (job.alt && job.alt[en]) {
+                w.pf_cur = job.altk->w1_stream(job.experts[en], kn % tpe);
+                if (job.altk->hint_next) job.altk->hint_next(job.experts[en], kn % tpe);
+            } else w.pf_cur = job.experts[en] + (size_t)(2 * ((kn % tpe) * bpt)) * W1_GROUP_BYTES;
             w.pf_end = w.pf_cur + job.next_pf;
         } else w.pf_cur = w.pf_end = nullptr;
         ops.task_w2(w, ex, b0, b1, out, job.touch_w2);
@@ -418,6 +442,7 @@ Pool::~Pool() {
     if (I.caller_old_mask && GetCurrentThreadId() == I.caller_tid) SetThreadAffinityMask(GetCurrentThread(), I.caller_old_mask);
     CloseHandle(I.sem);
     for (int t = 0; t < I.nthreads; t++) if (I.workers[t].lpart) _aligned_free(I.workers[t].lpart);
+    for (int t = 0; t < I.nthreads; t++) if (I.workers[t].alt_scratch) _aligned_free(I.workers[t].alt_scratch);
     _aligned_free(I.workers);
     delete impl_;
 }
@@ -458,11 +483,26 @@ void Pool::evaluate(const float* x, const uint8_t* const* experts, const float* 
 }
 
 void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, float* const* outs, Stats* stats) {
-    Impl& I = *impl_;
+    evaluate_each(x, experts, nullptr, nullptr, n, outs, stats);
+}
+
+void Pool::evaluate_each(const float* x, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs,
+                         Stats* stats) {
     if (n <= 0) {
+        if (alt && !ak) { std::fputs("ek::Pool::evaluate_each: alt records without an AltKernel\n", stderr); std::abort(); }
         if (stats) *stats = Stats{0, 0, 0, 0};
         return;
     }
+    evaluate_each_start(x, experts, alt, ak, n, outs);
+    evaluate_each_join(stats);
+}
+
+bool Pool::started() const { return impl_->started; }
+
+void Pool::evaluate_each_start(const float* x, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs) {
+    Impl& I = *impl_;
+    if (alt && !ak) { std::fputs("ek::Pool::evaluate_each: alt records without an AltKernel\n", stderr); std::abort(); }
+    if (n <= 0) { std::fputs("ek::Pool::evaluate_each_start: n must be >= 1\n", stderr); std::abort(); }
     if (I.in_call.test_and_set(std::memory_order_acquire)) { std::fputs("ek::Pool::evaluate_each: concurrent calls on one pool are not allowed\n", stderr); std::abort(); }
     Impl::Job& J = I.job;
     J.x = x; J.experts = experts; J.weights = nullptr; J.n = n;
@@ -487,6 +527,25 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, f
         }
     }
     for (int t = 0; t < I.nthreads; t++) I.workers[t].lused = 0;
+    J.alt = nullptr;
+    J.altk = nullptr;
+    if (alt) {
+        bool any = false;
+        for (int k = 0; k < n; k++) any |= alt[k] != 0;
+        if (any) {
+            for (int t = 0; t < I.nthreads; t++) {                // worker scratch of the second layout (no worker is inside a call)
+                Worker& w = I.workers[t];
+                if (w.alt_cap < ak->scratch_bytes) {
+                    if (w.alt_scratch) _aligned_free(w.alt_scratch);
+                    w.alt_scratch = _aligned_malloc(ak->scratch_bytes, 64);
+                    if (!w.alt_scratch) { std::fputs("ek::Pool::evaluate_each: out of memory\n", stderr); std::abort(); }
+                    w.alt_cap = ak->scratch_bytes;
+                }
+            }
+            J.alt = alt;
+            J.altk = ak;
+        }
+    }
     J.pptr = I.pptr_mem.data();
     quantise_x_p2(x, I.xq);
     I.next.v.store(0, std::memory_order_relaxed);
@@ -495,12 +554,20 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, f
     I.closed.v.store(0);
     I.gen.v.fetch_add(1);
     if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
+    I.started = true;
+}
 
-    I.run_tasks(I.workers[0]);
+void Pool::evaluate_each_join(Stats* stats) {
+    Impl& I = *impl_;
+    if (!I.started) { std::fputs("ek::Pool::evaluate_each_join without evaluate_each_start\n", stderr); std::abort(); }
+    Impl::Job& J = I.job;
+    I.run_tasks(I.workers[0]);                               // phase 1 + phase 2; returns when every reduce task is claimed
 
     I.closed.v.store(1);
     while (I.joined.v.load() != 0) _mm_pause();
     J.each = false;
+    J.alt = nullptr;
+    J.altk = nullptr;
     Stats st{0, 0, 0, 0};
     for (int t = 0; t < I.nthreads; t++) {
         Worker& w = I.workers[t];
@@ -509,6 +576,7 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, f
         w.bytes = 0; w.cols = 0; w.blocks = 0; w.dirty = false;
     }
     if (stats) *stats = st;
+    I.started = false;
     I.in_call.clear(std::memory_order_release);
 }
 

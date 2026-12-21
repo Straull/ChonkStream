@@ -4,10 +4,12 @@
 #   & .\build.ps1                       nc and t_engine
 #   & .\build.ps1 nc t_tok t_server     the named programs (build\<name>.exe)
 #   & .\build.ps1 tests                 every test program (tests\t_*.cpp)
-#   & .\build.ps1 all                   everything: nc, pf_prefill, probe, the tools, every test
+#   & .\build.ps1 all                   everything: nc, pf_prefill, probe, the tools (xf_expfile and xf_expfile2, the
+#                                       builders of the two expert files), every test
 #   & .\build.ps1 check                 builds, then runs one at a time every test that needs neither the model nor a
 #                                       generated file (t_tok, t_npzw, t_server, t_load --no-real, t_base, t_stream,
-#                                       t_attnb, t_attn, t_gdp, t_gemm, t_engine); the GPU tests need a free GPU
+#                                       t_avx2, t_compact --no-real, t_attnb, t_attn, t_gdp, t_gemm, t_ffn1, t_head2,
+#                                       t_engine); the GPU tests need a free GPU
 #   & .\build.ps1 list                  the targets and their main source file
 #   & .\build.ps1 clean                 removes the objects (build\obj) and the programs this script builds
 # Short names kept from the earlier script: test = t_engine, canon = t_canon, kvadv = t_kvadv, tier = t_tier,
@@ -44,6 +46,7 @@ $programs = [ordered]@{
     'flushprobe'   = 'tools\flushprobe.cpp'
     'pids'         = 'tools\pids.cpp'
     'xf_expfile'   = 'tools\expfile\xf_expfile.cpp'
+    'xf_expfile2'  = 'tools\expfile2\xf_expfile2.cpp'
     'bench_kernel' = 'tools\bench_kernel.cpp'
 }
 foreach ($f in Get-ChildItem (Join-Path $root 'tests') -Filter 't_*.cpp' | Sort-Object Name) { $programs[$f.BaseName] = "tests\$($f.Name)" }
@@ -53,7 +56,8 @@ $alias = @{ 'test' = 't_engine'; 'canon' = 't_canon'; 'kvadv' = 't_kvadv'; 'tier
 # tests that need neither the model nor a generated file, with their arguments ({out} = a scratch folder under build\)
 $checkList = @(
     @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_load', '--no-real'), @('t_base'), @('t_stream'),
-    @('t_attnb'), @('t_attn'), @('t_gdp'), @('t_gemm'), @('t_engine')
+    @('t_avx2'), @('t_compact', '--no-real'), @('t_attnb'), @('t_attn'), @('t_gdp'), @('t_gemm'), @('t_ffn1'), @('t_head2'),
+    @('t_engine')
 )
 
 if ($Targets.Count -eq 0) { $Targets = @('nc', 't_engine') }
@@ -182,7 +186,8 @@ $extraLink = @{ 'nc' = @('-Wl,--entry=nc_cpucheck_entry'); 't_cpucheck' = @('-Wl
 $baselineUnits = @{ ([System.IO.Path]::GetFullPath((Join-Path $root 'src\common\cpucheck.cpp'))) = 1 }
 $baseFlags = @($flags | Where-Object { $_ -notmatch '^-march=' -and $_ -notmatch '^-mtune=' }) + @('-march=x86-64')
 # Per-file ISA flags for dynamic-dispatch translation units:
-#   *_avx512.cpp: keep -march=znver5 unchanged (reference mode); otherwise add the 5 AVX-512 kernel sets.
+#   *_avx512.cpp: keep -march=znver5 unchanged (reference mode); otherwise add the 5 AVX-512 kernel sets
+#                 (expert kernel, record converters, direct provider, sampler, compact-record kernel).
 #   *_avx2.cpp  : always compiled for x86-64-v3 so forcing AVX2 on an AVX-512 build still executes pure AVX2 code.
 $avx2Flags = @($flags | Where-Object { $_ -notmatch '^-march=' -and $_ -notmatch '^-mtune=' }) + @('-march=x86-64-v3')
 $hasZnver5 = ($flags -contains '-march=znver5')

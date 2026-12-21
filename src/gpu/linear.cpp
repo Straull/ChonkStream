@@ -275,7 +275,10 @@ extern "C" __global__ void resid(float* __restrict__ S, const float* __restrict_
                                  float* __restrict__ o1, const float* g1, float* __restrict__ o2, const float* g2,
                                  int H, float eps,
                                  float w0, float w1, float w2, float h0, float h1, float h2,
-                                 float a0, float a1, float a2, float b0, float b1, float b2) {
+                                 float a0, float a1, float a2, float b0, float b1, float b2, const unsigned* run_if) {
+    // cuda.h "CONDITIONAL LAUNCHES": the word is read first and tested before the first store (the load overlaps the
+    // loads of the streams)
+    const unsigned run = run_if ? *(const volatile unsigned*)run_if : 1u;
     const int tid = threadIdx.x, T = blockDim.x;
     const size_t offH = (size_t)blockIdx.x * H;
     float* Sb = S + 3 * offH;
@@ -318,6 +321,7 @@ extern "C" __global__ void resid(float* __restrict__ S, const float* __restrict_
 #endif
         }
     }
+    if (run != 1u) return;
 #if NR >= 1
     float ss1 = 0.f;
 #endif
@@ -433,6 +437,315 @@ extern "C" __global__ void sinit(float* S, const float* e, int H) {
 extern "C" __global__ void add2(const float* a, const float* b, float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = a[i] + b[i];
+}
+)KS";
+
+// ------------------------------------------------------------------------------------------------ single-launch FFN
+// y = W2 act(W1 x) in ONE launch on FP8 W1 (row-major, as mat_upload) and a COLUMN-STORED FP8 W2 (mat_upload_cols:
+// WT[c][r] = byte of W2[r][c], ST[b][r] = scale byte of W2's row r, column block b). Every output is the value kernel C
+// (MV_SRC) gives in ffn(): same products, same 4 fma chains per 32-column block in increasing column order, same
+// scaling, the same warp xor-butterfly tree and warp order, starting from +0 (see linear.h "SINGLE-LAUNCH FFN").
+// Work items are taken in increasing order from a counter by single warps (dynamic, so a warp that waits only waits
+// for items already taken by running warps: no deadlock whatever the number of resident warps):
+//   items [0, n1)       phase 1: R1 rows of W1 -> tmp = act(W1 x) for those hidden units; counts done[block of 32]
+//   items [n1, n1 + n2) phase 2: (LPS adjacent tree positions of group g, chunk of 32 RPL output rows): waits for the
+//                       blocks' phase-1 items, builds each block's nonzero mask from its 32 hidden values, evaluates its
+//                       chains over the columns whose hidden value is not +0 and its scale -> P; the last item of a
+//                       (group, chunk) forms the group's tree -> G[g]; the last group of a chunk adds them in order -> y.
+// A column whose hidden value is +0 contributes fma(w, +0, p) = p unless p is -0 (then +0 when w >= +0): skipping it
+// can only change the SIGN OF A ZERO chain, and that sign never reaches y (linear.h "Why skipping is exact").
+// Counters (layout below): the last warp to exit resets them, so every launch starts from zeros; ctr[CTR_ERR] counts
+// waits that hit the bound (never reset).
+const char* FFN1_SRC = R"KS(
+typedef unsigned int u32;
+typedef unsigned long long u64;
+__device__ __forceinline__ float sc1(u32 s) { return __uint_as_float(((s >> 1) + 64u) << 23); }
+__device__ __forceinline__ float sc2(u32 s) { return __uint_as_float(((s - (s >> 1)) + 63u) << 23); }
+__device__ __forceinline__ float dec(u32 w, int k) {
+    u32 b = w >> (8 * k);
+    float f = __uint_as_float(((b & 0x7Fu) << 20) + 0x3C000000u);
+    f = (b & 0x78u) ? f : fmaf(f, 2.0f, -0.015625f);
+    return __uint_as_float(__float_as_uint(f) | ((b & 0x80u) << 24));
+}
+// counters: [0] items, [1] exiting warps, [CTR_D + b] phase-1 items done for block b, [CTR_TG + g * nrc + rc] subtrees
+// done for (group, row chunk), [CTR_TR + rc] groups done for a row chunk, [CTR_ERR] expired waits (never reset)
+#define CTR_D 64
+#define CTR_TG 1088
+#define CTR_TR 9280
+#define CTR_ERR 16383
+#define PSUM4(p) __fadd_rn(__fadd_rn((p)[0], (p)[1]), __fadd_rn((p)[2], (p)[3]))
+#define FULL 0xffffffffu
+// R1: W1 rows per phase-1 item. Phase 2: RPL output rows per lane (4: u32 loads, 8: uint2), LPS blocks (adjacent tree
+// positions) per item, CB column loads issued together. NQ = 32 / LPS subtrees per group of 32 blocks.
+#define NQ (32 / LPS)
+#if RPL == 8
+typedef uint2 RowW;
+#define WGET(w, i) ((i) < 4 ? (w).x >> (8 * (i)) : (w).y >> (8 * ((i) - 4)))
+#else
+typedef u32 RowW;
+#define WGET(w, i) ((w) >> (8 * (i)))
+#endif
+__device__ __forceinline__ float decb(u32 b) {     // dec() on the low byte
+    float f = __uint_as_float(((b & 0x7Fu) << 20) + 0x3C000000u);
+    f = (b & 0x78u) ? f : fmaf(f, 2.0f, -0.015625f);
+    return __uint_as_float(__float_as_uint(f) | ((b & 0x80u) << 24));
+}
+
+extern "C" __global__ void __launch_bounds__(256, MINB) ffn1(
+        const unsigned char* __restrict__ W1, const unsigned char* __restrict__ S1, const float* __restrict__ x,
+        float* tmp, const unsigned char* __restrict__ WT, const unsigned char* __restrict__ ST, float* P, float* G,
+        float* y, u32* ctr, u64* stat, int D, int H, int nw1, int n1, int n2, int nrc, int nw2, int segg, float clampv, int fault) {
+    const int lane = threadIdx.x & 31;
+    const int nb1 = D >> 5, nb2 = H >> 5;
+    for (;;) {
+        int it = 0;
+        if (lane == 0) it = (int)atomicAdd(&ctr[0], 1u);
+        it = __shfl_sync(FULL, it, 0);
+        if (it >= n1 + n2) break;
+        if (it < n1) {
+            // ------------------------------------------------ phase 1: rows [R1*it, R1*it + R1) of W1, one warp
+            const int row0 = R1 * it;
+            float t[R1][NBATCH];
+#pragma unroll
+            for (int rl = 0; rl < R1; ++rl)
+#pragma unroll
+                for (int bb = 0; bb < NBATCH; ++bb) t[rl][bb] = 0.f;
+            for (int k = 0; k < nw1; ++k) {
+                const int b = 32 * k + lane;
+                const bool act = b < nb1;
+                uint4 q0[R1], q1[R1]; u32 ws[R1];
+#pragma unroll
+                for (int rl = 0; rl < R1; ++rl) {
+                    const int row = min(row0 + rl, H - 1);
+                    if (act) {
+                        const uint4* q = (const uint4*)(W1 + (size_t)row * D + 32 * (size_t)b);
+                        q0[rl] = q[0]; q1[rl] = q[1];
+                        ws[rl] = S1[(size_t)row * nb1 + b];
+                    }
+                }
+#pragma unroll
+                for (int bb = 0; bb < NBATCH; ++bb) {
+                    float xr[32];
+                    if (act) {
+                        const float4* xp = (const float4*)(x + (size_t)bb * D + 32 * (size_t)b);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) { float4 v = xp[i]; xr[4 * i] = v.x; xr[4 * i + 1] = v.y; xr[4 * i + 2] = v.z; xr[4 * i + 3] = v.w; }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 32; ++i) xr[i] = 0.f;
+                    }
+#pragma unroll
+                    for (int rl = 0; rl < R1; ++rl) {
+                        float v = 0.f;
+                        if (act) {
+                            float p[4] = {0.f, 0.f, 0.f, 0.f};
+                            const u32 wd[8] = {q0[rl].x, q0[rl].y, q0[rl].z, q0[rl].w, q1[rl].x, q1[rl].y, q1[rl].z, q1[rl].w};
+#pragma unroll
+                            for (int wi = 0; wi < 8; ++wi)
+#pragma unroll
+                                for (int kk = 0; kk < 4; ++kk) p[kk] = fmaf(dec(wd[wi], kk), xr[4 * wi + kk], p[kk]);
+                            v = __fmul_rn(__fmul_rn(PSUM4(p), sc1(ws[rl])), sc2(ws[rl]));
+                        }
+#pragma unroll
+                        for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(FULL, v, o));
+                        t[rl][bb] = __fadd_rn(t[rl][bb], v);      // warp sums in warp order, from +0
+                    }
+                }
+            }
+#pragma unroll
+            for (int rl = 0; rl < R1; ++rl)
+#pragma unroll
+                for (int bb = 0; bb < NBATCH; ++bb)
+                    if (lane == rl + R1 * bb && row0 + rl < H) {
+                        float u = t[rl][bb];
+                        const float c = clampv * tanhf(u / clampv);
+                        u = u > 0.f ? c * c : 0.f;
+                        tmp[(size_t)bb * H + row0 + rl] = u;
+                    }
+            __threadfence();
+            __syncwarp();
+            if (lane == 0) atomicAdd(&ctr[CTR_D + row0 / 32], 1u);
+        } else {
+            // ------------------------------------------------ phase 2: subtree q (positions LPS q ..) of group g,
+            // output rows [32 RPL rc, +32 RPL)
+            const int j = it - n1, g = j / (NQ * nrc), rem = j % (NQ * nrc), q = rem / nrc, rc = rem % nrc;
+            const int r = 32 * RPL * rc + RPL * lane;
+            const bool rok = r < D;
+            if (lane == 0) {
+                const u32 need = n1 ? (u32)(32 / R1) : 0u;
+#pragma unroll
+                for (int i = 0; i < LPS; ++i) {
+                    const int b = 32 * g + (int)(__brev((unsigned)(LPS * q + i)) >> 27);
+                    if (b >= nb2) continue;
+                    volatile u32* dp = &ctr[CTR_D + b];
+                    for (u32 n = 0; *dp < need; ++n) {
+                        if (n > (1u << 20)) { atomicAdd(&ctr[CTR_ERR], 1u); break; }
+                        __nanosleep(32);
+                    }
+                }
+                __threadfence();
+            }
+            __syncwarp();
+            // one batch row at a time (its own nonzero columns; the bytes of the other rows come from L1)
+            for (int bb = 0; bb < NBATCH; ++bb) {
+                float hv[LPS];
+                u32 m[LPS];
+#pragma unroll
+                for (int i = 0; i < LPS; ++i) {
+                    const int b = 32 * g + (int)(__brev((unsigned)(LPS * q + i)) >> 27);
+                    hv[i] = b < nb2 ? __ldcg(tmp + (size_t)bb * H + 32 * (size_t)b + lane) : 0.f;
+                    const u32 hb = __float_as_uint(hv[i]);
+                    const bool nz = (fault & 3) == 1 ? (hb & 0x7F800000u) != 0u : hb != 0u;   // fault 1 (tests): denormals skipped too
+                    m[i] = (fault & 16) && b < nb2 ? FULL : __ballot_sync(FULL, nz);           // fault 16 (timing only): every column
+                }
+                u64 cnt = 0, tot = 0;
+                float s0[RPL], s1[RPL], val[RPL];
+#pragma unroll
+                for (int i = 0; i < LPS; ++i) {
+                    const int b = 32 * g + (int)(__brev((unsigned)(LPS * q + i)) >> 27);
+#pragma unroll
+                    for (int e4 = 0; e4 < RPL; ++e4) val[e4] = 0.f;
+                    cnt += __popc(m[i]);
+                    tot += b < nb2 ? 32u : 0u;
+                    if (m[i]) {
+                        const RowW sw = rok ? *(const RowW*)(ST + (size_t)b * D + r) : RowW{};
+                        float p[RPL][4];
+#pragma unroll
+                        for (int e = 0; e < RPL; ++e) p[e][0] = p[e][1] = p[e][2] = p[e][3] = 0.f;
+                        const unsigned char* wc = WT + (size_t)(32 * b) * D + r;
+                        // the nonzero columns in chain-major order (chain qc = columns qc, qc + 4, ...), CB at a
+                        // time: loads first, then the fmas; every chain sees its columns in increasing order
+                        u32 mm = __reduce_or_sync(FULL, ((m[i] >> lane) & 1u) << (((lane & 3) << 3) | (lane >> 2)));
+                        while (mm) {
+                            int cc[CB]; RowW ww[CB];
+#pragma unroll
+                            for (int e = 0; e < CB; ++e) {
+                                if (mm) {
+                                    const int kk = __ffs(mm) - 1;
+                                    mm &= mm - 1;
+                                    cc[e] = ((kk & 7) << 2) | (kk >> 3);
+                                    ww[e] = rok ? *(const RowW*)(wc + (size_t)cc[e] * D) : RowW{};
+                                } else cc[e] = -1;
+                            }
+#pragma unroll
+                            for (int e = 0; e < CB; ++e) {
+                                if (cc[e] >= 0) {
+                                    const int qc = cc[e] & 3;
+                                    const float h = __shfl_sync(FULL, hv[i], cc[e]);
+#pragma unroll
+                                    for (int e4 = 0; e4 < RPL; ++e4) {
+                                        const float f = decb(WGET(ww[e], e4));
+                                        if (qc == 0) p[e4][0] = fmaf(f, h, p[e4][0]);
+                                        else if (qc == 1) p[e4][1] = fmaf(f, h, p[e4][1]);
+                                        else if (qc == 2) p[e4][2] = fmaf(f, h, p[e4][2]);
+                                        else p[e4][3] = fmaf(f, h, p[e4][3]);
+                                    }
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int e4 = 0; e4 < RPL; ++e4) {
+                            const u32 s = WGET(sw, e4) & 0xFFu;
+                            val[e4] = __fmul_rn(__fmul_rn(PSUM4(p[e4]), sc1(s)), sc2(s));
+                        }
+                    }
+                    // adjacent positions combine first (lane 0's butterfly in bit-reversed order): a binary counter
+                    if (LPS > 1) {
+                        if (!(i & 1)) { for (int e4 = 0; e4 < RPL; ++e4) s0[e4] = val[e4]; }
+                        else {
+                            for (int e4 = 0; e4 < RPL; ++e4) val[e4] = __fadd_rn(s0[e4], val[e4]);
+                            if (LPS > 2 && !(i & 2)) { for (int e4 = 0; e4 < RPL; ++e4) s1[e4] = val[e4]; }
+                            else if (LPS > 2) { for (int e4 = 0; e4 < RPL; ++e4) val[e4] = __fadd_rn(s1[e4], val[e4]); }
+                        }
+                    }
+                }
+                if (stat && bb == 0 && rc == 0 && lane == 0) { atomicAdd(&stat[0], cnt); atomicAdd(&stat[1], tot); }
+                if (rok && !(fault & 4)) {
+#pragma unroll
+                    for (int e4 = 0; e4 < RPL; e4 += 4)
+                        *(float4*)(P + (((size_t)g * NQ + q) * NBATCH + bb) * D + r + e4) = make_float4(val[e4], val[e4 + 1], val[e4 + 2], val[e4 + 3]);
+                }
+            }
+            if (fault & 4) continue;                                        // fault 4 (timing only): no reduction
+            if (!(fault & 8)) __threadfence();                              // fault 8 (timing only): no fence
+            __syncwarp();
+            int last = 0;
+            if (lane == 0) last = atomicAdd(&ctr[CTR_TG + g * nrc + rc], 1u) == (u32)(NQ - 1);
+            last = __shfl_sync(FULL, last, 0);
+            if (!last) continue;
+            // the group's NQ subtree values for these rows, combined in tree order (adjacent pairs)
+            __threadfence();
+            if (rok) {
+#pragma unroll
+                for (int bb = 0; bb < NBATCH; ++bb)
+                    for (int e4 = 0; e4 < RPL; ++e4) {       // one output row at a time: NQ registers
+                        float a[NQ];
+#pragma unroll
+                        for (int l = 0; l < NQ; ++l) a[l] = __ldcg(P + (((size_t)g * NQ + l) * NBATCH + bb) * D + r + e4);
+#pragma unroll
+                        for (int w = 1; w < NQ; w <<= 1)
+#pragma unroll
+                            for (int l = 0; l + w < NQ; l += 2 * w) a[l] = __fadd_rn(a[l], a[l + w]);
+                        G[((size_t)g * NBATCH + bb) * D + r + e4] = a[0];
+                    }
+            }
+            __threadfence();
+            __syncwarp();
+            int fin = 0;
+            if (lane == 0) fin = atomicAdd(&ctr[CTR_TR + rc], 1u) == (u32)(nw2 - 1);
+            fin = __shfl_sync(FULL, fin, 0);
+            if (!fin || !rok) continue;
+            __threadfence();
+            // groups in order from +0 per column segment of kernel C; a later segment adds the earlier result
+#pragma unroll
+            for (int bb = 0; bb < NBATCH; ++bb)
+#pragma unroll
+                for (int e4 = 0; e4 < RPL; e4 += 4) {
+                    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+                    for (int g0 = 0; g0 < nw2; g0 += segg) {
+                        float tt[4] = {0.f, 0.f, 0.f, 0.f};
+                        const int g1 = min(nw2, g0 + segg);
+                        for (int gg = g0; gg < g1; ++gg) {
+                            const int ga = (fault & 3) == 2 ? g1 - 1 - (gg - g0) : gg;      // fault 2 (tests): reversed
+                            const float4 v = __ldcg((const float4*)(G + ((size_t)ga * NBATCH + bb) * D + r + e4));
+                            tt[0] = __fadd_rn(tt[0], v.x); tt[1] = __fadd_rn(tt[1], v.y); tt[2] = __fadd_rn(tt[2], v.z); tt[3] = __fadd_rn(tt[3], v.w);
+                        }
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) acc[u] = g0 == 0 ? tt[u] : __fadd_rn(tt[u], acc[u]);
+                    }
+                    *(float4*)(y + (size_t)bb * D + r + e4) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                }
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        __threadfence();
+        if (atomicAdd(&ctr[1], 1u) == gridDim.x * (blockDim.x >> 5) - 1) {
+            ctr[0] = 0u;
+            for (int i = 0; i < nb2; ++i) ctr[CTR_D + i] = 0u;
+            for (int i = 0; i < nw2 * nrc; ++i) ctr[CTR_TG + i] = 0u;
+            for (int i = 0; i < nrc; ++i) ctr[CTR_TR + i] = 0u;
+            __threadfence();
+            ctr[1] = 0u;
+        }
+    }
+}
+
+
+// column storage <-> row-major copy (byte transposes in 32 x 32 tiles)
+// src: rows_src rows of cols_src bytes, lds bytes apart; dst: cols_src rows of rows_src bytes (dense)
+extern "C" __global__ void colrows(const unsigned char* __restrict__ src, unsigned char* __restrict__ dst, int rows_src, int cols_src, int lds) {
+    __shared__ unsigned char t[32][33];
+    const int c0 = blockIdx.x * 32, r0 = blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
+    for (int i = ty; i < 32; i += 8) {
+        const int r = r0 + i, c = c0 + tx;
+        if (r < rows_src && c < cols_src) t[i][tx] = src[(size_t)r * lds + c];
+    }
+    __syncthreads();
+    for (int i = ty; i < 32; i += 8) {
+        const int c = c0 + i, r = r0 + tx;
+        if (c < cols_src && r < rows_src) dst[(size_t)c * rows_src + r] = t[tx][i];
+    }
 }
 )KS";
 
@@ -768,6 +1081,67 @@ void elt_init() {
     g_add2 = function(m, "add2");
 }
 
+// ---- single-launch FFN state: column-stored matrices (registry keyed by w), compiled kernels, counters, partials
+struct ColsInfo { int rows, cols; size_t wpad; };
+std::map<dptr, ColsInfo> g_cols;
+const ColsInfo* cols_find(const Mat& W) {
+    if (g_cols.empty() || !W.w) return nullptr;
+    auto it = g_cols.find(W.w);
+    if (it != g_cols.end()) {
+        if (W.kind != MatKind::FP8 || W.rows != it->second.rows || W.cols != it->second.cols || W.s != W.w + it->second.wpad)
+            die("column-stored matrix: Mat %d x %d (s = 0x%llx) does not describe the uploaded %d x %d matrix", W.rows, W.cols, W.s, it->second.rows, it->second.cols);
+        return &it->second;
+    }
+    auto up = g_cols.upper_bound(W.w);
+    if (up != g_cols.begin()) {
+        --up;
+        const size_t total = up->second.wpad + (size_t)up->second.rows * up->second.cols / 32;
+        if (W.w > up->first && W.w < up->first + total) die("column-stored matrix: a Mat points inside a column-stored %d x %d matrix (views are not supported)", up->second.rows, up->second.cols);
+    }
+    return nullptr;
+}
+const int kFfn1R1 = 4;            // W1 rows per phase-1 item (one warp; divides 32)
+const int kFfn1StatSlots = 128;   // statistics slots (callers pass their layer index)
+Fn g_colrows = nullptr;
+dptr g_ffn1_ctr = 0, g_ffn1_part = 0, g_ffn1_stat = 0;
+size_t g_ffn1_part_bytes = 0;
+FfnColsStats g_ffn1_host;         // launches / items queued (host-side counts)
+// phase-2 geometry per batch size: output rows per lane, blocks per item, column loads issued together
+struct Ffn1Geo { int rpl, lps, cb, minb; };
+// Defaults from t_ffn1 --bench on the Nano FFNs at B = 1 (stream order, cold weights): hidden width >= 8192 (dense
+// FFN, 12288) 8 loads in flight and at most 80 registers (3 blocks of 256 threads per SM); narrower (shared expert,
+// 4096) 16 loads in flight and at most 128 registers.
+Ffn1Geo ffn1_geo(int B, int H) {
+    Ffn1Geo g = H >= 8192 ? Ffn1Geo{4, 1, 8, 3} : Ffn1Geo{4, 1, 16, 2};
+    (void)B;
+    if (linear_tune.ffn1_rpl > 0) g.rpl = linear_tune.ffn1_rpl;
+    if (linear_tune.ffn1_lps > 0) g.lps = linear_tune.ffn1_lps;
+    if (linear_tune.ffn1_cb > 0) g.cb = linear_tune.ffn1_cb;
+    if (linear_tune.ffn1_minb > 0) g.minb = linear_tune.ffn1_minb;
+    if ((g.rpl != 4 && g.rpl != 8) || (g.lps != 1 && g.lps != 2 && g.lps != 4) || g.cb < 1 || g.cb > 32)
+        die("ffn: phase-2 geometry rows per lane %d (4 or 8), blocks per item %d (1, 2 or 4), loads %d (1..32)", g.rpl, g.lps, g.cb);
+    return g;
+}
+struct Ffn1Key { int B, rpl, lps, cb, minb; KFn f; };
+std::vector<Ffn1Key> g_ffn1;
+KFn ffn1_fn(int B, int H) {
+    const Ffn1Geo g = ffn1_geo(B, H);
+    for (const Ffn1Key& k : g_ffn1) if (k.B == B && k.rpl == g.rpl && k.lps == g.lps && k.cb == g.cb && k.minb == g.minb) return k.f;
+    Module* m = compile(strf("ffn1_b%d_r%d_l%d_c%d_m%d", B, g.rpl, g.lps, g.cb, g.minb).c_str(), FFN1_SRC,
+                        {strf("NBATCH=%d", B), strf("R1=%d", kFfn1R1), strf("RPL=%d", g.rpl), strf("LPS=%d", g.lps), strf("CB=%d", g.cb), strf("MINB=%d", g.minb)});
+    g_ffn1.push_back({B, g.rpl, g.lps, g.cb, g.minb, make_kfn(m, "ffn1")});
+    if (!g_colrows) g_colrows = function(m, "colrows");
+    return g_ffn1.back().f;
+}
+void ffn1_state() {
+    if (!g_ffn1_ctr) {
+        g_ffn1_ctr = alloc(16384 * 4);
+        fill8(g_ffn1_ctr, 0, 16384 * 4);
+        g_ffn1_stat = alloc((size_t)kFfn1StatSlots * 2 * 8);
+        fill8(g_ffn1_stat, 0, (size_t)kFfn1StatSlots * 2 * 8);
+    }
+}
+
 int pow2floor(int v) { int p = 1; while (p * 2 <= v) p *= 2; return p; }
 // do the device ranges [a, a + na) and [b, b + nb) (bytes) share a byte?
 bool overlaps(dptr a, size_t na, dptr b, size_t nb) { return a && b && a < b + nb && b < a + na; }
@@ -790,6 +1164,7 @@ template <class GetFn> KFn norm_geometry(int width, GetFn get, int* T) {
 
 void check_mat(const Mat& W, const char* who) {
     if (W.kind != MatKind::FP8 && W.kind != MatKind::BF16) die("%s: unknown matrix kind %d", who, (int)W.kind);
+    if (cols_find(W)) die("%s: the %d x %d matrix is column-stored (mat_upload_cols): only ffn() reads it", who, W.rows, W.cols);
     if (W.rows <= 0 || W.cols <= 0) die("%s: bad matrix shape %d x %d", who, W.rows, W.cols);
     if (W.cols % 32 != 0) die("%s: cols = %d is not a multiple of 32 (%s %d x %d)", who, W.cols, kind_name(W.kind), W.rows, W.cols);
     if (W.cols > kMaxCols) die("%s: cols = %d exceeds the limit of %d", who, W.cols, kMaxCols);
@@ -903,6 +1278,13 @@ Mat mat_upload(const HostMat& h) {
 }
 
 void mat_release(Mat& m) {
+    if (m.w && g_cols.count(m.w)) {
+        g_cols.erase(m.w);
+        release(m.w);
+        m.w = m.s = 0;
+        m.rows = m.cols = 0;
+        return;
+    }
     auto it = g_p12.find(m.w);
     if (it != g_p12.end()) {
         if (m.s != it->second.tab || m.rows != it->second.rows) die("mat_release: called on a view of a packed matrix (rows %d of %d)", m.rows, it->second.rows);
@@ -979,6 +1361,32 @@ void mv(const Mat& W, dptr x, dptr y, int B) {
 }
 
 // ---- packed-12 public API
+void p12_pack_chunk(const HostMat& h, int r0, int n, std::vector<u8>& d, std::vector<u32>& rowptr, std::vector<u32>& ent) {
+    if (h.kind != MatKind::BF16 || h.rows <= 0 || h.cols < 32 || h.cols % 32 || h.cols > kMaxCols || h.w.size() != (size_t)h.rows * h.cols * 2)
+        die("p12_pack_chunk: needs a BF16 matrix with rows*cols*2 bytes");
+    if (r0 < 0 || n < 1 || r0 + n > h.rows || rowptr.size() != (size_t)h.rows + 1 || rowptr[(size_t)r0] != ent.size())
+        die("p12_pack_chunk: rows [%d, %d) of %d, rowptr %zu entries, rowptr[r0] = %u, %zu exceptions so far", r0, r0 + n, h.rows, rowptr.size(),
+            rowptr.empty() || r0 < 0 || (size_t)r0 >= rowptr.size() ? 0u : rowptr[(size_t)r0], ent.size());
+    const int cols = h.cols, nt = host_threads();
+    const size_t rb = p12_row_bytes(cols);
+    const u16* w = (const u16*)h.w.data();
+    d.resize((size_t)n * rb);
+    std::vector<u32> cnt((size_t)n);
+    std::vector<std::vector<u32>> tent((size_t)nt);
+    par_ranges(n, nt, [&](int ti, int a, int b) {
+        pack_rows(w + (size_t)(r0 + a) * cols, cols, rb, b - a, d.data() + (size_t)a * rb, cnt.data() + a, tent[(size_t)ti]);
+    });
+    for (int i = 0; i < n; i++) rowptr[(size_t)r0 + i + 1] = rowptr[(size_t)r0 + i] + cnt[(size_t)i];
+    for (auto& v : tent) ent.insert(ent.end(), v.begin(), v.end());
+    if (rowptr[(size_t)r0 + n] != ent.size()) die("p12_pack_chunk: internal error: %u exceptions counted, %zu stored", rowptr[(size_t)r0 + n], ent.size());
+    std::vector<std::string> msg((size_t)nt);
+    std::vector<char> bad((size_t)nt, 0);
+    par_ranges(n, nt, [&](int ti, int a, int b) {
+        bad[(size_t)ti] = !verify_rows(w + (size_t)r0 * cols, cols, rb, r0 + a, r0 + b, r0, d.data(), rowptr.data(), ent.data(), ent.size(), &msg[(size_t)ti]);
+    });
+    for (int i = 0; i < nt; i++)
+        if (bad[(size_t)i]) die("p12_pack_chunk: packed %d x %d BF16 matrix does not decode to its source: %s", h.rows, cols, msg[(size_t)i].c_str());
+}
 void linear_set_pack12(bool on) { g_pack12 = on; }
 bool linear_pack12() { return g_pack12; }
 P12Stats p12_stats() { return g_p12_stats; }
@@ -1036,13 +1444,155 @@ void act(dptr v, int n, f32 clamp) {
     launch1(g_act, (u32)((n + 255) / 256), 256, v, n, clamp);
 }
 
-void ffn(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 clamp) {
+void ffn(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 clamp) { ffn_s(W1, W2, x, tmp, y, B, clamp, -1); }
+
+// Column segmentation of kernel C (mv_impl) on a plain matrix of this kind and shape at batch B: 32-column blocks
+// per segment (== cols / 32 when the row is one launch).
+static int mv_segnb(MatKind kind, int rows, int cols, int B, bool act) {
+    const MvGeom g = mv_geom(kind, rows, cols, B);
+    int ru = g.RU;
+    if (g.R % ru) ru = 1;
+    const KFn& plain = mv_fn(kind, B, ru, false);
+    const KFn* last = act ? &mv_fn(kind, B, ru, true) : &plain;
+    const int nbt = cols / 32, tmax = std::min(plain.max_threads, last->max_threads);
+    const int nseg0 = (nbt + tmax - 1) / tmax;
+    return std::min(tmax, ((nbt + nseg0 - 1) / nseg0 + 31) / 32 * 32);
+}
+
+void ffn_s(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 clamp, int stat_slot) {
     if (W2.cols != W1.rows) die("ffn: W2.cols = %d does not match W1.rows = %d", W2.cols, W1.rows);
     if (!(clamp > 0.0f)) die("ffn: clamp = %g must be positive", (double)clamp);
-    check_mat(W1, "ffn(W1)");                // before mv_geom, which needs a valid shape
-    check_mat(W2, "ffn(W2)");
-    mv_impl(W1, x, tmp, B, auto_geom(W1, B, "ffn(W1)"), true, clamp, "ffn(W1)");
-    mv_impl(W2, tmp, y, B, auto_geom(W2, B, "ffn(W2)"), false, 0.0f, "ffn(W2)");
+    check_mat(W1, "ffn(W1)");                // before mv_geom, which needs a valid shape; dies on a column-stored W1
+    if (!cols_find(W2)) {
+        check_mat(W2, "ffn(W2)");
+        mv_impl(W1, x, tmp, B, auto_geom(W1, B, "ffn(W1)"), true, clamp, "ffn(W1)");
+        mv_impl(W2, tmp, y, B, auto_geom(W2, B, "ffn(W2)"), false, 0.0f, "ffn(W2)");
+        return;
+    }
+    // ---- single launch (column-stored W2)
+    const int D = W1.cols, H = W1.rows;
+    if (W1.kind != MatKind::FP8 || p12_find(W1, "ffn(W1)")) die("ffn: a column-stored W2 needs an FP8 W1 (got %s)", kind_name(W1.kind));
+    if (W2.rows != D) die("ffn: W2 is %d x %d, W1 is %d x %d", W2.rows, W2.cols, W1.rows, W1.cols);
+    if (B < 1 || B > kMaxB) die("ffn: B = %d outside 1..%d", B, kMaxB);
+    if (H % 32 || H > 32768 || D > 32768) die("ffn: single-launch FFN needs hidden %% 32 == 0, hidden <= 32768 and width <= 32768 (%d, %d)", H, D);
+    if (!x || !tmp || !y) die("ffn: null device pointer");
+    if (x & 15) die("ffn: x = 0x%llx is not 16-byte aligned", x);
+    const size_t xb = (size_t)B * D * 4, hb = (size_t)B * H * 4;
+    if (overlaps(x, xb, tmp, hb) || overlaps(x, xb, y, xb) || overlaps(tmp, hb, y, xb)) die("ffn: x, tmp and y must not overlap");
+    if (stat_slot >= kFfn1StatSlots) die("ffn: statistics slot %d >= %d", stat_slot, kFfn1StatSlots);
+    const int nb1 = D / 32, nw1 = (nb1 + 31) / 32;
+    if (mv_segnb(MatKind::FP8, H, D, B, true) < nb1)
+        die("ffn: W1 (%d x %d) needs several column segments at B = %d: not supported by the single-launch FFN", H, D, B);
+    const int segg = mv_segnb(MatKind::FP8, D, H, B, false) / 32;   // groups of 1024 hidden units per segment of W2
+    const KFn& k = ffn1_fn(B, H);
+    ffn1_state();
+    if (y & 15) die("ffn: y = 0x%llx is not 16-byte aligned (single-launch FFN)", y);
+    const int NT = linear_tune.ffn1_threads > 0 ? linear_tune.ffn1_threads : 256;
+    if (NT % 32 || NT < 32 || NT > k.max_threads) die("ffn: %d threads per block (the kernel allows %d)", NT, k.max_threads);
+    const int mode = linear_tune.ffn1_mode;
+    if (mode < 0 || mode > 2) die("linear_tune.ffn1_mode = %d (0, 1 or 2)", mode);
+    if (mode == 1) mv_impl(W1, x, tmp, B, auto_geom(W1, B, "ffn(W1)"), true, clamp, "ffn(W1)");   // W1 by kernel C
+    const Ffn1Geo geo = ffn1_geo(B, H);
+    const int nq = 32 / geo.lps, nb2 = H / 32, nw2 = (nb2 + 31) / 32, nrc = (D + 32 * geo.rpl - 1) / (32 * geo.rpl);
+    if (D % geo.rpl) die("ffn: width %d is not a multiple of %d", D, geo.rpl);
+    const int n1 = mode == 1 ? 0 : (H + kFfn1R1 - 1) / kFfn1R1, n2 = mode == 2 ? 0 : nw2 * nq * nrc;
+    if (nw2 * nrc > 9280 - 1088 || nrc > 16383 - 9280) die("ffn: %d x %d: too many counters", D, H);
+    // partials: one per (subtree of a group, batch row, output row), then one per (group, batch row, output row)
+    const size_t pfl = (size_t)nw2 * nq * B * D, gfl = (size_t)nw2 * B * D, pbytes = (pfl + gfl) * 4;
+    if (pbytes > g_ffn1_part_bytes) {
+        if (g_ffn1_part) { sync(); release(g_ffn1_part); }      // grows at most a few times (first FFN of each shape)
+        g_ffn1_part = alloc(pbytes);
+        g_ffn1_part_bytes = pbytes;
+    }
+    const DevInfo& dv = dev_info();
+    int bps = linear_tune.ffn1_blocks_per_sm;
+    if (bps <= 0) bps = std::max(1, std::min(1536 / NT, 65536 / std::max(1, (k.regs + 7) / 8 * 8 * NT)));
+    const int warps = NT / 32;
+    const int G = std::max(1, std::min((n1 + n2 + warps - 1) / warps, dv.n_sm * bps));
+    dptr w1 = W1.w, s1 = W1.s, wt = W2.w, st = W2.s, P = g_ffn1_part, Gp = g_ffn1_part + (dptr)(pfl * 4), ctr = g_ffn1_ctr;
+    dptr stat = stat_slot >= 0 ? g_ffn1_stat + (dptr)stat_slot * 16 : 0;
+    int fault = linear_tune.ffn1_fault;
+    void* args[] = {&w1, &s1, &x, &tmp, &wt, &st, &P, &Gp, &y, &ctr, &stat, (void*)&D, (void*)&H, (void*)&nw1,
+                    (void*)&n1, (void*)&n2, (void*)&nrc, (void*)&nw2, (void*)&segg, &clamp, &fault};
+    launch(k.f, (u32)G, 1, 1, (u32)NT, 1, 1, 0, args);
+    g_ffn1_host.launches++;
+}
+
+Mat mat_upload_cols(const HostMat& h) {
+    if (h.kind != MatKind::FP8) die("mat_upload_cols: needs an FP8 matrix (got %s)", kind_name(h.kind));
+    if (h.rows <= 0 || h.cols <= 0 || h.cols % 32 || h.cols > kMaxCols || h.rows > kMaxCols || h.rows % 4)
+        die("mat_upload_cols: bad shape %d x %d (cols %% 32 == 0, rows %% 4 == 0, both <= %d)", h.rows, h.cols, kMaxCols);
+    const size_t n = (size_t)h.rows * h.cols, sb = n / 32;
+    if (h.w.size() != n || h.s.size() != sb) die("mat_upload_cols: FP8 %d x %d needs %zu weight and %zu scale bytes, got %zu and %zu", h.rows, h.cols, n, sb, h.w.size(), h.s.size());
+    size_t bad = 0;
+    for (size_t i = 0; i < n; i++) bad += (h.w[i] & 0x7F) == 0x7F;
+    if (bad) die("mat_upload_cols: FP8 %d x %d contains %zu NaN codes (0x7F / 0xFF)", h.rows, h.cols, bad);
+    const int R = h.rows, C = h.cols, nb = C / 32;
+    std::vector<u8> t(n + sb);
+    par_ranges(C, host_threads(), [&](int, int a, int b) {
+        for (int c = a; c < b; c++) {
+            u8* d = t.data() + (size_t)c * R;
+            for (int r = 0; r < R; r++) d[r] = h.w[(size_t)r * C + c];
+        }
+    });
+    for (int b = 0; b < nb; b++)
+        for (int r = 0; r < R; r++) t[n + (size_t)b * R + r] = h.s[(size_t)r * nb + b];
+    const size_t wpad = (n + 63) & ~(size_t)63;
+    Mat m;
+    m.kind = MatKind::FP8; m.rows = R; m.cols = C;
+    m.w = alloc(wpad + sb + 64);
+    m.s = m.w + wpad;
+    upload(m.w, t.data(), n);
+    upload(m.s, t.data() + n, sb);
+    g_cols[m.w] = {R, C, wpad};
+    return m;
+}
+bool mat_is_cols(const Mat& W) { return cols_find(W) != nullptr; }
+size_t mat_cols_rows_bytes(const Mat& W, int nr) {
+    if (!cols_find(W)) die("mat_cols_rows_bytes: not a column-stored matrix");
+    if (nr < 0) nr = W.rows;
+    const size_t n = (size_t)nr * W.cols;
+    return ((n + 63) & ~(size_t)63) + n / 32 + 64;
+}
+Mat mat_cols_to_rows(const Mat& W, dptr dst, int r0, int nr) {
+    if (!cols_find(W)) die("mat_cols_to_rows: not a column-stored matrix");
+    if (nr < 0) nr = W.rows - r0;
+    if (r0 < 0 || nr < 1 || r0 + nr > W.rows) die("mat_cols_to_rows: rows [%d, %d) of a %d-row matrix", r0, r0 + nr, W.rows);
+    if (!dst || (dst & 15)) die("mat_cols_to_rows: destination 0x%llx is null or not 16-byte aligned", dst);
+    const size_t n = (size_t)nr * W.cols, wpad = (n + 63) & ~(size_t)63;
+    const size_t nw = (size_t)W.rows * W.cols, wpw = (nw + 63) & ~(size_t)63;
+    if (overlaps(dst, wpad + n / 32, W.w, wpw + nw / 32)) die("mat_cols_to_rows: destination overlaps the matrix");
+    ffn1_fn(1, 4096);
+    Mat r{MatKind::FP8, nr, W.cols, dst, dst + wpad};
+    // the stored arrays are [cols][rows] and [cols / 32][rows]: rows r0 .. r0 + nr of every column
+    dptr sw = W.w + (dptr)r0, dw = r.w, ss = W.s + (dptr)r0, ds = r.s;
+    int hr = W.cols, hc = nr, br = W.cols / 32, ld = W.rows;
+    void* a1[] = {&sw, &dw, &hr, &hc, &ld};
+    launch(g_colrows, (u32)((hc + 31) / 32), (u32)((hr + 31) / 32), 1, 32, 8, 1, 0, a1);
+    void* a2[] = {&ss, &ds, &br, &hc, &ld};
+    launch(g_colrows, (u32)((hc + 31) / 32), (u32)((br + 31) / 32), 1, 32, 8, 1, 0, a2);
+    return r;
+}
+FfnColsKernel ffn_cols_kernel(int B, int H) {
+    if (B < 1 || B > kMaxB) die("ffn_cols_kernel: B = %d", B);
+    const KFn k = ffn1_fn(B, H);
+    const Ffn1Geo g = ffn1_geo(B, H);
+    return {k.regs, k.max_threads, g.rpl, g.lps, g.cb};
+}
+FfnColsStats ffn_cols_stats() {
+    FfnColsStats s = g_ffn1_host;
+    if (g_ffn1_ctr) {
+        u32 err = 0;
+        download(&err, g_ffn1_ctr + 16383 * 4, 4);
+        s.wait_errors = err;
+        s.slots.resize((size_t)kFfn1StatSlots * 2);
+        download(s.slots.data(), g_ffn1_stat, s.slots.size() * 8);
+    }
+    return s;
+}
+void ffn_cols_stats_reset() {
+    g_ffn1_host = FfnColsStats{};
+    if (g_ffn1_stat) fill8(g_ffn1_stat, 0, (size_t)kFfn1StatSlots * 2 * 8);
 }
 
 void residual(dptr S, int B, int H, dptr u, dptr u2, const f32* w, const f32* rho, const Read* reads, int n_reads, f32 eps) {
@@ -1077,8 +1627,9 @@ void residual(dptr S, int B, int H, dptr u, dptr u2, const f32* w, const f32* rh
     dptr o1 = 0, g1 = 0, o2 = 0, g2 = 0;
     if (n_reads >= 1) { o1 = reads[0].out; g1 = reads[0].gain; for (int s = 0; s < 3; s++) a[s] = reads[0].r[s]; }
     if (n_reads >= 2) { o2 = reads[1].out; g2 = reads[1].gain; for (int s = 0; s < 3; s++) b[s] = reads[1].r[s]; }
+    dptr ri = nu ? run_if() : 0;          // a read-only pass changes no state: it always runs (cuda.h "CONDITIONAL LAUNCHES")
     void* args[] = {&S, &u, &u2, &o1, &g1, &o2, &g2, &H, &eps,
-                    &wv[0], &wv[1], &wv[2], &hv[0], &hv[1], &hv[2], &a[0], &a[1], &a[2], &b[0], &b[1], &b[2]};
+                    &wv[0], &wv[1], &wv[2], &hv[0], &hv[1], &hv[2], &a[0], &a[1], &a[2], &b[0], &b[1], &b[2], &ri};
     launch(f.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
 }
 

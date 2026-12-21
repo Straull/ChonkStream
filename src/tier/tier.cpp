@@ -12,7 +12,9 @@
 #include <mutex>
 #include <thread>
 
+#include "../cpu/compact.h"
 #include "../expfile/expfile.h"
+#include "../expfile/expfile2.h"
 
 #include <immintrin.h>
 
@@ -24,6 +26,7 @@ constexpr u64 SECTOR = 4096;                 // alignment unit of every unbuffer
 constexpr ULONG_PTR KEY_QUIT = 0x51554954;
 constexpr ULONG_PTR KEY_START = 0x53545254;  // posted packet: "start the read of this request" (speculative reads)
 constexpr ULONG_PTR KEY_PROMO = 0x50524F4D;  // posted packet: conversion work of an asynchronous promotion (Promo)
+constexpr ULONG_PTR KEY_VAC = 0x56414341;    // posted packet: shrink_vram of a compact arena, one record into its slot (VacJob)
 constexpr u8 T_LOADING = 3;                  // internal tier state: SSD read in flight for the pending step
 constexpr u8 T_PREFETCH = 4;                 // internal tier state: RAM slot reserved, speculative read in flight
 constexpr u8 T_DEMOTING = 5;                 // internal tier state: displaced from VRAM by promote_async, its record is
@@ -84,6 +87,8 @@ struct Req {
     void* promo = nullptr;  // K_FILL: the Promo whose bufA receives the record
     // ---- source, pieces
     bool xf = false;        // read from the expert file (record layout); false: from the shard (canonical bytes)
+    bool x2 = false;        // read from the compact file (a compact record of xlen bytes; xf is false then)
+    u32 xlen = 0;           // x2: the record's length (its table entry)
     u64 off = 0;            // offset of the read in its file (sector-aligned)
     u8* dst = nullptr;      // where the bytes land: the staging buffer, or (K_RAM from the file) the arena slot itself
     u8* canon = nullptr;    // K_RAW / K_XRAW once complete: the canonical bytes (resp. the record)
@@ -218,6 +223,9 @@ struct Tiers::Impl {
     std::vector<std::pair<int, int>> dups;  // ranked steps: (position, miss index) of a duplicate of a miss
     bool ranked = false;                     // the pending step was opened by begin_ranked()
     std::vector<f32*> ev_out;
+    bool hits_started = false;               // start_y() started the evaluation of `hits` (finish_y joins it)
+    const f32* hits_r = nullptr;             // ... with this input and these rows (checked by finish_y)
+    f32* hits_y = nullptr;
     std::vector<f32> ones;
     std::vector<const u8*> ev_rec;
     std::vector<f32> ev_w, ztmp;
@@ -239,9 +247,150 @@ struct Tiers::Impl {
     std::atomic<int> io_infl{0};         // requests whose read is in flight (any kind, any source)
     bool in_load = false;                // load_initial is running (its file reads are counted in load_xf)
     u8* cbuf_mem = nullptr;              // load_initial: one canonical buffer per request (VRAM targets read from the file)
-    mutable std::mutex xf_mu;            // xf_status (written by an I/O thread on a failure)
+    mutable std::mutex xf_mu;            // xf_status, xf2_status (written by an I/O thread on a failure)
     std::string xf_status;
     std::string xf_path;
+
+    // ---- compact arena (tier.h "COMPACT ARENA")
+    expfile2::File xf2;                  // open and bound to the completion port when in use
+    bool cx = false;                     // the arena holds compact records (decided at construction)
+    std::atomic<bool> xf2_dead{false};   // a compact-file read failed: later requests read the version-1 file or the shards
+    std::atomic<u64> xf2_issued{0};      // compact-file reads started (tests: debug_xf2_fail_at)
+    std::atomic<u64> a_xf2_fallbacks{0}, a_xf2_checked{0}, a_cx_encodes{0}, a_cx_expands{0};
+    std::atomic<i64> a_xf2_check_ticks{0}, a_cx_encode_ticks{0}, a_cx_expand_ticks{0};
+    std::string xf2_status;
+    std::string xf2_path;
+    std::vector<f32> yrows;              // finish() in compact mode: unweighted rows
+    // shrink_vram of a compact arena: an expert leaving the VRAM for the RAM is converted on an I/O thread
+    struct VacJob {
+        OVERLAPPED ov;                   // first member: posted with KEY_VAC
+        u8* buf = nullptr;               // its canonical bytes (downloaded by the engine thread)
+        int v = -1, rs = -1;             // the expert, its RAM slot
+        size_t bad = 0;                  // scale bytes 255 (then it becomes an SSD expert)
+        std::atomic<int> done{1};
+        bool used = false;               // its tables still have to be set (vac_done)
+    };
+    std::vector<std::unique_ptr<VacJob>> vjobs;
+    size_t vac_next = 0;
+    void vac_work(VacJob* j) {           // I/O thread
+        j->bad = canonical_to_slot(j->buf, j->v, ram_ptr(j->rs), false);
+        j->done.store(1, std::memory_order_release);
+    }
+    // engine thread: wait for a job and set the tables of its expert
+    void vac_done(VacJob* j) {
+        for (int i = 0; !j->done.load(std::memory_order_acquire); i++) { if (i < 4096) _mm_pause(); else SwitchToThread(); }
+        if (!j->used) return;
+        j->used = false;
+        if (j->bad && cpu.fast()) {      // the fast kernel cannot hold it: an SSD expert (a later routing dies as for any such expert)
+            ram_free.push_back(j->rs);
+            tier[(size_t)j->v] = SSD;
+            slot[(size_t)j->v] = -1;
+            st.vac_to_ssd++;
+        } else {
+            tier[(size_t)j->v] = RAM;
+            slot[(size_t)j->v] = j->rs;
+            ram_owner[(size_t)j->rs] = j->v;
+            ram_pf[(size_t)j->rs] = 0;
+            st.vac_to_ram++;
+        }
+    }
+    VacJob* vac_take() {                 // the next job of a ring of 2 per I/O thread, finished first
+        if (vjobs.empty())
+            for (int i = 0; i < 2 * opt.io_threads; i++) {
+                vjobs.emplace_back(new VacJob);
+                vjobs.back()->buf = (u8*)aligned_malloc(rec, 64);
+            }
+        VacJob* j = vjobs[vac_next++ % vjobs.size()].get();
+        vac_done(j);
+        return j;
+    }
+
+    bool xf2_active() const { return xf2.is_open() && !xf2_dead.load(std::memory_order_acquire); }
+    size_t stage_one_bytes() const { return (size_t)(((u64)rec + SECTOR - 1) & ~(SECTOR - 1)) + SECTOR; }     // one staging buffer
+    // per-thread scratch of the conversions (I/O threads, the engine thread, the ingestion pass's reader threads)
+    struct CxScratch {
+        u8* raw = nullptr;
+        u8* enc = nullptr;
+        ~CxScratch() { if (raw) aligned_free(raw); if (enc) aligned_free(enc); }
+    };
+    static CxScratch& cx_scratch() {
+        thread_local CxScratch s;
+        if (!s.raw) {
+            s.raw = (u8*)aligned_malloc(cx::RAW_BYTES, 64);
+            s.enc = (u8*)aligned_malloc(cx::MAX_BYTES, 64);
+            if (!s.raw || !s.enc) die("tier: out of memory for the compact-record conversion buffers");
+        }
+        return s;
+    }
+    // a record of the arena -> canonical (checkpoint layout) bytes: from_record, preceded by cx::expand in compact mode.
+    // Any thread.
+    void slot_to_canonical(const u8* slotrec, u8* canonical) const {
+        if (!cx) { cpu.from_record(slotrec, canonical); return; }
+        CxScratch& s = cx_scratch();
+        const i64 t0 = qpc();
+        cx::expand(slotrec, s.raw);
+        cpu.from_record(s.raw, canonical);
+        const_cast<Impl*>(this)->a_cx_expands.fetch_add(1, std::memory_order_relaxed);
+        const_cast<Impl*>(this)->a_cx_expand_ticks.fetch_add(qpc() - t0, std::memory_order_relaxed);
+    }
+    // a compact record read from the compact file (in staging) -> canonical bytes (fills of the VRAM). Any thread.
+    void compact_to_canonical(const u8* rec_, u8* canonical) {
+        CxScratch& s = cx_scratch();
+        const i64 t0 = qpc();
+        cx::expand(rec_, s.raw);
+        cpu.from_record(s.raw, canonical);
+        a_cx_expands.fetch_add(1, std::memory_order_relaxed);
+        a_cx_expand_ticks.fetch_add(qpc() - t0, std::memory_order_relaxed);
+    }
+    // a RAW record (ek layout) -> a compact slot. Returns the scale bytes equal to 255 (then nothing is written). A record
+    // whose compact form does not fit the slot cannot come from the checkpoint the compact file was built for (the
+    // encoder is deterministic and the slot holds the largest record of the file): stop with a precise message rather
+    // than write past the slot. Any thread.
+    size_t raw_to_slot(const u8* rawrec, int g, u8* slot_mem) {
+        CxScratch& s = cx_scratch();
+        const i64 t0 = qpc();
+        cx::Info info;
+        const size_t n_ = cx::encode(rawrec, s.enc, &info);
+        if (n_ == 0) return info.n255 > 0 ? (size_t)info.n255 : 1;
+        if (n_ > stride)
+            die("tier: expert %d: its compact form (%zu bytes) does not fit the compact arena's slot (%zu bytes): the checkpoint is not the one "
+                "the compact file was built for; run with --expfile2 off", g, n_, stride);
+        memcpy(slot_mem, s.enc, n_);
+        a_cx_encodes.fetch_add(1, std::memory_order_relaxed);
+        a_cx_encode_ticks.fetch_add(qpc() - t0, std::memory_order_relaxed);
+        return 0;
+    }
+    // canonical bytes -> a slot of the arena (raw: to_record; compact: to_record + cx::encode). Returns the scale bytes 255.
+    size_t canonical_to_slot(const u8* canonical, int g, u8* slot_mem, bool nt) {
+        if (!cx) return cpu.to_record(canonical, slot_mem, nt);
+        CxScratch& s = cx_scratch();
+        const size_t bad = cpu.to_record(canonical, s.raw, false);
+        if (bad) return bad;
+        return raw_to_slot(s.raw, g, slot_mem);
+    }
+    // the CPU evaluation of arena records: unweighted canonical rows (finish_y), or the weighted sum (finish)
+    void eval_rows(const f32* r, const u8* const* recs, int n_, f32* const* outs) {
+        if (cx) cpu.evaluate_each_alt(r, recs, nullptr, cx::alt_kernel(), n_, outs);
+        else cpu.evaluate_each(r, recs, n_, outs);
+    }
+    // eval_rows in two halves (start_y / finish_y), n_ >= 1
+    void eval_rows_start(const f32* r, const u8* const* recs, int n_, f32* const* outs) {
+        cpu.evaluate_each_start(r, recs, nullptr, cx ? cx::alt_kernel() : nullptr, n_, outs);
+    }
+    void eval_weighted(const f32* r, const u8* const* recs, const f32* w, int n_, f32* z) {
+        if (!cx) { cpu.evaluate(r, recs, w, n_, z); return; }
+        // compact records: unweighted rows, then z = sum w_i y_i in the order of the list (not the raw weighted kernel's
+        // summation order; tier.h "COMPACT ARENA")
+        const size_t L = (size_t)latent;
+        if (yrows.size() < (size_t)n_ * L) yrows.resize((size_t)n_ * L);
+        std::vector<f32*> outs((size_t)n_);
+        for (int i = 0; i < n_; i++) outs[(size_t)i] = yrows.data() + (size_t)i * L;
+        for (size_t o = 0; o < L; o++) z[o] = 0.0f;
+        if (n_ == 0) return;
+        cpu.evaluate_each_alt(r, recs, nullptr, cx::alt_kernel(), n_, outs.data());
+        for (int i = 0; i < n_; i++)
+            for (size_t o = 0; o < L; o++) { const f32 p = w[i] * outs[(size_t)i][o]; z[o] = z[o] + p; }
+    }
 
     Impl(const Checkpoint& c, CpuExperts& cp) : ck(c), cfg(c.cfg), cpu(cp) {}
     double bench(int kind, const std::vector<int>& gs, int inflight, std::vector<double>* lat_ms, u64* bytes, u8* dst);   // read_bench*
@@ -262,6 +411,7 @@ struct Tiers::Impl {
             }
             if (key == KEY_START) { start_read((Req*)pov); continue; }     // posted by pump(): issue the read here
             if (key == KEY_PROMO) { promo_work((Promo*)pov); continue; }    // posted by promote_async()
+            if (key == KEY_VAC) { vac_work((VacJob*)pov); continue; }       // posted by shrink_vram() (compact arena)
             Req* q = ((Piece*)pov)->q;                                      // KEY_IO: one piece of a read
             if (!ok) { const DWORD e = GetLastError(); InterlockedCompareExchange(&q->err, (LONG)(e ? e : 1), 0); }
             InterlockedExchangeAdd(&q->got, (LONG)bytes);
@@ -273,7 +423,28 @@ struct Tiers::Impl {
     void io_complete(Req* q) {
         const LONG e = q->err;
         const u64 got = (u64)(u32)q->got;
-        if (!q->xf) {
+        if (q->x2) {                                    // the compact file: any failure -> the version-1 file / the shards
+            if (e) { xf2_fallback(q, strf("read error %lu", (unsigned long)e)); return; }
+            if (got != q->len) { xf2_fallback(q, strf("short read, %llu of %u bytes", (unsigned long long)got, q->len)); return; }
+            if (q->inject == 3)                         // tests: 64 bytes spread over the record's code sections
+                for (size_t i = 0; i < 64; i++) q->dst[cx::CODES_OFF + (i * (q->xlen - cx::CODES_OFF - 64) / 64 + (size_t)q->g * 7919u) % (q->xlen - cx::CODES_OFF - 64)] ^= 0x10;
+            else if (q->inject == 4) q->dst[0] ^= 0x01;      // tests: the record's magic
+            q->t1 = qpc();
+            // the record must be what its table entry describes and structurally sound before the kernel follows its
+            // offsets (always: 3 us); its checksum too with expfile2_verify
+            std::string why;
+            bool good;
+            if (opt.expfile2_verify) good = xf2.check(q->g, q->dst, &why);
+            else {
+                good = cx::validate(q->dst, q->xlen, &why);
+                cx::Header h;
+                memcpy(&h, q->dst, sizeof h);
+                if (good && (h.total_bytes != q->xlen || h.n_live != xf2.entry(q->g).n_live)) { good = false; why = "the record's header disagrees with its table entry"; }
+            }
+            a_xf2_check_ticks.fetch_add(qpc() - q->t1, std::memory_order_relaxed);
+            a_xf2_checked.fetch_add(1, std::memory_order_relaxed);
+            if (!good) { xf2_fallback(q, "record check failed: " + why); return; }
+        } else if (!q->xf) {
             const ExpertLoc& L = loc[(size_t)q->g];
             if (e) die("tier: SSD read of expert %d failed (shard %d, offset %llu, error %lu)", q->g, L.shard, (unsigned long long)L.offset, (unsigned long)e);
             if (got < (u64)q->skew + rec)       // a read reaching past the end of the shard is short but complete (4 Nano experts)
@@ -285,7 +456,7 @@ struct Tiers::Impl {
             if (q->inject == 3)                         // tests: a corrupt record (64 bytes spread over it)
                 for (size_t i = 0; i < 64; i++) q->dst[(i * rec / 64 + (size_t)q->g * 7919u) % rec] ^= 0x10;
         }
-        q->t1 = qpc();
+        if (!q->x2) q->t1 = qpc();                     // x2: set before its check (the check counts as conversion time)
         if (q->xf && opt.expfile_verify) {             // the record against its stored checksum, before anything uses it
             const bool good = xf.check(q->g, q->dst);
             a_xf_verify_ticks.fetch_add(qpc() - q->t1, std::memory_order_relaxed);
@@ -298,14 +469,20 @@ struct Tiers::Impl {
             // another I/O thread issues it (ReadFile costs ~50 us): this one goes on converting the read the step waits for
             if (a && !PostQueuedCompletionStatus(iocp, 0, KEY_START, &a->ov)) start_read(a);
         }
-        if (q->kind == K_RAM) q->bad = q->xf ? 0 : cpu.to_record(q->stage + q->skew, ram_ptr(q->slot), q->nt);   // file: already a record
-        else if (q->kind == K_FILL) {                   // refill_vram: canonical bytes -> the promotion's pinned buffer
+        if (q->kind == K_RAM) {
+            if (q->x2) q->bad = 0;                      // the compact record is in its slot already
+            else if (cx) q->bad = q->xf ? raw_to_slot(q->stage, q->g, ram_ptr(q->slot))      // a fallback read into a compact arena
+                                        : canonical_to_slot(q->stage + q->skew, q->g, ram_ptr(q->slot), false);
+            else q->bad = q->xf ? 0 : cpu.to_record(q->stage + q->skew, ram_ptr(q->slot), q->nt);   // file: already a record
+        } else if (q->kind == K_FILL) {                 // refill_vram: canonical bytes -> the promotion's pinned buffer
             Promo* j = (Promo*)q->promo;
-            if (q->xf) cpu.from_record(q->stage, j->bufA);
+            if (q->x2) compact_to_canonical(q->stage, j->bufA);
+            else if (q->xf) cpu.from_record(q->stage, j->bufA);
             else memcpy(j->bufA, q->stage + q->skew, rec);
             j->done.store(1, std::memory_order_release);
         } else if (q->kind == K_RAW) {
-            if (q->xf) { cpu.from_record(q->stage, q->cbuf); q->canon = q->cbuf; }
+            if (q->x2) { compact_to_canonical(q->stage, q->cbuf); q->canon = q->cbuf; }
+            else if (q->xf) { cpu.from_record(q->stage, q->cbuf); q->canon = q->cbuf; }
             else q->canon = q->stage + q->skew;
         } else q->canon = q->stage;                     // K_XRAW: the record as read
         q->t2 = qpc();
@@ -329,10 +506,37 @@ struct Tiers::Impl {
         set_shard_source(q);
         start_read(q, true);
     }
+    // Any thread: a read from the COMPACT file failed (error, short read, structural check, checksum). The compact file
+    // is not used any more (xf2_dead); THIS request is re-issued from the version-1 file when it is in use, else from the
+    // shard, into its staging buffer; io_complete then converts what it reads (a K_RAM request of a compact arena: the raw
+    // record is encoded into the slot). Nothing has consumed its bytes (only io_complete's success path hands a request on).
+    void xf2_fallback(Req* q, const std::string& why) {
+        if (!xf2_dead.exchange(true, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lk(xf_mu);
+            xf2_status = strf("compact file %s: no longer used after a failed read of expert %d (%s); %s are read instead and converted into "
+                              "compact records", xf2_path.c_str(), q->g, why.c_str(), xf_active() ? "the version-1 expert file's records" : "the checkpoint shards");
+            if (opt.verbose) fprintf(stderr, "tiers: warning: %s\n", xf2_status.c_str());
+        }
+        a_xf2_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        if (xf_active()) set_v1_source(q);
+        else set_shard_source(q);
+        start_read(q, true);
+    }
+    void set_v1_source(Req* q) {
+        q->x2 = false;
+        q->xf = true;
+        q->skew = 0;
+        q->len = xf.read_bytes();
+        q->off = xf.offset_g(q->g);
+        q->dst = q->kind == K_RAM && !cx ? ram_ptr(q->slot) : q->stage;     // a raw record lands in its raw arena slot
+        q->nparts = 1;
+        q->inject = 0;
+    }
     void set_shard_source(Req* q) {
         const ExpertLoc& L = loc[(size_t)q->g];
         const u64 a0 = L.offset & ~(SECTOR - 1), a1 = (L.offset + rec + SECTOR - 1) & ~(SECTOR - 1);
         q->xf = false;
+        q->x2 = false;
         q->skew = (u32)(L.offset - a0);
         q->len = (u32)(a1 - a0);
         q->off = a0;
@@ -340,12 +544,24 @@ struct Tiers::Impl {
         q->nparts = 1;
         q->inject = 0;
     }
+    void set_x2_source(Req* q) {
+        q->xf = false;
+        q->x2 = true;
+        q->skew = 0;
+        q->xlen = xf2.entry(q->g).length;
+        q->len = xf2.read_bytes(q->g);
+        q->off = xf2.offset(q->g);
+        q->dst = q->kind == K_RAM ? ram_ptr(q->slot) : q->stage;     // a compact record lands in its compact arena slot
+        q->nparts = 1;
+        q->inject = 0;
+    }
 
     bool xf_active() const { return xf.is_open() && !xf_dead.load(std::memory_order_acquire); }
 
     // Engine thread: a request with everything prepared for its read (not started). want_xf: this read may come from the
-    // expert file (it does when the file is in use); false for the reads that must see the checkpoint itself (identity,
-    // read_bench) and for the slab fill with expfile_vram off.
+    // expert files (it does when one is in use); false for the reads that must see the checkpoint itself (identity,
+    // read_bench) and for the slab fill with expfile_vram off. A read for the arena (K_RAM) takes the compact file first
+    // when the arena is compact; a read for the VRAM (K_RAW, K_FILL) the version-1 file first (canonical bytes as before).
     Req* alloc_req(int g, int kind, int slot_, int user, bool nt, bool want_xf = true) {
         if (req_free.empty()) die("tier: internal error: no free read request");
         Req* q = &reqs[(size_t)req_free.back()];
@@ -355,14 +571,14 @@ struct Tiers::Impl {
         q->rank = 0;
         q->canon = nullptr;
         q->alone = false;
-        if (want_xf && xf_active()) {
-            q->xf = true;
-            q->skew = 0;
-            q->len = xf.read_bytes();
-            q->off = xf.offset_g(g);
-            q->dst = kind == K_RAM ? ram_ptr(slot_) : q->stage;     // a record lands in its arena slot: no staging, no conversion
-            q->nparts = 1;
-            q->inject = 0;
+        q->x2 = false;
+        const bool x2_first = want_xf && kind == K_RAM && cx && xf2_active();
+        const bool x2_later = want_xf && (kind == K_RAW || kind == K_FILL) && !xf_active() && xf2_active();
+        if (x2_first || x2_later) {
+            set_x2_source(q);
+            if (!in_load) st.xf2_reads++;
+        } else if (want_xf && xf_active()) {
+            set_v1_source(q);                                       // raw arena: a record lands in its slot, no conversion
             if (!in_load) st.xf_reads++;
         } else {
             if (kind == K_XRAW) die("tier: internal error: a file read without the expert file");
@@ -378,12 +594,17 @@ struct Tiers::Impl {
             q->t0 = qpc();
             io_infl.fetch_add(1, std::memory_order_acq_rel);
         }
-        HANDLE h = q->xf ? (HANDLE)xf.handle() : files[(size_t)loc[(size_t)q->g].shard];
+        HANDLE h = q->x2 ? (HANDLE)xf2.handle() : q->xf ? (HANDLE)xf.handle() : files[(size_t)loc[(size_t)q->g].shard];
         u64 off = q->off;
         if (q->xf && opt.debug_xf_fail_at && xf_issued.fetch_add(1, std::memory_order_relaxed) + 1 == opt.debug_xf_fail_at) {
             q->inject = opt.debug_xf_fail_mode;                         // tests only
             if (q->inject == 1) off = xf.header().file_bytes;          // past the end: an error
             else if (q->inject == 2) off = xf.header().file_bytes - SECTOR;   // straddles the end: a short read
+        }
+        if (q->x2 && opt.debug_xf2_fail_at && xf2_issued.fetch_add(1, std::memory_order_relaxed) + 1 == opt.debug_xf2_fail_at) {
+            q->inject = opt.debug_xf2_fail_mode;                        // tests only
+            if (q->inject == 1) off = xf2.header().file_bytes;         // past the end: an error
+            else if (q->inject == 2) off = xf2.header().file_bytes - SECTOR;  // straddles the end: a short read
         }
         // pieces of whole sectors (the last one may be shorter)
         const u32 sectors = (u32)((q->len + SECTOR - 1) / SECTOR);
@@ -404,7 +625,7 @@ struct Tiers::Impl {
             if (!ReadFile(h, q->dst + o, l, nullptr, &p.ov)) {
                 const DWORD e = GetLastError();
                 if (e != ERROR_IO_PENDING) {
-                    if (!q->xf)
+                    if (!q->xf && !q->x2)
                         die("tier: cannot start the SSD read of expert %d (shard %d, offset %llu, %u bytes): error %lu", q->g,
                             loc[(size_t)q->g].shard, (unsigned long long)(off + o), l, e);
                     // no completion packet comes for this piece: count it as completed with an error
@@ -823,8 +1044,8 @@ struct Tiers::Impl {
     // ------------------------------------------------------------------------------------------ asynchronous promotions
     // I/O thread: the work posted for one promotion.
     void promo_work(Promo* j) {
-        if (j->work == 1) cpu.from_record(ram_ptr(j->ps), j->bufA);
-        else j->bad = cpu.to_record(j->bufB, ram_ptr(j->ps), opt.miss_streaming);
+        if (j->work == 1) slot_to_canonical(ram_ptr(j->ps), j->bufA);
+        else j->bad = canonical_to_slot(j->bufB, j->v, ram_ptr(j->ps), opt.miss_streaming);
         j->done.store(1, std::memory_order_release);
     }
     void promo_post(Promo* j, int work) {
@@ -911,7 +1132,7 @@ struct Tiers::Impl {
             if ((j->state != PR_ISSUED && j->state != PR_CONVERT) || j->v != g) continue;
             if (j->state == PR_ISSUED) {
                 gpu::event_wait(j->ev);            // the copies were queued between earlier tokens: long complete
-                j->bad = cpu.to_record(j->bufB, ram_ptr(j->ps), false);     // here: it is evaluated right after
+                j->bad = canonical_to_slot(j->bufB, j->v, ram_ptr(j->ps), false);     // here: it is evaluated right after
                 j->state = PR_CONVERT;
                 j->done.store(1, std::memory_order_release);
             } else promo_join(j);
@@ -1036,6 +1257,56 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
         } else
             I.xf_status = strf("expert file %s not used: %s; experts are read from the checkpoint shards", opt.expfile_path.c_str(), why.c_str());
     }
+    // ---- the compact file (tier.h "COMPACT ARENA"): opened before the arena, whose stride it decides. Never fatal: any
+    // refusal leaves the arena raw, i.e. the engine exactly as without it.
+    if (!opt.expfile2_path.empty()) {
+        I.xf2_path = opt.expfile2_path;
+        std::string why;
+        Timer xt;
+        size_t slot2 = 0;
+        if (!cpu.fast()) why = "compact records need the fast CPU kernel (Nano dimensions, AVX-512 VBMI / VNNI)";
+        else if (!cpu.avx512()) why = strf("compact records need the AVX-512 CPU kernel (VBMI / VNNI); this run uses the %s kernel", cpu.kernel_name());
+        else if (I.rec != cx::RAW_BYTES) why = "the checkpoint's expert records are not of the compact layout's size";
+        else if (opt.expfile2_spot < 0 || opt.expfile2_spot > 1000) die("Tiers: expfile2_spot = %d out of range [0, 1000]", opt.expfile2_spot);
+        else {
+            if (!I.content_done) {                               // the identity WITH its content part, as for the version-1 file
+                const expfile::Identity xi = expfile::checkpoint_identity(ck);
+                if (xi.layout != I.ident) why = "internal: the identity replica of expfile.cpp differs from the tier manager's";
+                else { I.ident = xi.full; I.content_done = true; }
+            }
+            if (why.empty()) {
+                expfile2::Expect w;
+                w.ident = I.ident;
+                w.ident_has_content = true;
+                w.n_ord = (u32)I.n_ord;
+                w.n_experts = (u32)I.n_exp;
+                w.latent = (u32)c.latent;
+                w.hidden = (u32)c.exp_hidden;
+                w.raw_record_bytes = I.rec;
+                w.layout_version = cx::LAYOUT_VERSION;
+                w.layout_probe = expfile2::compact_probe();
+                const u64 seed = opt.expfile_spot_seed ? opt.expfile_spot_seed : (u64)qpc();
+                if (I.xf2.open(opt.expfile2_path, w, &why)) {
+                    for (int g = 0; g < I.n; g++) slot2 = std::max<size_t>(slot2, I.xf2.read_bytes(g));     // the managed ordinals' largest
+                    FILE_STORAGE_INFO si;
+                    if (!I.xf2.spot_check(opt.expfile2_spot, seed, &why)) why = "spot check: " + why;
+                    else if (GetFileInformationByHandleEx((HANDLE)I.xf2.handle(), FileStorageInfo, &si, sizeof si) &&
+                             (si.LogicalBytesPerSector == 0 || SECTOR % si.LogicalBytesPerSector != 0))
+                        why = strf("its volume has %lu-byte logical sectors", si.LogicalBytesPerSector);
+                    else if (slot2 == 0 || slot2 % SECTOR || slot2 > I.stage_one_bytes()) why = "internal: unexpected compact record size";
+                    if (!why.empty()) I.xf2.close();
+                }
+            }
+        }
+        if (I.xf2.is_open()) {
+            I.cx = true;
+            I.stride = slot2;
+            I.xf2_status = strf("compact file %s in use: the RAM arena holds compact records in slots of %zu bytes (raw %zu); %llu records "
+                                "(layout v%u), %d checked (%.1f ms)", opt.expfile2_path.c_str(), slot2, I.rec,
+                                (unsigned long long)I.xf2.header().n_records, (unsigned)I.xf2.header().layout_version, opt.expfile2_spot + 2, xt.ms());
+        } else
+            I.xf2_status = strf("compact file %s not used: %s; the RAM arena holds raw records", opt.expfile2_path.c_str(), why.c_str());
+    }
     I.tier.assign((size_t)I.n, SSD);
     I.slot.assign((size_t)I.n, -1);
     I.total.assign((size_t)I.n_ord_all * I.n_exp, 0);
@@ -1062,7 +1333,7 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
 
     // ---- staging buffers + requests (a step may need top_k requests while prefetch_inflight speculative ones are allocated)
     const int nreq = std::max(opt.load_inflight, I.top_k + opt.prefetch_inflight);
-    I.stage_one = (size_t)(((u64)I.rec + SECTOR - 1) & ~(SECTOR - 1)) + SECTOR;
+    I.stage_one = I.stage_one_bytes();      // holds a raw record read from a shard (with its skew), a version-1 or a compact record
     I.stage_total = I.stage_one * (size_t)nreq;
     I.stage_mem = (u8*)VirtualAlloc(nullptr, I.stage_total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!I.stage_mem) die("Tiers: cannot allocate the staging buffers (%zu bytes, error %lu)", I.stage_total, GetLastError());
@@ -1116,7 +1387,14 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
                            "shards", opt.expfile_path.c_str(), GetLastError());
         I.xf.close();
     }
+    if (I.xf2.is_open() && !CreateIoCompletionPort((HANDLE)I.xf2.handle(), I.iocp, KEY_IO, 0)) {
+        // the arena is compact already: its records then come from the version-1 file or the shards, encoded on the I/O threads
+        I.xf2_status = strf("compact file %s not used: cannot bind it to the completion port (error %lu); the arena's compact records are "
+                            "encoded from the version-1 file or the checkpoint shards", opt.expfile2_path.c_str(), GetLastError());
+        I.xf2.close();
+    }
     if (opt.verbose && !I.xf_status.empty()) fprintf(stderr, "tiers: %s\n", I.xf_status.c_str());
+    if (opt.verbose && !I.xf2_status.empty()) fprintf(stderr, "tiers: %s\n", I.xf2_status.c_str());
     for (int t = 0; t < opt.io_threads; t++) I.threads.emplace_back([this] { im->worker(); });
 
     // ---- usage statistics (needs the I/O path: the identity of the checkpoint includes a content hash)
@@ -1154,6 +1432,7 @@ Tiers::~Tiers() {
     if (I.stage_mem) VirtualFree(I.stage_mem, 0, MEM_RELEASE);
     if (I.ws_changed) SetProcessWorkingSetSize(GetCurrentProcess(), I.ws_min0, I.ws_max0);
     for (u8* p : I.scratch) if (p) aligned_free(p);
+    for (auto& j : I.vjobs) aligned_free(j->buf);       // every job completed inside shrink_vram
     delete im;
 }
 
@@ -1181,8 +1460,10 @@ void Tiers::load_initial() {
     for (int i = 0; i < nr; i++) tg.push_back({order[(size_t)(nv + i)], K_RAM, i});
     // with the expert file, its targets (all RAM targets; the VRAM ones too with expfile_vram) are read in file order
     // (ascending g); shard targets in shard order. Requests alternate between the two lists in proportion to their sizes.
-    const bool xf_on = I.xf_active();
-    auto from_xf = [&](const Target& t) { return xf_on && (t.kind == K_RAM || I.opt.expfile_vram); };
+    const bool xf_on = I.xf_active(), xf2_on = I.cx && I.xf2_active();
+    // a target read from one of the files (the compact file for the RAM targets of a compact arena, else the version-1 file;
+    // the VRAM targets from the version-1 file, else the compact file)
+    auto from_xf = [&](const Target& t) { return t.kind == K_RAM ? (xf_on || xf2_on) : (I.opt.expfile_vram && (xf_on || I.xf2_active())); };
     std::sort(tg.begin(), tg.end(), [&](const Target& a, const Target& b) {
         const bool fa = from_xf(a), fb = from_xf(b);
         if (fa != fb) return fa;
@@ -1206,10 +1487,10 @@ void Tiers::load_initial() {
             tg.swap(m);
         }
     }
-    const bool need_cbuf = xf_on && I.opt.expfile_vram && nv > 0;
+    const bool need_cbuf = (xf_on || I.xf2_active()) && I.opt.expfile_vram && nv > 0;
     if (need_cbuf) {
-        I.cbuf_mem = (u8*)VirtualAlloc(nullptr, I.reqs.size() * I.stride, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!I.cbuf_mem) die("Tiers::load_initial: cannot allocate %zu bytes of conversion buffers", I.reqs.size() * I.stride);
+        I.cbuf_mem = (u8*)VirtualAlloc(nullptr, I.reqs.size() * I.rec, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!I.cbuf_mem) die("Tiers::load_initial: cannot allocate %zu bytes of conversion buffers", I.reqs.size() * I.rec);
     }
     I.in_load = true;
     I.vram_free.clear();
@@ -1228,7 +1509,7 @@ void Tiers::load_initial() {
         while (I.inflight < window && next < total) {
             const Target& t = tg[next];
             Req* q = I.alloc_req(t.g, t.kind, t.slot, (int)next, true, t.kind == K_RAM || I.opt.expfile_vram);
-            if (q->xf && q->kind == K_RAW) q->cbuf = I.cbuf_mem + (size_t)(q - I.reqs.data()) * I.stride;
+            if ((q->xf || q->x2) && q->kind == K_RAW) q->cbuf = I.cbuf_mem + (size_t)(q - I.reqs.data()) * I.rec;
             I.start_real(q);
             next++;
         }
@@ -1236,6 +1517,7 @@ void Tiers::load_initial() {
             Req* nx = q->next;
             const int g = q->g;
             if (q->xf) I.st.load_xf++;
+            if (q->x2) I.st.load_xf2++;
             if (q->kind == K_RAW) {
                 gpu::slab_upload(I.slab, q->slot, q->canon);
                 I.tier[(size_t)g] = VRAM;
@@ -1265,9 +1547,10 @@ void Tiers::load_initial() {
     I.in_load = false;
     if (I.cbuf_mem) { VirtualFree(I.cbuf_mem, 0, MEM_RELEASE); I.cbuf_mem = nullptr; }
     if (I.opt.verbose)
-        fprintf(stderr, "\rtiers: %d experts in VRAM, %d in RAM (%s), %d on SSD; %.2f GB read in %.2f s (%.0f MB/s; %llu from the expert file)%s\n", nv, nr,
-                I.locked ? "pinned" : "pageable", I.n - nv - nr, (double)bytes / 1073741824.0, tm.sec(),
-                (double)bytes / 1048576.0 / std::max(1e-9, tm.sec()), (unsigned long long)I.st.load_xf,
+        fprintf(stderr, "\rtiers: %d experts in VRAM, %d in RAM (%s%s), %d on SSD; %.2f GB read in %.2f s (%.0f MB/s; %llu from the expert file, %llu from "
+                        "the compact file)%s\n", nv, nr, I.locked ? "pinned" : "pageable", I.cx ? ", compact records" : "", I.n - nv - nr,
+                (double)bytes / 1073741824.0, tm.sec(), (double)bytes / 1048576.0 / std::max(1e-9, tm.sec()), (unsigned long long)I.st.load_xf,
+                (unsigned long long)I.st.load_xf2,
                 I.usage_ok ? (I.conv_placed ? strf(", placement from the usage file (v%u) by conversations (%llu recorded), then uses", I.usage_version,
                                                          (unsigned long long)I.n_conv).c_str()
                                                   : strf(", placement from the usage file (v%u) by uses", I.usage_version).c_str()) : "");
@@ -1425,7 +1708,7 @@ void Tiers::begin_impl(int moe_ord, const int* ids, const f32* weights, int k, s
             Req* q = I.alloc_req(m.g, K_RAM, m.slot, (int)i, I.opt.miss_streaming);
             // only a read of the expert FILE is split: the same split of a shard read costs 2.2 ms instead of
             // 0.84 ms per lone miss (tier.h "SPLIT READS"), which made a run without the file 20 % slower
-            if (alone) { q->alone = true; if (q->xf || I.opt.miss_split_shards) q->nparts = I.opt.miss_split; }
+            if (alone) { q->alone = true; if (q->xf || q->x2 || I.opt.miss_split_shards) q->nparts = I.opt.miss_split; }
             I.start_real(q);
             I.real_out++;
             I.st.bytes_read += q->len;
@@ -1438,6 +1721,7 @@ void Tiers::begin_impl(int moe_ord, const int* ids, const f32* weights, int k, s
 }
 
 bool Tiers::has_cpu_work() const { return im->pending; }
+int Tiers::pending_misses() const { return im->open ? (int)im->miss.size() : 0; }
 
 void Tiers::finish(const f32* r, f32* z_cpu) {
     Impl& I = *im;
@@ -1450,7 +1734,7 @@ void Tiers::finish(const f32* r, f32* z_cpu) {
         I.ev_w.clear();
         for (const Impl::Hit& h : I.hits) { I.ev_rec.push_back(I.ram_ptr(h.slot)); I.ev_w.push_back(h.w); }
         const i64 e0 = qpc();
-        I.cpu.evaluate(r, I.ev_rec.data(), I.ev_w.data(), (int)I.ev_rec.size(), z_cpu);
+        I.eval_weighted(r, I.ev_rec.data(), I.ev_w.data(), (int)I.ev_rec.size(), z_cpu);
         I.st.ms_eval += ticks_ms(qpc() - e0);
     } else {
         for (int o = 0; o < I.latent; o++) z_cpu[o] = 0.0f;
@@ -1489,7 +1773,7 @@ void Tiers::finish(const f32* r, f32* z_cpu) {
         }
         if (remaining == 0) I.pump();                       // the SSD is free: queued predictions may be read now
         const i64 e0 = qpc();
-        I.cpu.evaluate(r, I.ev_rec.data(), I.ev_w.data(), (int)I.ev_rec.size(), I.ztmp.data());
+        I.eval_weighted(r, I.ev_rec.data(), I.ev_w.data(), (int)I.ev_rec.size(), I.ztmp.data());
         I.st.ms_eval += ticks_ms(qpc() - e0);
         for (int o = 0; o < I.latent; o++) z_cpu[o] += I.ztmp[(size_t)o];
     }
@@ -1506,14 +1790,21 @@ void Tiers::finish_y(const f32* r, f32* y) {
     if (!I.ranked) die("Tiers::finish_y: the pending step was opened by begin(), not begin_ranked()");
     I.open = false;
     const size_t L = (size_t)I.latent;
-    if (!I.hits.empty()) {
+    if (I.hits_started) {                // start_y(): the helpers are already on the RAM residents
+        if (r != I.hits_r || y != I.hits_y) die("Tiers::finish_y: input or rows differ from those given to start_y()");
+        I.hits_started = false;
+        const i64 e0 = qpc();
+        I.cpu.evaluate_each_join();
+        I.st.ms_eval += ticks_ms(qpc() - e0);
+    } else if (!I.hits.empty()) {
         I.ev_rec.clear();
         I.ev_out.clear();
         for (const Impl::Hit& h : I.hits) { I.ev_rec.push_back(I.ram_ptr(h.slot)); I.ev_out.push_back(y + (size_t)h.rank * L); }
         const i64 e0 = qpc();
-        I.cpu.evaluate_each(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
+        I.eval_rows(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
         I.st.ms_eval += ticks_ms(qpc() - e0);
     }
+    if (I.opt.debug_miss_delay_ms > 0 && !I.miss.empty()) Sleep((DWORD)I.opt.debug_miss_delay_ms);
     size_t remaining = I.miss.size();
     while (remaining) {
         I.ev_rec.clear();
@@ -1549,7 +1840,7 @@ void Tiers::finish_y(const f32* r, f32* y) {
         if (remaining == 0) I.pump();
         const i64 e0 = qpc();
         // every expert's row is computed on its own (canonical arithmetic): the completion order changes nothing
-        I.cpu.evaluate_each(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
+        I.eval_rows(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
         I.st.ms_eval += ticks_ms(qpc() - e0);
     }
     for (const auto& d : I.dups) memcpy(y + (size_t)d.first * L, y + (size_t)I.miss[(size_t)d.second].rank * L, L * sizeof(f32));
@@ -1558,6 +1849,23 @@ void Tiers::finish_y(const f32* r, f32* y) {
     I.dups.clear();
     I.pending = false;
     I.st.ms_finish += ticks_ms(qpc() - t0);
+}
+
+void Tiers::start_y(const f32* r, f32* y) {
+    Impl& I = *im;
+    if (!I.open || !I.ranked) die("Tiers::start_y without begin_ranked()");
+    if (I.hits_started) die("Tiers::start_y called twice for one step");
+    if (I.hits.empty()) return;
+    const size_t L = (size_t)I.latent;
+    I.ev_rec.clear();
+    I.ev_out.clear();
+    for (const Impl::Hit& h : I.hits) { I.ev_rec.push_back(I.ram_ptr(h.slot)); I.ev_out.push_back(y + (size_t)h.rank * L); }
+    const i64 e0 = qpc();
+    I.eval_rows_start(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
+    I.st.ms_eval += ticks_ms(qpc() - e0);
+    I.hits_started = true;
+    I.hits_r = r;
+    I.hits_y = y;
 }
 
 // ====================================================================================================================
@@ -1635,7 +1943,7 @@ int Tiers::rebalance(int max_moves) {
             if (!(ph > 0.0f)) break;                              // never used: nothing to gain
             const int vs = I.vram_free.back();
             I.vram_free.pop_back();
-            I.cpu.from_record(I.ram_ptr(ps), I.scratch[0]);
+            I.slot_to_canonical(I.ram_ptr(ps), I.scratch[0]);
             gpu::slab_upload(I.slab, vs, I.scratch[0]);
             leave_ram();
             I.tier[(size_t)p] = VRAM; I.slot[(size_t)p] = vs; I.vram_owner[(size_t)vs] = p;
@@ -1652,10 +1960,10 @@ int Tiers::rebalance(int max_moves) {
             if (!(ph > I.opt.promote_ratio * vh + I.opt.promote_margin * (f32)I.inc)) break;
             const int v = I.vram_owner[(size_t)vs];
             leave_ram();
-            I.cpu.from_record(I.ram_ptr(ps), I.scratch[0]);                              // P: record -> canonical
+            I.slot_to_canonical(I.ram_ptr(ps), I.scratch[0]);                              // P: record -> canonical
             gpu::download(I.scratch[1], gpu::slab_slot_ptr(I.slab, vs), I.rec);          // V: canonical out of VRAM
             gpu::slab_upload(I.slab, vs, I.scratch[0]);
-            const size_t bad = I.cpu.to_record(I.scratch[1], I.ram_ptr(ps), false);
+            const size_t bad = I.canonical_to_slot(I.scratch[1], v, I.ram_ptr(ps), false);
             if (bad && I.cpu.fast()) I.bad_scale(v, bad);
             I.tier[(size_t)p] = VRAM; I.slot[(size_t)p] = vs; I.vram_owner[(size_t)vs] = p;
             I.tier[(size_t)v] = RAM; I.slot[(size_t)v] = ps; I.ram_owner[(size_t)ps] = v;
@@ -1882,6 +2190,15 @@ void Tiers::add_counts(const u32* counts, int tokens, bool conversation) {
     }
 }
 
+void Tiers::set_heat(const f32* heat) {
+    Impl& I = *im;
+    if (I.open || I.pending) die("Tiers::set_heat: inside a pending step");
+    for (int g = 0; g < I.n; g++)
+        if (!(heat[g] >= 0.0f) || !std::isfinite(heat[g])) die("Tiers::set_heat: expert %d: heat %g (finite and >= 0)", g, (double)heat[g]);
+    I.heat.assign(heat, heat + I.n);
+    I.inc = 1.0;
+}
+
 void Tiers::conversation_end() {
     Impl& I = *im;
     if (!I.conv_open) return;
@@ -1964,10 +2281,24 @@ int Tiers::shrink_vram(int keep) {
             I.st.vac_evictions++;
         }
         bool to_ram = false;
+        if (rs >= 0 && I.cx) {
+            // compact arena: the conversion (to_record + cx::encode, ~0.5 ms) runs on the I/O threads while the engine
+            // thread downloads the next experts; the tables of an expert are set once its record is in its slot (vac_done)
+            Impl::VacJob* j = I.vac_take();
+            gpu::download(j->buf, gpu::slab_slot_ptr(I.slab, vs), I.rec);              // canonical bytes out of VRAM
+            j->v = v;
+            j->rs = rs;
+            j->used = true;
+            j->done.store(0, std::memory_order_relaxed);
+            memset(&j->ov, 0, sizeof j->ov);
+            if (!PostQueuedCompletionStatus(I.iocp, 0, KEY_VAC, &j->ov)) I.vac_work(j);
+            I.vram_owner[(size_t)vs] = -1;
+            continue;
+        }
         if (rs >= 0) {
             if (!I.scratch[0]) { I.scratch[0] = (u8*)aligned_malloc(I.rec, 64); I.scratch[1] = (u8*)aligned_malloc(I.rec, 64); }
             gpu::download(I.scratch[1], gpu::slab_slot_ptr(I.slab, vs), I.rec);       // canonical bytes out of VRAM
-            const size_t bad = I.cpu.to_record(I.scratch[1], I.ram_ptr(rs), false);
+            const size_t bad = I.canonical_to_slot(I.scratch[1], v, I.ram_ptr(rs), false);
             if (bad && I.cpu.fast()) {                       // the fast kernel cannot hold it: it becomes an SSD expert
                 I.ram_free.push_back(rs);                    // (a later routing dies as for any such expert)
             } else {
@@ -1985,6 +2316,7 @@ int Tiers::shrink_vram(int keep) {
         I.vram_owner[(size_t)vs] = -1;
         if (to_ram) I.st.vac_to_ram++; else I.st.vac_to_ssd++;
     }
+    for (auto& j : I.vjobs) I.vac_done(j.get());                // every conversion complete before the slots are released
     I.st.vac_slots += (u64)(I.n_vram - keep);
     I.st.vac_calls++;
     const int n_out = (int)out.size();
@@ -2045,6 +2377,13 @@ Tiers::Stats Tiers::stats() const {
     s.xf_fallbacks = im->a_xf_fallbacks.load(std::memory_order_relaxed);
     s.xf_verified = im->a_xf_verified.load(std::memory_order_relaxed);
     s.ms_xf_verify = ticks_ms(im->a_xf_verify_ticks.load(std::memory_order_relaxed));
+    s.xf2_fallbacks = im->a_xf2_fallbacks.load(std::memory_order_relaxed);
+    s.xf2_checked = im->a_xf2_checked.load(std::memory_order_relaxed);
+    s.ms_xf2_check = ticks_ms(im->a_xf2_check_ticks.load(std::memory_order_relaxed));
+    s.cx_encodes = im->a_cx_encodes.load(std::memory_order_relaxed);
+    s.ms_cx_encode = ticks_ms(im->a_cx_encode_ticks.load(std::memory_order_relaxed));
+    s.cx_expands = im->a_cx_expands.load(std::memory_order_relaxed);
+    s.ms_cx_expand = ticks_ms(im->a_cx_expand_ticks.load(std::memory_order_relaxed));
     return s;
 }
 void Tiers::reset_stats() {
@@ -2052,9 +2391,17 @@ void Tiers::reset_stats() {
     s.load_experts = im->st.load_experts;
     s.load_bytes = im->st.load_bytes;
     s.load_xf = im->st.load_xf;
+    s.load_xf2 = im->st.load_xf2;
     im->a_xf_fallbacks.store(0);
     im->a_xf_verified.store(0);
     im->a_xf_verify_ticks.store(0);
+    im->a_xf2_fallbacks.store(0);
+    im->a_xf2_checked.store(0);
+    im->a_xf2_check_ticks.store(0);
+    im->a_cx_encodes.store(0);
+    im->a_cx_encode_ticks.store(0);
+    im->a_cx_expands.store(0);
+    im->a_cx_expand_ticks.store(0);
     s.ms_load = im->st.ms_load;
     s.vac_calls = im->st.vac_calls; s.vac_slots = im->st.vac_slots; s.vac_to_ram = im->st.vac_to_ram; s.vac_to_ssd = im->st.vac_to_ssd;
     s.vac_evictions = im->st.vac_evictions; s.ms_vacate = im->st.ms_vacate;
@@ -2071,7 +2418,7 @@ bool Tiers::ram_resident(int g) const {
 }
 void Tiers::ram_canonical(int g, u8* dst) const {
     if (g < 0 || g >= im->n || im->tier[(size_t)g] != RAM) die("Tiers::ram_canonical: expert %d is not a complete RAM resident", g);
-    im->cpu.from_record(im->ram_ptr(im->slot[(size_t)g]), dst);
+    im->slot_to_canonical(im->ram_ptr(im->slot[(size_t)g]), dst);
 }
 bool Tiers::quiescent() const {
     if (im->pending || im->spec_out != 0 || !im->specq.empty()) return false;
@@ -2082,6 +2429,167 @@ bool Tiers::quiescent() const {
     }
     return true;
 }
+
+// ====================================================================================================================
+// state snapshot (tier.h "state snapshot")
+struct Tiers::State {
+    const Tiers* owner = nullptr;
+    int n = 0, n_ram = 0, n_vram = 0;
+    std::vector<u8> tier;
+    std::vector<i32> slot;
+    std::vector<u64> total, conv;
+    u64 n_conv = 0;
+    std::vector<u8> conv_seen;
+    bool conv_open = false;
+    std::vector<f32> heat;
+    double inc = 1.0;
+    std::vector<i32> ram_owner, ram_free;
+    std::vector<u32> ram_pin;
+    std::vector<i32> vram_owner, vram_free;
+    std::vector<u8> ram_pf, ram_pf_rank;
+    std::vector<Impl::Live> pf_live;
+    int pf_fresh = 0;
+    u64 nstep = 0;
+    int last_ord = -1;
+    bool pf_any = false, began = false;
+    u32 epoch = 0;
+    bool xf_dead = false, xf2_dead = false;
+};
+
+std::shared_ptr<const Tiers::State> Tiers::snapshot() const {
+    const Impl& I = *im;
+    if (!I.loaded) die("Tiers::snapshot before load_initial()");
+    if (!quiescent() || I.inflight != 0 || I.promo_busy != 0)
+        die("Tiers::snapshot: the tier manager is not quiescent (call it between tokens, after promote_drain() and prefetch_wait())");
+    std::shared_ptr<State> s(new State);
+    s->owner = this;
+    s->n = I.n; s->n_ram = I.n_ram; s->n_vram = I.n_vram;
+    s->tier = I.tier; s->slot = I.slot; s->total = I.total; s->conv = I.conv; s->n_conv = I.n_conv;
+    s->conv_seen = I.conv_seen; s->conv_open = I.conv_open; s->heat = I.heat; s->inc = I.inc;
+    s->ram_owner = I.ram_owner; s->ram_free = I.ram_free; s->ram_pin = I.ram_pin;
+    s->vram_owner = I.vram_owner; s->vram_free = I.vram_free;
+    s->ram_pf = I.ram_pf; s->ram_pf_rank = I.ram_pf_rank; s->pf_live = I.pf_live; s->pf_fresh = I.pf_fresh;
+    s->nstep = I.nstep; s->last_ord = I.last_ord; s->pf_any = I.pf_any; s->began = I.began; s->epoch = I.epoch;
+    s->xf_dead = I.xf_dead.load(); s->xf2_dead = I.xf2_dead.load();
+    return s;
+}
+
+bool Tiers::state_equal(const State& s, std::string* why) const {
+    const Impl& I = *im;
+    auto no = [&](const char* what) { if (why) *why = what; return false; };
+    if (s.owner != this) return no("another tier manager");
+    if (s.n != I.n || s.n_ram != I.n_ram || s.n_vram != I.n_vram) return no("tier sizes");
+    if (s.tier != I.tier) return no("tier of an expert");
+    if (s.slot != I.slot) return no("slot of an expert");
+    if (s.total != I.total) return no("usage totals");
+    if (s.conv != I.conv || s.n_conv != I.n_conv || s.conv_seen != I.conv_seen || s.conv_open != I.conv_open) return no("conversation counts");
+    if (s.heat != I.heat || s.inc != I.inc) return no("heat");
+    if (s.ram_owner != I.ram_owner || s.ram_free != I.ram_free) return no("RAM slot owners / free list");
+    if (s.ram_pin != I.ram_pin || s.epoch != I.epoch) return no("RAM pins / epoch");
+    if (s.vram_owner != I.vram_owner || s.vram_free != I.vram_free) return no("VRAM slot owners / free list");
+    if (s.ram_pf != I.ram_pf || s.ram_pf_rank != I.ram_pf_rank || s.pf_fresh != I.pf_fresh) return no("prefetch marks");
+    if (s.pf_live.size() != I.pf_live.size()) return no("prefetch protections");
+    for (size_t i = 0; i < s.pf_live.size(); i++)
+        if (s.pf_live[i].g != I.pf_live[i].g || s.pf_live[i].expire != I.pf_live[i].expire) return no("prefetch protections");
+    if (s.nstep != I.nstep || s.last_ord != I.last_ord || s.pf_any != I.pf_any || s.began != I.began) return no("step counters");
+    if (s.xf_dead != I.xf_dead.load() || s.xf2_dead != I.xf2_dead.load()) return no("expert file state");
+    if (why) why->clear();
+    return true;
+}
+
+Tiers::RestoreInfo Tiers::restore(const State& s) {
+    Impl& I = *im;
+    RestoreInfo r;
+    const i64 t0 = qpc();
+    if (s.owner != this) die("Tiers::restore: the snapshot was taken from another tier manager");
+    if (!quiescent() || I.inflight != 0 || I.promo_busy != 0)
+        die("Tiers::restore: the tier manager is not quiescent (call it between tokens, after promote_drain() and prefetch_wait())");
+    if (I.n_vram != s.n_vram)
+        die("Tiers::restore: the VRAM tier has %d slots, the snapshot %d (the slab has not grown back to its size)", I.n_vram, s.n_vram);
+    if (I.n_ram != s.n_ram || I.n != s.n) die("Tiers::restore: the RAM tier differs from the snapshot's");
+    if (I.xf_dead.load() != s.xf_dead || I.xf2_dead.load() != s.xf2_dead)
+        die("Tiers::restore: an expert file was dropped after a failed read since the snapshot; its reads are no longer those of the snapshot");
+    // slots whose owner differs: read the snapshot's expert again into place (load_initial's sources and paths)
+    struct Target { int g, kind, slot; };
+    std::vector<Target> tg;
+    for (int v = 0; v < I.n_vram; v++) {
+        const i32 g = s.vram_owner[(size_t)v];
+        if (g < 0) continue;
+        if (I.vram_owner[(size_t)v] == g && I.tier[(size_t)g] == VRAM && I.slot[(size_t)g] == v) continue;
+        tg.push_back({g, K_RAW, v});
+    }
+    for (int q = 0; q < I.n_ram; q++) {
+        const i32 g = s.ram_owner[(size_t)q];
+        if (g < 0) continue;
+        if (I.ram_owner[(size_t)q] == g && I.tier[(size_t)g] == RAM && I.slot[(size_t)g] == q) continue;
+        tg.push_back({g, K_RAM, q});
+    }
+    const bool xf_on = I.xf_active(), xf2_on = I.cx && I.xf2_active();
+    auto from_xf = [&](const Target& t) { return t.kind == K_RAM ? (xf_on || xf2_on) : (I.opt.expfile_vram && (xf_on || I.xf2_active())); };
+    std::sort(tg.begin(), tg.end(), [&](const Target& a, const Target& b) {
+        const bool fa = from_xf(a), fb = from_xf(b);
+        if (fa != fb) return fa;
+        if (fa) return a.g < b.g;
+        const ExpertLoc& x = I.loc[(size_t)a.g];
+        const ExpertLoc& y = I.loc[(size_t)b.g];
+        return x.shard != y.shard ? x.shard < y.shard : x.offset < y.offset;
+    });
+    bool need_cbuf = false;
+    for (const Target& t : tg) need_cbuf |= t.kind == K_RAW && from_xf(t);
+    if (need_cbuf) {
+        I.cbuf_mem = (u8*)VirtualAlloc(nullptr, I.reqs.size() * I.rec, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!I.cbuf_mem) die("Tiers::restore: cannot allocate %zu bytes of conversion buffers", I.reqs.size() * I.rec);
+    }
+    I.in_load = true;                                       // file reads not counted as run statistics
+    const double wait0 = I.st.ms_wait;
+    const int window = std::min(I.opt.load_inflight, (int)I.reqs.size());
+    size_t next = 0, finished = 0;
+    while (finished < tg.size()) {
+        while (I.inflight < window && next < tg.size()) {
+            const Target& t = tg[next];
+            Req* q = I.alloc_req(t.g, t.kind, t.slot, (int)next, true, t.kind == K_RAM || I.opt.expfile_vram);
+            if ((q->xf || q->x2) && q->kind == K_RAW) q->cbuf = I.cbuf_mem + (size_t)(q - I.reqs.data()) * I.rec;
+            I.start_real(q);
+            next++;
+        }
+        for (Req* q = I.wait_done(); q;) {
+            Req* nx = q->next;
+            if (q->kind == K_RAW) { gpu::slab_upload(I.slab, q->slot, q->canon); r.vram_reads++; }
+            else {
+                if (q->bad && I.cpu.fast()) I.bad_scale(q->g, q->bad);
+                r.ram_reads++;
+            }
+            r.bytes += q->len;
+            I.release(q);
+            finished++;
+            q = nx;
+        }
+    }
+    I.st.ms_wait = wait0;
+    I.in_load = false;
+    if (I.cbuf_mem) { VirtualFree(I.cbuf_mem, 0, MEM_RELEASE); I.cbuf_mem = nullptr; }
+    // the tables
+    I.tier = s.tier; I.slot = s.slot; I.total = s.total; I.conv = s.conv; I.n_conv = s.n_conv;
+    I.conv_seen = s.conv_seen; I.conv_open = s.conv_open; I.heat = s.heat; I.inc = s.inc;
+    I.ram_owner = s.ram_owner; I.ram_free = s.ram_free; I.ram_pin = s.ram_pin;
+    I.vram_owner = s.vram_owner; I.vram_free = s.vram_free;
+    I.ram_pf = s.ram_pf; I.ram_pf_rank = s.ram_pf_rank; I.pf_live = s.pf_live; I.pf_fresh = s.pf_fresh;
+    I.nstep = s.nstep; I.last_ord = s.last_ord; I.pf_any = s.pf_any; I.began = s.began; I.epoch = s.epoch;
+    std::fill(I.ram_prot.begin(), I.ram_prot.end(), (u8)0);
+    r.ms = ticks_ms(qpc() - t0);
+    return r;
+}
+
+void Tiers::set_promotion_policy(f32 ratio, f32 margin, bool demote_keep) {
+    if (!(ratio > 0) || !(margin >= 0)) die("Tiers::set_promotion_policy: ratio = %g (> 0), margin = %g (>= 0)", (double)ratio, (double)margin);
+    if (promote_outstanding() > 0) die("Tiers::set_promotion_policy: promotions outstanding (call promote_drain() first)");
+    im->opt.promote_ratio = ratio;
+    im->opt.promote_margin = margin;
+    im->opt.demote_keep = demote_keep;
+}
+f32 Tiers::promote_ratio() const { return im->opt.promote_ratio; }
+f32 Tiers::promote_margin() const { return im->opt.promote_margin; }
+bool Tiers::demote_keep() const { return im->opt.demote_keep; }
 
 int Tiers::n_managed() const { return im->n; }
 int Tiers::n_ram_slots() const { return im->n_ram; }
@@ -2154,6 +2662,12 @@ double Tiers::Impl::bench(int kind, const std::vector<int>& gs, int inflight, st
 }
 
 bool Tiers::expfile_active() const { return im->xf_active(); }
+bool Tiers::compact_arena() const { return im->cx; }
+bool Tiers::expfile2_active() const { return im->xf2_active(); }
+std::string Tiers::expfile2_status() const {
+    std::lock_guard<std::mutex> lk(im->xf_mu);
+    return im->xf2_status;
+}
 std::string Tiers::expfile_status() const {
     std::lock_guard<std::mutex> lk(im->xf_mu);
     return im->xf_status;

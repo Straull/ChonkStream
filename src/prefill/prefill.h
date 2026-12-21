@@ -120,6 +120,10 @@ struct Options {
     //            bit-identical to the token engine's mat-vec on the same matrix. Packed-12 matrices are then read
     //            packed (gemm_range), never through the decode-once copy (whose exceptions sit inside the chains).
     int gemm_order = 0;
+    // column-stored FFN matrices (gpu::mat_upload_cols; the engine's single-launch FFN): bytes of the row-major copy the
+    // pass makes at a time. A matrix that fits is copied once per block visit; a larger one by row ranges, for every
+    // product. Results do not depend on it (tests lower it to reach the row-range path on small models).
+    size_t col_cap = (size_t)16 << 20;
     // host-sourced records (ExpertSource::host_record): worker threads that convert them and host runs (buffers of
     // io_run_records records) being filled at a time, on top of the SSD requests in flight
     int host_threads = 4, host_inflight = 4;
@@ -203,6 +207,7 @@ struct Stats {
     double sec_wait_reads = 0;             // main thread blocked waiting for SSD reads after P2 (always measured)
     double sec_route_host = 0;             // host routing (always measured)
     double sec_decode = 0;
+    u64 col_copies = 0;                    // row-major copies (whole or row ranges) of column-stored FFN matrices queued
     u64 bytes_read = 0, records_read = 0, records_resident = 0, read_requests = 0;
     double sec_io_busy = 0;                // sum over requests of (completion seen - issue): >= SSD time
     std::vector<int> needed;               // [segment][n_moe] needed experts per MoE block and segment

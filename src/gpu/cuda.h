@@ -18,6 +18,19 @@ typedef void* Fn;                   // CUfunction
 // environment variable NC_NVRTC is used. Dies with a clear message on failure. Idempotent.
 void init(const char* nvrtc_dll = nullptr);
 bool is_init();
+
+// Driver kernel cache. The driver translates every module's PTX into machine code and keeps the result in a cache folder,
+// by default one folder shared by every CUDA program of the account (NVIDIA\ComputeCache in the roaming application data
+// folder); other programs can evict the engine's entries from it, and the next load of such a module recompiles it
+// (seconds for the ingestion pass).
+// set_kernel_cache(), called BEFORE init(), gives init() candidate folders: the first one that can be created and written
+// becomes the driver's cache for this process (environment variables CUDA_CACHE_PATH and CUDA_CACHE_MAXSIZE = max_bytes,
+// set before nvcuda.dll is loaded), unless the environment already sets CUDA_CACHE_PATH (then nothing is changed) or
+// CUDA_CACHE_MAXSIZE (then that size is kept). No candidate, or none usable: the driver's default, exactly as without
+// the call. The machine code is the driver's in every case: only where it is kept changes.
+void set_kernel_cache(const std::vector<std::string>& candidates, u64 max_bytes);
+std::string kernel_cache_dir();     // after init(): the folder chosen by set_kernel_cache, "" = the driver's default
+std::string kernel_cache_desc();    // after init(): one line, e.g. "C:\x\kernel-cache (engine folder, limit 512 MB)"
 const char* device_name();
 size_t mem_free();
 size_t mem_total();
@@ -198,4 +211,20 @@ void* alloc_mapped(size_t bytes, dptr* dev, bool write_combined = false);
 // Busy-waits until *p == value (pause instruction, no sleep). Returns the number of polls; dies after timeout_s.
 // For flags written by a kernel into host-mapped memory (small.h signal_host).
 u64 spin_u32(const volatile u32* p, u32 value, double timeout_s = 10.0);
+
+// CONDITIONAL LAUNCHES (the doorbell gate of small.h moe_sum_rmsnorm_gated). While the calling thread's run-if word is
+// set (set_run_if(p), p = the device address of a u32 that an earlier kernel of the stream writes), the kernels that
+// change state the engine keeps between kernels receive p and do NOTHING unless *p == 1 when they start: the stream
+// write of linear.h residual() and small.h residual_n(), the GDP step (gdp.h gdp_step) and the readback of small.h
+// to_host(). Every other kernel runs as usual. 0 (the default): every kernel runs unconditionally, exactly as without
+// this mechanism (the kernels then never read p).
+void set_run_if(dptr p);
+dptr run_if();
+struct RunIfScope {                       // RAII: sets p, restores the previous word
+    dptr prev;
+    explicit RunIfScope(dptr p) : prev(run_if()) { set_run_if(p); }
+    ~RunIfScope() { set_run_if(prev); }
+    RunIfScope(const RunIfScope&) = delete;
+    RunIfScope& operator=(const RunIfScope&) = delete;
+};
 } // namespace nc::gpu

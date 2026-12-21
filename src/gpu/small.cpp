@@ -24,7 +24,10 @@ const char* RESN_SRC = R"KS(
 struct Rd { float a[4][3]; float* o[4]; const float* g[4]; };
 extern "C" __global__ void __launch_bounds__(1024) resn(float* __restrict__ S, const float* __restrict__ u, const float* __restrict__ u2,
                                                         const float* __restrict__ e, Rd rd, int H, float eps,
-                                                        float w0, float w1, float w2, float h0, float h1, float h2) {
+                                                        float w0, float w1, float w2, float h0, float h1, float h2,
+                                                        const unsigned* run_if) {
+    // cuda.h "CONDITIONAL LAUNCHES": the word is read first and tested before the first store
+    const unsigned run = run_if ? *(const volatile unsigned*)run_if : 1u;
     const int tid = threadIdx.x, T = blockDim.x;
     const size_t offH = (size_t)blockIdx.x * H;
     float* Sb = S + 3 * offH;
@@ -62,6 +65,7 @@ extern "C" __global__ void __launch_bounds__(1024) resn(float* __restrict__ S, c
 #endif
         }
     }
+    if (run != 1u) return;
 #if NR >= 1
     float ss[NR];
     for (int r = 0; r < NR; ++r) ss[r] = 0.f;
@@ -191,8 +195,83 @@ extern "C" __global__ void __launch_bounds__(1024) moes(const float* yg, const f
 }
 )KS";
 
+// moes behind a doorbell (small.h moe_sum_rmsnorm_gated): thread 0 polls the host-mapped doorbell (ld.acquire.sys, a
+// __nanosleep between polls) until it holds `want` or `limit_ns` have passed on the GPU clock, then publishes the outcome
+// (run-if word, host-mapped result word, spin time). Released: the sum and the norm of moes, the same expressions in
+// the same order; the CPU rows are read with system-scope loads (ordered after the acquire by the barrier). Given up:
+// nothing else is written.
+const char* MOEG_SRC = R"KS(
+#define WARPSUM(t) for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+typedef unsigned long long u64;
+struct Wts { float w[32]; };
+__device__ __forceinline__ u64 gtime() { u64 t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ unsigned ld_acq_sys(const unsigned* p) { unsigned v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ float ld_sys(const float* p) { float v; asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void st_rlx_sys(unsigned* p, unsigned v) { asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+extern "C" __global__ void __launch_bounds__(1024) moeg(const float* yg, const float* yc, unsigned mask, Wts wt, int k, const float* g, float* z,
+                                                        float* y, int n, float eps, const unsigned* bell, unsigned want, u64 limit_ns, int sleep_ns,
+                                                        unsigned* run, unsigned* res, unsigned* spin) {
+    __shared__ float red[32];
+    __shared__ float tot;
+    __shared__ unsigned ok;
+    const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5, nw = T >> 5;
+    if (tid == 0) {
+        const u64 t0 = gtime();
+        u64 t = t0;
+        unsigned r = 0;
+        for (;;) {
+            if (ld_acq_sys(bell) == want) { r = 1; break; }
+            t = gtime();
+            if (t - t0 >= limit_ns) break;
+            if (sleep_ns > 0) __nanosleep((unsigned)sleep_ns);
+        }
+        t = gtime();
+        *(volatile unsigned*)run = r;
+        // the outcome words need no ordering with other writes (a gate that gave up writes nothing else): relaxed stores,
+        // no system-scope fence on the path to the routed sum
+        const u64 us = (t - t0) / 1000;
+        if (spin) st_rlx_sys(spin, us > 0xFFFFFFFEull ? 0xFFFFFFFEu : (unsigned)us);
+        st_rlx_sys(res, 2u * want + (r ? 0u : 1u));
+        ok = r;
+    }
+    __syncthreads();
+    if (!ok) return;
+    float v[PER], q[PER];
+    for (int kk = 0; kk < PER; ++kk) {
+        const int c = tid + kk * T;
+        if (c < n) {
+            float t = 0.0f;
+            for (int i = 0; i < k; ++i) {
+                const float x = ((mask >> i) & 1u) ? yg[(size_t)i * n + c] : ld_sys(yc + (size_t)i * n + c);
+                t = __fadd_rn(t, __fmul_rn(wt.w[i], x));
+            }
+            v[kk] = t;
+            if (z) z[c] = t;
+            q[kk] = g ? g[c] : 1.0f;
+        } else { v[kk] = 0.f; q[kk] = 0.f; }
+    }
+    float ss = 0.f;
+    for (int kk = 0; kk < PER; ++kk) ss = fmaf(v[kk], v[kk], ss);
+    WARPSUM(ss)
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < nw ? red[lane] : 0.f;
+        WARPSUM(t)
+        if (lane == 0) tot = t;
+    }
+    __syncthreads();
+    const float kk2 = 1.0f / sqrtf(tot / (float)n + eps);
+    for (int kk = 0; kk < PER; ++kk) {
+        const int c = tid + kk * T;
+        if (c < n) y[c] = v[kk] * kk2 * q[kk];
+    }
+}
+)KS";
+
 const char* HOST_SRC = R"KS(
-extern "C" __global__ void tohost(const float* __restrict__ src, float* dst, unsigned* flag, int n, unsigned seq) {
+extern "C" __global__ void tohost(const float* __restrict__ src, float* dst, unsigned* flag, int n, unsigned seq, const unsigned* run_if) {
+    if (run_if && *(const volatile unsigned*)run_if != 1u) return;      // cuda.h "CONDITIONAL LAUNCHES"
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
     __threadfence_system();
     __syncthreads();
@@ -357,7 +436,9 @@ void resn_impl(const char* who, bool init, dptr S, dptr e, int B, int H, dptr u,
     }
     f32 wv[3] = {0, 0, 0}, hv[3] = {1, 1, 1};
     if (nu) for (int s = 0; s < 3; s++) { wv[s] = w[s]; hv[s] = rho[s]; }
-    void* args[] = {&S, &u, &u2, &e, &rd, &H, &eps, &wv[0], &wv[1], &wv[2], &hv[0], &hv[1], &hv[2]};
+    // the run-if word only for a stream write (a read-only pass changes no state: it always runs)
+    dptr ri = (nu || init) ? run_if() : 0;
+    void* args[] = {&S, &u, &u2, &e, &rd, &H, &eps, &wv[0], &wv[1], &wv[2], &hv[0], &hv[1], &hv[2], &ri};
     launch(k.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
 }
 
@@ -403,6 +484,36 @@ void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr g
     launch(kf.f, 1, 1, 1, (u32)T, 1, 1, 0, args);
 }
 
+static std::vector<KeyFn> g_moeg;
+void moe_sum_rmsnorm_gated(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps, const Bell& bell,
+                           u32 want, dptr spin) {
+    if (n < 1 || n > kMaxWidth) die("moe_sum_rmsnorm_gated: n = %d outside 1..%d", n, kMaxWidth);
+    if (k < 0 || k > 32) die("moe_sum_rmsnorm_gated: k = %d outside 0..32", k);
+    if (k > 0 && !w) die("moe_sum_rmsnorm_gated: null weights");
+    if (!y) die("moe_sum_rmsnorm_gated: null output");
+    if (!bell.bell_d || !bell.run_d || !bell.res_d) die("moe_sum_rmsnorm_gated: the doorbell words are not set");
+    if (bell.limit_us < 1 || bell.limit_us > 100000) die("moe_sum_rmsnorm_gated: limit %u us outside 1..100000", bell.limit_us);
+    const u32 used = k == 32 ? 0xFFFFFFFFu : ((1u << k) - 1u);
+    if ((gpu_mask & used) && !yg) die("moe_sum_rmsnorm_gated: GPU rows requested without yg");
+    if ((~gpu_mask & used) && !yc) die("moe_sum_rmsnorm_gated: CPU rows requested without yc");
+    const size_t rows = (size_t)k * n * sizeof(f32), row = (size_t)n * sizeof(f32);
+    for (dptr o : {y, z_out})
+        if (overlaps(o, row, yg, rows) || overlaps(o, row, yc, rows) || overlaps(o, row, gain, row)) die("moe_sum_rmsnorm_gated: an output overlaps an input");
+    if (overlaps(y, row, z_out, row)) die("moe_sum_rmsnorm_gated: y overlaps z_out");
+    const int T = nominal_threads(n);
+    const int per = (n + T - 1) / T;
+    const KeyFn& kf = get_fn(g_moeg, MOEG_SRC, "moeg", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_moeg_p%d", per));
+    if (kf.maxt < T) die("moe_sum_rmsnorm_gated: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
+    struct Wts { f32 w[32]; } wt;
+    memset(&wt, 0, sizeof wt);
+    for (int i = 0; i < k; i++) wt.w[i] = w[i];
+    unsigned long long limit_ns = (unsigned long long)bell.limit_us * 1000ull;
+    int sleep_ns = bell.sleep_ns;
+    dptr bd = bell.bell_d, rd = bell.run_d, sd = bell.res_d;
+    void* args[] = {&yg, &yc, &gpu_mask, &wt, &k, &gain, &z_out, &y, &n, &eps, &bd, &want, &limit_ns, &sleep_ns, &rd, &sd, &spin};
+    launch(kf.f, 1, 1, 1, (u32)T, 1, 1, 0, args);
+}
+
 void streams_init_read(dptr S, dptr e, int B, int H, const Read* reads, int n_reads, f32 eps) {
     resn_impl("streams_init_read", true, S, e, B, H, 0, 0, nullptr, nullptr, reads, n_reads, eps);
 }
@@ -422,7 +533,8 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq) {
     if (n < 1 || n > kMaxToHost) die("to_host: n = %d outside 1..%d", n, kMaxToHost);
     if (!src || !dst_dev || !flag_dev) die("to_host: null pointer");
     host_init();
-    launch1(g_tohost, 1, 1024, src, dst_dev, flag_dev, n, seq);
+    dptr ri = run_if();
+    launch1(g_tohost, 1, 1024, src, dst_dev, flag_dev, n, seq, ri);
 }
 
 void signal_host(dptr flag_dev, u32 seq) {

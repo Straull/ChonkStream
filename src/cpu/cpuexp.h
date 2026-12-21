@@ -29,7 +29,11 @@
 // Threading: evaluate() is not re-entrant (one call at a time per object, from any thread). to_record(),
 // from_record() and evaluate_canonical() are const, use no shared state and may run on any number of threads at once.
 #pragma once
+#include <vector>
+
 #include "../load/config.h"
+
+namespace ek { struct AltKernel; }
 
 namespace nc {
 
@@ -45,10 +49,16 @@ struct CpuExperts {
 
     bool   fast() const { return fast_; }                 // true: ek kernel (AVX-512 or AVX2), records in ek layout
     const char* kernel_name() const;                      // "AVX-512", "AVX2", or "generic"
+    bool   avx512() const;                                // true: the fast kernel runs its AVX-512 form (compact records need it)
     int    latent() const { return latent_; }
     int    hidden() const { return hidden_; }
     int    threads() const;                                // 1 on the generic path
     std::string placement() const;                         // the pool's ek::Pool::placement(); "" on the generic path
+    bool   leave_first_core() const { return leave_first_core_; }
+    // Replaces the fast kernel's thread pool by one built with these arguments (as the constructor's), on the calling
+    // thread, which becomes the pool's caller (pinned) as with the constructor. Between calls only (no evaluate running);
+    // a no-op on the generic path. Measurement (`nc abbench`: thread placement on / off on a loaded engine).
+    void   reset_pool(int threads, bool leave_first_core);
     size_t record_bytes() const { return rec_bytes_; }    // == expert_bytes(cfg) on both paths
 
     // canonical -> record. Returns the number of scale bytes equal to 255 (see above; always counted).
@@ -74,6 +84,17 @@ struct CpuExperts {
     // the result of an expert does not depend on the other experts of the call, on the thread count or on scheduling.
     // n >= 0; the rows y[k] must not alias r or each other.
     void evaluate_each(const f32* r, const u8* const* records, int n, f32* const* y);
+    // The same where records of a second layout are evaluated by `ak` on the same pool (ek::Pool::evaluate_each with
+    // an AltKernel; the compact records of src/cpu/compact.h: cx::alt_kernel()). alt[k] != 0 marks records[k] as such a
+    // record; alt == nullptr: every record is. Bit-identical rows (expert_kernel.h, AltKernel). Fast path with AVX-512 only
+    // (dies otherwise: the second layout exists for the Nano dimensions and has no AVX2 kernel).
+    void evaluate_each_alt(const f32* r, const u8* const* records, const u8* alt, const ek::AltKernel* ak, int n, f32* const* y);
+    // evaluate_each (ak == nullptr) or evaluate_each_alt (ak != nullptr) in two halves (n >= 1): start returns at once
+    // with the pool's helpers already evaluating (ek::Pool::evaluate_each_start), join completes the call; the rows are
+    // those of the one-call form, bit for bit. r, records, alt and the rows must stay valid until join returns. The
+    // generic path (no fast kernel) evaluates everything in join.
+    void evaluate_each_start(const f32* r, const u8* const* records, const u8* alt, const ek::AltKernel* ak, int n, f32* const* y);
+    void evaluate_each_join();
     // The same on CANONICAL records (any path; scalar canon::eval_canonical, ~1.3 ms per expert on one thread for Nano).
     void evaluate_each_canonical(const f32* r, const u8* const* canonical, int n, f32* const* y) const;
 
@@ -84,6 +105,12 @@ struct CpuExperts {
     struct Impl;
     Impl* impl_ = nullptr;
     bool fast_ = false;
+    bool started_ = false;                                  // evaluate_each_start without its join yet
+    const f32* st_r_ = nullptr;                             // generic path: the started call, evaluated in the join
+    const u8* const* st_rec_ = nullptr;
+    int st_n_ = 0;
+    f32* const* st_y_ = nullptr;
+    bool leave_first_core_ = false;
     int latent_ = 0, hidden_ = 0;
     f32 clamp_ = 16.0f;
     size_t rec_bytes_ = 0;
