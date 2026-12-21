@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <immintrin.h>
 #include <type_traits>
+#include <algorithm>
+#include <vector>
 #include <atomic>
 #include <mutex>
 #include <stdlib.h>
@@ -371,10 +373,78 @@ Module* compile(const char* name, const char* source, const std::vector<std::str
     return m;
 }
 
+// ---- kernel probe (cuda.h kprobe_bytes; measurement only, NC_KPROBE=1)
+struct KpRec { void* f; void* e0; void* e1; u64 bytes; u32 thr; };
+struct KpAgg { u64 n = 0; double ms = 0, ms_max = 0; u64 bytes = 0; u32 thr = 0; };
+static int g_kp = -1;                                       // -1: environment not read yet
+static std::mutex g_kp_mu;
+static std::vector<KpRec>* g_kp_pend = nullptr;
+static std::vector<void*>* g_kp_free = nullptr;
+static std::vector<std::pair<void*, std::string>>* g_kp_names = nullptr;
+static std::vector<std::pair<void*, KpAgg>>* g_kp_agg = nullptr;
+static thread_local u64 g_kp_bytes = 0;
+void kprobe_bytes(u64 n) { g_kp_bytes = n; }
+static const char* kp_name(void* f) {
+    for (auto& p : *g_kp_names) if (p.first == f) return p.second.c_str();
+    return "?";
+}
+static void kp_drain() {                                    // caller holds g_kp_mu
+    if (g_kp_pend->empty()) return;
+    cuEventSynchronize(g_kp_pend->back().e1);
+    for (const KpRec& r : *g_kp_pend) {
+        float ms = 0;
+        if (cuEventElapsedTime(&ms, r.e0, r.e1)) ms = 0;
+        KpAgg* a = nullptr;
+        for (auto& p : *g_kp_agg) if (p.first == r.f) { a = &p.second; break; }
+        if (!a) { g_kp_agg->push_back({r.f, KpAgg()}); a = &g_kp_agg->back().second; }
+        a->n++; a->ms += ms; a->ms_max = std::max(a->ms_max, (double)ms); a->bytes += r.bytes; a->thr = r.thr;
+        g_kp_free->push_back(r.e0); g_kp_free->push_back(r.e1);
+    }
+    g_kp_pend->clear();
+}
+static void kp_report() {
+    std::lock_guard<std::mutex> lk(g_kp_mu);
+    kp_drain();
+    double tot = 0;
+    for (auto& p : *g_kp_agg) tot += p.second.ms;
+    fprintf(stderr, "kprobe: %zu kernel entry points, %.3f ms of GPU time in total\n", g_kp_agg->size(), tot);
+    fprintf(stderr, "kprobe: %-34s %9s %11s %9s %9s %13s %8s %9s\n", "kernel", "calls", "total ms", "mean us", "max us", "bytes/call", "GB/s", "threads");
+    std::vector<std::pair<void*, KpAgg>> v(*g_kp_agg);
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    for (auto& p : v) {
+        const KpAgg& a = p.second;
+        fprintf(stderr, "kprobe: %-34s %9llu %11.3f %9.2f %9.1f %13.0f %8.1f %9u\n", kp_name(p.first), (unsigned long long)a.n, a.ms,
+                1000.0 * a.ms / (double)a.n, 1000.0 * a.ms_max, (double)a.bytes / (double)a.n, a.ms > 0 ? (double)a.bytes / (a.ms * 1e6) : 0.0, a.thr);
+    }
+}
+static bool kp_on() {
+    if (g_kp < 0) {
+        const char* e = getenv("NC_KPROBE");
+        g_kp = (e && e[0] == '1' && g_async_ok) ? 1 : 0;
+        if (g_kp) {
+            g_kp_pend = new std::vector<KpRec>(); g_kp_free = new std::vector<void*>();
+            g_kp_agg = new std::vector<std::pair<void*, KpAgg>>();
+            if (!g_kp_names) g_kp_names = new std::vector<std::pair<void*, std::string>>();
+            atexit(kp_report);
+            fprintf(stderr, "kprobe: on (timing events around every kernel launch: measurement only, slower host)\n");
+        }
+    }
+    return g_kp == 1;
+}
+static void* kp_event() {
+    if (g_kp_free->empty()) { void* e = nullptr; CK(cuEventCreate(&e, 0)); return e; }
+    void* e = g_kp_free->back(); g_kp_free->pop_back(); return e;
+}
+
 Fn function(Module* m, const char* entry) {
     void* f = nullptr;
     CUresult r = cuModuleGetFunction(&f, m->mod, entry);
     if (r) die("kernel entry '%s' not found in module %s (CUDA error %d)", entry, m->name.c_str(), r);
+    {
+        std::lock_guard<std::mutex> lk(g_kp_mu);              // names for the kernel probe (cheap: a few hundred entries)
+        if (!g_kp_names) g_kp_names = new std::vector<std::pair<void*, std::string>>();
+        g_kp_names->push_back({f, m->name + ":" + entry});
+    }
     return f;
 }
 
@@ -383,6 +453,20 @@ u64 launch_count() { return g_launches; }
 
 void launch(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
     g_launches++;
+    if (g_kp != 0 && kp_on()) {                             // kernel probe (measurement only)
+        std::lock_guard<std::mutex> lk(g_kp_mu);
+        void* e0 = kp_event();
+        void* e1 = kp_event();
+        CK(cuEventRecord(e0, g_cur));
+        CUresult r = cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared_bytes, g_cur, args, nullptr);
+        if (r) ck(r, "cuLaunchKernel");
+        CK(cuEventRecord(e1, g_cur));
+        g_kp_pend->push_back({f, e0, e1, g_kp_bytes, gx * gy * gz * bx * by * bz});
+        g_kp_bytes = 0;
+        if (g_kp_pend->size() >= 4096) kp_drain();
+        return;
+    }
+    g_kp_bytes = 0;
     CUresult r = cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared_bytes, g_cur, args, nullptr);
     if (r) ck(r, "cuLaunchKernel");
 }

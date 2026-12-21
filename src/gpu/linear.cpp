@@ -1204,6 +1204,7 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
             if (shmem > 48u * 1024u) die("%s: launch geometry R = %d needs %u bytes of shared memory", who, R, shmem);
             dptr xp = (j == 0 && pk->n_exc && variant != 1 && variant != 2) ? pk->tab : 0;   // added once, by the first segment
             void* args[] = {&w, &xp, &xe, &x, &y, &rows, &nb, &nbt, &tb0, &rb, &R, &accum, &clamp};
+            kprobe_bytes((u64)rows * (u64)nb * 48u);         // kernel probe only: 12-bit codes of this segment
             launch(j == nseg - 1 ? last->f : plain.f, grid, 1, 1, T, 1, 1, shmem, args);
         }
         if (variant == 2 && pk->n_exc) {
@@ -1233,6 +1234,7 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
         if (shmem > 48u * 1024u) die("%s: launch geometry R = %d needs %u bytes of shared memory", who, R, shmem);
         dptr w = W.w + (size_t)c0 * bpt, s = W.s ? W.s + (size_t)c0 : 0, xs = x + (size_t)c0 * 32 * sizeof(f32);
         void* args[] = {&w, &s, &xs, &y, &rows, &nb, &nbt, &R, &accum, &clamp};
+        kprobe_bytes((u64)rows * (u64)nb * (W.kind == MatKind::FP8 ? 33u : 64u));   // kernel probe only: weights (+ scales)
         launch(j == nseg - 1 ? last->f : plain.f, grid, 1, 1, T, 1, 1, shmem, args);
     }
 }
@@ -1514,6 +1516,7 @@ void ffn_s(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 cl
     int fault = linear_tune.ffn1_fault;
     void* args[] = {&w1, &s1, &x, &tmp, &wt, &st, &P, &Gp, &y, &ctr, &stat, (void*)&D, (void*)&H, (void*)&nw1,
                     (void*)&n1, (void*)&n2, (void*)&nrc, (void*)&nw2, (void*)&segg, &clamp, &fault};
+    kprobe_bytes((u64)D * (u64)H * (mode == 1 ? 33u : 66u) / 32u);   // kernel probe only: FP8 weights + scales read
     launch(k.f, (u32)G, 1, 1, (u32)NT, 1, 1, 0, args);
     g_ffn1_host.launches++;
 }

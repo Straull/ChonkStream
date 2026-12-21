@@ -55,6 +55,11 @@ Fn function(Module* m, const char* entry);                // extern "C" __global
 // (driver-API convention: each argument is passed by address, device pointers as dptr, ints as int, ...).
 void launch(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args);
 u64  launch_count();                // number of launch() calls so far in this process (not thread-safe)
+// Kernel probe (measurement only; off unless the environment variable NC_KPROBE=1 is set at the first launch): a timing
+// event before and after every launch on the current stream, GPU time and bytes summed per kernel entry point, printed
+// to stderr at exit. It never changes a kernel, an argument or the stream order. kprobe_bytes(n): the next launch of the
+// calling thread moved about n bytes (weights read), for the per-kernel bandwidth.
+void kprobe_bytes(u64 n);
 
 // Convenience: launch(f, grid_x, block_x, a, b, c...) with 1-D grid/block; every argument is taken by reference.
 template <class... A> inline void launch1(Fn f, u32 grid, u32 block, A&... a) {

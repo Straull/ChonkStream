@@ -736,8 +736,10 @@ void experts_run_y(ExpertSlab* s, dptr r, dptr Y, int n, const int* slots, const
     f32 tc = 2.0f / clamp;
     void* plarg = rec;
     void* a1[] = {plarg, &r, &s->g, &tc, &clamp};
+    kprobe_bytes((u64)n * (u64)s->hidden * (u64)(s->latent / 2 + s->latent / 32));   // kernel probe only: W1 + its scales of n experts
     launch(s->y1, (u32)n * s->ynblk1, 1, 1, 32, 1, 1, 0, a1);
     void* a2[] = {plarg, &s->g, &Y};
+    kprobe_bytes((u64)n * (u64)(s->rec_bytes - (size_t)s->hidden * (size_t)(s->latent / 2 + s->latent / 32)));   // kernel probe only: W2 + scales
     launch(s->y2, (u32)n * s->ynblk2, 1, 1, s->yt2, 1, 1, 0, a2);
 }
 
