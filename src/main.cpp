@@ -151,6 +151,7 @@ static const char* const USAGE =
     "            --cpu-early on|off (default on: start CPU helpers on RAM hits before queueing GPU experts / lookahead)\n"
     "            --cuda-graph on|off (default on: segmented CUDA Graphs for B=1 decode)\n"
     "            --head-split on|off (default on: 2-pass exact Split-p12 output head)\n"
+    "            --l3-warm on|off (default off: opt-in pre-warm of predicted RAM experts into L3 during wait_flag)\n"
     "            --no-flush (do not flush the driver queue before CPU work: measurement only)  --quiet (no load log)\n"
     "            prompt ingestion: --ingest auto|pass|steps (run / chat turns / bench / serve: auto = a prompt whose part\n"
     "                          before its last token has at least --ingest-min tokens (default 150) goes through the layer-major\n"
@@ -205,7 +206,7 @@ static Args parse_args() {
                                                  "lookahead", "lookahead-depth", "lookahead-p2", "lookahead-min", "la-stats", "pf-inflight", "pf-queue",
                                                  "pack12", "rebalance-every", "promote-ratio", "promote-margin", "demote", "first-placement",
                                                  "rebalance-starved", "starved-loads", "sched", "fuse", "fuse-db", "gpu-sample",
-                                                 "rank-sum", "cpu-early", "cuda-graph", "head-split", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
+                                                 "rank-sum", "cpu-early", "cuda-graph", "head-split", "l3-warm", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
                                                  "json", "force-ids", "save-session", "load-session", "save-at", "session-verify",
                                                  "port", "host", "api-key", "queue", "model-name", "full-pos", "topk",
                                                  "expfile", "expfile-vram", "expfile-spot", "miss-split", "miss-offload", "pf-split", "io-placement",
@@ -473,6 +474,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.cpu_early = onoff("cpu-early", true);
         eo.cuda_graph = onoff("cuda-graph", true);
         eo.head_split = onoff("head-split", true);
+        eo.l3_warm = onoff("l3-warm", false);
         eo.regrow = onoff("regrow", true);
         eo.la_stats = onoff("la-stats", a.cmd == "bench");
     }

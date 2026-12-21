@@ -210,6 +210,11 @@ public:
     void evaluate_each_start(const float* x, const uint8_t* const* experts, int n, float* const* outs, bool reuse_xq = false);
     void evaluate_each_join(Stats* stats = nullptr);
 
+    // Phase 2.3: pre-warm predicted RAM-resident experts into the 3D V-Cache L3 on helper threads (caller stays free).
+    // Aborts cleanly within ~1-2 us on warm_l3_abort() before any evaluate*() call.
+    void warm_l3_begin(const uint8_t* const* experts, int n, bool include_w2 = true);
+    void warm_l3_abort();
+
     Tuning tuning;
 
 private:

@@ -388,6 +388,10 @@ class Tiers {
     void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks);
     bool start_hits_y(const f32* r, f32* y);
     void finish_y(const f32* r, f32* y);
+    // Phase 2.3: L3 pre-warming of predicted RAM experts during GPU sync waits.
+    void warm_l3_hint(int moe_ord, const int* ids, int n);
+    void warm_l3_begin(int moe_ord, bool include_w2 = false);
+    void warm_l3_abort();
 
     // Hint: ordinal moe_ord will probably route ids[0..n) soon (most likely first; duplicates and residents are
     // ignored). Never blocks; legal at any time after load_initial(), also between begin() and finish(). See "prefetch".

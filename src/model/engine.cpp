@@ -540,7 +540,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             m.la_key[d].assign((size_t)n_run_ * (size_t)c.n_experts, 0.0f);
             m.la_stamp[d].assign((size_t)n_run_, 0);
         }
-        m.la_ids.resize((size_t)std::max(opt_.lookahead, opt_.lookahead2));
+        m.la_ids.resize((size_t)std::max({opt_.lookahead, opt_.lookahead2, opt_.l3_warm ? 8 : 0}));
     }
     m.gd = fl(gd_floats);
     m.zg = fl((size_t)c.latent); m.zc = fl((size_t)c.latent); m.z = fl((size_t)c.latent); m.zn = fl((size_t)c.latent);
@@ -840,8 +840,9 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
     // does not fit calls the allocation hook (Engine::handover), which may vacate and release slab slots: here no
     // begin() is open and every kernel that reads a slot of an earlier step is waited for by the release.
     if (opt_.kv_grow) kv_commit(pos_ + B);
-    // the provider may pause the lookahead for a token (nothing worth predicting): then nothing extra is queued
-    const bool la_on = lookahead_active() && (!prov_ || prov_->wants_prefetch());
+    // the provider may pause SSD lookahead prefetching when misses are low; keep lookahead running for L3 warm when enabled
+    const bool ssd_pf = !prov_ || prov_->wants_prefetch();
+    const bool la_on = lookahead_active() && (ssd_pf || opt_.l3_warm);
     if (la_on) { m.stamp++; stats_.la_tokens++; }
     const bool sD = opt_.sched == 1 && !trace;            // schedule D for this step (per block: not around a timed attention mixer)
     const bool fz = opt_.fuse;
@@ -1019,9 +1020,19 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
             }
             if (opt_.la_stats) m.la_stamp[d][(size_t)tb] = m.stamp;
             const int pd = d == 0 ? opt_.lookahead : opt_.lookahead2;
-            top_p_ids(pk, E, pd, m.la_ids.data(), m.la_tmp);
-            prov_->prefetch(t.spec.moe_ord, m.la_ids.data(), pd);
-            stats_.la_ids += (u64)pd;
+            if (d == 0 && opt_.l3_warm) {
+                const int p_warm = std::min(E, std::max(pd, 8));
+                top_p_ids(pk, E, p_warm, m.la_ids.data(), m.la_tmp);
+                if (prov_) prov_->l3_hint(t.spec.moe_ord, m.la_ids.data(), p_warm);
+                if (ssd_pf) {
+                    prov_->prefetch(t.spec.moe_ord, m.la_ids.data(), pd);
+                    stats_.la_ids += (u64)pd;
+                }
+            } else if (ssd_pf) {
+                top_p_ids(pk, E, pd, m.la_ids.data(), m.la_tmp);
+                prov_->prefetch(t.spec.moe_ord, m.la_ids.data(), pd);
+                stats_.la_ids += (u64)pd;
+            }
         }
         lap(PH_LOOKAHEAD);
     };
@@ -1137,7 +1148,10 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
             Blk& k = m.blk[(size_t)b];
             lap(PH_QUEUE);
             gpu::flush();
+            const bool do_warm = opt_.l3_warm && i > 0 && prov_ && k.spec.moe_ord > 0;
+            if (do_warm) prov_->warm_l3_begin(k.spec.moe_ord);
             wait_flag(m.flag_h, seq);
+            if (do_warm) prov_->warm_l3_abort();
             const f32* gd_src = m.gd_h;
             lap(PH_SYNC_A);
             int n_gpu = 0;
@@ -1309,7 +1323,10 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
             gpu::ffn(k.sw1, k.sw2, m.f, m.ftmp, m.u2, B, c.act_clamp);       // shared expert
             lap(PH_QUEUE);
             gpu::flush();                                          // mandatory before the spin (WDDM batches the launches)
+            const bool do_warm = opt_.l3_warm && prov_ && k.spec.moe_ord > 0;
+            if (do_warm) prov_->warm_l3_begin(k.spec.moe_ord);
             wait_flag(m.flag_h, seq);
+            if (do_warm) prov_->warm_l3_abort();
             const f32* gd_src = m.gd_h;
             lap(PH_SYNC_A);
             int n_gpu = 0;

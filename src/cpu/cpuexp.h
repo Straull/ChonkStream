@@ -76,6 +76,9 @@ struct CpuExperts {
     // Split evaluate_each (fast path only; generic falls back to synchronous evaluate_each inside join).
     void evaluate_each_start(const f32* r, const u8* const* records, int n, f32* const* y, bool reuse_xq = false);
     void evaluate_each_join();
+    // Phase 2.3: L3 pre-warming of predicted RAM experts on helper threads.
+    void warm_l3_begin(const u8* const* records, int n, bool include_w2 = true);
+    void warm_l3_abort();
     // The same on CANONICAL records (any path; scalar canon::eval_canonical, ~1.3 ms per expert on one thread for Nano).
     void evaluate_each_canonical(const f32* r, const u8* const* canonical, int n, f32* const* y) const;
 

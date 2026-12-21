@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -219,6 +220,11 @@ struct Tiers::Impl {
     std::vector<std::pair<int, int>> dups;  // ranked steps: (position, miss index) of a duplicate of a miss
     bool ranked = false;                     // the pending step was opened by begin_ranked()
     bool hits_started = false;               // start_hits_y() launched helper threads for I.hits
+    // ---- Phase 2.3: L3 pre-warming hints (engine thread)
+    static constexpr int L3_HINT_MAX = 16;
+    std::vector<std::array<int, L3_HINT_MAX>> l3_hint_ids;
+    std::vector<int> l3_hint_n;
+    const u8* l3_ptrs[L3_HINT_MAX] = {};
     i64 hits_t0 = 0;
     std::vector<f32*> ev_out;
     std::vector<f32> ones;
@@ -1055,6 +1061,8 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     I.conv_seen.assign((size_t)I.n, 0);
     I.heat.assign((size_t)I.n, 0.0f);
     I.growth = std::pow(2.0, 1.0 / (opt.half_life_tokens * (double)I.n_ord));
+    I.l3_hint_ids.assign((size_t)I.n_ord, {});
+    I.l3_hint_n.assign((size_t)I.n_ord, 0);
 
     // ---- RAM arena
     I.n_ram = (int)std::min<size_t>(opt.ram_bytes / I.stride, (size_t)I.n);
@@ -1594,6 +1602,41 @@ void Tiers::finish_y(const f32* r, f32* y) {
     I.dups.clear();
     I.pending = false;
     I.st.ms_finish += ticks_ms(qpc() - t0);
+}
+
+void Tiers::warm_l3_hint(int moe_ord, const int* ids, int n) {
+    Impl& I = *im;
+    if (moe_ord < 0 || moe_ord >= I.n_ord || n <= 0 || !ids) return;
+    const int cnt = std::min(n, Impl::L3_HINT_MAX);
+    for (int i = 0; i < cnt; i++) I.l3_hint_ids[(size_t)moe_ord][(size_t)i] = ids[i];
+    I.l3_hint_n[(size_t)moe_ord] = cnt;
+}
+
+void Tiers::warm_l3_begin(int moe_ord, bool include_w2) {
+    Impl& I = *im;
+    if (moe_ord < 0 || moe_ord >= I.n_ord) return;
+    const int n = I.l3_hint_n[(size_t)moe_ord];
+    I.l3_hint_n[(size_t)moe_ord] = 0;
+    if (n <= 0 || I.pending || !I.loaded) return;
+    int n_ram = 0;
+    for (int i = 0; i < n; i++) {
+        const int e = I.l3_hint_ids[(size_t)moe_ord][(size_t)i];
+        if (e < 0 || e >= I.n_exp) continue;
+        const int g = moe_ord * I.n_exp + e;
+        if (I.tier[(size_t)g] != RAM) continue;
+        const int s = I.slot[(size_t)g];
+        if (s < 0 || s >= I.n_ram) continue;
+        const u8* ptr = I.ram_ptr(s);
+        bool dup = false;
+        for (int j = 0; j < n_ram; j++)
+            if (I.l3_ptrs[j] == ptr) { dup = true; break; }
+        if (!dup) I.l3_ptrs[n_ram++] = ptr;
+    }
+    if (n_ram > 0) I.cpu.warm_l3_begin(I.l3_ptrs, n_ram, include_w2);
+}
+
+void Tiers::warm_l3_abort() {
+    im->cpu.warm_l3_abort();
 }
 
 // ====================================================================================================================

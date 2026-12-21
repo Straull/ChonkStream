@@ -462,10 +462,20 @@ struct Pool::Impl {
     bool pin = true;
     DWORD caller_tid = 0;
     DWORD_PTR caller_old_mask = 0;
+    // Phase 2.3: L3 pre-warming state (helper threads only)
+    static constexpr int MAX_WARM = 16;
+    const uint8_t* warm_ptrs[MAX_WARM] = {};
+    int warm_n = 0;
+    bool warm_w2 = true;
+    bool warm_active = false;
+    bool is_warm_job = false;
+    PadAtomicI32 warm_abort;
+    PadAtomicI32 warm_next;
 
     void task_w1(Worker& w, const uint8_t* ex, float g, int b0, int b1);
     bool task_w2(Worker& w, const uint8_t* ex, int b0, int b1, float* out, bool out_zero);
     void run_tasks(Worker& w);
+    void run_warm(Worker& w);
     void worker_main(int tid);
     void park(uint64_t last);
 };
@@ -638,7 +648,10 @@ void Pool::Impl::worker_main(int tid) {
         last = g;
         if (quit.load(std::memory_order_relaxed)) return;
         joined.v.fetch_add(1);                               // seq_cst: Dekker pair with the caller's closed=1 / read joined
-        if (!closed.v.load() && tid < job.active) run_tasks(w);
+        if (!closed.v.load() && tid < job.active) {
+            if (is_warm_job) run_warm(w);
+            else run_tasks(w);
+        }
         joined.v.fetch_sub(1);
     }
 }
@@ -712,6 +725,7 @@ const char* Pool::placement() const { return impl_->where.c_str(); }
 uint64_t Pool::thread_mask(int t) const { return t >= 0 && t < impl_->nthreads ? (uint64_t)impl_->tmask[(size_t)t] : 0; }
 
 Pool::~Pool() {
+    warm_l3_abort();
     Impl& I = *impl_;
     I.quit.store(true);
     I.gen.v.fetch_add(1);
@@ -834,6 +848,74 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, f
     }
     evaluate_each_start(x, experts, n, outs, reuse_xq);
     evaluate_each_join(stats);
+}
+
+void Pool::Impl::run_warm(Worker& w) {
+    constexpr size_t kChunk = 4096;
+    const int w1_chunks = (int)((W1_BYTES + kChunk - 1) / kChunk);
+    const int w2_chunks = warm_w2 ? (int)((W2_BYTES + kChunk - 1) / kChunk) : 0;
+    const int total_w1 = warm_n * w1_chunks;
+    const int total = total_w1 + warm_n * w2_chunks;
+    __m512i acc = _mm512_setzero_si512();
+    for (;;) {
+        if (warm_abort.v.load(std::memory_order_relaxed)) break;
+        const int k = warm_next.v.fetch_add(1, std::memory_order_relaxed);
+        if (k >= total) break;
+        const uint8_t* p = nullptr;
+        size_t len = 0;
+        if (k < total_w1) {
+            const int e = k / w1_chunks;
+            const size_t off = (size_t)(k - e * w1_chunks) * kChunk;
+            p = warm_ptrs[e] + off;
+            len = (W1_BYTES - off < kChunk) ? (W1_BYTES - off) : kChunk;
+        } else {
+            const int kk = k - total_w1;
+            const int e = kk / w2_chunks;
+            const size_t off = (size_t)(kk - e * w2_chunks) * kChunk;
+            p = warm_ptrs[e] + W1_BYTES + off;
+            len = (W2_BYTES - off < kChunk) ? (W2_BYTES - off) : kChunk;
+        }
+        size_t i = 0;
+        for (; i + 256 <= len; i += 256) {
+            acc = _mm512_xor_si512(acc, _mm512_loadu_si512(p + i));
+            acc = _mm512_xor_si512(acc, _mm512_loadu_si512(p + i + 64));
+            acc = _mm512_xor_si512(acc, _mm512_loadu_si512(p + i + 128));
+            acc = _mm512_xor_si512(acc, _mm512_loadu_si512(p + i + 192));
+        }
+        for (; i + 64 <= len; i += 64)
+            acc = _mm512_xor_si512(acc, _mm512_loadu_si512(p + i));
+    }
+    w.sink ^= (uint32_t)_mm512_cvtsi512_si32(acc);
+}
+
+void Pool::warm_l3_begin(const uint8_t* const* experts, int n, bool include_w2) {
+    Impl& I = *impl_;
+    if (n <= 0 || I.nthreads <= 1 || !experts) return;
+    if (I.warm_active) warm_l3_abort();
+    if (I.in_call.test_and_set(std::memory_order_acquire)) return;
+    const int cnt = n > Impl::MAX_WARM ? Impl::MAX_WARM : n;
+    for (int i = 0; i < cnt; i++) I.warm_ptrs[i] = experts[i];
+    I.warm_n = cnt;
+    I.warm_w2 = include_w2;
+    I.warm_active = true;
+    I.is_warm_job = true;
+    I.job.active = I.nthreads;
+    I.warm_abort.v.store(0, std::memory_order_relaxed);
+    I.warm_next.v.store(0, std::memory_order_relaxed);
+    I.closed.v.store(0);
+    I.gen.v.fetch_add(1);
+    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
+}
+
+void Pool::warm_l3_abort() {
+    Impl& I = *impl_;
+    if (!I.warm_active) return;
+    I.warm_abort.v.store(1, std::memory_order_release);
+    I.closed.v.store(1);
+    while (I.joined.v.load() != 0) _mm_pause();
+    I.is_warm_job = false;
+    I.warm_active = false;
+    I.in_call.clear(std::memory_order_release);
 }
 
 } // namespace ek

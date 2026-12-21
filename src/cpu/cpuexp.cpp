@@ -368,6 +368,14 @@ void CpuExperts::evaluate_each_join() {
     last_active_ = st.active_columns;
 }
 
+void CpuExperts::warm_l3_begin(const u8* const* records, int n, bool include_w2) {
+    if (fast_ && n > 0) impl_->pool->warm_l3_begin(records, n, include_w2);
+}
+
+void CpuExperts::warm_l3_abort() {
+    if (fast_) impl_->pool->warm_l3_abort();
+}
+
 void CpuExperts::evaluate(const f32* r, const u8* const* records, const f32* weights, int n, f32* z) {
     if (n < 0) die("CpuExperts::evaluate: n = %d", n);
     if (fast_) {

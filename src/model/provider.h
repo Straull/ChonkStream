@@ -72,6 +72,10 @@ struct ExpertProvider {
     virtual void finish_y(const f32* r, f32* y) { (void)r; (void)y; die("ExpertProvider::finish_y: not implemented"); }
     // Optional early launch of RAM-resident CPU hits while the engine finishes GPU queueing / lookahead.
     virtual bool start_cpu(const f32* r, f32* y) { (void)r; (void)y; return false; }
+    // Phase 2.3: L3 pre-warming hints and idle-window trigger.
+    virtual void l3_hint(int moe_ord, const int* ids, int n) { (void)moe_ord; (void)ids; (void)n; }
+    virtual void warm_l3_begin(int moe_ord) { (void)moe_ord; }
+    virtual void warm_l3_abort() {}
 
     // ---- LAYER-MAJOR INGESTION (Engine::ingest, src/prefill). The pass evaluates the routed experts itself (pexp)
     // from canonical records; the provider only says where they are, and is told the prompt's routing afterwards.

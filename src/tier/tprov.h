@@ -90,6 +90,9 @@ class TierProvider : public ExpertProvider {
     }
     void finish_y(const f32* r, f32* y) override { t_.finish_y(r, y); }
     bool start_cpu(const f32* r, f32* y) override { return t_.start_hits_y(r, y); }
+    void l3_hint(int moe_ord, const int* ids, int n) override { t_.warm_l3_hint(moe_ord, ids, n); }
+    void warm_l3_begin(int moe_ord) override { t_.warm_l3_begin(moe_ord); }
+    void warm_l3_abort() override { t_.warm_l3_abort(); }
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     bool wants_prefetch() const override { return want_; }
