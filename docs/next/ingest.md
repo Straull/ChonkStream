@@ -73,3 +73,77 @@ The same table shows where the limit is now: once segments reach about 20,000 to
 computation, and only faster GPU work shortens a long ingestion further.
 
 New fields of the run report (`ingest`): `parked_caches`, `park_copy_s`, `park_bytes`, `park_s`, `vram_reserve_mb`.
+
+## Fused search of the 2,048 positions (default from 32,768 tokens on)
+
+Each token of a long context attends the 2,048 positions with the best indexer scores. The pass used to store the score
+of every (token, position) pair and to read the whole table five times to find those positions. Now, per row:
+
+1. a threshold is read off the scores of a sample, every 16th position (`ab_sample`, `ab_thr`);
+2. the score kernel runs over every position and keeps only the (position, score) pairs at or above the threshold,
+   about 3,000 of them (`ab_emit`);
+3. one block per row picks the best 2,048 of that list, equal scores in favour of the lower position (`ab_pick`).
+
+Why exact: every score is computed by the same operations as before. If the list holds at least 2,048 entries, the
+2,048th best score of the whole context is at or above the threshold, so everything that could be selected, ties
+included, is in the list. The threshold is only a guess of how long the list gets. A list that is too short or longer
+than 4,096 is detected and the row is searched again the old way. On real keys and queries (one long prompt, all eight
+attention layers, 640 rows at 65,536 and at 262,144 tokens, 320 at 783,822) the lists held 2,335 to 3,556 entries: no
+row had to be redone. Rows with thousands of equal scores are redone; if more than a quarter of a call is, the next
+calls of that layer use the old search for a while.
+
+The score kernel is also faster at every length: keys are unpacked a word at a time, and the grid is walked in chunks of
+131,072 positions so that all the rows of a pass find the keys in the GPU's L2 cache.
+
+## Attention on the selected positions by tiles (default)
+
+`ab_part8` replaces `ab_part` for FP8 caches when the head size is a multiple of 128 and the number of heads a multiple
+of 8. The rows are unpacked once per block into shared memory, and the 32-way sum of each dot product is evaluated as
+the same tree without most of its shuffles. Same additions in the same order, so the same bits. The gain is 1.46x at
+16,384 tokens and 1.29x at a million, just under the 1.5x aimed at. It is kept because it is faster at every length
+measured and adds no option.
+
+Synthetic data, one layer, us per token (columns: scores / selection / attention):
+
+| context | first version | now |
+|---:|---|---|
+| 16,384 | 1.09 / 0.39 / 7.45 | 1.00 / 0.39 / 5.09 |
+| 65,536 | 4.34 / 2.47 / 7.50 | 4.28 / 0.85 / 5.28 |
+| 262,144 | 19.97 / 9.39 / 7.57 | 15.85 / 1.67 / 5.76 |
+| 1,048,576 | 80.25 / 37.55 / 7.72 | 62.97 / 5.48 / 6.00 |
+
+"First version" is before the selection blocks by context above (29.4 instead of 37.55 at a million with them). The "now"
+runs use non-negative head weights: with random signs, 1 row in 16 of the synthetic data has only zero scores and is
+searched twice, which did not happen on real data.
+
+Real model, `--ram-gb 17`, one run each:
+
+| | before | now |
+|---|---:|---:|
+| 60,000 tokens behind a context of 783,821 | 101.9 s | 70.4 s |
+| first 261,272 tokens of the long prompt | 228.1 s | 207.0 s |
+
+The gain on the real model at 800,000 tokens is about twice what the table above predicts; the reason was not looked for.
+
+Checks: `t_attnb` (positions, outputs and caches bit-identical to one-token steps on tiny and Nano shapes, fused search
+forced on tiny ones, and at contexts of 131,072 and 262,144 tokens), `t_ingest`, the reference conversation, and the same 44
+tokens after 843,821 tokens of context.
+
+## Discarding whole blocks of positions by an upper bound (dropped)
+
+Measured on real FP8 keys and queries before building anything, limit 40 % of the positions discarded. Layer 2 of the
+eight, 32 rows, share discarded per row with the best possible threshold:
+
+| bound | 65,536 | 262,144 | 800,000 |
+|---|---:|---:|---:|
+| centre and radius, blocks of 16, 64 or 256 positions | 0 % | 0 % | 0 % |
+| centre and radius / box, blocks of 4 | 0 / 0.1 % | 0.1 / 1.2 % | 0.4 / 3.8 % |
+| box (minimum and maximum per dimension), blocks of 16 to 256 | 0 % | 0 % | 0 % |
+| single positions, best 32 of 128 rotated dimensions + norm of the rest | 0.4 % | 2.1 % | 12.5 % |
+| single positions, best 64 of 128 rotated dimensions + norm of the rest | 27 % | 50 % | 73 % |
+
+Neighbouring positions have unrelated keys, so a block's radius is as large as the keys themselves. The last line passes
+at length only for single positions and one row at a time; for the 32 rows of a tile it falls to 4 %, 16 % and 31 %, and
+it costs half of the full product. Leaving out the heads with a negative weight (they can only lower a score) helps in
+two or three layers of eight only (5 to 24 % of the positions left), and nothing in the others. As no bound was built,
+no rounding margin had to be proved.
