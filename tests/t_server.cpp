@@ -24,6 +24,7 @@
 
 #include "load/json.h"
 #include "server/api.h"
+#include "server/hooks.h"
 
 using namespace nc;
 using Clock = std::chrono::steady_clock;
@@ -684,7 +685,7 @@ static void test_page_and_stats() {
         for (const char* k : kHdrs) built_in[k] = r.hdr(k);
         CHECK(built_in["content-security-policy"].find("default-src 'none'") != std::string::npos, "built-in CSP: %s", built_in["content-security-policy"].c_str());
         r = roundtrip(P, req(P, "GET", "/health"));
-        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0}", "health unchanged: %s", r.body.c_str());
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false}}", "health unchanged: %s", r.body.c_str());
         r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 5)));
         const size_t at = r.body.find("\"usage\":");
         CHECK(r.status == 200 && at != std::string::npos && r.body.substr(at + 8) == usage_today + "}", "usage unchanged: %s", r.body.c_str());
@@ -720,7 +721,7 @@ static void test_page_and_stats() {
               r.status);
         r = roundtrip(P, req(P, "GET", "/health"));
         Json j;
-        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"engine\":{\"x\":1}}" &&
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false},\"engine\":{\"x\":1}}" &&
                   parse_json(r.body, j) && j.at("engine").at("x").as_i64() == 1,
               "health_extra: %s", r.body.c_str());
     }
@@ -729,7 +730,7 @@ static void test_page_and_stats() {
         o.health_extra = [] { return std::string(); };
         Fixture f(o);
         Resp r = roundtrip(f.port, req(f.port, "GET", "/health"));
-        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0}", "health_extra empty: %s", r.body.c_str());
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false}}", "health_extra empty: %s", r.body.c_str());
     }
 }
 
@@ -2428,6 +2429,79 @@ static void test_adv_all() {
     test_adv_silent_clients();
 }
 
+// 1.2: loading state, X-Request-Id, system_fingerprint, /v1/requests and cancel, hook routes, tokenize without tokenizer
+static void test_night_api() {
+    printf("[1.2] loading state, request ids, /v1/requests, cancel, hook routes\n");
+    hooks::add_route("/api/testhook", [](const hooks::HttpCall& c, hooks::HttpReply& r) {
+        if (c.path == "/api/testhook/no") return false;
+        r.body = "{\"method\":\"" + c.method + "\",\"ready\":" + (c.engine_ready ? "true" : "false") + ",\"body\":" + (c.body.empty() ? "null" : c.body) + "}";
+        return true;
+    });
+    ApiOptions o = test_options();
+    o.start_loading = true;
+    o.version_json = "{\"v\":1}";
+    Fixture f(o);
+    const int P = f.port;
+    Json j;
+    Resp r = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(r.status == 200 && parse_json(r.body, j) && j.at("status").as_string() == "loading" && j.at("loading").at("phase").is_string() &&
+              j.at("version").at("v").as_i64() == 1 && !j.has("context_length"), "health while loading: %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 3)));
+    CHECK(r.status == 503 && r.body.find("\"model_loading\"") != std::string::npos && r.hdr("retry-after") == "2" &&
+              r.hdr("x-request-id").compare(0, 9, "chatcmpl-") == 0, "chat while loading: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "GET", "/v1/models"));
+    CHECK(r.status == 503 && r.body.find("\"model_loading\"") != std::string::npos, "models while loading: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/api/testhook"));
+    CHECK(r.status == 200 && r.body == "{\"method\":\"GET\",\"ready\":false,\"body\":null}", "hook while loading: %d %s", r.status, r.body.c_str());
+    f.srv->set_ready("{\"v\":2}", "fp-test");
+    r = roundtrip(P, req(P, "GET", "/health"));
+    CHECK(r.status == 200 && parse_json(r.body, j) && j.at("status").as_string() == "ok" && !j.has("loading") && j.at("version").at("v").as_i64() == 2 &&
+              j.at("context_length").as_i64() == 4096, "health when ready: %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 3)));
+    CHECK(r.status == 200 && parse_json(r.body, j) && j.at("system_fingerprint").as_string() == "fp-test" && r.hdr("x-request-id") == j.at("id").as_string(),
+          "chat id and fingerprint: %s / %s", r.hdr("x-request-id").c_str(), r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", "{", "", "application/json"));
+    CHECK(r.status == 400 && r.hdr("x-request-id").compare(0, 9, "chatcmpl-") == 0, "error with request id: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/v1/tokenize", "{\"text\":\"x\"}"));
+    CHECK(r.status == 501 && r.body.find("\"not_implemented\"") != std::string::npos, "tokenize without tokenizer: %d %s", r.status, r.body.c_str());
+    // hook routes: POST body checks, a path the hook declines
+    r = roundtrip(P, req(P, "POST", "/api/testhook/x", "{\"a\":1}"));
+    CHECK(r.status == 200 && r.body == "{\"method\":\"POST\",\"ready\":true,\"body\":{\"a\":1}}", "hook POST: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/api/testhook/x", "a=1", "", "text/plain"));
+    CHECK(r.status == 415, "hook POST text/plain: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/api/testhook/no"));
+    CHECK(r.status == 404, "hook declines: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/api/testhookx"));
+    CHECK(r.status == 404, "prefix is not a word prefix: %d", r.status);
+    // /v1/requests and cancel: one running (streamed), one queued
+    Resp ra, rb;
+    std::thread ta([&] { Cli c(P); c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:40", true, 200))); ra = c.read(20000); });
+    sleep_ms(150);
+    std::thread tb([&] { Cli c(P); c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:0", false, 5))); rb = c.read(20000); });
+    sleep_ms(150);
+    r = roundtrip(P, req(P, "GET", "/v1/requests"));
+    std::string id_run, id_q;
+    if (parse_json(r.body, j) && j.at("data").size() == 2) {
+        id_run = j.at("data").at(0).at("id").as_string();
+        id_q = j.at("data").at(1).at("id").as_string();
+        CHECK(j.at("data").at(0).at("position").as_i64() == 0 && j.at("data").at(0).at("state").as_string() == "ingesting" &&
+                  j.at("data").at(1).at("position").as_i64() == 1 && j.at("data").at(1).at("state").as_string() == "queued" &&
+                  j.at("data").at(1).at("kind").as_string() == "chat", "requests list: %s", r.body.c_str());
+    } else CHECK(false, "requests list: %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/requests/" + id_q + "/cancel", ""));
+    CHECK(r.status == 200 && r.body == "{\"id\":\"" + id_q + "\",\"cancelled\":true}", "cancel queued: %d %s", r.status, r.body.c_str());
+    tb.join();
+    CHECK(rb.status == 409 && rb.body.find("\"cancelled\"") != std::string::npos, "queued client after cancel: %d %s", rb.status, rb.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/requests/" + id_run + "/cancel", "{}"));
+    CHECK(r.status == 200, "cancel running: %d %s", r.status, r.body.c_str());
+    ta.join();
+    CHECK(ra.status == 200 && ra.body.find("\"cancelled\"") != std::string::npos && ra.body.find("[DONE]") != std::string::npos,
+          "running client after cancel: %d %s", ra.status, ra.body.substr(ra.body.size() > 300 ? ra.body.size() - 300 : 0).c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/requests/" + id_run + "/cancel", ""));
+    CHECK(r.status == 404, "cancel finished: %d", r.status);
+    hooks::routes().clear();
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA w;
@@ -2452,6 +2526,7 @@ int main(int argc, char** argv) {
     test_json_quote();
     test_json_validate();
     test_page_and_stats();
+    test_night_api();
     {
         Fixture f(test_options());
         printf("server on 127.0.0.1:%d\n", f.port);

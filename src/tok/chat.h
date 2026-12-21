@@ -84,6 +84,21 @@ std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessag
                                  const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
                                  const std::string& tools_json = "");
 void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids);     // ends with EOS
+
+// How many tokens each part of a rendered prompt takes (POST /v1/tokenize). header = BOS + the settings block;
+// system and tools = their blocks with their control tokens (0 when absent); one entry per message after the leading
+// system message (index = its index in `messages`), control tokens included; reasoning_tokens = the [THINK] block of
+// an assistant message, image_tokens = the [IMG] / [IMG_BREAK] / [IMG_END] ids of a user message.
+struct PromptCounts {
+    struct Msg { int index = 0; std::string role; int tokens = 0, reasoning_tokens = 0, image_tokens = 0; };
+    int header = 0, tools = 0, system = 0;
+    std::vector<Msg> messages;
+};
+// Exactly the ids of build_prompt (no image) or build_prompt_mm (layouts / refs as there), with the counts. Expects a
+// conversation that chat_error() accepts (dies otherwise, as build_prompt does). Thread-safe (const tokenizer).
+std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& reasoning_effort,
+                                      int img_id, int img_break_id, int img_end_id, const std::vector<ImageLayout>& layouts,
+                                      std::vector<PromptEmbedRef>& refs, PromptCounts& counts, const std::string& tools_json = "");
 void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<int>& ids);
 
 // State machine over GENERATED ids (spec section 6). Always starts in CONTENT, whatever the prompt contained.

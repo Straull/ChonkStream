@@ -174,6 +174,63 @@ std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>&
     return ids;
 }
 
+// The same rendering as chat_begin + the turn helpers, in the same order, measured between the parts (t_tok checks
+// that the ids equal build_prompt's and build_prompt_mm's).
+std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
+                                      int img_id, int img_break_id, int img_end_id, const std::vector<ImageLayout>& layouts,
+                                      std::vector<PromptEmbedRef>& refs, PromptCounts& c, const std::string& tools_json) {
+    std::string err = chat_error(messages, effort);
+    if (!err.empty()) die("chat: %s", err.c_str());
+    refs.clear();
+    c = PromptCounts();
+    std::vector<int> ids;
+    const std::string settings = model_settings_json(effort);
+    const bool sys = !messages.empty() && messages[0].role == "system";
+    ids.push_back(tok.bos);
+    if (sys) {
+        const size_t a = ids.size();
+        ids.push_back(tok.special("[SYSTEM_PROMPT]"));
+        tok.encode(messages[0].content, ids);
+        ids.push_back(tok.special("[/SYSTEM_PROMPT]"));
+        c.system = (int)(ids.size() - a);
+    }
+    if (has_tools(tools_json)) {
+        const size_t a = ids.size();
+        ids.push_back(tok.special("[AVAILABLE_TOOLS]"));
+        tok.encode(tools_json, ids);
+        ids.push_back(tok.special("[/AVAILABLE_TOOLS]"));
+        c.tools = (int)(ids.size() - a);
+    }
+    {
+        const size_t a = ids.size();
+        ids.push_back(tok.special("[MODEL_SETTINGS]"));
+        tok.encode(settings, ids);
+        ids.push_back(tok.special("[/MODEL_SETTINGS]"));
+        c.header = 1 + (int)(ids.size() - a);
+    }
+    int img_cursor = 0;
+    for (size_t i = sys ? 1 : 0; i < messages.size(); i++) {
+        const ChatMessage& m = messages[i];
+        PromptCounts::Msg e;
+        e.index = (int)i;
+        e.role = m.role;
+        const size_t a = ids.size();
+        if (m.role == "user") {
+            const int c0 = img_cursor;
+            chat_user_mm(tok, m, img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
+            for (int k = c0; k < img_cursor; k++) e.image_tokens += layouts[(size_t)k].merged_h * (layouts[(size_t)k].merged_w + 1);
+        } else if (m.role == "assistant") {
+            chat_assistant(tok, m, ids);
+            if (!m.reasoning.empty()) e.reasoning_tokens = 2 + (int)tok.encode(m.reasoning).size();
+        } else {
+            chat_tool_result(tok, m.content, ids);
+        }
+        e.tokens = (int)(ids.size() - a);
+        c.messages.push_back(std::move(e));
+    }
+    return ids;
+}
+
 // ====================================================================================================== output parser
 OutputParser::OutputParser(const Tekken& t)
     : tok(&t),

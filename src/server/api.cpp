@@ -5,12 +5,14 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <mutex>
 
 #include "../load/json.h"
 #include "../vision/img_decode.h"
+#include "hooks.h"
 #include "store.h"
 
 namespace nc {
@@ -415,6 +417,13 @@ struct Job final : TokenSink {
     long long created = 0;
     std::string peer;
     Clock::time_point t_submit = Clock::now(), t_start;
+    // GET /v1/requests. kind "chat" runs Generator::chat; any other kind runs `work` on the engine thread (it must end
+    // with finish() or error()). state: 0 queued, 1 ingesting, 2 generating, 3 running (not a chat).
+    std::string kind = "chat";
+    std::function<void(Job&)> work;
+    std::atomic<int> state{0};
+    std::atomic<int> c_prompt{0}, c_cached{0}, c_ingested{0}, c_generated{0}, c_reasoning{0};
+    std::atomic<bool> api_cancel{false};  // POST /v1/requests/<id>/cancel (cancel is set too)
 
     std::mutex m;
     std::condition_variable cv;
@@ -465,7 +474,32 @@ struct Job final : TokenSink {
         e.code = code;
         push(std::move(e));
     }
+    void counts(int prompt, int cached, int ingested, int generated, int reasoning) override {
+        c_prompt.store(prompt, std::memory_order_relaxed);
+        c_cached.store(cached, std::memory_order_relaxed);
+        c_ingested.store(ingested, std::memory_order_relaxed);
+        c_generated.store(generated, std::memory_order_relaxed);
+        c_reasoning.store(reasoning, std::memory_order_relaxed);
+        if (state.load(std::memory_order_relaxed) == 1 && (generated > 0 || (prompt > 0 && ingested >= prompt - cached)))
+            state.store(2, std::memory_order_relaxed);
+    }
 };
+
+// Content-Type application/json, optionally with charset=utf-8
+bool is_json_type(const std::string* ct) {
+    if (!ct) return false;
+    std::string v = http::to_lower(*ct);
+    size_t semi = v.find(';');
+    std::string mt = v.substr(0, semi);
+    while (!mt.empty() && (mt.back() == ' ' || mt.back() == '\t')) mt.pop_back();
+    bool ok = mt == "application/json";
+    if (ok && semi != std::string::npos) {
+        std::string prm = v.substr(semi + 1);
+        prm.erase(std::remove_if(prm.begin(), prm.end(), [](char c) { return c == ' ' || c == '\t' || c == '"'; }), prm.end());
+        if (prm.compare(0, 8, "charset=") == 0 && prm != "charset=utf-8") ok = false;
+    }
+    return ok;
+}
 
 std::string err_body(const std::string& msg, const char* type, const std::string& param = "", const std::string& code = "") {
     std::string r = "{\"error\":{\"message\":";
@@ -511,8 +545,19 @@ struct ApiServer::Impl {
     bool stopping = false;
     std::mutex stop_mu;
     std::atomic<unsigned long long> n_chat{0}, n_done{0}, n_cancel{0}, n_busy{0}, n_err{0}, id_counter{0};
+    // loading state: model_id is constant from the constructor on; info, version_final and fp_final are written once
+    // by set_ready() before ready_ is raised (release) and only read after ready_ was seen (acquire)
+    std::atomic<bool> ready_{true};
+    std::string model_id, version_final, fp_final;
+    Clock::time_point t_created = Clock::now();
 
     Impl(Generator& g, const ApiOptions& o) : gen(g), opt(o) {}
+    bool is_ready() const { return ready_.load(std::memory_order_acquire); }
+    const std::string& fingerprint() const { return is_ready() ? fp_final : opt.system_fingerprint; }
+    std::string fp_member() const {          // ,"system_fingerprint":"..." or ""
+        const std::string& f = fingerprint();
+        return f.empty() ? std::string() : ",\"system_fingerprint\":" + jq(f);
+    }
 
     void log(const std::string& s) { if (opt.log) opt.log(s); }
     void handle(http::Request& rq, http::Exchange& ex);
@@ -523,6 +568,13 @@ struct ApiServer::Impl {
     bool parse_chat(const Json& j, ChatRequest& r, bool& include_usage, BadParam& bad);
     void chat(http::Request& rq, http::Exchange& ex);
     void handle_workspace(http::Request& rq, http::Exchange& ex);
+    void handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex);
+    void health(http::Exchange& ex);
+    void tokenize(http::Request& rq, http::Exchange& ex);
+    void detokenize(http::Request& rq, http::Exchange& ex);
+    void list_requests(http::Exchange& ex);
+    void cancel_request(const std::string& id, http::Request& rq, http::Exchange& ex);
+    bool read_json_body(http::Request& rq, http::Exchange& ex, Json& out, bool allow_empty);
     std::string new_id();
     std::string model_json() const;
 };
@@ -543,7 +595,7 @@ std::string ApiServer::Impl::new_id() {
 
 std::string ApiServer::Impl::model_json() const {
     return "{\"id\":" + jq(info.model_id) + ",\"object\":\"model\",\"created\":0,\"owned_by\":\"nc\",\"context_length\":" +
-           std::to_string(info.context_length) + ",\"vision\":" + (info.vision ? "true" : "false") + "}";
+           std::to_string(info.context_length) + ",\"vision\":" + (info.vision ? "true" : "false") + fp_member() + "}";
 }
 
 // `bind` is the (loopback) address the server listens on: a Host naming it literally is local too.
@@ -575,6 +627,13 @@ static bool consteq(const std::string& a, const std::string& b) {
     return d == 0;
 }
 
+static bool starts_with(const std::string& s, const char* p) { return s.compare(0, strlen(p), p) == 0; }
+// prefix "/api/x" matches "/api/x" and "/api/x/..."
+static bool prefix_match(const std::string& path, const std::string& prefix) {
+    return path.size() >= prefix.size() && path.compare(0, prefix.size(), prefix) == 0 &&
+           (path.size() == prefix.size() || path[prefix.size()] == '/');
+}
+
 void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     if (host_check) {
         const std::string* h = rq.header("host");
@@ -584,22 +643,32 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     const bool get = rq.method == "GET" || rq.method == "HEAD";
     const bool v1 = path.compare(0, 4, "/v1/") == 0 || path == "/v1";
     const bool is_api = store && (path.compare(0, 5, "/api/") == 0);
+    const bool ready = is_ready();
     // ---- route table: path -> allowed methods
-    std::string allow;
+    std::string allow, cancel_id;
+    const hooks::Route* hook = nullptr;
     if (path == "/" && opt.serve_page) allow = "GET, HEAD, OPTIONS";
-    else if (path == "/health" || path == "/v1/models" || path.compare(0, 11, "/v1/models/") == 0) allow = "GET, HEAD, OPTIONS";
-    else if (path == "/v1/chat/completions") allow = "POST, OPTIONS";
-    else if (is_api) {
-        if (path == "/api/projects" || path == "/api/conversations" || path == "/api/files")
-            allow = "GET, HEAD, POST, OPTIONS";
-        else if (path.compare(0, 14, "/api/projects/") == 0 || path.compare(0, 19, "/api/conversations/") == 0)
-            allow = "GET, HEAD, PUT, DELETE, OPTIONS";
-        else if (path.compare(0, 11, "/api/files/") == 0) {
-            if (path.size() > 16 && path.compare(path.size() - 5, 5, "/meta") == 0) allow = "GET, HEAD, OPTIONS";
-            else allow = "GET, HEAD, DELETE, OPTIONS";
-        }
+    else if (path == "/health" || path == "/v1/models" || path.compare(0, 11, "/v1/models/") == 0 || path == "/v1/requests")
+        allow = "GET, HEAD, OPTIONS";
+    else if (path == "/v1/chat/completions" || path == "/v1/tokenize" || path == "/v1/detokenize") allow = "POST, OPTIONS";
+    else if (starts_with(path, "/v1/requests/") && path.size() > 20 && path.compare(path.size() - 7, 7, "/cancel") == 0) {
+        cancel_id = path.substr(13, path.size() - 20);
+        if (!cancel_id.empty() && cancel_id.find('/') == std::string::npos) allow = "POST, OPTIONS";
+    }
+    else if (is_api && (path == "/api/projects" || path == "/api/conversations" || path == "/api/files"))
+        allow = "GET, HEAD, POST, OPTIONS";
+    else if (is_api && (path.compare(0, 14, "/api/projects/") == 0 || path.compare(0, 19, "/api/conversations/") == 0))
+        allow = "GET, HEAD, PUT, DELETE, OPTIONS";
+    else if (is_api && path.compare(0, 11, "/api/files/") == 0) {
+        if (path.size() > 16 && path.compare(path.size() - 5, 5, "/meta") == 0) allow = "GET, HEAD, OPTIONS";
+        else allow = "GET, HEAD, DELETE, OPTIONS";
     }
     else if (path == "*" && rq.method == "OPTIONS") allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
+    if (allow.empty() && starts_with(path, "/api/")) {
+        for (const hooks::Route& rt : hooks::routes())
+            if (prefix_match(path, rt.prefix)) { hook = &rt; break; }
+        if (hook) allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";       // the hook checks its own methods (405)
+    }
     if (allow.empty()) return send_error(ex, 404, "unknown route " + api_utf8_sanitize(path.substr(0, 200)), "", "not_found");
     if (rq.method == "OPTIONS") { ex.respond(204, "", "", {{"Allow", allow}}); return; }
     bool ok_method = (allow.find("GET") != std::string::npos && get) ||
@@ -608,7 +677,7 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
                      (allow.find("DELETE") != std::string::npos && rq.method == "DELETE");
     if (!ok_method) return send_error(ex, 405, "method " + rq.method + " not allowed on " + path, "", "method_not_allowed", {{"Allow", allow}});
     // ---- authentication (/v1/* and /api/*)
-    if ((v1 || is_api) && !opt.api_key.empty()) {
+    if ((v1 || is_api || hook) && !opt.api_key.empty()) {
         const std::string* a = rq.header("authorization");
         bool ok = false;
         if (a && a->size() > 7 && http::iequals(std::string_view(*a).substr(0, 7), "bearer ")) {
@@ -630,24 +699,11 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
                                                 "form-action 'none'; frame-ancestors 'none'"}});
         return;
     }
-    if (path == "/health") {
-        bool busy;
-        size_t q;
-        {
-            std::lock_guard<std::mutex> g(qm);
-            busy = current != nullptr;
-            q = queue.size();
-        }
-        std::string extra = opt.health_extra ? opt.health_extra() : std::string();
-        std::string hb = "{\"status\":\"ok\",\"model\":" + jq(info.model_id) + ",\"busy\":" + (busy ? "true" : "false") +
-                         ",\"queued\":" + std::to_string(q);
-        if (info.vision) hb += ",\"vision\":true";
-        if (store) hb += ",\"workspace\":true";
-        if (!extra.empty()) hb += ",\"engine\":" + extra;
-        hb += "}";
-        ex.respond(200, "application/json", hb, {{"Cache-Control", "no-store"}});
-        return;
-    }
+    if (path == "/health") return health(ex);
+    // ---- while the model loads: the engine routes wait (the chat route answers with its request id)
+    if (!ready && path != "/v1/chat/completions" && (v1 || prefix_match(path, "/api/sessions") || prefix_match(path, "/api/admin")))
+        return send_error(ex, 503, "the model is still loading; retry in a few seconds", "", "model_loading", {{"Retry-After", "2"}});
+    if (hook) return handle_hook(*hook, rq, ex);
     if (is_api) { handle_workspace(rq, ex); return; }
     if (path == "/v1/models") {
         ex.respond(200, "application/json", "{\"object\":\"list\",\"data\":[" + model_json() + "]}");
@@ -658,7 +714,242 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
         ex.respond(200, "application/json", model_json());
         return;
     }
+    if (path == "/v1/tokenize") return tokenize(rq, ex);
+    if (path == "/v1/detokenize") return detokenize(rq, ex);
+    if (path == "/v1/requests") return list_requests(ex);
+    if (!cancel_id.empty()) return cancel_request(cancel_id, rq, ex);
     chat(rq, ex);
+}
+
+// A POST / PUT body: application/json and valid JSON. allow_empty: no body at all is accepted as {} (any type).
+bool ApiServer::Impl::read_json_body(http::Request& rq, http::Exchange& ex, Json& out, bool allow_empty) {
+    if (allow_empty && rq.body.empty()) { out = Json::parse("{}", 2); return true; }
+    if (!is_json_type(rq.header("content-type"))) { send_error(ex, 415, "Content-Type must be application/json (UTF-8)"); return false; }
+    std::string verr = json_validate(rq.body);
+    if (!verr.empty()) { send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json"); return false; }
+    out = Json::parse(rq.body.data(), rq.body.size());
+    return true;
+}
+
+// ---- hook routes (hooks.h): after the Host and key checks; the body of a POST / PUT is checked JSON ("{}" if empty)
+void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex) {
+    hooks::HttpCall c;
+    c.method = rq.method;
+    c.path = rq.path;
+    c.query = rq.query;
+    c.engine_ready = is_ready();
+    if (rq.method == "POST" || rq.method == "PUT") {
+        if (rq.body.empty()) c.body = "{}";
+        else {
+            if (!is_json_type(rq.header("content-type"))) return send_error(ex, 415, "Content-Type must be application/json (UTF-8)");
+            std::string verr = json_validate(rq.body);
+            if (!verr.empty()) return send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json");
+            c.body.swap(rq.body);
+        }
+    }
+    hooks::HttpReply r;
+    bool mine = false;
+    try {
+        mine = rt.fn(c, r);
+    } catch (const std::exception& e) {
+        return send_error(ex, 500, std::string("route failure: ") + e.what());
+    }
+    if (!mine) return send_error(ex, 404, "unknown route " + api_utf8_sanitize(rq.path.substr(0, 200)), "", "not_found");
+    std::vector<http::Header> hd;
+    for (auto& h : r.headers) hd.push_back({h.first, h.second});
+    if (r.content_type == "application/json") hd.push_back({"Cache-Control", "no-store"});
+    ex.respond(r.status, r.content_type, r.body, hd);
+}
+
+// ---- GET /health (A17); while loading: the load state of hooks::load_state()
+void ApiServer::Impl::health(http::Exchange& ex) {
+    const bool ready = is_ready();
+    bool busy;
+    size_t q;
+    {
+        std::lock_guard<std::mutex> g(qm);
+        busy = current != nullptr;
+        q = queue.size();
+    }
+    std::string phase, err;
+    double progress = -1;
+    {
+        hooks::LoadState& ls = hooks::load_state();
+        std::lock_guard<std::mutex> g(ls.mu);
+        phase = ls.phase;
+        progress = ls.progress;
+        err = ls.error;
+    }
+    const char* status = hooks::device_lost().load() ? "device_lost" : !err.empty() ? "error" : ready ? "ok" : "loading";
+    std::string hb = std::string("{\"status\":\"") + status + "\",\"model\":" + jq(model_id) + ",\"busy\":" + (busy ? "true" : "false") +
+                     ",\"queued\":" + std::to_string(q);
+    if (!ready || !err.empty()) {
+        hb += ",\"loading\":{\"phase\":" + jq(ready ? "ready" : phase);
+        hb += std::isfinite(progress) && progress >= 0 ? strf(",\"progress\":%.3f", std::min(progress, 1.0)) : std::string(",\"progress\":-1");
+        hb += strf(",\"elapsed_ms\":%lld", (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t_created).count());
+        if (!err.empty()) hb += ",\"error\":" + jq(err);
+        hb += "}";
+    }
+    hb += std::string(",\"vision\":") + (ready && info.vision ? "true" : "false");
+    hb += std::string(",\"workspace\":") + (store ? "true" : "false");
+    if (ready) hb += ",\"context_length\":" + std::to_string(info.context_length);
+    hb += ",\"version\":" + (ready ? version_final : opt.version_json);
+    hb += std::string(",\"features\":{\"tokenize\":") + (gen.can_tokenize() ? "true" : "false") + ",\"sessions\":false";
+    for (const auto& f : hooks::features()) {
+        if (f.first == "tokenize" || f.first == "sessions") continue;
+        hb += ",";
+        json_quote(hb, f.first);
+        hb += f.second && f.second() ? ":true" : ":false";
+    }
+    hb += "}";
+    for (const auto& h : hooks::health()) {
+        std::string m = h ? h() : std::string();
+        if (!m.empty()) hb += "," + m;
+    }
+    std::string extra = opt.health_extra ? opt.health_extra() : std::string();
+    if (!extra.empty()) hb += ",\"engine\":" + extra;
+    hb += "}";
+    ex.respond(200, "application/json", hb, {{"Cache-Control", "no-store"}});
+}
+
+// ---- POST /v1/tokenize (A5): on this I/O thread, never waits for a generation
+void ApiServer::Impl::tokenize(http::Request& rq, http::Exchange& ex) {
+    Json root;
+    if (!read_json_body(rq, ex, root, false)) return;
+    if (!root.is_object()) return send_error(ex, 400, "the request body must be a JSON object");
+    if (!gen.can_tokenize()) return send_error(ex, 501, "this server has no tokenizer", "", "not_implemented");
+    auto present = [&](const char* k) -> const Json* { const Json* v = root.find(k); return (v && !v->is_null()) ? v : nullptr; };
+    const Json* text = present("text");
+    const Json* texts = present("texts");
+    const Json* msgs = present("messages");
+    if ((text ? 1 : 0) + (texts ? 1 : 0) + (msgs ? 1 : 0) != 1)
+        return send_error(ex, 400, "give exactly one of 'text', 'texts' or 'messages'");
+    bool return_ids = false;
+    if (const Json* v = present("return_ids")) {
+        if (!v->is_bool()) return send_error(ex, 400, "'return_ids' must be a boolean", "return_ids");
+        return_ids = v->as_bool();
+    }
+    auto ids_json = [](std::string& o, const std::vector<int>& ids) {
+        o += ",\"ids\":[";
+        for (size_t i = 0; i < ids.size(); i++) { if (i) o += ','; o += std::to_string(ids[i]); }
+        o += "]";
+    };
+    std::vector<int> ids;
+    if (text) {
+        if (!text->is_string()) return send_error(ex, 400, "'text' must be a string", "text");
+        gen.count_text(text->as_string(), ids);
+        std::string o = "{\"object\":\"tokenize\",\"count\":" + std::to_string(ids.size());
+        if (return_ids) ids_json(o, ids);
+        return (void)ex.respond(200, "application/json", o + "}");
+    }
+    if (texts) {
+        if (!texts->is_array() || texts->size() > 4096) return send_error(ex, 400, "'texts' must be an array of at most 4096 strings", "texts");
+        std::string o = "{\"object\":\"tokenize\",\"counts\":[";
+        for (size_t i = 0; i < texts->size(); i++) {
+            const Json& t = texts->at(i);
+            if (!t.is_string()) return send_error(ex, 400, strf("texts[%zu] must be a string", i), "texts");
+            gen.count_text(t.as_string(), ids);
+            if (i) o += ',';
+            o += std::to_string(ids.size());
+        }
+        return (void)ex.respond(200, "application/json", o + "]}");
+    }
+    ChatRequest req;
+    bool iu = false;
+    BadParam bad;
+    if (!parse_chat(root, req, iu, bad)) return send_error(ex, 400, bad.msg, bad.param);
+    root = Json();
+    std::string why = gen.check(req);
+    if (!why.empty()) return send_error(ex, 400, why, "messages", "invalid_conversation");
+    TokenCount tc;
+    why = gen.count_chat(req, tc);
+    if (!why.empty()) return send_error(ex, 400, why, "messages");
+    std::string o = "{\"object\":\"tokenize\",\"count\":" + std::to_string(tc.ids.size()) + ",\"context_length\":" + std::to_string(info.context_length) +
+                    ",\"reusable_tokens\":" + std::to_string(tc.reusable_tokens) + ",\"cache_hit_tokens\":" + std::to_string(tc.cache_hit_tokens) +
+                    strf(",\"breakdown\":{\"header\":%d,\"tools\":%d,\"system\":%d,\"messages\":[", tc.parts.header, tc.parts.tools, tc.parts.system);
+    for (size_t i = 0; i < tc.parts.messages.size(); i++) {
+        const PromptCounts::Msg& m = tc.parts.messages[i];
+        if (i) o += ',';
+        o += strf("{\"index\":%d,\"role\":", m.index);
+        json_quote(o, m.role);
+        o += strf(",\"tokens\":%d,\"reasoning_tokens\":%d,\"image_tokens\":%d}", m.tokens, m.reasoning_tokens, m.image_tokens);
+    }
+    o += "]}";
+    if (return_ids) ids_json(o, tc.ids);
+    ex.respond(200, "application/json", o + "}");
+}
+
+// ---- POST /v1/detokenize (A5)
+void ApiServer::Impl::detokenize(http::Request& rq, http::Exchange& ex) {
+    Json root;
+    if (!read_json_body(rq, ex, root, false)) return;
+    if (!root.is_object()) return send_error(ex, 400, "the request body must be a JSON object");
+    if (!gen.can_tokenize()) return send_error(ex, 501, "this server has no tokenizer", "", "not_implemented");
+    const Json* v = root.find("ids");
+    if (!v || !v->is_array()) return send_error(ex, 400, "'ids' must be an array of token ids", "ids");
+    bool keep = false;
+    if (const Json* k = root.find("keep_special"); k && !k->is_null()) {
+        if (!k->is_bool()) return send_error(ex, 400, "'keep_special' must be a boolean", "keep_special");
+        keep = k->as_bool();
+    }
+    const int nv = gen.vocab_size();
+    std::vector<int> ids;
+    ids.reserve(v->size());
+    for (size_t i = 0; i < v->size(); i++) {
+        const Json& x = v->at(i);
+        if (!x.is_int() || x.as_i64() < 0 || x.as_i64() >= nv)
+            return send_error(ex, 400, strf("ids[%zu] is not a token id (0 .. %d)", i, nv - 1), "ids");
+        ids.push_back((int)x.as_i64());
+    }
+    std::string o = "{\"object\":\"detokenize\",\"text\":";
+    json_quote(o, gen.detokenize(ids, keep));
+    ex.respond(200, "application/json", o + "}");
+}
+
+// ---- GET /v1/requests (A3): the running job (position 0) and the queue (1..); atomics only, no wait on the engine
+void ApiServer::Impl::list_requests(http::Exchange& ex) {
+    static const char* const kState[] = {"queued", "ingesting", "generating", "running"};
+    std::string o = "{\"object\":\"list\",\"data\":[";
+    {
+        std::lock_guard<std::mutex> g(qm);
+        int pos = 0;
+        auto one = [&](const Job& j, int position) {
+            if (position > 0 || pos > 0) o += ',';
+            pos++;
+            int st = position == 0 ? j.state.load(std::memory_order_relaxed) : 0;
+            if (st < 0 || st > 3) st = 0;
+            o += "{\"id\":" + jq(j.req.id) + ",\"kind\":" + jq(j.kind) + ",\"state\":\"" + kState[st] + "\"" +
+                 strf(",\"position\":%d,\"created\":%lld,\"prompt_tokens\":%d,\"cached_tokens\":%d,\"ingested_tokens\":%d,"
+                      "\"generated_tokens\":%d,\"reasoning_tokens\":%d}",
+                      position, j.created, j.c_prompt.load(std::memory_order_relaxed), j.c_cached.load(std::memory_order_relaxed),
+                      j.c_ingested.load(std::memory_order_relaxed), j.c_generated.load(std::memory_order_relaxed),
+                      j.c_reasoning.load(std::memory_order_relaxed));
+        };
+        if (current && !current->cancel) one(*current, 0);
+        int k = 1;
+        for (const auto& j : queue) one(*j, k++);
+    }
+    ex.respond(200, "application/json", o + "]}", {{"Cache-Control", "no-store"}});
+}
+
+// ---- POST /v1/requests/<id>/cancel (A3)
+void ApiServer::Impl::cancel_request(const std::string& id, http::Request& rq, http::Exchange& ex) {
+    Json body;
+    if (!read_json_body(rq, ex, body, true)) return;
+    std::shared_ptr<Job> hit;
+    {
+        std::lock_guard<std::mutex> g(qm);
+        if (current && current->req.id == id && !current->cancel && !current->is_closed()) hit = current;
+        else {
+            auto it = std::find_if(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return j->req.id == id; });
+            if (it != queue.end()) { hit = *it; queue.erase(it); }
+        }
+        if (hit) { hit->api_cancel = true; hit->cancel = true; }
+    }
+    if (!hit) return send_error(ex, 404, "no running or queued request with this id", "id", "not_found");
+    hit->cv.notify_all();
+    log(strf("%s cancelled by POST /v1/requests/.../cancel", id.c_str()));
+    ex.respond(200, "application/json", "{\"id\":" + jq(id) + ",\"cancelled\":true}", {{"X-Request-Id", id}});
 }
 
 // ---- request body -> ChatRequest
@@ -847,36 +1138,29 @@ static const char* finish_str(FinishReason f) { return f == FinishReason::Length
 
 void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     n_chat++;
+    // every response of a chat request, errors included, carries its id (A3)
+    const std::string rid = new_id();
+    auto fail = [&](int status, const std::string& msg, const std::string& param = "", const std::string& code = "",
+                    std::vector<http::Header> extra = {}) {
+        extra.push_back({"X-Request-Id", rid});
+        send_error(ex, status, msg, param, code, extra);
+    };
+    if (!is_ready()) return fail(503, "the model is still loading; retry in a few seconds", "", "model_loading", {{"Retry-After", "2"}});
+    if (hooks::device_lost().load()) return fail(503, "the GPU is no longer available; the server is stopping", "", "device_lost");
     // ---- content type
-    const std::string* ct = rq.header("content-type");
-    {
-        bool ok = false;
-        if (ct) {
-            std::string v = http::to_lower(*ct);
-            size_t semi = v.find(';');
-            std::string mt = v.substr(0, semi);
-            while (!mt.empty() && (mt.back() == ' ' || mt.back() == '\t')) mt.pop_back();
-            ok = mt == "application/json";
-            if (ok && semi != std::string::npos) {
-                std::string prm = v.substr(semi + 1);
-                prm.erase(std::remove_if(prm.begin(), prm.end(), [](char c) { return c == ' ' || c == '\t' || c == '"'; }), prm.end());
-                if (prm.compare(0, 8, "charset=") == 0 && prm != "charset=utf-8") ok = false;
-            }
-        }
-        if (!ok) { n_err++; return send_error(ex, 415, "Content-Type must be application/json (UTF-8)"); }
-    }
+    if (!is_json_type(rq.header("content-type"))) { n_err++; return fail(415, "Content-Type must be application/json (UTF-8)"); }
     // ---- JSON
     std::string verr = json_validate(rq.body);
-    if (!verr.empty()) { n_err++; return send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json"); }
+    if (!verr.empty()) { n_err++; return fail(400, "malformed JSON body: " + verr, "", "invalid_json"); }
     Json root = Json::parse(rq.body.data(), rq.body.size());
     std::string().swap(rq.body);     // a large prompt is not kept twice while the request waits and runs
     auto job = std::make_shared<Job>();
     BadParam bad;
-    if (!parse_chat(root, job->req, job->include_usage, bad)) { n_err++; return send_error(ex, 400, bad.msg, bad.param); }
+    if (!parse_chat(root, job->req, job->include_usage, bad)) { n_err++; return fail(400, bad.msg, bad.param); }
     root = Json();                  // release the DOM (the prompt is now held once, in job->req)
     std::string why = gen.check(job->req);
-    if (!why.empty()) { n_err++; return send_error(ex, 400, why, "messages", "invalid_conversation"); }
-    job->req.id = new_id();
+    if (!why.empty()) { n_err++; return fail(400, why, "messages", "invalid_conversation"); }
+    job->req.id = rid;
     job->created = (long long)std::time(nullptr);
     job->peer = rq.peer;
     // ---- queue
@@ -892,16 +1176,18 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     }
     if (!job) {
         log(strf("%s busy: 503 (queue full)", rq.peer.c_str()));
-        return send_error(ex, 503, "the server is busy (generation queue full); retry later", "", "server_busy", {{"Retry-After", "1"}});
+        return fail(503, "the server is busy (generation queue full); retry later", "", "server_busy", {{"Retry-After", "1"}});
     }
     qcv.notify_all();
     // ---- wait for events while watching the client
     const ChatRequest& r = job->req;
+    const std::string fp = fp_member();
+    const std::vector<http::Header> rid_h = {{"X-Request-Id", rid}};
     std::string content, reasoning, head;
     bool started = false, ended = false, client_left = false;
     auto chunk = [&](const std::string& delta, const char* fin) {
         std::string s = "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
-                        ",\"model\":" + jq(info.model_id) + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" +
+                        ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" +
                         (fin ? std::string("\"") + fin + "\"" : std::string("null")) + "}]}\n\n";
         return s;
     };
@@ -926,10 +1212,19 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             if (ex.stopping()) {
                 abandon();
                 n_cancel++;
-                if (!ex.responded()) send_error(ex, 503, "server shutting down");
+                if (!ex.responded()) fail(503, "server shutting down");
                 return;
             }
             if (ex.client_gone()) { client_left = true; break; }
+        }
+        if (job->api_cancel) {          // POST /v1/requests/<id>/cancel: whatever is pending is dropped
+            n_cancel++;
+            log(strf("%s %s cancelled through the API", r.id.c_str(), job->peer.c_str()));
+            if (!ex.streaming()) return fail(409, "the request was cancelled (POST /v1/requests/<id>/cancel)", "", "cancelled");
+            ex.send_chunk("data: " + err_body("the request was cancelled (POST /v1/requests/<id>/cancel)", err_type(409), "", "cancelled") +
+                          "\n\ndata: [DONE]\n\n");
+            ex.end_stream();
+            return;
         }
         if (evs.empty()) continue;
         std::string out;     // SSE bytes of this batch
@@ -945,13 +1240,13 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 ended = true;
                 n_err++;
                 log(strf("%s %s error %d: %s", r.id.c_str(), job->peer.c_str(), e.status, e.text.c_str()));
-                if (!r.stream || !ex.streaming()) { send_error(ex, e.status, e.text, "", e.code); return; }
+                if (!r.stream || !ex.streaming()) { fail(e.status, e.text, "", e.code); return; }
                 out += "data: " + err_body(e.text, err_type(e.status), "", e.code) + "\n\ndata: [DONE]\n\n";
                 break;
             }
             if (r.stream && !started) {
                 started = true;
-                if (!ex.begin_stream(200, "text/event-stream; charset=utf-8", {{"Cache-Control", "no-cache"}, {"X-Accel-Buffering", "no"}})) {
+                if (!ex.begin_stream(200, "text/event-stream; charset=utf-8", {{"Cache-Control", "no-cache"}, {"X-Accel-Buffering", "no"}, {"X-Request-Id", rid}})) {
                     client_left = true;
                     break;
                 }
@@ -974,15 +1269,15 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 out += chunk("{}", finish_str(e.why));
                 if (job->include_usage)
                     out += "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
-                           ",\"model\":" + jq(info.model_id) + ",\"choices\":[],\"usage\":" + usage_json(e.usage) + "}\n\n";
+                           ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[],\"usage\":" + usage_json(e.usage) + "}\n\n";
                 out += "data: [DONE]\n\n";
             } else {
                 std::string b = "{\"id\":\"" + r.id + "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(job->created) +
-                                ",\"model\":" + jq(info.model_id) + ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+                                ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
                                 jq(content);
                 if (!reasoning.empty()) b += ",\"reasoning_content\":" + jq(reasoning);
                 b += "},\"finish_reason\":\"" + std::string(finish_str(e.why)) + "\"}],\"usage\":" + usage_json(e.usage) + "}";
-                ex.respond(200, "application/json", b);
+                ex.respond(200, "application/json", b, rid_h);
                 return;
             }
             break;
@@ -1001,7 +1296,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
         }
         ex.close_after();
         // the client is gone: whatever is attempted here fails silently; it only keeps the HTTP layer from adding a 500
-        if (!ex.responded()) ex.respond(503, "application/json", err_body("client disconnected", "server_error"));
+        if (!ex.responded()) ex.respond(503, "application/json", err_body("client disconnected", "server_error"), rid_h);
     }
 }
 
@@ -1101,7 +1396,17 @@ void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
 // ================================================================================================ ApiServer
 ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, opt)) {
     m_->info = gen.info();
+    m_->model_id = m_->info.model_id;
+    m_->version_final = opt.version_json;
+    m_->fp_final = opt.system_fingerprint;
+    m_->ready_.store(!opt.start_loading, std::memory_order_release);
     if (!opt.workspace_dir.empty()) m_->store.reset(new WorkspaceStore(opt.workspace_dir));
+    hooks::workspace() = m_->store.get();
+    // first use of the hook containers here, on the constructing thread: a function-local static with a destructor
+    // registers it with atexit, which blocks while exit() runs, and nc serve answers /health during a fatal load error
+    // (main.cpp keeps the process up for 5 s inside an atexit handler)
+    (void)hooks::routes(); (void)hooks::health(); (void)hooks::metrics(); (void)hooks::features(); (void)hooks::commands();
+    (void)hooks::load_state(); (void)hooks::on_busy(); (void)hooks::tokenize(); (void)hooks::vram_ctl(); (void)hooks::request_vram();
     m_->host_check = opt.check_host && http::is_loopback_address(opt.http.bind);
     // every running or queued chat request holds an I/O thread while it waits: keep 3 more for /health, 503s, etc.
     http::Options ho = opt.http;
@@ -1109,7 +1414,10 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
     m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) { m_->handle(rq, ex); }));
 }
 
-ApiServer::~ApiServer() { stop(); }
+ApiServer::~ApiServer() {
+    stop();
+    if (hooks::workspace() == m_->store.get()) hooks::workspace() = nullptr;
+}
 
 std::string ApiServer::start() {
     {
@@ -1124,6 +1432,17 @@ std::string ApiServer::start() {
 }
 
 int ApiServer::port() const { return m_->http->port(); }
+
+void ApiServer::set_ready(const std::string& version_json, const std::string& fingerprint) {
+    if (m_->is_ready()) return;
+    GeneratorInfo gi = m_->gen.info();
+    gi.model_id = m_->model_id;              // read by /health at any time: never rewritten
+    m_->info = gi;
+    m_->version_final = version_json;
+    m_->fp_final = fingerprint;
+    m_->ready_.store(true, std::memory_order_release);
+}
+bool ApiServer::ready() const { return m_->is_ready(); }
 
 void ApiServer::run() {
     for (;;) {
@@ -1141,14 +1460,19 @@ void ApiServer::run() {
         }
         j->t_start = Clock::now();
         if (!j->cancel) {
+            j->state.store(j->work ? 3 : 1, std::memory_order_relaxed);
+            for (auto& f : hooks::on_busy()) if (f) f(true);
             try {
-                m_->gen.chat(j->req, *j);
+                if (hooks::device_lost().load()) j->error(503, "the GPU is no longer available; the server is stopping", "device_lost");
+                else if (j->work) j->work(*j);
+                else m_->gen.chat(j->req, *j);
             } catch (const std::exception& e) {
                 j->error(500, std::string("generator failure: ") + e.what(), "");
             } catch (...) {
                 j->error(500, "generator failure", "");
             }
             if (!j->is_closed() && !j->cancel) j->error(500, "the generator returned without finishing", "");
+            for (auto& f : hooks::on_busy()) if (f) f(false);
         }
         {
             std::lock_guard<std::mutex> g(m_->qm);

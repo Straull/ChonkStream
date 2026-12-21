@@ -1,4 +1,4 @@
-// main.cpp — the `nc` command line of ChonkStream: run (chat / one prompt), serve (local server), score, bench, check
+// main.cpp â€” the `nc` command line of ChonkStream: run (chat / one prompt), serve (local server), score, bench, check
 // (validation against ref/ncref.py), usage, tokens, logits, help.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -23,7 +23,9 @@
 #include "model/sampler.h"
 #include "model/session.h"
 #include "server/api.h"
+#include "server/hooks.h"
 #include "tok/chat.h"
+#include "common/version.h"
 #include "cpu/cpuexp.h"
 #include "tier/tier.h"
 #include "tier/tprov.h"
@@ -277,7 +279,8 @@ static Args parse_args() {
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
-                                                "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify"};
+                                                "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
+                                                "version"};
     int argc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);       // wide argv -> UTF-8
     if (!wargv) die("CommandLineToArgvW failed");
@@ -322,7 +325,7 @@ static std::vector<int> parse_ids(const std::string& s, int vocab) {
 }
 
 // Default of --lookahead (the P of the routing lookahead, 0 = off) for run / bench with the tier provider. Measured
-// (docs/DESIGN.md §2 "Routing lookahead"): P = 4..10 gives +3 % generated tokens/s, P >= 16 gives nothing (the
+// (docs/DESIGN.md Â§2 "Routing lookahead"): P = 4..10 gives +3 % generated tokens/s, P >= 16 gives nothing (the
 // low-ranked predictions are mostly wrong and their reads get in the way of the real misses). Second series: +4.3 % at 2249 +
 // 3624 experts in VRAM + RAM, +2.9 % at 2249 + 4145, +1.4 % at 2249 + 5461, with the gate below.
 static const int kDefaultLookahead = 6;
@@ -343,7 +346,7 @@ static const char* const kDefaultKv = "fp8";
 // compositor, which shares this GPU, without room (a display driver timeout, LiveKernelEvent 141, was seen): 1024 since.
 static const double kDefaultVramReserveMb = 1024.0;
 // 12-bit lossless packing of the BF16 matrices for run / bench (every weight verified bit-identical at load, -1.3..-1.4
-// ms per token of floor, 1.43 GB of dense VRAM freed = +427 expert slots, +0.7 s start-up: docs/DESIGN.md §3 "12-bit
+// ms per token of floor, 1.43 GB of dense VRAM freed = +427 expert slots, +0.7 s start-up: docs/DESIGN.md Â§3 "12-bit
 // packing"). check / logits keep plain BF16 unless asked (exception rows sum in another
 // fp32 order: see DESIGN.md).
 static const bool kDefaultPack12 = true;
@@ -1431,6 +1434,7 @@ struct RunInfo {
     std::string measurement = "free";
 };
 
+static std::string build_json_of(const Args& a, Session& s);      // the "build" object (A1), defined below
 static std::string run_json(const Args& a, Session& s, const GenStats& g, const GenCtl& C, const RunInfo& r) {
     const EngineOptions& eo = s.eng->options();
     const bool tier = s.tiers != nullptr;
@@ -1505,6 +1509,7 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     JObj o;
     o.str("schema", "nc-run/1");
     o.str("command", r.command);
+    o.raw("build", build_json_of(a, s));
     o.raw("config", cf.done());
     o.u64v("seed", r.sp.seed);
     o.str("reasoning", r.effort);
@@ -1721,6 +1726,31 @@ static u64 checkpoint_identity(const Checkpoint& ck) {        // session_identit
     return g_ident;
 }
 
+// The kernel-source hash of the GPU layer (16 hex), when the build has one.
+static std::string kernel_hash_text() {
+#ifdef NC_HAVE_KERNEL_HASH
+    return strf("%016llx", (unsigned long long)gpu::kernel_source_hash());
+#else
+    return "unknown";
+#endif
+}
+static BuildIdentity build_identity_of(Session& s) {
+    BuildIdentity b;
+    b.kv = s.eng && !s.eng->options().kv_fp8 ? "fp32" : "fp8";
+    b.checkpoint_id = strf("%016llx", (unsigned long long)checkpoint_identity(s.ck));
+    b.kernel_hash = kernel_hash_text();
+    return b;
+}
+static std::string build_json_of(const Args&, Session& s) { return build_json(build_identity_of(s)); }
+// FILE.json next to a saved session: {"build":{...}} (A1). A failure is reported, never fatal: the session is saved.
+static void write_session_sidecar(const std::string& path, const std::string& build) {
+    const std::string side = path + ".json", text = "{\"build\":" + build + "}\n";
+    FILE* f = _wfopen(widen_path(side).c_str(), L"wb");
+    bool ok = f && fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f && fclose(f) != 0) ok = false;
+    if (!ok) fprintf(stderr, "warning: cannot write the session sidecar %s\n", side.c_str());
+}
+
 // SessionMeta::extra of the command line: the chat and sampler settings (adopted by a load unless given again) and
 // what the pending token is.
 static std::string session_extra(const std::string& effort, const std::string& system, const SamplerParams& sp, const ConvState& cs) {
@@ -1772,7 +1802,9 @@ static bool session_save_conv(Session& s, const std::string& path, const ConvSta
     m.has_rng = true;
     for (int i = 0; i < 4; i++) m.rng[i] = smp.rng().s[i];
     m.extra.assign(extra.begin(), extra.end());
-    return session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), err, {}, st);
+    const bool ok = session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), err, {}, st);
+    if (ok) write_session_sidecar(path, build_json(build_identity_of(s)));
+    return ok;
 }
 
 // Loads a session into the engine (no reset first: session_load waits for the queued GPU work and empties the cores
@@ -3125,10 +3157,10 @@ struct EngineGenerator : Generator {
     bool last_eos = false;
     int default_max = 2048;
     EngineGenerator(Session& s_, const Tekken& t, std::string i) : s(s_), tok(t), id(std::move(i)) {}
-    GeneratorInfo info() const override {
+    GeneratorInfo info() const override {           // also before the model is loaded (nc serve answers while it loads)
         GeneratorInfo g;
         g.model_id = id;
-        g.context_length = s.eng->options().max_ctx;
+        g.context_length = s.eng ? s.eng->options().max_ctx : 0;
         g.default_max_tokens = default_max;
         g.default_min_p = 0.005f;
         g.vision = vision != nullptr;
@@ -3174,7 +3206,69 @@ struct EngineGenerator : Generator {
         u64 v = img_hash ^ ((u64)(patch_idx + 1) * 0x9E3779B97F4A7C15ull);
         return v ? v : 1ull;
     }
+    // ---- /v1/tokenize, /v1/detokenize: I/O threads, concurrently with chat(). They read only the const tokenizer, the
+    // const vision configuration and the copy of the state that the engine thread publishes after every job (pub_*).
+    mutable std::mutex pub_mu;
+    std::vector<int> pub_held;
+    std::vector<u64> pub_sig;
+    std::vector<ChatMessage> pub_msgs;
+    std::string pub_effort, pub_content, pub_reasoning;
+    bool pub_eos = false;
+    void publish_state() {
+        std::lock_guard<std::mutex> g(pub_mu);
+        pub_held = held;
+        pub_sig = held_sig;
+        pub_msgs = last_msgs;
+        pub_effort = last_effort;
+        pub_content = last_content;
+        pub_reasoning = last_reasoning;
+        pub_eos = last_eos;
+    }
+    bool can_tokenize() const override { return true; }
+    void count_text(std::string_view t, std::vector<int>& ids) const override { ids.clear(); tok.encode(t, ids); }
+    int vocab_size() const override { return tok.vocab_size; }
+    std::string detokenize(const std::vector<int>& ids, bool keep_special) const override { return tok.decode(ids, keep_special); }
+    std::string count_chat(const ChatRequest& r, TokenCount& out) const override {
+        std::vector<ImageLayout> layouts;
+        std::vector<u64> img_hash;
+        for (const ChatMessage& m : r.messages)
+            for (const ContentPart& p : m.parts) {
+                if (p.kind != ContentPart::IMAGE) continue;
+                if (!vision) return "this model does not have a vision encoder";
+                vision::RgbImage rgb;
+                std::string derr;
+                if (!vision::decode_image_bytes(p.image.data(), p.image.size(), rgb, &derr)) return strf("image %zu: %s", layouts.size(), derr.c_str());
+                const VisionConfig& vc = vision->config();
+                int w = 0, h = 0;
+                vision::pixtral_target_size(rgb.width, rgb.height, vc.patch_size, vc.spatial_merge_size, vc.max_image_size, w, h);
+                layouts.push_back({h / vc.patch_size / vc.spatial_merge_size, w / vc.patch_size / vc.spatial_merge_size});
+                img_hash.push_back(p.hash);
+            }
+        const int img_id = vision ? (tok.find_special("[IMG]") >= 0 ? tok.find_special("[IMG]") : vision->config().image_token_id) : 10;
+        const int img_brk = vision ? (tok.find_special("[IMG_BREAK]") >= 0 ? tok.find_special("[IMG_BREAK]") : vision->config().image_break_token_id) : 12;
+        const int img_end = vision ? (tok.find_special("[IMG_END]") >= 0 ? tok.find_special("[IMG_END]") : vision->config().image_end_token_id) : 13;
+        std::vector<PromptEmbedRef> refs;
+        out.ids = build_prompt_counted(tok, r.messages, r.reasoning_effort, img_id, img_brk, img_end, layouts, refs, out.parts);
+        std::vector<u64> sig(out.ids.size(), 0);
+        for (const PromptEmbedRef& rf : refs) sig[rf.token_index] = patch_sig(img_hash[(size_t)rf.image_ordinal], rf.patch_index);
+        // what chat() would reuse: the message-level continuation, else the held ids as a proper prefix
+        std::lock_guard<std::mutex> g(pub_mu);
+        const size_t n = pub_msgs.size();
+        const bool extends = pub_eos && !pub_held.empty() && r.reasoning_effort == pub_effort && r.messages.size() == n + 2 &&
+                             r.messages[n].role == "assistant" && r.messages[n].content == pub_content && r.messages[n].reasoning == pub_reasoning &&
+                             r.messages[n + 1].role == "user" && std::equal(pub_msgs.begin(), pub_msgs.end(), r.messages.begin(), same);
+        if (extends) out.reusable_tokens = (int)pub_held.size();
+        else if (!pub_held.empty() && pub_held.size() < out.ids.size() && pub_sig.size() == pub_held.size() &&
+                 std::equal(pub_held.begin(), pub_held.end(), out.ids.begin()) && std::equal(pub_sig.begin(), pub_sig.end(), sig.begin()))
+            out.reusable_tokens = (int)pub_held.size();
+        out.cache_hit_tokens = 0;
+        return "";
+    }
     void chat(const ChatRequest& r, TokenSink& sink) override {
+        struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};     // every way out
+        chat_impl(r, sink);
+    }
+    void chat_impl(const ChatRequest& r, TokenSink& sink) {
         Engine& eng = *s.eng;
         const int ctx = eng.options().max_ctx;
         Timer t_all;
@@ -3313,6 +3407,8 @@ struct EngineGenerator : Generator {
         Usage u;
         u.prompt_tokens = (int)ids.size();
         u.cached_tokens = (int)from;
+        const int n_cached = (int)from;
+        sink.counts(u.prompt_tokens, n_cached, 0, 0, 0);
         SamplerParams sp;
         sp.temperature = r.temperature;
         sp.top_p = r.top_p;
@@ -3360,6 +3456,7 @@ struct EngineGenerator : Generator {
                     held.insert(held.end(), ids.begin() + (long long)from, ids.begin() + (long long)from + n_pass);
                     held_sig.insert(held_sig.end(), cur_sig.begin() + (long long)from, cur_sig.begin() + (long long)from + n_pass);
                     from += (size_t)n_pass;
+                    sink.counts(u.prompt_tokens, n_cached, (int)from - n_cached, 0, 0);
                     ing_how = "layer-major pass";
                     ing_result = "pass";
                 } else {
@@ -3380,6 +3477,7 @@ struct EngineGenerator : Generator {
             else eng.step(ids[i], false);
             held.push_back(ids[i]);
             held_sig.push_back(cur_sig[i]);
+            sink.counts(u.prompt_tokens, n_cached, (int)(i + 1) - n_cached, 0, 0);
         }
         const double s_pf = t_pf.sec();
         OutputParser p(tok);
@@ -3417,6 +3515,7 @@ struct EngineGenerator : Generator {
             const bool was_r = p.state == OutputParser::REASONING;
             const bool more = p.feed(t, &d);
             if (was_r || p.state == OutputParser::REASONING) u.reasoning_tokens++;
+            sink.counts(u.prompt_tokens, n_cached, u.prompt_tokens - n_cached, u.completion_tokens, u.reasoning_tokens);
             emit();
             if (!more) { why = FinishReason::Stop; break; }          // EOS: not fed (the next prompt contains it)
             if (k + 1 == r.max_tokens || eng.pos() >= ctx) break;     // the last token is not fed either
@@ -3494,7 +3593,22 @@ static BOOL WINAPI on_ctrl(DWORD type) {
     return TRUE;
 }
 
+// A fatal error while the model loads (die -> exit(1)): /health shows "error" for 5 s, then the process ends with 1.
+static std::atomic<bool> g_serve_loading{false};
+static void serve_load_failed() {           // atexit
+    if (!g_serve_loading.exchange(false)) return;
+    {
+        hooks::LoadState& ls = hooks::load_state();
+        std::lock_guard<std::mutex> g(ls.mu);
+        if (ls.error.empty()) ls.error = "the model could not be loaded (the reason is in the server log)";
+    }
+    fflush(stderr);
+    Sleep(5000);
+    _exit(1);                                // the HTTP threads still run: no static destruction under them
+}
+
 static int cmd_serve(const Args& a) {
+    fprintf(stderr, "nc %s (commit %s) serve\n", build_version().c_str(), build_commit().c_str());
     // bind address: loopback unless a non-loopback --host is asked for explicitly together with --allow-remote
     const std::string host = a.str("host", "127.0.0.1");
     if (!http::is_loopback_address(host) && !a.has("allow-remote"))
@@ -3523,25 +3637,19 @@ static int cmd_serve(const Args& a) {
         if (got != (size_t)n) die("serve: cannot read --page %s (read %zu of %lld bytes)", pf.c_str(), got, n);
         if (!utf8_valid(page)) die("serve: --page %s is not valid UTF-8", pf.c_str());
     }
+    // The HTTP server answers before the model is loaded (A2): /health reports the load phase, the engine routes answer
+    // 503 model_loading, the page and the workspace work. The generator and the tokenizer are filled in below, before
+    // set_ready(); until then the server reads neither.
     Session s;
-    s.ck = Checkpoint::open(ckpt_dir(a), a.str("params"));
-    Tekken tok = Tekken::load(s.ck.dir() + "/tekken.json");
-    tok.check_model_vocab(s.ck.cfg.vocab);
-    Args aa = a;
-    aa.cmd = "run";              // the run defaults (FP8 caches, lookahead, 12-bit packing)
-    open_session(aa, s, false, -1, "tier");
-    warm_up(s, tok.bos, g_gpu_sample);
+    Tekken tok;
     EngineGenerator gen(s, tok, a.str("model-name", "mistral-5-nano"));
     gen.default_max = default_max;
-    if (vision::VisionEncoder::available(s.ck)) {
-        gen.vision.reset(new vision::VisionEncoder(s.ck));
-    }
-    LiveStats live;                               // /health "engine"
-    live.tiers = s.tiers != nullptr;
-    live.sample_vram();
-    live.publish(s);
-    gen.live = &live;
+    LiveStats live;                               // /health "engine" ("" until the first publication)
+    BuildIdentity bid;
+    bid.kv = a.str("kv", kDefaultKv);
     ApiOptions o;
+    o.start_loading = true;
+    o.version_json = build_json(bid);
     o.page_html = std::move(page);
     o.health_extra = [&live] { return live.json(); };
     o.http.bind = host;
@@ -3568,6 +3676,33 @@ static int cmd_serve(const Args& a) {
         fprintf(stderr, "warning: %s is reachable from the network and no --api-key is set\n", o.http.bind.c_str());
     ApiServer srv(gen, o);
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
+    {
+        static bool registered = false;
+        if (!registered) { atexit(serve_load_failed); registered = true; }
+    }
+    g_serve_loading = true;
+    hooks::set_load("checkpoint", -1);
+    s.ck = Checkpoint::open(ckpt_dir(a), a.str("params"));
+    tok = Tekken::load(s.ck.dir() + "/tekken.json");
+    tok.check_model_vocab(s.ck.cfg.vocab);
+    hooks::tokenize() = [&tok](std::string_view t) { return tok.encode(t); };      // const Tekken: thread-safe
+    Args aa = a;
+    aa.cmd = "run";              // the run defaults (FP8 caches, lookahead, 12-bit packing)
+    open_session(aa, s, false, -1, "tier");
+    hooks::set_load("warmup", -1);
+    warm_up(s, tok.bos, g_gpu_sample);
+    if (vision::VisionEncoder::available(s.ck)) {
+        gen.vision.reset(new vision::VisionEncoder(s.ck));
+    }
+    live.tiers = s.tiers != nullptr;
+    live.sample_vram();
+    live.publish(s);
+    gen.live = &live;
+    gen.publish_state();
+    bid = build_identity_of(s);
+    g_serve_loading = false;
+    srv.set_ready(build_json(bid), system_fingerprint(bid));
+    hooks::set_load("ready", 1);
     {
         std::lock_guard<std::mutex> g(g_srv_mu);
         g_srv = &srv;
@@ -3601,6 +3736,7 @@ static int cmd_serve(const Args& a) {
     fprintf(stderr, "serve: stopped; %llu chat requests: %llu completed, %llu cancelled, %llu busy, %llu errors\n", st.chat_requests, st.completed,
             st.cancelled, st.rejected_busy, st.errors);
     if (quit.joinable()) quit.detach();          // may still be blocked in fgets; the process ends below
+    hooks::tokenize() = nullptr;                 // tok goes out of scope
     s.finish();                                  // saves the usage file
     return 0;
 }
@@ -3637,7 +3773,17 @@ int main() {
         if (GetConsoleMode(h, &m)) SetConsoleMode(h, m | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
     Args a = parse_args();
+    if (a.cmd == "version" || a.has("version")) { printf("%s\n", version_line().c_str()); return 0; }     // loads nothing
     if (a.cmd.empty() || a.cmd == "help" || a.has("help")) { fputs(USAGE, stdout); return a.cmd.empty() && !a.has("help") ? 2 : 0; }
+    {   // "nc <name>" commands of the other parts (hooks.h): they need no model
+        static const std::set<std::string> builtin = {"run", "bench", "abbench", "check", "tokens", "usage", "logits", "score", "serve"};
+        auto it = hooks::commands().find(a.cmd);
+        if (!builtin.count(a.cmd) && it != hooks::commands().end() && it->second) {
+            std::map<std::string, std::string> kv = a.kv;
+            if (!kv.count("_args")) kv["_args"] = "";
+            return it->second(kv);
+        }
+    }
     configure_kernel_cache(a);           // before any GPU work (gpu::init)
     if (a.cmd == "run") return cmd_run(a);
     if (a.cmd == "bench") return cmd_bench(a);

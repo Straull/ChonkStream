@@ -5,11 +5,24 @@
 // Endpoints
 //   GET  /                     one self-contained chat page (inline HTML/JS/CSS, streaming, no external resource), or
 //                              ApiOptions::page_html (nc serve --page FILE) with the same headers and content policy
-//   GET  /health               {"status":"ok","model":...,"busy":bool,"queued":n[,"engine":{...}]}          (no key needed)
+//   GET  /health               (no key needed) {"status":"ok"|"loading"|"error"|"device_lost","model":...,"busy":bool,
+//                              "queued":n[,"loading":{"phase":...,"progress":p,"elapsed_ms":t[,"error":...]}],"vision":bool,
+//                              "workspace":bool[,"context_length":n],"version":{...},"features":{"tokenize":bool,
+//                              "sessions":bool,<hooks::features()>}[,<hooks::health() members>][,"engine":{...}]}
 //                              "engine": ApiOptions::health_extra, when set and not empty
-//   GET  /v1/models            {"object":"list","data":[{"id":...,"object":"model","created":...,"owned_by":"nc"}]}
+//   GET  /v1/models            {"object":"list","data":[{"id":...,"object":"model","created":...,"owned_by":"nc",
+//                              ...,"system_fingerprint":...}]}
 //   GET  /v1/models/<id>       the model object, 404 for another id
 //   POST /v1/chat/completions  OpenAI chat completions, stream false (JSON) or true (server-sent events)
+//   POST /v1/tokenize          {"text":s} | {"texts":[s,...]} | {"messages":[...],...} -> token counts (Generator::count_*)
+//   POST /v1/detokenize        {"ids":[...],"keep_special":bool} -> {"object":"detokenize","text":...}
+//   GET  /v1/requests          the running job and the queued ones (id, kind, state, position, token counts)
+//   POST /v1/requests/<id>/cancel   removes a queued job or cancels the running one; 404 if finished or unknown
+//   /api/<prefix>...           routes registered in hooks::routes() (src/server/hooks.h), after the built-in ones
+//
+// Loading (ApiOptions::start_loading): the server answers before the model is ready. Until set_ready(): /health says
+// "loading" with hooks::load_state(), /v1/*, /api/sessions* and /api/admin/* answer 503 model_loading (Retry-After: 2);
+// GET /, the workspace routes and the hook routes work. Chat responses carry X-Request-Id (errors included).
 //   HEAD on every GET route (headers only), OPTIONS on every route (204 + Allow). Anything else: 404 / 405 (JSON).
 //
 // Request body of /v1/chat/completions (Content-Type application/json, UTF-8; anything not listed is ignored):
@@ -121,6 +134,14 @@ struct ChatRequest {
     std::string id;                      // "chatcmpl-..." (for logs)
 };
 
+// POST /v1/tokenize with "messages": the rendered prompt and the size of its parts (see PromptCounts in chat.h).
+struct TokenCount {
+    std::vector<int> ids;
+    PromptCounts parts;
+    int reusable_tokens = 0;             // ids the engine holds now that a request with these ids would not recompute
+    int cache_hit_tokens = 0;            // the longest prompt-cache entry that is a prefix (0: no prompt cache)
+};
+
 // Receives the output of one generation. All calls come from the generation thread.
 class TokenSink {
   public:
@@ -134,6 +155,12 @@ class TokenSink {
     virtual void finish(FinishReason why, const Usage& usage) = 0;
     // status: 400 for a request the model cannot serve (code e.g. "context_length_exceeded"), 500 for a failure.
     virtual void error(int status, const std::string& message, const std::string& code = "") = 0;
+    // Optional: the token counts of the request so far (GET /v1/requests). prompt = rendered prompt tokens, cached =
+    // those already in the state, ingested = new prompt tokens fed so far (0 .. prompt - cached), generated and
+    // reasoning as in Usage. Cheap (a few relaxed stores): may be called for every token.
+    virtual void counts(int prompt, int cached, int ingested, int generated, int reasoning) {
+        (void)prompt; (void)cached; (void)ingested; (void)generated; (void)reasoning;
+    }
 };
 
 struct GeneratorInfo {
@@ -157,6 +184,15 @@ class Generator {
     // sink.error() unless sink.cancelled() (a missing end becomes a 500 for the client). Exceptions are caught and
     // become a 500; die() ends the process.
     virtual void chat(const ChatRequest& req, TokenSink& sink) = 0;
+
+    // ---- tokenizer (POST /v1/tokenize, /v1/detokenize). Called on I/O threads, concurrently with chat(): use only
+    // const data (the tokenizer) and data published under a lock. can_tokenize() false -> 501 not_implemented.
+    virtual bool can_tokenize() const { return false; }
+    virtual void count_text(std::string_view text, std::vector<int>& ids) const { (void)text; ids.clear(); }
+    // the request passed check(); "" or the reason it cannot be rendered (-> 400)
+    virtual std::string count_chat(const ChatRequest& req, TokenCount& out) const { (void)req; (void)out; return "not available"; }
+    virtual int vocab_size() const { return 0; }
+    virtual std::string detokenize(const std::vector<int>& ids, bool keep_special) const { (void)ids; (void)keep_special; return ""; }
 };
 
 // ------------------------------------------------------------------------------------------------ server
@@ -176,6 +212,11 @@ struct ApiOptions {
     // the bind address itself (any port) get 403. Off automatically for any other bind address.
     bool check_host = true;
     std::function<void(const std::string&)> log;     // one line per chat request (and server events); may be empty
+    // true: start() serves the loading state until set_ready() (Generator::info() is read again there). false: ready
+    // at once (the generator is complete when the server is constructed).
+    bool start_loading = false;
+    std::string version_json = "{}";     // /health "version" until set_ready() gives the final one
+    std::string system_fingerprint;      // "" = the field is left out (until set_ready() gives one)
 };
 
 // Every chat request ends in exactly one of: completed (the generator finished; also if the client vanished during
@@ -196,6 +237,10 @@ class ApiServer {
     ApiServer& operator=(const ApiServer&) = delete;
 
     std::string start();                 // binds and starts the I/O threads; "" or an error message
+    // Loading state only: the model is ready. Reads Generator::info() again; version_json / fingerprint replace the
+    // ApiOptions values. Call once, from the engine thread, before run().
+    void set_ready(const std::string& version_json, const std::string& system_fingerprint);
+    bool ready() const;
     void run();                          // generation loop on the CALLING thread, until stop()
     // Thread-safe, idempotent (also from a console control handler): queued requests get 503, the running one is
     // cancelled, the I/O threads are joined; run() returns once the generator has returned.
