@@ -93,8 +93,11 @@ check of the final logits, not a broad validation.
 What the figures mean: with fp32 caches the engine and the reference make the same arithmetic choices
 (`docs/DESIGN.md` section 3) but sum in other orders, so the rows are close, not equal. Measured on the short dumps
 (up to 53 tokens): about 1e-6 of the largest logit. On the 2,169-token prompt (sparse attention: each row attends to
-2,048 positions chosen by an indexer) the rows up to position 1,023 stay within about 4e-6 of the largest logit;
-further on the differences grow up to 0.034 of it (1.04), with the same top-1 at every compared row. Top-1 agreement
+2,048 positions chosen by an indexer) the compared rows before position 1,230 stay within about 4e-6 of the largest
+logit. At position 1,230 one expert choice is a near-tie (the reference's 10th and 11th routing keys differ by
+3.3e-7) and the engine takes the other expert; from there the differences grow up to 0.034 of the largest logit
+(1.04 at position 2,153), with the same top-1 at every compared row. With that one choice imposed on the reference,
+every compared row stays within about 4e-6 of the largest logit again. Top-1 agreement
 and KL show whether such differences matter for the output. With FP8 caches a value within an fp32 rounding error
 of an E4M3 boundary can round
 either way, and one such flip spreads: after a few hundred tokens the reference itself, perturbed by 1e-6, moves logits

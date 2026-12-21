@@ -47,8 +47,9 @@ otherwise:
 - **The first measurement run** of the project (version 1.0, the night before) used a 17 GiB arena and the default
   1024 MB VRAM reserve as its main setting. Its figures are kept where nothing replaced them, always labelled "17 GiB"
   and "1.0". Version 1.0.1 changes no arithmetic.
-- **Quiet machine:** every application closed, 23.3 to 25.1 GiB of RAM available at the start; the suite flags and
-  leaves out a run during which other programs used more than one CPU core on average.
+- **One run at a time:** other development work used the machine between runs and waited for each run to end;
+  23.3 to 25.1 GiB of RAM available at the start; the suite flags and leaves out a run during which other programs
+  used more than one CPU core on average.
 - Every run is one engine process; the model load (16.0 s at 21 GiB) is excluded from every rate. Cells are
   **median [min-max]** over the runs; GB = 10^9 bytes, `--ram-gb` and the machine's RAM and VRAM in GiB.
 - **Fresh installation** means the expert file already built and no usage file yet. Without the expert file the
@@ -261,8 +262,16 @@ arena converted for the GPU, the SSD for the rest). Prompts are built from this 
 - **A first long prompt can take twice as long.** At default settings the first 4K prompt of a series took 13.24 and
   13.52 s (two series), the next one 6.65 and 6.68 s. The warm-up token was normal (0.26 s), so this is not the
   driver translating kernels; the extra time is on the host side of the pass (conversion of RAM-resident experts:
-  21.68 s of CPU time against 12.71 s). It was seen after runs with a smaller arena; the cause is not known. The 4K,
-  16K and 64K prompts of the 21 GiB suite were all normal.
+  21.68 s of CPU time against 12.71 s). It was seen after runs with a smaller arena; the cause is not known. The 4K
+  and 64K prompts of the 21 GiB suite were normal. On a later morning the slowdown did not go away: every pass of 1K
+  to 16K tokens took 1.5 to 2.3 times its usual time (the 16K request at 21 GiB: 19.95 and 20.04 s), and the
+  suite's 4K request took 13.37 to 13.64 s to the first token in four processes, one run each (15.85 s in a fifth
+  one started with an empty kernel cache folder), against 7.22 s, with the same extra conversion time (21.3 to 21.5 s
+  of CPU time against 13.5 s) and this time a slow warm-up token (1.3 to 1.9 s against 0.35 s). Giving the engine a
+  kernel cache folder of its own (`CUDA_CACHE_PATH`), already filled by a previous run, did not change it: in every
+  process the driver wrote 64 new kernel entries to the cache, with the same sizes from one process to the next but
+  under new names, whatever the folder. The 128K and 256K passes of that morning took their usual time. The cause is
+  not known.
 - **Below 150 tokens** prompts are fed token by token. At 1,020 tokens the pass is already 3.2 times faster to the
   first token than token steps (17 GiB, 1.0); the crossover itself was not measured on the final engine (the threshold
   comes from development measurements of an earlier token path).
@@ -382,7 +391,7 @@ about 0.2 ms per token.
   [above](#fresh-installation-learnt-statistics-and-new-topics).
 - **Context length** and the tokens right after a long prompt: see [Prompt ingestion](#prompt-ingestion) and
   [Context length](#context-length).
-- **Variation between runs** of the same configuration is under 1 % on a quiet machine (most rows above).
+- **Variation between runs** of the same configuration is under 1 % in most rows above.
 
 ## Open points
 

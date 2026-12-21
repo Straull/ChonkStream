@@ -5,7 +5,7 @@
 **72 tokens/s · 16 GB VRAM · 32 GB RAM · no speculative decoding**
 
 72.5 tokens/s is the median of 12 runs (four prompts x 3, 256 tokens each) with `--ram-gb 21 --vram-reserve-mb 256`
-on a 32 GB machine with nothing else running; **71.4 tokens/s with no option at all**. [Conditions](#benchmarks).
+on a 32 GB machine, one run at a time; **71.4 tokens/s with no option at all**. [Conditions](#benchmarks).
 
 **Only two thirds of the experts fit in memory, yet 98.7 % of expert lookups need no on-demand SSD read.**
 
@@ -39,8 +39,9 @@ download them yourself, under the model's own licence.
 32 GB DDR5-6000, Sandisk PC SN5100S 1 TB NVMe SSD, Windows 11; `nc.exe` 1.0.1; `bench\run_bench.ps1 -Profile
 standard`, 20 December 2026: 55 runs at 21 GiB (1 flagged and left out), 12 at default settings (none flagged).
 
-**Conditions:** nothing else running, 23.3 to 24.5 GiB of RAM free at the start (the suite drops any run where other
-programs used more than one CPU core). One process per run, model load excluded; expert file in use; 256 generated
+**Conditions:** one run at a time (other development work used the machine between runs and waited for each run to
+end), 23.3 to 24.5 GiB of RAM free at the start (the suite drops any run where other programs used more than one CPU
+core). One process per run, model load excluded; expert file in use; 256 generated
 tokens; fixed prompts and seeds; median (min to max). Usage statistics: those the suite's own 8 short teaching runs
 produce. "Fresh installation" = expert file already built, no usage statistics yet (without the expert file the engine
 is slower, as experts are then read from the checkpoint files; not measured). **Maximum** = `--ram-gb 21
@@ -191,7 +192,9 @@ the vendor's reference does. Not bit-exact with respect to fp32 everywhere:
 
 `nc check` compares every intermediate array with the project's own NumPy reference (final logits within 2.4e-6 of
 the largest logit); final logits agree on top-1 at all 85 positions compared with fp32 caches and 53 with FP8, a
-limited set. Details: [docs/CORRECTNESS.md](docs/CORRECTNESS.md).
+limited set. With fp32 caches they differ by at most 1.2e-4 except after one expert choice that is a near-tie
+(position 1,230 of a 2,169-token sequence, routing keys 3.3e-7 apart), where the engine picks the other expert:
+up to 1.04 after it. Details: [docs/CORRECTNESS.md](docs/CORRECTNESS.md).
 
 ## Limitations
 

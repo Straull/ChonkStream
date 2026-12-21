@@ -88,7 +88,9 @@ topic (more misses until the placement follows it); a long prompt (ingestion tim
 the expert slab fills again); and the first long prompt after a new build (about 8 s more at 4K, once, while the
 NVIDIA driver translates the GPU kernels). A first long prompt has also taken twice the usual time without a new
 build (4,113 tokens: 13.24 to 13.52 s instead of 6.65 to 6.70 s, the extra time on the host side of the pass), seen
-three times after runs with a smaller arena; the cause is not known, and the next prompt takes the normal time. Figures:
+three times after runs with a smaller arena; the next prompt took the normal time. On one later morning it lasted
+instead: every prompt of 1K to 16K tokens took 1.5 to 2.3 times the usual time, process after process, and a kernel
+cache folder of the engine's own (`CUDA_CACHE_PATH`) did not help. The cause is not known. Figures:
 [PERFORMANCE.md](PERFORMANCE.md#fresh-installation-learnt-statistics-and-new-topics).
 
 **A long prompt is very slow (minutes instead of seconds), and a line `warning: N prompt tokens fed token by token

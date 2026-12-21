@@ -79,9 +79,16 @@ engine (36 engine runs, 15 minutes, every check PASS):
 |---|---|
 | Perplexity, 11 texts (English, French, code, mathematics, conversation, technical text), 5,300 scored tokens | fp32 caches: 4.555 (mean NLL 1.5163); FP8 caches: 4.558 (1.5169) |
 | FP8 against fp32 caches | top-1 agreement 98.53 %; mean KL 0.0016 nats, max 0.037 (667 full rows); NLL +0.0006 nats per token |
-| Engine against the NumPy reference, final logits | fp32 caches: top-1 agrees at 85 of 85 positions (3 distinct sequences up to 2,169 tokens), largest difference 1.04 (on the 2,169-token sequence beyond position 1,023; at most 1.2e-4 up to it); FP8 caches: 53 of 53 (one 53-token sequence), 0.018 |
+| Engine against the NumPy reference, final logits | fp32 caches: top-1 agrees at 85 of 85 positions (3 distinct sequences up to 2,169 tokens), largest difference 1.2e-4 before position 1,230 of the 2,169-token sequence, where one expert choice is a near-tie, and up to 1.04 after it (below); FP8 caches: 53 of 53 (one 53-token sequence), 0.018 |
 | Exactness (55 full logit rows, SHA-256) | identical in a second process, at `--ram-gb 6`, at `--vram-gb 2` and with the expert file off; with 12-bit packing on: largest difference 2.5e-5, same top-1 at 55 of 55 |
 | Determinism (`nc run`, seed 1234, 64 tokens, at 12, 12 and 6 GiB) | identical ids |
+
+On the 2,169-token sequence with fp32 caches, the engine and the reference differ in one of their 60,732 expert
+choices: at position 1,230, in block 18 (counted from 0), the reference's 10th and 11th best experts have routing keys
+3.3e-7 apart (0.281429201 and 0.281428874), and the engine selects the 11th instead of the 10th. The later logits move
+with it (0.12 at position 1,279, 1.04 at position 2,153), top-1 unchanged. With the engine's choice imposed on the reference at that one place,
+the engine agrees with it within 1.2e-4 at all 49 full rows compared, with the same top-1. The engine's own key values
+at that position cannot be read for a long sequence with 1.0.1, so its rounding difference there is not measured.
 
 The comparison with the reference is a spot check of the final logits on a limited number of positions, not a broad
 validation. With FP8 caches, a long sequence was reported but not judged: after one rounding flip the FP8 values

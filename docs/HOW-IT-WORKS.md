@@ -69,7 +69,7 @@ usage file decides which ones are worth memory.
   `--vram-reserve-mb 256`), and the attention caches, which grow with the context.
 - **CPU and RAM:** routing, sampler, tokenizer and scheduler; the arena (by default the available RAM minus 3 GB)
   with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores; the embedding table. With the
-  default arena on the 32 GB test machine (21.1 to 21.5 GiB with nothing else running), 6,765 to 6,915 experts are in
+  default arena on the 32 GB test machine (21.1 to 21.5 GiB in the measured runs), 6,765 to 6,915 experts are in
   RAM.
 - **NVMe SSD:** `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one 3.3 MB read.
 
