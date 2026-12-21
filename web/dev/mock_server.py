@@ -18,6 +18,7 @@ The answer depends on the LAST user message (for tests):
   "!cut"     -> the stream stops without a finish reason or [DONE] (a cut connection)
   "!length"  -> finish_reason "length" after a few tokens    "!think" -> a long reasoning part
   "!slow"    -> a slow ingestion with progress comments      "!table" -> markdown with a table and code
+  "!rich"    -> every Markdown construct the page renders
   anything else -> a short reasoning part and an answer that quotes the message
 With a temperature above 0 the answer ends with a few words drawn from the seed, so two seeds give two answers.
 "continue": true resumes the canned answer after the partial one (usage.engine.continue "state" when the previous
@@ -154,12 +155,100 @@ def answer_for(text, seed=None, temp=0.0):
     return r, c
 
 
+RICH = """# Heading one
+## Heading two
+### Heading three
+#### Heading four
+
+A paragraph with **bold**, *italic*, ~~struck~~, `code`, a [safe link](https://example.org/docs?a=1), an autolink
+<https://example.com>, a bare www.example.net/page, a mailto [mail](mailto:someone@example.org) and a refused
+[script link](javascript:alert(1)) and [data link](data:text/html,hi). snake_case_name stays as it is.
+
+1. First item
+   - nested bullet with `code`
+   - another one
+     1. deeper ordered
+2. Second item
+3. Third item
+
+- [x] done task
+- [ ] open task
+
+> A quote with **bold**
+> > and a nested quote
+
+| Left | Centre | Right |
+|:-----|:------:|------:|
+| a \\| pipe | `x|y` | 1.5 |
+| b | c | 22 |
+
+---
+
+```cpp
+#include <cstdio>
+// a comment
+template <typename T> static int add(T a, T b) { return a + b + 0x1F; }
+int main() { std::printf("%d\\n", add(2, 3)); return 0; }
+```
+
+```python
+@decorator
+def f(x: int) -> str:
+    \"\"\"Doc string.\"\"\"
+    return f"{x}" if x > 1 else None  # comment
+```
+
+```js
+const a = `template ${1 + 2}`; // note
+async function go() { return await fetch("/x").then(r => r.json()); }
+```
+
+```bash
+export NAME="world"; echo "hello $NAME" # greet
+```
+
+```powershell
+$files = Get-ChildItem -Path . | Where-Object { $_.Length -gt 1KB }  # big files
+```
+
+```json
+{"a": 1, "b": [true, false, null], "c": "text"}
+```
+
+```sql
+SELECT id, name FROM users WHERE age > 21 ORDER BY name; -- adults
+```
+
+```html
+<!-- comment --><a href="https://example.org" class="x">link &amp; text</a>
+```
+
+```diff
+--- a/file
++++ b/file
+@@ -1 +1 @@
+-old line
++new line
+```
+
+$$
+\\int_0^1 x^2 \\, dx = \\frac{1}{3}
+$$
+
+```mermaid
+graph TD; A-->B;
+```
+"""
+
+
 def answer_base(text):
     t = text.strip()
     if "!table" in t:
         return ("Let me think about the layout.", "Here is a summary:\n\n| Tier | Latency | Size |\n|---|---|---|\n"
                 "| VRAM | 0.1 ms | 12 GB |\n| RAM | 1 ms | 26 GB |\n| SSD | 8 ms | 190 GB |\n\n```python\ndef hit_rate(v, r, s):\n"
                 "    return v / (v + r + s)\n```\n\nSee the **table** above.")
+    if "!rich" in t:
+        return ("Showing every Markdown construct.", RICH)
     if "!think" in t:
         return (" ".join(LOREM * 12), "After a long thought: the answer is **42**.")
     quoted = t.replace("\n", " ")[:160]
@@ -658,7 +747,10 @@ class H(BaseHTTPRequestHandler):
                    ("..." if b < len(t) else "")
         for c in STATE["conversations"].values():
             hit = None
-            for m in c.get("messages", []):
+            t = c.get("title") or ""
+            if ql in t.lower():
+                hit = (None, snip(t, t.lower().find(ql)))
+            for m in ([] if hit else (c.get("messages") or []) + (c.get("nodes") or [])):
                 for f in ("content", "reasoning"):
                     t = m.get(f) or ""
                     p = t.lower().find(ql)
@@ -670,6 +762,19 @@ class H(BaseHTTPRequestHandler):
             if hit:
                 out.append({"kind": "conversation", "id": c["id"], "node": hit[0], "title": c.get("title", ""),
                             "snippet": hit[1], "updated": c.get("updated_at", 0)})
+        for fid, f in STATE["files"].items():
+            meta = f["meta"]
+            if not meta.get("is_text"):
+                continue
+            t = f["data"].decode("utf-8", "replace")
+            p = meta.get("name", "").lower().find(ql)
+            sn = snip(meta.get("name", ""), p) if p >= 0 else None
+            if sn is None and t.lower().find(ql) >= 0:
+                sn = snip(t, t.lower().find(ql))
+            if sn is not None:
+                out.append({"kind": "file", "id": fid, "node": None, "title": meta.get("name", ""), "snippet": sn,
+                            "updated": meta.get("created_at", 0)})
+        out.sort(key=lambda x: -x["updated"])
         return self.send(200, {"object": "list", "data": out[:int((query.get("limit") or ["50"])[0])]})
 
 

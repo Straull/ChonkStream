@@ -1109,6 +1109,119 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
   body:not(.sb-open) #sidebar { margin-left: -272px; }
   body.sb-open #sidebar { margin-left: 0; }
 }
+
+/* ------------------------------------------------------------------ High-contrast theme */
+:root[data-theme="contrast"] {
+  --bg: #000000;
+  --panel: #000000;
+  --sidebar: #000000;
+  --soft: #1a1a1a;
+  --hover: #2a2a2a;
+  --bd: #ffffff;
+  --bd2: #ffffff;
+  --fg: #ffffff;
+  --mut: #e6e6e6;
+  --acc: #ffd400;
+  --acc-soft: rgba(255, 212, 0, 0.22);
+  --user-bg: #001a40;
+  --user-bd: #ffffff;
+  --code-bg: #0d0d0d;
+  --err: #ff6b6b;
+  --ok: #5dff8f;
+  --warn: #ffd400;
+  --vram: #66b3ff;
+  --ram: #5dff8f;
+  --ssd: #ffd400;
+  --shadow: none;
+  color-scheme: dark;
+}
+:root[data-theme="contrast"] a { color: #7fd4ff; }
+:root[data-theme="contrast"] :focus-visible { outline: 3px solid #ffd400 !important; outline-offset: 2px; }
+:root[data-theme="contrast"] .md :not(pre) > code, :root[data-theme="contrast"] .code-blk { border: 1px solid #ffffff; }
+:root[data-theme="contrast"] button.primary { color: #000000; }
+:root[data-theme="contrast"] button:disabled { opacity: 0.6; }
+
+/* ------------------------------------------------------------------ Comfort: text size and line width */
+.bubble, #input { font-size: var(--msg-fs, inherit); }
+.msg-wrap, .composer, .comp-hint, .turn-note { max-width: var(--line-w, 820px); }
+.cmp-row { max-width: max(var(--line-w, 820px), 1240px); }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
+
+/* ------------------------------------------------------------------ Rich rendering */
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 14px 0 6px; font-weight: 650; line-height: 1.3; }
+.md h4 { font-size: 1em; }
+.md h5 { font-size: 0.95em; }
+.md h6 { font-size: 0.9em; color: var(--mut); }
+.md > :first-child { margin-top: 0; }
+.md a { color: var(--acc); text-decoration: underline; text-underline-offset: 2px; }
+.md hr { border: 0; border-top: 1px solid var(--bd); margin: 12px 0; }
+.md li > ul, .md li > ol { margin: 2px 0 4px; }
+.md li.task { list-style: none; margin-left: -18px; }
+.md li.task > input { margin: 0 6px 0 0; vertical-align: -1px; }
+.md blockquote > :last-child { margin-bottom: 0; }
+.tbl-wrap { overflow-x: auto; margin: 8px 0 10px; max-width: 100%; }
+.md table { border-collapse: collapse; font-size: 0.94em; }
+.md th, .md td { border: 1px solid var(--bd); padding: 4px 9px; vertical-align: top; }
+.md th { background: var(--soft); font-weight: 600; text-align: left; }
+.md tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--soft) 45%, transparent); }
+.raw-src { margin: 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12.8px; overflow-wrap: anywhere; }
+.msg-foot button[aria-pressed="true"] { color: var(--acc); font-weight: 600; }
+.hl-k { color: #a626a4; } .hl-t { color: #b76b01; } .hl-s { color: #50a14f; } .hl-c { color: #8a8f98; font-style: italic; }
+.hl-n { color: #986801; } .hl-f { color: #4078f2; } .hl-p { color: #c18401; } .hl-v { color: #e45649; }
+.hl-add { color: #2f8a3a; background: rgba(47, 138, 58, 0.10); } .hl-del { color: #c0392b; background: rgba(192, 57, 43, 0.10); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .hl-k { color: #c678dd; } :root:not([data-theme="light"]) .hl-t { color: #e5c07b; }
+  :root:not([data-theme="light"]) .hl-s { color: #98c379; } :root:not([data-theme="light"]) .hl-c { color: #7f848e; }
+  :root:not([data-theme="light"]) .hl-n { color: #d19a66; } :root:not([data-theme="light"]) .hl-f { color: #61afef; }
+  :root:not([data-theme="light"]) .hl-p { color: #e5c07b; } :root:not([data-theme="light"]) .hl-v { color: #e06c75; }
+  :root:not([data-theme="light"]) .hl-add { color: #98c379; } :root:not([data-theme="light"]) .hl-del { color: #e06c75; }
+}
+:root[data-theme="dark"] .hl-k, :root[data-theme="contrast"] .hl-k { color: #c678dd; }
+:root[data-theme="dark"] .hl-t, :root[data-theme="contrast"] .hl-t { color: #e5c07b; }
+:root[data-theme="dark"] .hl-s, :root[data-theme="contrast"] .hl-s { color: #98c379; }
+:root[data-theme="dark"] .hl-c { color: #7f848e; } :root[data-theme="contrast"] .hl-c { color: #cfcfcf; }
+:root[data-theme="dark"] .hl-n, :root[data-theme="contrast"] .hl-n { color: #d19a66; }
+:root[data-theme="dark"] .hl-f, :root[data-theme="contrast"] .hl-f { color: #61afef; }
+:root[data-theme="dark"] .hl-p, :root[data-theme="contrast"] .hl-p { color: #e5c07b; }
+:root[data-theme="dark"] .hl-v, :root[data-theme="contrast"] .hl-v { color: #e06c75; }
+:root[data-theme="dark"] .hl-add, :root[data-theme="contrast"] .hl-add { color: #98c379; }
+:root[data-theme="dark"] .hl-del, :root[data-theme="contrast"] .hl-del { color: #e06c75; }
+
+/* ------------------------------------------------------------------ Slash menu, prompt library, search, shortcuts */
+.composer { position: relative; }
+#slash-menu { position: absolute; left: 8px; right: 8px; bottom: 100%; margin-bottom: 6px; z-index: 35; background: var(--panel); border: 1px solid var(--bd); border-radius: 10px; box-shadow: var(--shadow); max-height: 46vh; overflow-y: auto; padding: 4px; }
+#slash-menu[hidden] { display: none; }
+.slash-item { display: flex; gap: 10px; align-items: baseline; padding: 6px 9px; border-radius: 7px; cursor: pointer; font-size: 13px; }
+.slash-item code { font-family: var(--mono); font-size: 12.5px; color: var(--acc); min-width: 110px; }
+.slash-item[aria-selected="true"] { background: var(--acc-soft); }
+.slash-empty { padding: 8px 10px; font-size: 12.5px; color: var(--mut); }
+.lib-row { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--bd); }
+.lib-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lib-meta code { font-family: var(--mono); font-size: 12px; color: var(--acc); }
+.lib-row button { padding: 3px 9px; font-size: 12px; }
+#lib-editor { border-top: 1px solid var(--bd); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+#lib-editor[hidden] { display: none; }
+#lp-text { min-height: 120px; font-family: var(--mono); font-size: 12.5px; }
+#fill-preview { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--bd); border-radius: 8px; white-space: pre-wrap; max-height: 30vh; overflow: auto; font-size: 13px; }
+.lp-err { color: var(--err); font-size: 12.5px; min-height: 1em; }
+#fs-list { display: flex; flex-direction: column; gap: 6px; }
+.fs-row { padding: 8px 10px; border: 1px solid var(--bd); border-radius: 9px; cursor: pointer; }
+.fs-row:hover, .fs-row:focus { border-color: var(--acc); }
+.fs-top { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+.fs-top .spacer { flex: 1; }
+.fs-top .tag { font-size: 10.5px; padding: 0 6px; border: 1px solid var(--bd); border-radius: 999px; color: var(--mut); }
+.snip { font-size: 12.5px; color: var(--mut); margin-top: 3px; overflow-wrap: anywhere; }
+.snip mark, #rp-body mark { background: var(--acc-soft); color: var(--fg); border-radius: 3px; padding: 0 1px; }
+.msg-wrap.flash .bubble { outline: 3px solid var(--acc); outline-offset: 2px; }
+.keys { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; font-size: 13px; margin: 0; }
+.keys dt { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+.keys dd { margin: 0; color: var(--mut); }
+kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; background: var(--soft); }
+#btn-freeze { padding: 1px 7px; font-size: 11.5px; color: var(--mut); }
+#btn-freeze.on { color: var(--acc); font-weight: 600; border-color: var(--acc); }
+.sb-search { display: flex; gap: 4px; align-items: center; }
+.sb-search input { flex: 1; min-width: 0; }
+#btn-search-all { padding: 3px 7px; font-size: 11.5px; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -1136,7 +1249,8 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
       <span id="conv-sec-label">Conversations</span>
     </div>
     <div class="sb-search">
-      <input type="text" id="conv-search" placeholder="Search chats..." autocomplete="off">
+      <input type="text" id="conv-search" placeholder="Search chats..." aria-label="Filter the chat list" autocomplete="off">
+      <button class="btn" id="btn-search-all" title="Search all conversations, reasoning and project files (Ctrl+Shift+F)">Search all</button>
     </div>
     <div class="conv-list" id="conv-list"></div>
 
@@ -1169,6 +1283,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
           <option value="max">Effort: max</option>
         </select>
         <button class="btn" id="btn-rpane" aria-pressed="false" aria-controls="rpane" title="Show the reasoning in a side pane, live while the model thinks">Reasoning</button>
+        <button class="icon" id="btn-keys" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
         <button class="icon" id="btn-settings" title="Settings" aria-label="Settings">&#9881;</button>
       </div>
     </header>
@@ -1206,6 +1321,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
 
     <div id="composer-wrap">
       <div class="composer">
+        <div id="slash-menu" role="listbox" aria-label="Commands" hidden></div>
         <div id="pending-atts"></div>
         <div id="vision-warn">The loaded model does not have a vision encoder. Remove attached images to send text.</div>
         <div class="comp-note" id="branch-warn" role="status" hidden><span id="branch-warn-text"></span><button id="branch-warn-x" aria-label="Dismiss">&times;</button></div>
@@ -1214,7 +1330,8 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
           <input type="file" id="file-picker" multiple style="display:none;">
           <button class="icon" id="btn-attach" title="Attach files or images (or drag & drop / paste)" aria-label="Attach files">&#128206;</button>
           <button class="icon" id="btn-compare" title="Compare two answers: two seeds or two settings, side by side" aria-label="Compare two answers">&#8644;</button>
-          <textarea id="input" rows="1" placeholder="Message ChonkStream... (drop files or paste images)"></textarea>
+          <button class="icon" id="btn-prompts" title="Prompt library (/prompts)" aria-label="Prompt library">/</button>
+          <textarea id="input" rows="1" placeholder="Message ChonkStream... (drop files or paste images)" role="combobox" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false" aria-label="Message"></textarea>
           <button class="btn" id="btn-stop" disabled style="display:none;">Stop</button>
           <button class="primary" id="btn-send">Send</button>
         </div>
@@ -1222,6 +1339,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
       <div class="comp-hint">
         <span id="comp-status">Enter to send · Shift+Enter for a new line · Esc stops</span>
         <span style="flex:1"></span>
+        <button class="btn" id="btn-freeze" type="button" aria-pressed="false" title="Keep the view still while the answer is written (F8)">Freeze scroll</button>
         <span id="cost-preview"></span>
         <button id="ctx-meter" type="button" aria-expanded="false" aria-controls="ctx-pop" title="Context used by this conversation and your draft">
           <span class="bar"><span id="ctx-bar"></span></span><span id="ctx-text"></span>
@@ -1329,6 +1447,42 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
         <option value="auto">System</option>
         <option value="light">Light</option>
         <option value="dark">Dark</option>
+        <option value="contrast">High contrast</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-lang">Language</label>
+      <select id="s-lang">
+        <option value="auto">Browser language</option>
+        <option value="en">English</option>
+        <option value="fr">Fran&ccedil;ais</option>
+      </select>
+      <span class="hint-txt">The page reloads to apply the language.</span>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="s-fs">Text size</label>
+        <select id="s-fs">
+          <option value="">Default</option>
+          <option value="13">13 px</option><option value="15">15 px</option><option value="16">16 px</option>
+          <option value="18">18 px</option><option value="20">20 px</option><option value="22">22 px</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="s-lw">Line width</label>
+        <select id="s-lw">
+          <option value="narrow">Narrow</option>
+          <option value="">Default</option>
+          <option value="wide">Wide</option>
+          <option value="full">Full window</option>
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label for="s-announce">Screen reader announcements</label>
+      <select id="s-announce">
+        <option value="short">Short: "Answer ready"</option>
+        <option value="full">Full: the whole answer, once</option>
       </select>
     </div>
     <div class="check-row">
@@ -1457,6 +1611,105 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
   </div>
 </div>
 
+<!-- Prompt library -->
+<div class="modal" id="lib-modal" role="dialog" aria-modal="true" aria-labelledby="lib-title">
+  <div class="modal-card" style="width:640px;">
+    <div class="modal-head">
+      <span id="lib-title">Prompt library</span>
+      <button class="icon" id="lib-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <span class="hint-txt">Type /command in the message box to use a prompt. {{name}} in the text asks for a value.</span>
+      <span class="hint-txt" id="lib-store"></span>
+      <div id="lib-list"></div>
+      <div id="lib-editor" hidden>
+        <b id="lp-head">New prompt</b>
+        <div class="field-row">
+          <div class="field"><label for="lp-name">Name</label><input id="lp-name" type="text" maxlength="120" autocomplete="off"></div>
+          <div class="field"><label for="lp-cmd">Command</label><input id="lp-cmd" type="text" maxlength="40" placeholder="explain-code" autocomplete="off"></div>
+        </div>
+        <div class="field"><label for="lp-text">Text</label><textarea id="lp-text" placeholder="Explain this {{language}} code step by step:&#10;{{code}}"></textarea></div>
+        <div class="lp-err" id="lp-err" role="alert"></div>
+        <div class="edit-row">
+          <button class="danger" id="lp-del" hidden>Delete</button>
+          <span class="spacer" style="flex:1"></span>
+          <button class="btn" id="lp-cancel">Cancel</button>
+          <button class="primary" id="lp-save">Save</button>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="lp-new">New prompt</button>
+      <div class="spacer"></div>
+      <button class="btn" id="lib-done">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Fill the variables of a prompt -->
+<div class="modal" id="fill-modal" role="dialog" aria-modal="true" aria-labelledby="fill-title">
+  <div class="modal-card" style="width:600px;">
+    <div class="modal-head">
+      <span><span>Fill in the prompt</span>: <span id="fill-title" class="no-i18n"></span></span>
+      <button class="icon" id="fill-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div id="fill-fields"></div>
+      <div class="field">
+        <label>Preview (what will be put in the message box)</label>
+        <pre id="fill-preview"></pre>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="hint-txt">Ctrl+Enter</span>
+      <div class="spacer"></div>
+      <button class="btn" id="fill-cancel">Cancel</button>
+      <button class="primary" id="fill-ok">Insert</button>
+    </div>
+  </div>
+</div>
+
+<!-- Full-text search -->
+<div class="modal" id="search-modal" role="dialog" aria-modal="true" aria-labelledby="fs-title">
+  <div class="modal-card" style="width:680px;">
+    <div class="modal-head">
+      <span id="fs-title">Search everything</span>
+      <button class="icon" id="fs-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <input type="search" id="fs-q" placeholder="Search conversations, reasoning and files" aria-label="Search conversations, reasoning and files" autocomplete="off">
+      <div class="hint-txt" id="fs-status" role="status"></div>
+      <div id="fs-list"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Keyboard shortcuts -->
+<div class="modal" id="keys-modal" role="dialog" aria-modal="true" aria-labelledby="keys-title">
+  <div class="modal-card" style="width:560px;">
+    <div class="modal-head">
+      <span id="keys-title">Keyboard shortcuts</span>
+      <button class="icon" id="keys-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <dl class="keys">
+        <dt><kbd>Enter</kbd></dt><dd>Send the message</dd>
+        <dt><kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>New line</dd>
+        <dt><kbd>Esc</kbd></dt><dd>Stop the answer, or close a dialog</dd>
+        <dt><kbd>/</kbd></dt><dd>Slash commands and saved prompts</dd>
+        <dt><kbd>&#8593;</kbd> <kbd>&#8595;</kbd></dt><dd>Move in the command list, then Enter or Tab</dd>
+        <dt><kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Filter the chat list</dd>
+        <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd></dt><dd>Search all conversations, reasoning and project files</dd>
+        <dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Send an edited message</dd>
+        <dt><kbd>F8</kbd></dt><dd>Freeze or release scrolling</dd>
+        <dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>Next and previous match in the reasoning</dd>
+        <dt><kbd>?</kbd></dt><dd>This list</dd>
+      </dl>
+      <span class="hint-txt">Tab and Shift+Tab move between controls; Enter or Space activates them.</span>
+    </div>
+  </div>
+</div>
+
 <!-- Image lightbox -->
 <div id="lightbox" title="Click to close">
   <img id="lb-img" alt="Preview">
@@ -1522,7 +1775,15 @@ const state = {
   engineHeld: null,          // {conv, ids}: the path of the last request (what the engine holds)
   cmpArm: null,              // {a:{s,label}, b:{s,label}}: the next message is answered twice
   cmpRunning: null,          // {group, parent}: a comparison is running
-  rp: { nodeId: "", live: false, text: null, q: null, cur: 0, count: 0 }   // reasoning pane
+  rp: { nodeId: "", live: false, text: null, q: null, cur: 0, count: 0 },  // reasoning pane
+  prompts: [],               // the prompt library
+  promptsApi: true,          // false: /api/prompts is missing, prompts live in localStorage
+  libEditing: "",
+  fillPrompt: null,
+  slash: null,               // {items, cur}: the open slash-command menu
+  searchSeq: 0,
+  scrollFrozen: false,       // the view does not follow new text
+  rawNodes: new Set()        // answers shown as Markdown source
 };
 
 // ------------------------------------------------------------------ Helpers
@@ -1598,9 +1859,9 @@ function copyText(text, button, done) {
   navigator.clipboard.writeText(text).then(() => {
     if (!button) return;
     const old = button.textContent;
-    button.textContent = done || "Copied";
+    button.textContent = t(done || "Copied");
     setTimeout(() => { button.textContent = old; }, 1200);
-  }).catch(() => { if (button) button.textContent = "Copy failed"; });
+  }).catch(() => { if (button) button.textContent = t("Copy failed"); });
 }
 function blobToDataUrl(blob) {
   return new Promise((res, rej) => {
@@ -1655,7 +1916,7 @@ function loadPrefs() {
   const ef = localStorage.getItem("cs_effort") || "high";
   $("effort").value = ["low", "high", "max"].includes(ef) ? ef : "high";
   const th = localStorage.getItem("cs_theme") || "auto";
-  $("s-theme").value = ["auto", "light", "dark"].includes(th) ? th : "auto";
+  $("s-theme").value = ["auto", "light", "dark", "contrast"].includes(th) ? th : "auto";
   applyTheme($("s-theme").value);
   const tel = localStorage.getItem("cs_tel") !== "0";
   $("s-tel").checked = tel;
@@ -1676,7 +1937,7 @@ function savePrefs() {
   localStorage.setItem("cs_tel", $("s-tel").checked ? "1" : "0");
 }
 function applyTheme(t) {
-  if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+  if (t === "light" || t === "dark" || t === "contrast") document.documentElement.setAttribute("data-theme", t);
   else document.documentElement.removeAttribute("data-theme");
 }
 
@@ -1998,96 +2259,398 @@ async function migrateOldChats() {
   return made;
 }
 
-// ------------------------------------------------------------------ Safe Markdown renderer (DOM only, zero innerHTML)
+// ------------------------------------------------------------------ Rich Markdown renderer (DOM only, zero innerHTML)
+// Own small renderer: headings, paragraphs, emphasis, links (http, https and mailto only), tables, nested and task
+// lists, quotes, rules, fenced code with a light highlighter. TeX and diagrams are shown as labelled code blocks.
+function safeHref(url) {
+  url = String(url || "").trim();
+  if (/^www\./i.test(url)) url = "https://" + url;
+  if (!/^(https?:\/\/|mailto:)/i.test(url)) return null;
+  try {
+    const u = new URL(url);
+    return ["http:", "https:", "mailto:"].includes(u.protocol) ? u.href : null;
+  } catch (_) { return null; }
+}
+function mdLink(parent, href, textFn) {
+  const a = el("a");
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  textFn(a);
+  parent.appendChild(a);
+}
+const INLINE_RE = new RegExp([
+  "\\\\([\\\\`*_{}\\[\\]()#+\\-.!~|<>$])",                                     // 1 escape
+  "(`+)([\\s\\S]+?)\\2(?!`)",                                                    // 2,3 code span
+  "(!?)\\[((?:[^\\[\\]\\\\]|\\\\.|\\[[^\\]]*\\])*)\\]\\(\\s*<?([^\\s<>()]*(?:\\([^\\s<>()]*\\)[^\\s<>()]*)*)>?(?:\\s+\"[^\"]*\")?\\s*\\)", // 4,5,6 link / image
+  "<((?:https?:\\/\\/|mailto:)[^\\s<>]+)>",                                      // 7 autolink
+  "((?:https?:\\/\\/|www\\.)[^\\s<>]*[^\\s<>.,;:!?\"')\\]*_])",                  // 8 bare URL
+  "(\\*\\*|__)(?=\\S)([\\s\\S]*?\\S)\\9",                                        // 9,10 strong
+  "~~(?=\\S)([\\s\\S]*?\\S)~~",                                                  // 11 strike
+  "(\\*|_)(?=[^\\s*_])([\\s\\S]*?[^\\s\\\\])\\12(?![*\\w])"                       // 12,13 emphasis
+].join("|"), "g");
 function renderInline(parent, text) {
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  const re = new RegExp(INLINE_RE.source, "g");
   let last = 0, m;
+  const plain = s => { if (s) parent.appendChild(document.createTextNode(s)); };
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
-    const tok = m[0];
-    if (tok.startsWith("`")) parent.appendChild(el("code", "", tok.slice(1, -1)));
-    else if (tok.startsWith("**")) parent.appendChild(el("strong", "", tok.slice(2, -2)));
-    else parent.appendChild(el("em", "", tok.slice(1, -1)));
+    if ((m[9] === "__" || m[12] === "_") && m.index > 0 && /\w/.test(text[m.index - 1])) {   // snake_case is not emphasis
+      re.lastIndex = m.index + 1;
+      continue;
+    }
+    plain(text.slice(last, m.index));
+    if (m[1] !== undefined) plain(m[1]);
+    else if (m[2] !== undefined) parent.appendChild(el("code", "", m[3].length > 2 && m[3][0] === " " && m[3].endsWith(" ") ? m[3].slice(1, -1) : m[3]));
+    else if (m[5] !== undefined) {
+      const href = safeHref(m[6]);
+      const label = m[4] ? (m[5] ? "image: " + m[5] : "image") : m[5];
+      if (href) mdLink(parent, href, a => (m[4] ? a.appendChild(document.createTextNode(label)) : renderInline(a, label)));
+      else if (m[4]) plain("[" + label + "]");
+      else renderInline(parent, label);             // a link with a refused scheme keeps only its text
+    } else if (m[7] !== undefined || m[8] !== undefined) {
+      const u = m[7] || m[8], href = safeHref(u);
+      if (href) mdLink(parent, href, a => { a.textContent = u; }); else plain(m[0]);
+    } else if (m[10] !== undefined) { const s = el("strong"); renderInline(s, m[10]); parent.appendChild(s); }
+    else if (m[11] !== undefined) { const s = el("del"); renderInline(s, m[11]); parent.appendChild(s); }
+    else if (m[13] !== undefined) { const s = el("em"); renderInline(s, m[13]); parent.appendChild(s); }
     last = re.lastIndex;
   }
-  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  plain(text.slice(last));
 }
 
+// ---- light syntax highlighter: comments, strings, numbers, keywords, types; one pass, no backtracking
+const HL_C_KW = "if else for while do switch case default break continue return goto sizeof typedef struct union enum static const extern " +
+  "volatile inline register auto signed unsigned void";
+const HL_LANGS = (() => {
+  const L = {};
+  const def = (names, spec) => { for (const n of names.split(" ")) L[n] = spec; };
+  const cFam = { lc: ["//"], bc: [["/*", "*/"]], q: "\"'", pre: true };
+  def("c h", Object.assign({}, cFam, { kw: HL_C_KW, ty: "int char short long float double bool size_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t NULL true false" }));
+  def("cpp c++ cc cxx hpp hxx cuda cu", Object.assign({}, cFam, { kw: HL_C_KW + " class public private protected virtual override final template typename " +
+    "namespace using new delete this operator friend constexpr consteval noexcept nullptr static_cast dynamic_cast reinterpret_cast const_cast " +
+    "try catch throw decltype mutable explicit co_await co_return __global__ __device__ __host__ __shared__ __restrict__",
+    ty: "int char short long float double bool size_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t std string vector map " +
+    "unique_ptr shared_ptr true false half float2 float4 dim3" }));
+  def("java kotlin kt scala", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'", kw: "abstract class extends implements interface public private protected static final " +
+    "new return if else for while do switch case default break continue try catch finally throw throws import package this super void " +
+    "synchronized instanceof enum record var val fun when object override", ty: "int long short byte char boolean float double String true false null" });
+  def("cs csharp c#", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'", pre: true, kw: "abstract class struct interface public private protected internal static " +
+    "readonly const new return if else for foreach in while do switch case default break continue try catch finally throw using namespace this " +
+    "base void virtual override sealed async await var get set record ref out is as", ty: "int long short byte char bool float double decimal string object true false null" });
+  def("js javascript mjs jsx ts typescript tsx json5", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'`", kw: "var let const function return if else for while do switch " +
+    "case default break continue new delete typeof instanceof in of class extends super this import export from as async await yield try catch " +
+    "finally throw interface type enum implements public private protected readonly declare namespace keyof",
+    ty: "true false null undefined NaN Infinity number string boolean any unknown never void object" });
+  def("go golang", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'`", kw: "break case chan const continue default defer else fallthrough for func go goto if " +
+    "import interface map package range return select struct switch type var", ty: "int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 float32 " +
+    "float64 string bool byte rune error true false nil iota" });
+  def("rust rs", { lc: ["//"], bc: [["/*", "*/"]], q: "\"", kw: "as async await break const continue crate dyn else enum extern fn for if impl in let loop " +
+    "match mod move mut pub ref return self Self static struct super trait type unsafe use where while", ty: "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 " +
+    "u128 usize f32 f64 bool char str String Vec Option Result Some None Ok Err Box true false" });
+  def("python py python3", { lc: ["#"], q: "\"'", tq: true, kw: "and as assert async await break class continue def del elif else except finally for " +
+    "from global if import in is lambda nonlocal not or pass raise return try while with yield match case", ty: "True False None self int float str " +
+    "bool list dict set tuple bytes print len range", deco: true });
+  def("bash sh shell zsh console", { lc: ["#"], q: "\"'", vars: true, kw: "if then else elif fi for while until do done case esac in function return " +
+    "export local readonly unset shift exit break continue source alias echo cd set", ty: "true false" });
+  def("powershell ps1 pwsh ps", { lc: ["#"], bc: [["<#", "#>"]], q: "\"'", vars: true, ci: true, kw: "if else elseif foreach for while do until switch " +
+    "function param return break continue try catch finally throw begin process end in exit", ty: "$true $false $null" });
+  def("sql mysql postgres postgresql sqlite", { lc: ["--"], bc: [["/*", "*/"]], q: "'\"", ci: true, kw: "select from where and or not insert into values " +
+    "update set delete create table drop alter add index primary key foreign references join left right inner outer full on group by order " +
+    "having limit offset as distinct union all case when then else end exists in is null like between with returning view", ty: "int integer " +
+    "bigint text varchar char boolean real float double date timestamp true false" });
+  def("json", { q: "\"", ty: "true false null" });
+  def("yaml yml", { lc: ["#"], q: "\"'", ty: "true false null yes no on off", keys: true });
+  def("toml ini cfg conf", { lc: ["#", ";"], q: "\"'", ty: "true false", keys: true });
+  def("css scss less", { bc: [["/*", "*/"]], lc: [], q: "\"'", kw: "important media import keyframes from to supports font-face", css: true });
+  def("diff patch", { diff: true });
+  def("html xml svg xhtml vue", { ml: true });
+  return L;
+})();
+function hlSpan(parent, cls, text) {
+  if (!text) return;
+  if (!cls) { parent.appendChild(document.createTextNode(text)); return; }
+  parent.appendChild(el("span", "hl-" + cls, text));
+}
+function highlightMarkup(code, out) {
+  const re = /(<!--[\s\S]*?(?:-->|$))|(<\/?)([\w:.-]+)((?:\s+[\w:.@-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?>)?|(&\w+;)/g;
+  let last = 0, m;
+  while ((m = re.exec(code)) !== null) {
+    hlSpan(out, "", code.slice(last, m.index));
+    if (m[1]) hlSpan(out, "c", m[1]);
+    else if (m[6]) hlSpan(out, "n", m[6]);
+    else {
+      hlSpan(out, "p", m[2]);
+      hlSpan(out, "k", m[3]);
+      const attrs = m[4] || "";
+      const ar = /([\w:.@-]+)(\s*=\s*)?("[^"]*"|'[^']*'|[^\s>]+)?/g;
+      let al = 0, a;
+      while ((a = ar.exec(attrs)) !== null) {
+        if (!a[0]) { ar.lastIndex++; continue; }
+        hlSpan(out, "", attrs.slice(al, a.index));
+        hlSpan(out, "t", a[1]);
+        hlSpan(out, "", a[2] || "");
+        hlSpan(out, "s", a[3] || "");
+        al = ar.lastIndex;
+      }
+      hlSpan(out, "", attrs.slice(al));
+      hlSpan(out, "p", m[5] || "");
+    }
+    last = re.lastIndex;
+    if (m[0] === "") re.lastIndex++;
+  }
+  hlSpan(out, "", code.slice(last));
+}
+function highlightInto(code, lang, out) {
+  const spec = HL_LANGS[String(lang || "").toLowerCase()];
+  if (!spec || code.length > 200000) { out.textContent = code; return; }
+  if (spec.ml) { highlightMarkup(code, out); return; }
+  if (spec.diff) {
+    for (const line of code.split("\n")) {
+      const c = /^(\+\+\+|---|@@)/.test(line) ? "p" : line[0] === "+" ? "add" : line[0] === "-" ? "del" : "";
+      hlSpan(out, c, line); out.appendChild(document.createTextNode("\n"));
+    }
+    if (out.lastChild) out.removeChild(out.lastChild);
+    return;
+  }
+  const kwSet = new Set((spec.kw || "").split(" ").filter(Boolean).map(w => spec.ci ? w.toLowerCase() : w));
+  const tySet = new Set((spec.ty || "").split(" ").filter(Boolean).map(w => spec.ci ? w.toLowerCase() : w));
+  const n = code.length;
+  let i = 0, buf = "", lineStart = true;
+  const flush = () => { if (buf) { out.appendChild(document.createTextNode(buf)); buf = ""; } };
+  const emit = (cls, s) => { flush(); hlSpan(out, cls, s); };
+  while (i < n) {
+    const ch = code[i];
+    if (ch === "\n") { buf += ch; i++; lineStart = true; continue; }
+    if (lineStart && (ch === " " || ch === "\t")) { buf += ch; i++; continue; }
+    const atStart = lineStart;
+    lineStart = false;
+    let hit = false;
+    for (const [a, b] of spec.bc || []) {
+      if (code.startsWith(a, i)) { let e = code.indexOf(b, i + a.length); e = e < 0 ? n : e + b.length; emit("c", code.slice(i, e)); i = e; hit = true; break; }
+    }
+    if (hit) continue;
+    if ((spec.lc || []).some(p => code.startsWith(p, i)) && !(ch === "#" && spec.vars && code[i - 1] === "$")) {
+      let e = code.indexOf("\n", i); if (e < 0) e = n;
+      emit("c", code.slice(i, e)); i = e; continue;
+    }
+    if (spec.pre && atStart && ch === "#") { let e = code.indexOf("\n", i); if (e < 0) e = n; emit("p", code.slice(i, e)); i = e; continue; }
+    if (spec.deco && ch === "@" && /[A-Za-z_]/.test(code[i + 1] || "")) {
+      const m = /^@[\w.]+/.exec(code.slice(i, i + 200)); emit("p", m[0]); i += m[0].length; continue;
+    }
+    if ((spec.q || "").includes(ch)) {
+      if (spec.tq && code.startsWith(ch.repeat(3), i)) {
+        let e = code.indexOf(ch.repeat(3), i + 3); e = e < 0 ? n : e + 3;
+        emit("s", code.slice(i, e)); i = e; continue;
+      }
+      let e = i + 1;
+      while (e < n && code[e] !== ch && !(code[e] === "\n" && ch !== "`")) e += code[e] === "\\" && !(spec.ci && ch === "'") ? 2 : 1;
+      e = Math.min(n, e + 1);
+      emit(spec.keys && code[e] === ":" ? "t" : "s", code.slice(i, e)); i = e; continue;
+    }
+    if (spec.vars && ch === "$" && /[\w{(?@!#*-]/.test(code[i + 1] || "")) {
+      const m = /^\$(\{[^}\n]*\}|\([^)\n]*\)|[\w:]+|[?@!#*-])/.exec(code.slice(i, i + 200));
+      if (m) { const w = m[0]; emit(tySet.has(spec.ci ? w.toLowerCase() : w) ? "t" : "v", w); i += w.length; continue; }
+    }
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(code[i + 1] || ""))) {
+      if (!/[\w$]/.test(code[i - 1] || "")) {
+        const m = /^(0[xX][0-9a-fA-F_]+|0[bB][01_]+|(\d[\d_]*\.?\d*|\.\d+)([eE][+-]?\d+)?)[a-zA-Z]*/.exec(code.slice(i, i + 80));
+        emit("n", m[0]); i += m[0].length; continue;
+      }
+    }
+    if (/[A-Za-z_$@\-]/.test(ch) || ch.charCodeAt(0) > 127) {
+      const m = (spec.css ? /^[\w$@-]+/ : /^[\w$]+/).exec(code.slice(i, i + 200));
+      if (m) {
+        const w = m[0], k = spec.ci ? w.toLowerCase() : w;
+        let cls = kwSet.has(k) ? "k" : tySet.has(k) ? "t" : "";
+        if (!cls && spec.keys && atStart && /^\s*[:=]/.test(code.slice(i + w.length, i + w.length + 40))) cls = "t";
+        if (!cls && spec.css && /^\s*:/.test(code.slice(i + w.length, i + w.length + 20))) cls = "t";
+        if (!cls && !spec.css && code[i + w.length] === "(") cls = "f";
+        if (cls) emit(cls, w); else buf += w;
+        i += w.length; continue;
+      }
+    }
+    buf += ch; i++;
+  }
+  flush();
+}
+const HL_ALIAS = { math: "math (TeX)", latex: "math (TeX)", tex: "math (TeX)", katex: "math (TeX)", mermaid: "diagram (Mermaid)",
+  dot: "diagram (Graphviz)", graphviz: "diagram (Graphviz)", plantuml: "diagram (PlantUML)" };
+function codeBlock(container, lang, codeText) {
+  const blk = el("div", "code-blk");
+  const hd = el("div", "code-head");
+  const cp = btn(t("Copy"), () => copyText(codeText, cp), t("Copy this code"));
+  const label = HL_ALIAS[lang.toLowerCase()] || lang || "code";
+  hd.appendChild(el("span", "", label));
+  hd.appendChild(cp);
+  const pre = el("pre");
+  pre.tabIndex = 0;
+  const code = el("code");
+  highlightInto(codeText, lang, code);
+  pre.appendChild(code);
+  blk.appendChild(hd); blk.appendChild(pre);
+  container.appendChild(blk);
+}
+
+// ---- block parser
+const MD_FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+const MD_HEAD = /^ {0,3}(#{1,6})(?:\s+(.*?))?(?:\s+#+)?\s*$/;
+const MD_HR = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const MD_LIST = /^( *)([-*+]|\d{1,9}[.)])(\s+|$)(.*)$/;
+const MD_TDELIM = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+function mdIndent(s) { const m = /^ */.exec(s.replace(/\t/g, "    ")); return m[0].length; }
+function mdCells(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const out = [];
+  let cur = "", code = false;
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k];
+    if (c === "\\" && s[k + 1] === "|") { cur += "|"; k++; continue; }
+    if (c === "`") code = !code;
+    if (c === "|" && !code) { out.push(cur.trim()); cur = ""; continue; }
+    cur += c;
+  }
+  out.push(cur.trim());
+  return out;
+}
+function mdBlockStart(lines, i) {
+  const l = lines[i];
+  return MD_FENCE.test(l) || MD_HEAD.test(l) || MD_HR.test(l) || /^ {0,3}>/.test(l) || /^ {0,3}(\$\$|\\\[)\s*$/.test(l) ||
+    (MD_LIST.test(l) && MD_LIST.exec(l)[4].trim() !== "") ||
+    (l.includes("|") && i + 1 < lines.length && MD_TDELIM.test(lines[i + 1]) && lines[i + 1].includes("-"));
+}
 function renderMarkdown(container, src) {
   container.textContent = "";
-  const lines = (src || "").replace(/\r\n/g, "\n").split("\n");
+  mdBlocks(container, (src || "").replace(/\r\n?/g, "\n").split("\n"), 0);
+}
+function mdBlocks(container, lines, depth) {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    if (line.startsWith("```")) {
-      const lang = line.slice(3).trim();
-      const codeLines = [];
+    if (!line.trim()) { i++; continue; }
+    let m = MD_FENCE.exec(line);
+    if (m) {
+      const fence = m[1], ind = mdIndent(line), codeLines = [];
       i++;
-      while (i < lines.length && !lines[i].startsWith("```")) { codeLines.push(lines[i]); i++; }
+      while (i < lines.length && !(lines[i].trim().startsWith(fence[0].repeat(fence.length)) && /^\s*[`~]+\s*$/.test(lines[i]))) {
+        codeLines.push(ind ? lines[i].replace(new RegExp("^ {0," + ind + "}"), "") : lines[i]);
+        i++;
+      }
       if (i < lines.length) i++;
-      const blk = el("div", "code-blk");
-      const hd = el("div", "code-head");
-      const codeText = codeLines.join("\n");
-      const cp = btn("Copy", () => copyText(codeText, cp), "Copy this code");
-      hd.appendChild(el("span", "", lang || "code"));
-      hd.appendChild(cp);
-      const pre = el("pre");
-      pre.appendChild(el("code", "", codeText));
-      blk.appendChild(hd); blk.appendChild(pre);
-      container.appendChild(blk);
+      codeBlock(container, m[2] || "", codeLines.join("\n"));
       continue;
     }
-    if (!line.trim()) { i++; continue; }
-    const hm = line.match(/^(#{1,3})\s+(.*)$/);
-    if (hm) {
-      const h = el("h" + hm[1].length);
-      renderInline(h, hm[2]);
+    if ((m = /^ {0,3}(\$\$|\\\[)\s*$/.exec(line))) {          // display math: shown as TeX source
+      const close = m[1] === "$$" ? /^\s*\$\$\s*$/ : /^\s*\\\]\s*$/, body = [];
+      i++;
+      while (i < lines.length && !close.test(lines[i])) body.push(lines[i++]);
+      if (i < lines.length) i++;
+      codeBlock(container, "math", body.join("\n"));
+      continue;
+    }
+    if ((m = /^\s*\$\$(.+)\$\$\s*$/.exec(line))) { codeBlock(container, "math", m[1].trim()); i++; continue; }
+    if ((m = MD_HEAD.exec(line))) {
+      const h = el("h" + m[1].length);
+      renderInline(h, m[2] || "");
       container.appendChild(h);
       i++; continue;
     }
-    if (line.startsWith("> ")) {
-      const bq = el("blockquote");
-      const bLines = [];
-      while (i < lines.length && lines[i].startsWith("> ")) { bLines.push(lines[i].slice(2)); i++; }
-      renderInline(bq, bLines.join("\n"));
+    if (MD_HR.test(line)) { container.appendChild(el("hr")); i++; continue; }
+    if (/^ {0,3}>/.test(line)) {
+      const bq = el("blockquote"), inner = [];
+      while (i < lines.length && lines[i].trim() && (/^ {0,3}>/.test(lines[i]) || !mdBlockStart(lines, i))) {
+        inner.push(lines[i].replace(/^ {0,3}> ?/, ""));
+        i++;
+      }
+      if (depth < 12) mdBlocks(bq, inner, depth + 1); else bq.textContent = inner.join("\n");
       container.appendChild(bq);
       continue;
     }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const ul = el("ul");
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        const li = el("li");
-        renderInline(li, lines[i].replace(/^\s*[-*]\s+/, ""));
-        ul.appendChild(li);
+    if (line.includes("|") && i + 1 < lines.length && MD_TDELIM.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      const head = mdCells(line), aligns = mdCells(lines[i + 1]).map(c => /^:-+:$/.test(c) ? "center" : /-+:$/.test(c) ? "right" : /^:-+/.test(c) ? "left" : "");
+      const wrap = el("div", "tbl-wrap");
+      wrap.tabIndex = 0;
+      const tbl = el("table"), th = el("thead"), tr = el("tr");
+      head.forEach((c, k) => { const cell = el("th"); if (aligns[k]) cell.style.textAlign = aligns[k]; renderInline(cell, c); tr.appendChild(cell); });
+      th.appendChild(tr); tbl.appendChild(th);
+      const tb = el("tbody");
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        const cells = mdCells(lines[i]), row = el("tr");
+        for (let k = 0; k < head.length; k++) {
+          const cell = el("td");
+          if (aligns[k]) cell.style.textAlign = aligns[k];
+          renderInline(cell, cells[k] || "");
+          row.appendChild(cell);
+        }
+        tb.appendChild(row);
         i++;
       }
-      container.appendChild(ul);
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      container.appendChild(wrap);
       continue;
     }
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const ol = el("ol");
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const li = el("li");
-        renderInline(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
-        ol.appendChild(li);
-        i++;
-      }
-      container.appendChild(ol);
-      continue;
-    }
+    if ((m = MD_LIST.exec(line)) && m[4].trim() !== "") { i = mdList(container, lines, i, depth); continue; }
     const pLines = [];
-    while (i < lines.length && lines[i].trim() && !lines[i].startsWith("```") && !/^#{1,3}\s+/.test(lines[i]) &&
-           !lines[i].startsWith("> ") && !/^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
-      pLines.push(lines[i]);
-      i++;
-    }
+    while (i < lines.length && lines[i].trim() && (!pLines.length || !mdBlockStart(lines, i))) pLines.push(lines[i++].trim());
     const p = el("p");
-    for (let k = 0; k < pLines.length; k++) {
-      if (k) p.appendChild(el("br"));
-      renderInline(p, pLines[k]);
-    }
+    pLines.forEach((t, k) => { if (k) p.appendChild(el("br")); renderInline(p, t.replace(/\s{2,}$/, "")); });
     container.appendChild(p);
   }
+}
+function mdList(container, lines, i, depth) {
+  const first = MD_LIST.exec(lines[i]);
+  const base = mdIndent(lines[i]);
+  const ordered = /\d/.test(first[2]);
+  const list = el(ordered ? "ol" : "ul");
+  if (ordered && parseInt(first[2], 10) !== 1) list.start = parseInt(first[2], 10);
+  let loose = false;
+  while (i < lines.length) {
+    const m = MD_LIST.exec(lines[i]);
+    if (!m || mdIndent(lines[i]) > base + 3 || mdIndent(lines[i]) < base || /\d/.test(m[2]) !== ordered) break;
+    const body = [m[4]];
+    i++;
+    let blankRun = 0;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (!l.trim()) { blankRun++; body.push(""); i++; continue; }
+      const ind = mdIndent(l);
+      if (ind > base) {
+        if (blankRun) loose = loose || !MD_LIST.test(l);
+        body.push(l.replace(/\t/g, "    ").slice(Math.min(ind, base + Math.max(2, m[2].length + 1))));
+        blankRun = 0; i++; continue;
+      }
+      if (!blankRun && !mdBlockStart(lines, i)) { body.push(l.trim()); i++; continue; }   // lazy continuation
+      break;
+    }
+    while (body.length && !body[body.length - 1].trim()) body.pop();
+    if (blankRun && i < lines.length && MD_LIST.test(lines[i]) && mdIndent(lines[i]) >= base && mdIndent(lines[i]) <= base + 3) loose = true;
+    const li = el("li");
+    const task = /^\[([ xX])\]\s+/.exec(body[0]);
+    if (task) {
+      const cb = el("input");
+      cb.type = "checkbox"; cb.disabled = true; cb.checked = task[1] !== " ";
+      li.className = "task";
+      li.appendChild(cb);
+      body[0] = body[0].slice(task[0].length);
+    }
+    if (depth < 12) mdBlocks(li, body, depth + 1); else li.appendChild(document.createTextNode(body.join("\n")));
+    list.appendChild(li);
+    while (i < lines.length && !lines[i].trim()) {           // blank lines between items
+      if (i + 1 < lines.length && MD_LIST.test(lines[i + 1]) && mdIndent(lines[i + 1]) >= base && mdIndent(lines[i + 1]) <= base + 3) { loose = true; i++; }
+      else break;
+    }
+  }
+  if (!loose) {                                              // a tight list: no paragraph margins
+    for (const li of list.children) for (const p of Array.from(li.children)) if (p.tagName === "P") {
+      while (p.firstChild) li.insertBefore(p.firstChild, p);
+      p.remove();
+    }
+  }
+  container.appendChild(list);
+  return i;
 }
 
 // ------------------------------------------------------------------ Sidebar and project bar
@@ -2408,12 +2971,14 @@ function buildMessageEl(msg, opts) {
     return wrap;
   }
   const det = el("details", "reason");
-  det.appendChild(el("summary", "", msg.reasoning_truncated ? "Reasoning (thinking budget reached)" : "Reasoning"));
+  det.appendChild(el("summary", "", t(msg.reasoning_truncated ? "Reasoning (thinking budget reached)" : "Reasoning")));
   const rbody = el("div", "reason-body", msg.reasoning || "");
   det.appendChild(rbody);
   if (!msg.reasoning) det.style.display = "none";
+  const raw = state.rawNodes.has(msg.id);
   const body = el("div", "md");
-  renderMarkdown(body, msg.content || "");
+  if (raw) body.appendChild(el("pre", "raw-src", msg.content || ""));
+  else renderMarkdown(body, msg.content || "");
   bub.appendChild(det); bub.appendChild(body);
   if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), msg.note));
   foot.appendChild(el("span", "", msg.stats || ""));
@@ -2429,6 +2994,16 @@ function buildMessageEl(msg, opts) {
   if (msg.reasoning) foot.appendChild(btn("Thoughts", () => rpOpenNode(msg), "Show this reasoning in the side pane, with search"));
   const cp = btn("Copy", () => copyText(msg.content || "", cp), "Copy the answer as Markdown");
   foot.appendChild(cp);
+  if (msg.content) {
+    const rw = btn(raw ? "Rendered" : "Raw", () => {
+      if (state.rawNodes.has(msg.id)) state.rawNodes.delete(msg.id); else state.rawNodes.add(msg.id);
+      renderChat();
+      const again = $("log").querySelector('.msg-wrap[data-node="' + msg.id + '"] .raw-toggle');
+      if (again) again.focus();
+    }, raw ? "Show the formatted answer" : "Show the Markdown source of this answer", "raw-toggle");
+    rw.setAttribute("aria-pressed", raw ? "true" : "false");
+    foot.appendChild(rw);
+  }
   if (!opts.inCompare) foot.appendChild(btn("Fork", () => forkConversation(msg), "Copy the conversation up to here into a new conversation"));
   foot.appendChild(btn("Delete", () => deleteNode(msg), "Delete this message"));
   if (!busy) {
@@ -2474,7 +3049,7 @@ function compareRow(c, parentId, group, active, isLast) {
 function renderChat(opts) {
   opts = opts || {};
   const l = $("log");
-  const stick = opts.bottom || nearBottom();
+  const stick = opts.bottom || (!state.scrollFrozen && nearBottom());
   const keep = l.scrollTop;
   const conv = state.activeConv;
   if (!conv || !conv.messages || !conv.messages.length) { renderEmptyState(); rpRefresh(); return; }
@@ -3051,7 +3626,7 @@ async function runAssistantTurn(conv, opts) {
   const wrap = el("div", "msg-wrap assistant");
   const bub = el("div", "bubble");
   const det = el("details", "reason"); det.style.display = "none";
-  const sum = el("summary", "", "Thinking...");
+  const sum = el("summary", "", t("Thinking..."));
   const rbody = el("div", "reason-body");
   det.appendChild(sum); det.appendChild(rbody);
   const ing = el("div", "ingest");
@@ -3094,7 +3669,7 @@ async function runAssistantTurn(conv, opts) {
 
   const paint = () => {
     raf = 0;
-    const stick = nearBottom();
+    const stick = !state.scrollFrozen && nearBottom();
     const now = performance.now();
     if (!tFirst) {
       const el_s = (now - t0) / 1000;
@@ -3125,7 +3700,7 @@ async function runAssistantTurn(conv, opts) {
       det.style.display = "";
       rbody.textContent = allR;
       if (det.open) rbody.scrollTop = rbody.scrollHeight;
-      sum.textContent = tThinkEnd ? "Thought for " + fmtSec((tThinkEnd - tFirst) / 1000) : "Thinking...";
+      sum.textContent = t(tThinkEnd ? "Thought for " + fmtSec((tThinkEnd - tFirst) / 1000) : "Thinking...");
     }
     if (base || content) renderMarkdown(body, base + content);
     if (tFirst) {
@@ -3304,7 +3879,7 @@ async function runAssistantTurn(conv, opts) {
     return runAssistantTurn(conv, { cont: node, budget: 1, retryBusy: true, early: true, sampler: s });
   }
   if (state.activeConv === conv) renderChat();
-  announce(errMsg ? "The answer failed: " + errMsg : aborted ? "Stopped." : "Answer ready.");
+  announceAnswer(node, errMsg, aborted);
   scheduleCount(0);
   $("input").focus();
   return { node, aborted: aborted && !early, error: errMsg };
@@ -3753,7 +4328,8 @@ const EXPORT_CSS = "body{font:15px/1.55 system-ui,sans-serif;max-width:820px;mar
   "@media (prefers-color-scheme: dark){body{color:#eceef2;background:#18191d}.m{border-color:#363a45}code,pre{background:#131418}}" +
   ".m{border:1px solid #e1e3e8;border-radius:12px;padding:10px 14px;margin:12px 0}.role{font-size:12px;font-weight:600;opacity:.65;margin-bottom:4px}" +
   ".user{background:rgba(37,99,235,.08)}pre{background:#f3f4f6;padding:10px;border-radius:8px;overflow-x:auto}code{font-family:Consolas,monospace;font-size:.9em}" +
-  "details{opacity:.75;font-size:13px;white-space:pre-wrap}img{max-width:320px;border-radius:8px}.foot{font-size:12px;opacity:.6}.code-head{font-size:11px;opacity:.6}";
+  "details{opacity:.75;font-size:13px;white-space:pre-wrap}table{border-collapse:collapse}th,td{border:1px solid #8886;padding:3px 8px}a{color:#2563eb}" +
+  ".hl-k{color:#a626a4}.hl-t{color:#b76b01}.hl-s{color:#50a14f}.hl-c{color:#8a8f98;font-style:italic}.hl-n{color:#986801}.hl-f{color:#4078f2}.hl-p{color:#c18401}.hl-v{color:#e45649}img{max-width:320px;border-radius:8px}.foot{font-size:12px;opacity:.6}.code-head{font-size:11px;opacity:.6}";
 async function exportHtml() {
   const c = state.activeConv;
   if (!c || !c.messages.length) return;
@@ -3832,6 +4408,588 @@ function autoResize() {
   ta.style.height = Math.min(200, Math.max(36, ta.scrollHeight)) + "px";
 }
 
+// ------------------------------------------------------------------ Strings dictionaries (English is the page text)
+const I18N = { fr: {
+  "+ Add files": "+ Ajouter des fichiers", "+ New": "+ Nouveau", "+ New chat": "+ Nouvelle discussion",
+  "API key (if server uses --api-key)": "Clé d'API (si le serveur utilise --api-key)", "Accent color": "Couleur d'accent",
+  "All chats": "Toutes les discussions", "Analyze a screenshot or diagram": "Analyser une capture d'écran ou un schéma",
+  "Answer": "Réponse", "Answer ready.": "Réponse prête.", "Answer recipe": "Recette de la réponse",
+  "Answer the last question of this branch twice": "Répondre deux fois à la dernière question de cette branche",
+  "Appearance": "Apparence", "Ask the model to answer the last message": "Demander au modèle de répondre au dernier message",
+  "Assistant": "Assistant", "Attach files": "Joindre des fichiers",
+  "Attach files or images (or drag & drop / paste)": "Joindre des fichiers ou des images (ou glisser-déposer / coller)",
+  "Back to the earlier answer": "Revenir à la réponse précédente", "Browser storage only": "Stockage du navigateur seulement",
+  "Build": "Version", "Cancel": "Annuler", "Cancel the comparison": "Annuler la comparaison", "Click to close": "Cliquer pour fermer",
+  "Close": "Fermer", "Close the reasoning pane": "Fermer le volet de raisonnement",
+  "Compare on the last question": "Comparer sur la dernière question", "Compare on the next message": "Comparer sur le prochain message",
+  "Compare two answers": "Comparer deux réponses",
+  "Compare two answers: two seeds or two settings, side by side": "Comparer deux réponses : deux graines ou deux réglages, côte à côte",
+  "Compiling the GPU kernels": "Compilation des noyaux GPU", "Context": "Contexte",
+  "Context used by this conversation and your draft": "Contexte utilisé par cette discussion et votre brouillon",
+  "Continue": "Continuer", "Continue the conversation with this answer": "Poursuivre la discussion avec cette réponse",
+  "Continued": "Continuée", "Continuing": "Poursuite", "Conversation project": "Projet de la discussion",
+  "Conversation system prompt": "Prompt système de la discussion", "Conversations": "Discussions", "Copied": "Copié",
+  "Copy": "Copier", "Copy as nc.exe command": "Copier en commande nc.exe", "Copy failed": "Échec de la copie",
+  "Copy the conversation up to here into a new conversation": "Copier la discussion jusqu'ici dans une nouvelle discussion",
+  "Copy this code": "Copier ce code", "Create a new project": "Créer un projet",
+  "Ctrl+Enter sends · Esc cancels · the old version stays as a branch": "Ctrl+Entrée envoie · Échap annule · l'ancienne version reste en branche",
+  "Current settings": "Réglages actuels", "Dark": "Sombre", "Default": "Par défaut", "Delete": "Supprimer", "Delete project": "Supprimer le projet",
+  "Delete the selected preset": "Supprimer le préréglage choisi", "Delete this message": "Supprimer ce message",
+  "Delete this message from the conversation?": "Supprimer ce message de la discussion ?",
+  "Delete this project and its shared files? Its conversations are kept under All chats.": "Supprimer ce projet et ses fichiers partagés ? Ses discussions restent dans Toutes les discussions.",
+  "Description": "Description", "Deterministic (greedy, seed 0)": "Déterministe (glouton, graine 0)", "Dismiss": "Fermer",
+  "Download ids + command": "Télécharger les ids + la commande", "Draft a technical design": "Rédiger une conception technique",
+  "Drop files or images to attach": "Déposez des fichiers ou des images à joindre", "Earlier chat": "Discussion précédente",
+  "Edit": "Modifier", "Edit project": "Modifier le projet", "Edit this message": "Modifier ce message",
+  "Edit this message and send it again (a new branch)": "Modifier ce message et le renvoyer (une nouvelle branche)",
+  "Effort": "Effort", "Effort: high": "Effort : élevé", "Effort: low": "Effort : faible", "Effort: max": "Effort : max",
+  "End the thinking now and make the model write its answer (changes the output)": "Arrêter la réflexion et faire écrire la réponse (change la sortie)",
+  "Engine statistics (shown here only, nothing is sent)": "Statistiques du moteur (affichées ici seulement, rien n'est envoyé)",
+  "Enter to send · Shift+Enter for a new line · Esc stops": "Entrée envoie · Maj+Entrée nouvelle ligne · Échap arrête",
+  "Estimate (this server has no /v1/tokenize).": "Estimation (ce serveur n'a pas /v1/tokenize).", "Exact": "Exact",
+  "Explain this code step by step": "Expliquer ce code pas à pas", "Export the active chat as JSON": "Exporter la discussion en JSON",
+  "Export the active chat as Markdown": "Exporter la discussion en Markdown", "Export the active chat as an HTML page": "Exporter la discussion en page HTML",
+  "File preview": "Aperçu du fichier", "Files": "Fichiers", "Filling the memory tiers": "Remplissage des niveaux de mémoire", "Fork": "Dupliquer",
+  "From the prompt cache": "Depuis le cache de prompts", "Generate answer": "Générer la réponse",
+  "Give two seeds (whole numbers from 0).": "Donnez deux graines (entiers à partir de 0).",
+  "Go on from where the length limit cut this answer": "Reprendre là où la limite de longueur a coupé cette réponse",
+  "Header and settings": "En-tête et réglages", "How this answer was made": "Comment cette réponse a été faite",
+  "Images go to the vision encoder · text & code files join the prompt context": "Les images vont à l'encodeur de vision · les fichiers texte et code rejoignent le contexte",
+  "Import": "Importer", "Import a chat from a JSON export": "Importer une discussion depuis un export JSON", "Imported chat": "Discussion importée",
+  "Ingestion": "Lecture", "Instructions": "Instructions", "Keep the message as it is": "Garder le message tel quel", "Light": "Clair",
+  "Loading the model": "Chargement du modèle",
+  "Local Mistral 5 Nano inference with native Pixtral vision. Drop files or paste images directly into the chat.": "Inférence locale de Mistral 5 Nano avec la vision Pixtral native. Déposez des fichiers ou collez des images directement dans la discussion.",
+  "Local Mistral 5 Nano inference. Attach code or text files, organize chats in projects, and keep everything on disk.": "Inférence locale de Mistral 5 Nano. Joignez du code ou des fichiers texte, rangez les discussions en projets, et gardez tout sur disque.",
+  "Local disk": "Disque local", "Lock": "Fixer",
+  "Locked: every answer uses this seed. Unlocked: the server picks one and the answer's recipe records it.": "Fixée : chaque réponse utilise cette graine. Libre : le serveur en choisit une et la recette de la réponse la note.",
+  "Max tokens": "Jetons max", "Message ChonkStream...": "Message à ChonkStream...",
+  "Message ChonkStream... (drop files or paste images)": "Message à ChonkStream... (déposez des fichiers ou collez des images)",
+  "Name of the new preset:": "Nom du nouveau préréglage :", "New chat": "Nouvelle discussion", "New project": "Nouveau projet",
+  "Next match": "Résultat suivant", "Next match (Enter)": "Résultat suivant (Entrée)", "Next version": "Version suivante",
+  "Next version of this message": "Version suivante de ce message", "No conversations yet": "Aucune discussion pour l'instant",
+  "No matching chats": "Aucune discussion correspondante",
+  "No reasoning to show. Answers with reasoning have a Thoughts button.": "Aucun raisonnement à afficher. Les réponses avec raisonnement ont un bouton Pensées.",
+  "Not for an answer that was continued after a cut": "Pas pour une réponse poursuivie après une coupure",
+  "Opening the expert files": "Ouverture des fichiers d'experts", "Optional Bearer token": "Jeton Bearer facultatif",
+  "Optional instructions for this conversation (appended after project instructions)": "Instructions facultatives pour cette discussion (ajoutées après celles du projet)",
+  "Output ids hash": "Empreinte des ids de sortie", "Penalties": "Pénalités", "Pixtral native vision encoder active": "Encodeur de vision Pixtral natif actif",
+  "Previous match": "Résultat précédent", "Previous match (Shift+Enter)": "Résultat précédent (Maj+Entrée)", "Previous version": "Version précédente",
+  "Previous version of this message": "Version précédente de ce message", "Print": "Imprimer", "Print the active chat": "Imprimer la discussion",
+  "Project instructions (system prompt)": "Instructions du projet (prompt système)", "Project name": "Nom du projet",
+  "Project settings": "Réglages du projet", "Projects": "Projets", "Prompt ids hash": "Empreinte des ids du prompt", "Prompt tokens": "Jetons du prompt",
+  "Reading the checkpoint": "Lecture du checkpoint", "Reading the prompt": "Lecture du prompt", "Reasoning": "Raisonnement",
+  "Reasoning effort": "Effort de raisonnement", "Reasoning text": "Texte du raisonnement", "Recent generation speed": "Vitesse de génération récente",
+  "Recipe": "Recette", "Regenerate": "Régénérer", "Regenerate identically": "Régénérer à l'identique", "Remove": "Retirer",
+  "Remove from project": "Retirer du projet", "Rename": "Renommer", "Rename conversation:": "Renommer la discussion :",
+  "Reproducible: the same request on the same build gives the same tokens. Click for the recipe.": "Reproductible : la même requête sur la même version donne les mêmes jetons. Cliquez pour la recette.",
+  "Retry": "Réessayer", "Reusable from the engine": "Réutilisable depuis le moteur", "Reused tokens": "Jetons réutilisés",
+  "Review a code snippet": "Relire un extrait de code",
+  "Run it in the folder of nc.exe and add the model options you start nc serve with.": "Lancez-la dans le dossier de nc.exe et ajoutez les options de modèle de votre nc serve.",
+  "Sampler preset": "Préréglage d'échantillonnage", "Save": "Enregistrer", "Save as...": "Enregistrer sous...",
+  "Save the current values as a new preset": "Enregistrer les valeurs actuelles comme nouveau préréglage", "Saved on disk": "Enregistré sur disque",
+  "Search chats...": "Filtrer les discussions...", "Search the reasoning": "Chercher dans le raisonnement", "Seed": "Graine", "Seed A": "Graine A",
+  "Seed B": "Graine B", "Selected": "Choisie", "Send": "Envoyer", "Send the edited message as a new branch": "Envoyer le message modifié en nouvelle branche",
+  "Settings": "Réglages", "Settings A": "Réglages A", "Settings B": "Réglages B",
+  "Shared instructions applied to every conversation in this project": "Instructions communes à toutes les discussions de ce projet",
+  "Shared project files": "Fichiers partagés du projet", "Short optional description": "Courte description facultative",
+  "Show the answer this message had before": "Afficher la réponse que ce message avait avant",
+  "Show the reasoning in a side pane, live while the model thinks": "Afficher le raisonnement dans un volet, en direct pendant la réflexion",
+  "Show this reasoning in the side pane, with search": "Afficher ce raisonnement dans le volet, avec recherche", "Speed": "Vitesse",
+  "Starting": "Démarrage", "Stop": "Arrêter", "Stop thinking": "Arrêter la réflexion", "Stop thinking, answer now": "Arrêter de réfléchir, répondre maintenant",
+  "Summarize an attached file": "Résumer un fichier joint", "System": "Système", "System prompt": "Prompt système", "Temperature": "Température",
+  "The engine does not answer": "Le moteur ne répond pas", "The engine does not answer. Is nc serve still running?": "Le moteur ne répond pas. nc serve tourne-t-il encore ?",
+  "The engine stopped": "Le moteur s'est arrêté",
+  "The loaded model does not have a vision encoder. Remove attached images to send text.": "Le modèle chargé n'a pas d'encodeur de vision. Retirez les images jointes pour envoyer le texte.",
+  "The model could not be loaded": "Le modèle n'a pas pu être chargé", "The model is loading...": "Chargement du modèle...",
+  "The model is not ready yet.": "Le modèle n'est pas encore prêt.", "The model is still loading. Try again when it is ready.": "Le modèle charge encore. Réessayez quand il sera prêt.",
+  "The answer reached the length limit (Max tokens in Settings). Continue goes on from here.": "La réponse a atteint la limite de longueur (Jetons max dans les Réglages). Continuer reprend d'ici.",
+  "The answer was cut off: the connection to the engine ended before the answer was complete. Is the engine still running?": "La réponse a été coupée : la connexion au moteur s'est terminée avant la fin. Le moteur tourne-t-il encore ?",
+  "This answer has no answer yet.": "Ce message n'a pas encore de réponse.", "This message has no answer yet.": "Ce message n'a pas encore de réponse.",
+  "Thinking": "Réflexion", "Thinking budget": "Budget de réflexion", "Thinking budget (tokens)": "Budget de réflexion (jetons)",
+  "Thinking stopped early": "Réflexion arrêtée tôt", "Thinking stopped early.": "Réflexion arrêtée tôt.", "Thinking...": "Réflexion...",
+  "Thought": "Réflexion faite", "Thoughts": "Pensées", "Tiers": "Niveaux", "Toggle sidebar": "Afficher ou masquer la barre latérale", "Tools": "Outils",
+  "Top-k (0 = off)": "Top-k (0 = désactivé)", "Total": "Total", "Two seeds, the current settings": "Deux graines, les réglages actuels",
+  "Two settings (presets)": "Deux réglages (préréglages)", "Uploading the attachment...": "Envoi de la pièce jointe...", "Use this answer": "Garder cette réponse",
+  "User": "Utilisateur", "Versions of this message": "Versions de ce message", "Vision": "Vision", "Waiting": "Attente",
+  "Waiting for the reasoning...": "En attente du raisonnement...", "Warming up": "Préchauffage", "What differs": "Ce qui change",
+  "Where the experts came from (VRAM / RAM / SSD)": "D'où venaient les experts (VRAM / RAM / SSD)", "Workspace": "Espace de travail",
+  "Write this answer again with the same seed and settings, as a new branch, and compare the tokens": "Réécrire cette réponse avec la même graine et les mêmes réglages, en nouvelle branche, et comparer les jetons",
+  "Write this answer again; the current one stays as a branch": "Réécrire cette réponse ; l'actuelle reste en branche",
+  "Writing": "Écriture", "You": "Vous", "e.g. C++ Engine, Research Notes, Vision Lab": "par ex. Moteur C++, Notes de recherche, Labo vision",
+  "nc.exe command": "Commande nc.exe", "none": "aucun", "random each answer": "aléatoire à chaque réponse", "System default": "Système",
+  "The two answers run one after the other, then show side by side with their statistics. The second one reuses the prompt the first one read.": "Les deux réponses tournent l'une après l'autre, puis s'affichent côte à côte avec leurs statistiques. La seconde réutilise le prompt lu par la première.",
+  "Only for a chat of one question and its answer: nc run takes one prompt.": "Seulement pour une discussion d'une question et sa réponse : nc run prend un seul prompt.",
+  "The question has an image: nc run takes text only.": "La question contient une image : nc run ne prend que du texte.",
+  "Not reproducible as it is (for example an answer continued from a rendered prefix).": "Pas reproductible tel quel (par exemple une réponse poursuivie depuis un préfixe rendu).",
+  "Exact: this build gives the same tokens for the same request (same seed and settings), whatever the cache held.": "Exact : cette version donne les mêmes jetons pour la même requête (même graine et réglages), quel que soit le contenu du cache.",
+  // stage 3 features
+  "Prompt library": "Bibliothèque de prompts", "Prompts": "Prompts", "New prompt": "Nouveau prompt", "Edit prompt": "Modifier le prompt",
+  "Name": "Nom", "Command": "Commande", "Text": "Texte", "Use": "Utiliser", "Edit this prompt": "Modifier ce prompt",
+  "Put this prompt in the message box": "Mettre ce prompt dans la zone de message", "Insert": "Insérer", "Fill in the prompt": "Remplir le prompt",
+  "Saved on disk.": "Enregistré sur disque.", "Kept in this browser (the server has no prompt store).": "Gardé dans ce navigateur (le serveur n'a pas de stockage de prompts).",
+  "No prompts yet. A prompt can hold {{variables}}, filled in when you use it.": "Aucun prompt pour l'instant. Un prompt peut contenir des {{variables}}, remplies à l'utilisation.",
+  "A prompt needs a name and a text.": "Un prompt a besoin d'un nom et d'un texte.",
+  "The prompt is in the message box: check it, then press Enter to send.": "Le prompt est dans la zone de message : vérifiez-le, puis appuyez sur Entrée pour l'envoyer.",
+  "Start a new chat": "Commencer une nouvelle discussion", "Open the prompt library": "Ouvrir la bibliothèque de prompts",
+  "Search all conversations and files": "Chercher dans toutes les discussions et les fichiers", "Show the keyboard shortcuts": "Afficher les raccourcis clavier",
+  "Open the settings": "Ouvrir les réglages", "No command. Make one in the prompt library (/prompts).": "Aucune commande. Créez-en une dans la bibliothèque de prompts (/prompts).",
+  "Preview (what will be put in the message box)": "Aperçu (ce qui sera mis dans la zone de message)",
+  "Type /command in the message box to use a prompt. {{name}} in the text asks for a value.": "Tapez /commande dans la zone de message pour utiliser un prompt. {{nom}} dans le texte demande une valeur.",
+  "Search everything": "Tout rechercher", "Search all conversations, reasoning and project files": "Chercher dans toutes les discussions, les raisonnements et les fichiers de projet",
+  "Search conversations, reasoning and files": "Chercher dans les discussions, les raisonnements et les fichiers", "Searching...": "Recherche...",
+  "No results.": "Aucun résultat.", "File": "Fichier", "Chat": "Discussion",
+  "Full-text search is not available on this server (it needs the disk store).": "La recherche plein texte n'est pas disponible sur ce serveur (il faut le stockage sur disque).",
+  "Language": "Langue", "Browser language": "Langue du navigateur", "The page reloads to apply the language.": "La page se recharge pour appliquer la langue.",
+  "Text size": "Taille du texte", "Line width": "Largeur des lignes", "Narrow": "Étroite", "Wide": "Large", "Full window": "Toute la fenêtre",
+  "High contrast": "Contraste élevé", "Screen reader announcements": "Annonces du lecteur d'écran",
+  "Short: \"Answer ready\"": "Courte : « Réponse prête »", "Full: the whole answer, once": "Complète : toute la réponse, une fois",
+  "Freeze scroll": "Figer le défilement", "Scroll frozen": "Défilement figé",
+  "Keep the view still while the answer is written (F8)": "Garder la vue fixe pendant l'écriture de la réponse (F8)",
+  "Scrolling frozen: new text no longer moves the view.": "Défilement figé : le nouveau texte ne déplace plus la vue.",
+  "Scrolling follows new text again.": "Le défilement suit de nouveau le texte.", "Stopped.": "Arrêté.", "The answer failed: ": "La réponse a échoué : ",
+  "Keyboard shortcuts": "Raccourcis clavier", "Raw": "Brut", "Rendered": "Rendu", "Show the Markdown source of this answer": "Afficher la source Markdown de cette réponse",
+  "Show the formatted answer": "Afficher la réponse mise en forme", "Variables: ": "Variables : ",
+  "Send the message": "Envoyer le message", "New line": "Nouvelle ligne", "Stop the answer, or close a dialog": "Arrêter la réponse, ou fermer une fenêtre",
+  "Filter the chat list": "Filtrer la liste des discussions", "Slash commands and saved prompts": "Commandes barre oblique et prompts enregistrés",
+  "Move in the command list, then Enter or Tab": "Se déplacer dans la liste des commandes, puis Entrée ou Tab",
+  "Freeze or release scrolling": "Figer ou libérer le défilement", "This list": "Cette liste",
+  "Send an edited message": "Envoyer un message modifié", "Next and previous match in the reasoning": "Résultat suivant et précédent dans le raisonnement",
+  "Tab and Shift+Tab move between controls; Enter or Space activates them.": "Tab et Maj+Tab passent d'une commande à l'autre ; Entrée ou Espace les activent.",
+  "Open the prompt library (also /prompts)": "Ouvrir la bibliothèque de prompts (aussi /prompts)", "Prompt library (/prompts)": "Bibliothèque de prompts (/prompts)",
+  "Keyboard shortcuts (?)": "Raccourcis clavier (?)", "Reasoning (thinking budget reached)": "Raisonnement (budget de réflexion atteint)", "now": "à l'instant", "Message": "Message", "Commands": "Commandes",
+  "The language changes when the page is reloaded.": "La langue change au prochain chargement de la page.", "Search all": "Tout chercher", "math (TeX)": "maths (TeX)", "code": "code"
+} };
+const I18N_RX = { fr: [
+  [/^Thought for (.+)$/, "A réfléchi $1"],
+  [/^(Writing|Thinking) · (.+) tokens(.*)$/, (_, a, n, r) => (a === "Writing" ? "Écriture" : "Réflexion") + " · " + n + " jetons" + r.replace("tokens/s", "jetons/s")],
+  [/^Reading the prompt · (.+)$/, "Lecture du prompt · $1"], [/^Continuing · (.+)$/, "Poursuite · $1"],
+  [/^(\d+) results?$/, (_, n) => n + (n === "1" ? " résultat" : " résultats")],
+  [/^Fork: (.*)$/, "Copie : $1"], [/^Open (.*)$/, "Ouvrir $1"], [/^Rename (.*)$/, "Renommer $1"], [/^Delete (.*)$/, "Supprimer $1"],
+  [/^Remove (.*)$/, "Retirer $1"], [/^Preview (.*)$/, "Aperçu $1"], [/^Enlarge image (.*)$/, "Agrandir l'image $1"],
+  [/^Chat (.*)$/, "Discussion $1"], [/^File (.*)$/, "Fichier $1"], [/^Variables: (.*)$/, "Variables : $1"],
+  [/^The command \/(.+) is already used\.$/, "La commande /$1 est déjà utilisée."],
+  [/^Delete the prompt "(.*)"\?$/, "Supprimer le prompt « $1 » ?"],
+  [/^Could not save the prompt: (.*)$/, "Impossible d'enregistrer le prompt : $1"],
+  [/^Search failed: (.*)$/, "Échec de la recherche : $1"],
+  [/^The answer failed: (.*)$/, "La réponse a échoué : $1"],
+  [/^Upload failed: (.*)$/, "Échec de l'envoi : $1"]
+] };
+
+// ------------------------------------------------------------------ Prompt library, {{variables}} and slash commands
+const PROMPT_VAR_RE = /\{\{\s*([A-Za-z0-9_ .-]{1,40}?)\s*\}\}/g;
+function promptVars(text) {
+  const out = [];
+  for (const m of String(text || "").matchAll(PROMPT_VAR_RE)) if (!out.includes(m[1])) out.push(m[1]);
+  return out;
+}
+function expandPrompt(text, vals) { return String(text || "").replace(PROMPT_VAR_RE, (_, k) => (vals[k] ?? "")); }
+function cmdName(s) { return String(s || "").toLowerCase().replace(/^\/+/, "").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40); }
+async function loadPrompts() {
+  try {
+    const r = await fetch("/api/prompts", { headers: authHeaders(false) });
+    if (!r.ok) throw new Error(String(r.status));
+    state.prompts = ((await r.json()).data || []).filter(p => p && p.id && p.name);
+    state.promptsApi = true;
+  } catch (_) {
+    state.promptsApi = false;
+    state.prompts = lsRead("nc.prompts", []);
+  }
+}
+async function savePromptObj(p) {
+  const body = { name: p.name, command: p.command, text: p.text };
+  if (state.promptsApi) {
+    const saved = p.id ? await apiReq("PUT", "/api/prompts/" + encodeURIComponent(p.id), body) : await apiReq("POST", "/api/prompts", body);
+    state.prompts = state.prompts.filter(x => x.id !== saved.id).concat([saved]);
+    return saved;
+  }
+  const now = Date.now();
+  const o = Object.assign({}, state.prompts.find(x => x.id === p.id) || { id: uid("prompt"), created: now }, body, { updated: now });
+  state.prompts = state.prompts.filter(x => x.id !== o.id).concat([o]);
+  lsWrite("nc.prompts", state.prompts);
+  return o;
+}
+async function deletePromptObj(id) {
+  if (state.promptsApi) {
+    const r = await fetch("/api/prompts/" + encodeURIComponent(id), { method: "DELETE", headers: authHeaders(false) });
+    if (!r.ok && r.status !== 404) throw await errorFrom(r);
+  }
+  state.prompts = state.prompts.filter(x => x.id !== id);
+  if (!state.promptsApi) lsWrite("nc.prompts", state.prompts);
+}
+function sortedPrompts() { return state.prompts.slice().sort((a, b) => (a.name || "").localeCompare(b.name || "")); }
+function openLibrary(editId) {
+  renderLibrary();
+  $("lib-modal").classList.add("show");
+  if (editId !== undefined) libEdit(editId); else { $("lib-editor").hidden = true; ($("lib-list").querySelector("[tabindex]") || $("lp-new")).focus(); }
+}
+function renderLibrary() {
+  const list = $("lib-list");
+  list.textContent = "";
+  $("lib-store").textContent = state.promptsApi ? "Saved on disk." : "Kept in this browser (the server has no prompt store).";
+  const ps = sortedPrompts();
+  if (!ps.length) list.appendChild(el("div", "hint-txt", "No prompts yet. A prompt can hold {{variables}}, filled in when you use it."));
+  for (const p of ps) {
+    const row = el("div", "lib-row");
+    const meta = el("div", "lib-meta");
+    meta.appendChild(el("b", "no-i18n", p.name));
+    if (p.command) meta.appendChild(el("code", "", "/" + p.command));
+    const vs = promptVars(p.text);
+    meta.appendChild(el("span", "hint-txt no-i18n", (p.text || "").replace(/\s+/g, " ").slice(0, 110)));
+    if (vs.length) meta.appendChild(el("span", "hint-txt", "Variables: " + vs.join(", ")));
+    row.appendChild(meta);
+    row.appendChild(btn("Use", () => { closeModal("lib-modal"); usePrompt(p, false); }, "Put this prompt in the message box", "btn"));
+    row.appendChild(btn("Edit", () => libEdit(p.id), "Edit this prompt", "btn"));
+    list.appendChild(row);
+  }
+}
+function libEdit(id) {
+  const p = state.prompts.find(x => x.id === id) || null;
+  state.libEditing = p ? p.id : "";
+  $("lib-editor").hidden = false;
+  $("lp-head").textContent = p ? "Edit prompt" : "New prompt";
+  $("lp-name").value = p ? p.name : "";
+  $("lp-cmd").value = p ? p.command || "" : "";
+  $("lp-text").value = p ? p.text || "" : "";
+  $("lp-del").hidden = !p;
+  $("lp-err").textContent = "";
+  $("lp-name").focus();
+}
+async function libSave() {
+  const name = $("lp-name").value.trim(), text = $("lp-text").value;
+  const command = cmdName($("lp-cmd").value || name);
+  if (!name || !text.trim()) { $("lp-err").textContent = "A prompt needs a name and a text."; return; }
+  if (state.prompts.some(x => x.command === command && x.id !== state.libEditing) || SLASH_BUILTINS.some(b => b.cmd === command)) {
+    $("lp-err").textContent = "The command /" + command + " is already used."; return;
+  }
+  try { await savePromptObj({ id: state.libEditing, name, command, text }); }
+  catch (e) { $("lp-err").textContent = "Could not save the prompt: " + e.message; return; }
+  $("lib-editor").hidden = true;
+  renderLibrary();
+  $("lp-new").focus();
+}
+async function libDelete() {
+  const p = state.prompts.find(x => x.id === state.libEditing);
+  if (!p || !confirm("Delete the prompt \"" + p.name + "\"?")) return;
+  try { await deletePromptObj(p.id); } catch (e) { $("lp-err").textContent = e.message; return; }
+  $("lib-editor").hidden = true;
+  renderLibrary();
+  $("lp-new").focus();
+}
+// Puts the prompt in the composer; with variables, a form fills them first and shows the expanded text.
+function usePrompt(p, fromSlash) {
+  const vars = promptVars(p.text);
+  if (!vars.length) { insertComposer(p.text, fromSlash); return; }
+  state.fillPrompt = { p, fromSlash };
+  $("fill-title").textContent = p.name;
+  const box = $("fill-fields");
+  box.textContent = "";
+  vars.forEach((v, k) => {
+    const f = el("div", "field");
+    const id = "fill-v" + k;
+    const lab = el("label", "no-i18n", v);
+    lab.htmlFor = id;
+    const ta = el("textarea");
+    ta.id = id; ta.rows = 2; ta.dataset.var = v;
+    ta.addEventListener("input", fillPreview);
+    ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); fillInsert(); } });
+    f.appendChild(lab); f.appendChild(ta);
+    box.appendChild(f);
+  });
+  fillPreview();
+  $("fill-modal").classList.add("show");
+  box.querySelector("textarea").focus();
+}
+function fillValues() {
+  const vals = {};
+  for (const ta of $("fill-fields").querySelectorAll("textarea")) vals[ta.dataset.var] = ta.value;
+  return vals;
+}
+function fillPreview() { if (state.fillPrompt) $("fill-preview").textContent = expandPrompt(state.fillPrompt.p.text, fillValues()); }
+function fillInsert() {
+  const f = state.fillPrompt;
+  if (!f) return;
+  closeModal("fill-modal");
+  state.fillPrompt = null;
+  insertComposer(expandPrompt(f.p.text, fillValues()), f.fromSlash);
+}
+function insertComposer(text, replaceAll) {
+  const ta = $("input");
+  if (replaceAll || !ta.value.trim()) ta.value = text;
+  else {
+    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
+    ta.value = ta.value.slice(0, a) + text + ta.value.slice(b);
+  }
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+  autoResize();
+  scheduleCount();
+  $("comp-status").textContent = "The prompt is in the message box: check it, then press Enter to send.";
+}
+const SLASH_BUILTINS = [
+  { cmd: "new", desc: "Start a new chat", run: () => startNewChat() },
+  { cmd: "prompts", desc: "Open the prompt library", run: () => openLibrary() },
+  { cmd: "search", desc: "Search all conversations and files", run: () => openSearch("") },
+  { cmd: "shortcuts", desc: "Show the keyboard shortcuts", run: () => openKeys() },
+  { cmd: "settings", desc: "Open the settings", run: () => openDrawer() }
+];
+function slashItems(q) {
+  const items = [];
+  for (const p of sortedPrompts()) if (p.command) items.push({ cmd: p.command, desc: p.name, prompt: p });
+  for (const b of SLASH_BUILTINS) items.push(b);
+  const pre = items.filter(x => x.cmd.startsWith(q)), mid = items.filter(x => !x.cmd.startsWith(q) && (x.cmd.includes(q) || (x.desc || "").toLowerCase().includes(q)));
+  return pre.concat(mid).slice(0, 12);
+}
+function slashUpdate() {
+  const v = $("input").value;
+  const m = /^\/([\w-]*)$/.exec(v);
+  const menu = $("slash-menu");
+  if (!m) { slashClose(); return; }
+  const items = slashItems(m[1].toLowerCase());
+  state.slash = { items, cur: 0 };
+  menu.textContent = "";
+  if (!items.length) { menu.appendChild(el("div", "slash-empty", "No command. Make one in the prompt library (/prompts).")); }
+  items.forEach((it, k) => {
+    const o = el("div", "slash-item");
+    o.id = "slash-o" + k;
+    o.setAttribute("role", "option");
+    o.appendChild(el("code", "", "/" + it.cmd));
+    o.appendChild(el("span", it.prompt ? "no-i18n" : "", it.desc || ""));
+    if (it.prompt && promptVars(it.prompt.text).length) o.appendChild(el("span", "hint-txt", "{{ }}"));
+    o.onmousedown = e => { e.preventDefault(); slashPick(k); };
+    menu.appendChild(o);
+  });
+  menu.hidden = false;
+  $("input").setAttribute("aria-expanded", "true");
+  slashMark();
+}
+function slashMark() {
+  const s = state.slash;
+  if (!s) return;
+  $("slash-menu").querySelectorAll(".slash-item").forEach((o, k) => o.setAttribute("aria-selected", k === s.cur ? "true" : "false"));
+  if (s.items.length) { $("input").setAttribute("aria-activedescendant", "slash-o" + s.cur); $("slash-o" + s.cur).scrollIntoView({ block: "nearest" }); }
+}
+function slashClose() {
+  state.slash = null;
+  $("slash-menu").hidden = true;
+  $("input").setAttribute("aria-expanded", "false");
+  $("input").removeAttribute("aria-activedescendant");
+}
+function slashPick(k) {
+  const it = state.slash && state.slash.items[k];
+  slashClose();
+  if (!it) return;
+  if (it.prompt) usePrompt(it.prompt, true);
+  else { $("input").value = ""; autoResize(); it.run(); }
+}
+// keys of the composer while the slash menu is open; true = handled
+function slashKey(e) {
+  const s = state.slash;
+  if (!s || $("slash-menu").hidden) return false;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (s.items.length) s.cur = (s.cur + (e.key === "ArrowDown" ? 1 : s.items.length - 1)) % s.items.length;
+    slashMark();
+    return true;
+  }
+  if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+    if (!s.items.length) { if (e.key === "Tab") return false; slashClose(); return false; }
+    e.preventDefault();
+    slashPick(s.cur);
+    return true;
+  }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); slashClose(); return true; }
+  return false;
+}
+
+// ------------------------------------------------------------------ Full-text search (conversations, reasoning, files)
+function openSearch(q) {
+  $("search-modal").classList.add("show");
+  if (q !== undefined) $("fs-q").value = q;
+  $("fs-q").focus();
+  $("fs-q").select();
+  if ($("fs-q").value.trim()) runSearch();
+}
+function decodeEntities(s) {
+  return s.replace(/&(lt|gt|quot|#39|apos|amp);/g, (_, k) => ({ lt: "<", gt: ">", quot: "\"", "#39": "'", apos: "'", amp: "&" })[k]);
+}
+function snippetEl(snip) {
+  const box = el("div", "snip");
+  let mark = false;
+  for (const part of String(snip || "").split(/(<mark>|<\/mark>)/)) {
+    if (part === "<mark>") { mark = true; continue; }
+    if (part === "</mark>") { mark = false; continue; }
+    if (!part) continue;
+    box.appendChild(mark ? el("mark", "", decodeEntities(part)) : document.createTextNode(decodeEntities(part)));
+  }
+  return box;
+}
+async function runSearch() {
+  const q = $("fs-q").value.trim();
+  const list = $("fs-list"), st = $("fs-status");
+  const my = state.searchSeq = (state.searchSeq || 0) + 1;
+  if (!q) { list.textContent = ""; st.textContent = ""; return; }
+  st.textContent = "Searching...";
+  let data;
+  try {
+    const r = await fetch("/api/search?q=" + encodeURIComponent(q) + "&limit=50", { headers: authHeaders(false) });
+    if (r.status === 404 || r.status === 501) throw Object.assign(new Error("Full-text search is not available on this server (it needs the disk store)."), { soft: true });
+    if (!r.ok) throw await errorFrom(r);
+    data = (await r.json()).data || [];
+  } catch (e) {
+    if (my !== state.searchSeq) return;
+    list.textContent = "";
+    st.textContent = e.soft ? e.message : "Search failed: " + e.message;
+    return;
+  }
+  if (my !== state.searchSeq) return;
+  list.textContent = "";
+  st.textContent = data.length ? data.length + (data.length === 1 ? " result" : " results") : "No results.";
+  for (const h of data) {
+    const row = el("div", "fs-row");
+    const top = el("div", "fs-top");
+    top.appendChild(el("span", "tag", h.kind === "file" ? "File" : "Chat"));
+    top.appendChild(el("b", "no-i18n", h.title || (h.kind === "file" ? h.id : "New chat")));
+    top.appendChild(el("span", "spacer"));
+    top.appendChild(el("span", "hint-txt", fmtAgo(h.updated)));
+    row.appendChild(top);
+    row.appendChild(snippetEl(h.snippet));
+    clickable(row, () => jumpToHit(h, q), (h.kind === "file" ? "File " : "Chat ") + (h.title || ""));
+    row.addEventListener("keydown", e => {
+      if (e.key === "ArrowDown" && row.nextSibling) { e.preventDefault(); row.nextSibling.focus(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); (row.previousSibling || $("fs-q")).focus(); }
+    });
+    list.appendChild(row);
+  }
+}
+async function jumpToHit(h, q) {
+  closeModal("search-modal");
+  if (h.kind === "file") {
+    previewAttachment(state.filesMeta.get(h.id) || { id: h.id, name: h.title || h.id, size: 0, is_image: false });
+    return;
+  }
+  await openConversation(h.id);
+  const c = state.activeConv;
+  if (!c || c.id !== h.id) return;
+  let node = h.node ? nodeById(c, h.node) || c.messages.find(m => m.id === h.node) : null;
+  const ql = String(q || "").toLowerCase();
+  if (!node && ql) node = c.messages.find(m => ((m.content || "") + " " + (m.reasoning || "")).toLowerCase().includes(ql)) || null;
+  if (!node) return;
+  if (!c.messages.some(m => m.id === node.id)) { setLeaf(c, deepestFrom(c, node).id); renderChat(); }
+  const w = $("log").querySelector('.msg-wrap[data-node="' + node.id + '"]');
+  if (!w) return;
+  if (ql && !(node.content || "").toLowerCase().includes(ql)) { const d = w.querySelector("details.reason"); if (d) d.open = true; }
+  w.tabIndex = -1;
+  w.scrollIntoView({ block: "center" });
+  w.classList.add("flash");
+  w.focus({ preventScroll: true });
+  setTimeout(() => w.classList.remove("flash"), 2200);
+}
+
+// ------------------------------------------------------------------ Comfort and accessibility
+function applyComfort() {
+  const root = document.documentElement.style;
+  const fs = localStorage.getItem("nc.fontsize") || "";
+  const lw = localStorage.getItem("nc.linewidth") || "";
+  if (fs) root.setProperty("--msg-fs", fs + "px"); else root.removeProperty("--msg-fs");
+  const w = { narrow: "660px", wide: "1080px", full: "none" }[lw];
+  if (w) root.setProperty("--line-w", w); else root.removeProperty("--line-w");
+  $("s-fs").value = fs;
+  $("s-lw").value = lw;
+  $("s-announce").value = localStorage.getItem("nc.announce") || "short";
+}
+function plainOf(md) {
+  return String(md || "").replace(/```[^\n]*\n/g, "").replace(/```/g, "").replace(/[*_~`#>|]+/g, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\s+/g, " ").trim();
+}
+// one announcement per finished answer (the log itself is not a live region)
+function announceAnswer(node, errMsg, aborted) {
+  if (errMsg) { announce(t("The answer failed: ") + errMsg); return; }
+  if (aborted) { announce(t("Stopped.")); return; }
+  const full = (localStorage.getItem("nc.announce") || "short") === "full";
+  if (full && node && node.content) announce(t("Answer ready.") + " " + plainOf(node.content).slice(0, 4000));
+  else announce(t("Answer ready."));
+}
+function setFreeze(on) {
+  state.scrollFrozen = !!on;
+  const b = $("btn-freeze");
+  b.setAttribute("aria-pressed", on ? "true" : "false");
+  b.classList.toggle("on", !!on);
+  b.textContent = t(on ? "Scroll frozen" : "Freeze scroll");
+  announce(t(on ? "Scrolling frozen: new text no longer moves the view." : "Scrolling follows new text again."));
+}
+function openKeys() {
+  $("keys-modal").classList.add("show");
+  $("keys-close").focus();
+}
+function isTypingTarget(t0) {
+  return !!t0 && (t0.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t0.tagName));
+}
+
+// ------------------------------------------------------------------ Localisation (English, French)
+// The page is written in English. With another language chosen, text nodes and the title, placeholder and
+// aria-label attributes are looked up in that language's dictionary (exact strings, then a few patterns), now and
+// whenever the page adds them. Message text, code, reasoning and user names are never translated.
+let LANG = "en";
+function pickLang() {
+  const v = localStorage.getItem("nc.lang") || "auto";
+  if (v === "en" || v === "fr") return v;
+  return /^fr\b/i.test(navigator.language || "") ? "fr" : "en";
+}
+function t(s) {
+  if (LANG === "en" || typeof s !== "string") return s;
+  const d = I18N[LANG];
+  if (Object.prototype.hasOwnProperty.call(d, s)) return d[s];
+  for (const [re, rep] of I18N_RX[LANG] || []) if (re.test(s)) return s.replace(re, rep);
+  return s;
+}
+const I18N_SKIP = ".bubble, pre, code, textarea, #rp-body, .reason-body, .snip, .no-i18n, .conv-title, .file-list, #pb-title, #model-name, #fm-title";
+const I18N_SKIP_ATTR = ".bubble, #rp-body, .snip, .no-i18n";        // attributes (title, placeholder) of textareas are translated
+function trText(node) {
+  const v = node.nodeValue;
+  if (!v || !v.trim()) return;
+  const k = v.trim(), tr = t(k);
+  if (tr !== k) node.nodeValue = v.replace(k, tr);
+}
+function trAttrs(e) {
+  for (const a of ["title", "placeholder", "aria-label"]) {
+    const v = e.getAttribute(a);
+    if (v) { const tr = t(v); if (tr !== v) e.setAttribute(a, tr); }
+  }
+}
+function trTree(root) {
+  if (root.nodeType === 3) { if (!(root.parentElement && root.parentElement.closest(I18N_SKIP))) trText(root); return; }
+  if (root.nodeType !== 1) return;
+  if (!root.closest(I18N_SKIP_ATTR)) trAttrs(root);
+  if (root.closest(I18N_SKIP)) return;
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode: n => {
+      if (n.nodeType !== 1 || !n.matches(I18N_SKIP)) return NodeFilter.FILTER_ACCEPT;
+      if (!n.matches(I18N_SKIP_ATTR)) trAttrs(n);
+      return NodeFilter.FILTER_REJECT;
+    }
+  });
+  for (let n = w.nextNode(); n; n = w.nextNode()) { if (n.nodeType === 3) trText(n); else trAttrs(n); }
+}
+function initLang() {
+  LANG = pickLang();
+  document.documentElement.lang = LANG;
+  $("s-lang").value = localStorage.getItem("nc.lang") || "auto";
+  if (LANG === "en") return;
+  trTree(document.body);
+  document.title = t(document.title);
+  const nAlert = window.alert.bind(window), nConfirm = window.confirm.bind(window), nPrompt = window.prompt.bind(window);
+  window.alert = m => nAlert(t(String(m)));
+  window.confirm = m => nConfirm(t(String(m)));
+  window.prompt = (m, d) => nPrompt(t(String(m)), d);
+  new MutationObserver(recs => {
+    for (const r of recs) {
+      if (r.type === "childList") for (const n of r.addedNodes) trTree(n);
+      else if (r.type === "characterData") { if (!(r.target.parentElement && r.target.parentElement.closest(I18N_SKIP))) trText(r.target); }
+      else if (r.type === "attributes" && !r.target.closest(I18N_SKIP_ATTR)) trAttrs(r.target);
+    }
+  }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["title", "placeholder", "aria-label"] });
+}
+
 // ------------------------------------------------------------------ Event wiring
 function toggleSidebar() {
   if (window.innerWidth <= 760) document.body.classList.toggle("sb-open");
@@ -3847,9 +5005,11 @@ $("file-picker").onchange = e => { attachFiles(e.target.files); e.target.value =
 $("btn-send").onclick = send;
 $("btn-stop").onclick = () => { if (state.ctl) state.ctl.abort(); };
 
-$("input").addEventListener("input", () => { autoResize(); scheduleCount(); });
+$("input").addEventListener("input", () => { autoResize(); scheduleCount(); slashUpdate(); });
+$("input").addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== $("input")) slashClose(); }, 120));
 $("input").addEventListener("keydown", e => {
   if (e.isComposing || e.keyCode === 229) return;          // an IME is composing: Enter picks the candidate
+  if (slashKey(e)) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
 $("input").addEventListener("paste", e => {
@@ -3998,8 +5158,42 @@ $("ctx-meter").onclick = () => {
   if (!pop.hidden) fillCtxPop();
 };
 
+$("btn-prompts").onclick = () => openLibrary();
+$("btn-search-all").onclick = () => openSearch($("conv-search").value.trim() || undefined);
+$("btn-keys").onclick = openKeys;
+$("btn-freeze").onclick = () => setFreeze(!state.scrollFrozen);
+$("lib-close").onclick = () => closeModal("lib-modal");
+$("lib-done").onclick = () => closeModal("lib-modal");
+$("lp-new").onclick = () => libEdit("");
+$("lp-cancel").onclick = () => { $("lib-editor").hidden = true; $("lp-new").focus(); };
+$("lp-save").onclick = libSave;
+$("lp-del").onclick = libDelete;
+$("lp-name").addEventListener("change", () => { if (!$("lp-cmd").value.trim()) $("lp-cmd").value = cmdName($("lp-name").value); });
+$("fill-close").onclick = () => closeModal("fill-modal");
+$("fill-cancel").onclick = () => closeModal("fill-modal");
+$("fill-ok").onclick = fillInsert;
+$("fs-close").onclick = () => closeModal("search-modal");
+$("keys-close").onclick = () => closeModal("keys-modal");
+for (const id of ["lib-modal", "fill-modal", "search-modal", "keys-modal"]) $(id).addEventListener("click", e => { if (e.target === $(id)) closeModal(id); });
+{
+  let timer = 0;
+  $("fs-q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(runSearch, 300); });
+  $("fs-q").addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); clearTimeout(timer); runSearch(); }
+    else if (e.key === "ArrowDown") { const f = $("fs-list").firstChild; if (f) { e.preventDefault(); f.focus(); } }
+  });
+}
+$("s-lang").onchange = () => {
+  localStorage.setItem("nc.lang", $("s-lang").value);
+  if (state.ctl) { $("comp-status").textContent = "The language changes when the page is reloaded."; return; }
+  location.reload();
+};
+$("s-fs").onchange = () => { localStorage.setItem("nc.fontsize", $("s-fs").value); applyComfort(); };
+$("s-lw").onchange = () => { localStorage.setItem("nc.linewidth", $("s-lw").value); applyComfort(); };
+$("s-announce").onchange = () => { localStorage.setItem("nc.announce", $("s-announce").value); };
+
 function anyOverlayOpen() {
-  return ["proj-modal", "file-modal", "recipe-modal", "cmp-modal"].some(id => $(id).classList.contains("show")) ||
+  return ["proj-modal", "file-modal", "recipe-modal", "cmp-modal", "lib-modal", "fill-modal", "search-modal", "keys-modal"].some(id => $(id).classList.contains("show")) ||
     $("settings-drawer").classList.contains("show") || $("lightbox").classList.contains("show") || !$("ctx-pop").hidden;
 }
 document.addEventListener("keydown", e => {
@@ -4010,6 +5204,7 @@ document.addEventListener("keydown", e => {
       closeModal("file-modal");
       closeModal("recipe-modal");
       closeModal("cmp-modal");
+      for (const id of ["lib-modal", "fill-modal", "search-modal", "keys-modal"]) closeModal(id);
       $("lightbox").classList.remove("show");
       $("ctx-pop").hidden = true;
       $("ctx-meter").setAttribute("aria-expanded", "false");
@@ -4017,15 +5212,26 @@ document.addEventListener("keydown", e => {
       e.preventDefault();
       state.ctl.abort();                       // Esc stops the answer
     }
+  } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    openSearch();
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     $("conv-search").focus();
+  } else if (e.key === "F8") {
+    e.preventDefault();
+    setFreeze(!state.scrollFrozen);
+  } else if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingTarget(e.target) && !anyOverlayOpen()) {
+    e.preventDefault();
+    openKeys();
   }
 });
 
 // ------------------------------------------------------------------ Boot
 async function boot() {
+  initLang();
   loadPrefs();
+  applyComfort();
   renderPresetSelect();
   { const rp = lsRead("nc.rpane", null); rpSetOpen(rp === null ? window.innerWidth >= 1200 : !!rp, true); }
   const h = await pollHealth();
@@ -4052,6 +5258,7 @@ async function boot() {
   if (state.ready) await loadModels();
   state.booted = true;
   await loadPresets();
+  await loadPrompts();
   renderProjects();
   renderConversations();
   if (state.conversations.length) await openConversation(state.conversations[0].id);

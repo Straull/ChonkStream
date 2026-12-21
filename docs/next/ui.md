@@ -139,3 +139,53 @@ conversation with the other one. Below 900 px the two columns stack.
 
 `--prompt-cache` announces the prompt cache; `continue`, `max_reasoning_tokens` (with `reasoning_truncated`) and
 seed-dependent answers (temperature above 0) are simulated; `GET /mock/last` returns the last chat request body.
+
+## Stage 3: rich rendering, prompts, search, languages, comfort
+
+- **Rich rendering** (the page's own code, no library): headings h1-h6, bold, italic, strike, inline code, tables
+  with column alignment (they scroll sideways when wide), nested ordered and unordered lists, task lists, nested
+  quotes, rules, and links. Links open in a new tab with `rel="noopener noreferrer"`. Only `http:`, `https:` and
+  `mailto:` links are made clickable. A link with any other scheme (`javascript:`, `data:`, relative paths) keeps
+  only its text. Images in Markdown become links: the page never loads remote content.
+- **Code blocks** get a light syntax highlighter for C, C++, CUDA, Java, Kotlin, C#, JavaScript, TypeScript, Go,
+  Rust, Python, Bash, PowerShell, SQL, JSON, YAML, TOML/INI, CSS, HTML/XML and diff. Other languages are shown
+  plain, and so are code blocks over 200 KB.
+- **TeX and diagrams are not drawn.** `$$ … $$`, `\[ … \]` and fences marked `math`, `latex`, `mermaid`, `dot` or
+  `plantuml` show as labelled code blocks ("math (TeX)", "diagram (Mermaid)") that can be copied. Inline `$…$` stays
+  as text.
+- **Raw / Rendered** under each answer switches it between the formatted view and its Markdown source.
+- **Prompt library** (the `/` button next to the message box, or `/prompts`): save prompts with a name, a command
+  and a text. `{{name}}` in a text is a variable. With the disk store the prompts are kept in `/api/prompts`;
+  without it they are kept in the browser (`nc.prompts`).
+- **Slash commands:** type `/` at the start of an empty message box to get a list of your prompt commands and the
+  built-in ones: `/new`, `/prompts`, `/search`, `/shortcuts`, `/settings`. The arrow keys move in the list, and
+  Enter or Tab picks. A prompt with variables opens a form with one field per variable and a live preview. The
+  expanded text goes into the message box and is never sent by itself.
+- **Search all** (the button next to the chat filter, `/search`, or Ctrl+Shift+F) searches every conversation
+  (titles, messages on all branches, reasoning) and every text file through `/api/search`. The results show
+  snippets with the match marked. Opening a chat result shows the conversation, switches to the matching branch
+  if needed, scrolls to the message and highlights it, and opens its reasoning when the match is there. A file
+  result opens the file preview. Without `/api/search` the dialog says that search is not available.
+- **Language** (Settings): browser language (the default), English or Français. The page reloads to apply it and
+  sets the `lang` attribute. The page text is written in English. The French dictionary (`I18N.fr`, with a few
+  patterns in `I18N_RX.fr`) translates text, `title`, `placeholder` and `aria-label` as the page shows them. It
+  never touches messages, code, reasoning, file names or user-given names. A string missing from the dictionary
+  stays in English. To add a language, add a dictionary and an option.
+- **Comfort and accessibility** (Settings):
+  - **Text size** (13 to 22 px) for messages and the message box. **Line width:** narrow, default, wide or the
+    full window.
+  - **High contrast** theme: black, white and yellow, with strong borders and focus rings.
+  - **Screen reader announcements:** an answer is announced once, when it is finished, never token by token.
+    "Short" says "Answer ready". "Full" reads the whole answer as plain text, up to 4000 characters.
+  - **Freeze scroll** (the button under the message box, or F8): new text no longer moves the view while the answer
+    is written.
+  - **?** (outside a text field), the ? button in the header, or `/shortcuts` lists the keyboard shortcuts.
+  - Animations are off when the system asks for reduced motion.
+- Browser keys: `nc.lang`, `nc.fontsize`, `nc.linewidth`, `nc.announce`, `nc.prompts` (only without the store).
+- Mock server: `!rich` in a message answers with every Markdown construct. `/api/search` also covers `nodes`,
+  titles and text files.
+
+Decisions: TeX and diagrams are shown as code because no library may be downloaded. The contract's "TeX to
+MathML" is left for later. The French translation works on the rendered page (an observer) rather than on every
+string in the code, so the English page is unchanged and runs no translation code. Switching the language reloads
+the page.
