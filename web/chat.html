@@ -1323,6 +1323,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 #cp-text { width: 100%; font-size: 13px; }
 #btn-engine.warn { color: var(--warn); border-color: var(--warn); }
 #eng-mini { color: var(--mut); font-weight: 400; }
+.h-title .btn, .h-controls .btn { white-space: nowrap; flex-shrink: 0; }
 .eng-modes { display: flex; flex-direction: column; gap: 5px; font-size: 13px; margin: 6px 0; }
 .eng-modes input[type="number"] { width: 70px; }
 .eng-q { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; padding: 5px 0; border-bottom: 1px solid var(--bd); }
@@ -1389,7 +1390,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
         <span class="status-dot" id="h-dot"></span>
         <span id="model-name">ChonkStream</span>
         <span class="pill vision" id="vision-pill" style="display:none;" title="Pixtral native vision encoder active">Vision</span>
-        <button class="btn" id="mcp-wait" hidden>MCP: review needed</button>
+        <button class="btn" id="mcp-wait" hidden title="An MCP server waits for your approval">MCP: review</button>
       </div>
       <div class="h-spacer"></div>
       <div class="h-controls">
@@ -5117,7 +5118,7 @@ const I18N = { fr: {
   "Server settings (tools.json)": "Réglages du serveur (tools.json)", "Tools enabled on the server": "Outils activés sur le serveur",
   "Folders the tools may use": "Dossiers que les outils peuvent utiliser", "Add a folder": "Ajouter un dossier", "Web access": "Accès web",
   "Running programs": "Exécution de programmes", "MCP and audit": "MCP et journal", "Tools offered to the model": "Outils proposés au modèle",
-  "MCP: review needed": "MCP : à vérifier", "What you approved": "Ce que vous avez approuvé", "Now": "Maintenant", "(nothing)": "(rien)",
+  "MCP: review": "MCP : à vérifier", "What you approved": "Ce que vous avez approuvé", "Now": "Maintenant", "(nothing)": "(rien)",
   "This server is no longer what you approved. It is stopped.": "Ce serveur n'est plus celui que vous avez approuvé. Il est arrêté.",
   "New server. Nothing of it works until you approve it.": "Nouveau serveur. Rien n'en fonctionne avant votre accord.",
   "Address:": "Adresse :", "Program:": "Programme :", "Arguments:": "Arguments :", "SHA-256 of the program:": "SHA-256 du programme :", "Code file:": "Fichier de code :",

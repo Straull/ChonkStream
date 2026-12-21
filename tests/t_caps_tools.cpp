@@ -180,6 +180,7 @@ int main(int argc, char** argv) {
         CHECK(tools::calc_eval("2^10/3", v, e) && tools::calc_format(v) == "341.333333333333", "%s", tools::calc_format(v).c_str());
         CHECK(tools::calc_eval("-2^2 + sqrt(16) * (1 + 2) % 5", v, e) && v == -2, "%g %s", v, e.c_str());
         CHECK(tools::calc_eval("2^3^2", v, e) && v == 512, "%g", v);
+        CHECK(tools::calc_eval("123456789*987654321", v, e) && tools::calc_format(v) == "1.21932631112635e+17 (rounded to 15 digits)", "%s", tools::calc_format(v).c_str());
         CHECK(!tools::calc_eval("1/0", v, e), "div0");
         CHECK(!tools::calc_eval("2 +", v, e), "syntax");
         tj::Value r = call("calculator", R"j({"expression": "sin(pi/2) + ln(e) + log10(1000)"})j");

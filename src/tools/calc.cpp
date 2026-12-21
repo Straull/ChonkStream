@@ -160,6 +160,7 @@ bool calc_eval(std::string_view expr, double& value, std::string& err) {
 std::string calc_format(double v) {
     char buf[64];
     if (v == std::floor(v) && std::fabs(v) < 1e15) snprintf(buf, sizeof buf, "%.0f", v == 0 ? 0.0 : v);
+    else if (v == std::floor(v)) snprintf(buf, sizeof buf, "%.15g (rounded to 15 digits)", v);      // a large whole number: say so
     else snprintf(buf, sizeof buf, "%.15g", v);
     return buf;
 }

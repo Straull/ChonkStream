@@ -637,7 +637,7 @@ void register_builtins() {
     d = ToolDef();
     d.name = "calculator"; d.risk = "none"; d.offered = [](const Settings&) { return true; };
     d.description = [](const Settings&) {
-        return std::string("Evaluate an arithmetic expression exactly as a double: + - * / % ^ and parentheses, sqrt, ln, log10, "
+        return std::string("Evaluate an arithmetic expression in double precision (15 digits): + - * / % ^ and parentheses, sqrt, ln, log10, "
                            "sin, cos, tan (radians), abs, exp, floor, ceil, round, pi, e.");
     };
     d.parameters = [](const Settings&) {
