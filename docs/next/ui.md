@@ -1,7 +1,53 @@
 # Chat page and workspace store (interface lane), 1.2 development notes
 
 What a user needs to know about the chat page (`web/chat.html`, served by `nc serve --page web/chat.html`) and the
-workspace store additions. Later stages of the lane append to this file.
+workspace store additions. The feature map below is the summary; the sections after it give the details, stage by
+stage.
+
+## Feature map: what each feature does and what it needs
+
+"Without it" says what the page does when the server lacks the route or the `/health` flag. A server that has no
+`version` object in `/health` is taken for a 1.1.0 server (see the next section).
+
+| feature | what it does | needs | without it |
+|---|---|---|---|
+| Loading page | load phases, progress, elapsed time, load error | `/health` `status:"loading"`, `loading` | the page waits for `/health` to answer |
+| Context meter | prompt tokens against the context, with a breakdown | `/v1/tokenize` (messages) | an estimate marked "≈" |
+| Ingestion preview and progress | tokens reused / to read, time estimate, progress bar | `/v1/tokenize` `reusable_tokens`; `stream_options.include_progress` | estimate; an indeterminate bar |
+| Sampler presets, seed lock | temperature, top-p, min-p, top-k, max tokens, seed | `/api/presets` | presets kept in the browser |
+| Thinking budget | ends the reasoning after N tokens | `max_reasoning_tokens` (A10) | hidden on a 1.1.0 server |
+| Exact badge, answer recipe | the recipe, "Regenerate identically", "Copy as nc.exe command", ids download | `recipe` in the answer; `/v1/tokenize` `return_ids` | no badge (no recipe); no ids download |
+| Edit, regenerate, branches, fork, delete | conversations kept as a tree | `/api/conversations` (`nodes`, `active_leaf`) | browser storage when there is no disk store |
+| Continue | goes on after a length cut | `continue:true` (A11) | hidden on a 1.1.0 server |
+| Live reasoning pane, early stop | reasoning live with search; "Stop thinking, answer now" | reasoning deltas; `/v1/requests/{id}/cancel` + `continue` + `max_reasoning_tokens` | the pane works; early stop hidden on a 1.1.0 server |
+| Compare mode | two answers side by side (two seeds or two settings) | two chat requests; `save_prompt_state` only with `features.prompt_cache` | works; no identical/different line without `recipe` |
+| Rich rendering, raw toggle, highlighter | Markdown, tables, code colours; TeX and Mermaid shown as code | page only | - |
+| Prompt library, slash commands | prompts with `{{variables}}`, `/` autocomplete | `/api/prompts` | prompts kept in the browser |
+| Full-text search | conversations, reasoning and text files | `/api/search` | button hidden on a 1.1.0 server; a message on a server without the route |
+| Languages, comfort, accessibility | English/French, text size, line width, high contrast, announcements, freeze scroll, `?` overlay | page only | - |
+| Message actions, export, import | copy, delete, HTML export, print, JSON import | page only | - |
+| Folder / codebase loader | `.gitignore`-aware loader with a token budget | `/v1/tokenize` `texts`; `/api/files` | estimates marked "≈" |
+| Library shelf | documents read once and kept as engine snapshots | `/api/sessions`, `features.sessions` | button hidden |
+| Uncertainty view | tokens coloured by probability, alternatives | `logprobs`, `top_logprobs` (A8) | setting hidden on a 1.1.0 server |
+| Tools and approvals | tool loop with an approval dialog | `/api/tools`, `/api/tools/call`, approvals; `features.tools` or `features.mcp` | Tools button hidden |
+| Tools / web / MCP settings | tools.json, MCP servers, audit log | `/api/tools/settings`, `/api/mcp/servers`, `/api/tools/audit` | button hidden; a message per missing route |
+| Compaction, self-check | drop old reasoning, summarise, "Check" card | ordinary chat requests | - |
+| Engine status, game mode | build, GPU, memory mode, keep-awake, queue with Cancel | `/health` `version`, `gpu`, `vram`, `power`; `/api/admin/vram`; `/v1/requests` | rows left out; "Game mode is not available"; "does not list its requests" (asked once) |
+| Vision follow-ups | crop, size menu, image token count, PDF pages | `/v1/tokenize`, `/api/pdf/render` | estimates; PDF refused with a message |
+| Sources (retrieval) | answer from a local search index: the best passages go at the top of the question, with a "N sources" list | `/api/retrieval/*`, `features.retrieval` | button hidden |
+
+## Against a 1.1.0 server
+
+The page is served by the engine, but a newer page can also be pointed at an older engine
+(`nc serve --page web/chat.html`). The page treats a server whose `/health` has no `version` object as 1.1.0. It then:
+- hides the thinking budget, Continue, "Stop thinking", the uncertainty setting, "Search all" and Sources;
+- does not send `max_reasoning_tokens` or `logprobs`, and does not ask `/api/presets`, `/api/prompts`,
+  `/v1/tokenize` or `/v1/requests`, so the browser console stays free of 404 errors;
+- keeps presets and prompts in the browser, shows the context meter as an estimate, and hides Library and Tools
+  (no `features` in `/health`);
+- refuses PDF files with a message before uploading them.
+Chat, branches, compare, rendering, export, the folder loader (with estimates) and the engine status (status and
+queue only) keep working. `python web/dev/mock_server.py --legacy` imitates such a server.
 
 ## Fixes to the merged page
 
@@ -290,3 +336,23 @@ Mock: with `tools` in the request, `!tool` (fs_read, runs at once), `!web` (web_
 (fs_write, asks, no "always"); answers from tool messages; made-up logprobs; in-memory `/api/sessions` with the
 `session` prefix check; `/api/pdf/render` (grey PNG pages of a 7-page document); `/api/admin/vram`; `/health` gpu,
 vram, power and config. `--no-tools`, `--no-pdf` and `--no-game` hide them.
+
+## Stage 5: coherence pass, 1.1.0 fallback, sources
+
+- **Sources (retrieval, contract B6).** The book button next to the folder button (or `/sources`) opens the index
+  list: build an index from a folder of the tool settings (name, optional sub-folder and file patterns), watch it build,
+  delete it, and choose the index used for the next messages (kept in the browser as `nc.retr`; the button then shows
+  its name). Each question is then searched first (`k` 8, `max_tokens` 24000); the returned `context` is put at the top
+  of the user message and kept on the user node as `retrieval` (`index`, `snapshot`, `tokens`, `context`, `results`),
+  so Regenerate sends the same text. The question shows a "N sources" list. If the search fails or finds nothing, the
+  question is sent without sources and the status line says so. Library chats never use sources.
+- **1.1.0 servers** (no `version` in `/health`): see "Against a 1.1.0 server" above.
+- **Narrow windows** (560 px and less): the header controls scroll sideways, the model name is shortened and the
+  vision pill hidden; form rows in the dialogs no longer run off the screen.
+- **French:** the notes under answers (length limit, continue, cut stream...) and the ingestion preview are now
+  translated. Some run-time strings (statistics lines, index details) stay English.
+- **Engine status:** the request list is asked once when the server has no `/v1/requests`, not every second.
+- **Mock:** `--legacy` imitates a 1.1.0 server (only its routes and `/health` fields; the 1.2 request fields are
+  ignored, no `recipe`, no `system_fingerprint`). Retrieval routes answer with canned indexes that are ready 3 s after
+  their creation (off with `--no-tools`).
+

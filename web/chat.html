@@ -982,6 +982,7 @@ details.reason summary:hover { color: var(--fg); }
 /* ------------------------------------------------------------------ Loading page */
 #load-panel { flex: 1; min-height: 0; overflow-y: auto; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
 #load-panel[hidden] { display: none; }
+body.api-legacy .needs-api12 { display: none !important; }
 .load-card { width: 440px; max-width: 100%; background: var(--panel); border: 1px solid var(--bd); border-radius: 14px; padding: 20px 22px; box-shadow: var(--shadow); }
 .load-card h2 { margin: 0 0 12px; font-size: 17px; font-weight: 620; }
 #load-phases { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 13.5px; }
@@ -1091,7 +1092,16 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
   .h-effort { max-width: 120px; }
   .msg-wrap.user .bubble { max-width: 94%; }
   #ctx-meter .bar { width: 44px; }
+  /* narrow window: the header controls scroll sideways instead of running off the screen */
+  header { gap: 6px; padding: 0 8px; }
+  .h-spacer { display: none; }
+  .h-controls { min-width: 0; flex: 1; overflow-x: auto; }
+  .h-controls > * { flex-shrink: 0; }
+  #model-name { max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
+  #vision-pill, #eng-mini { display: none !important; }
+  .tl-folder { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 }
+.field-row > .field, .field > input, .tl-folder > * { min-width: 0; }
 @media print {
   #sidebar, header, #engine-stats, #proj-bar, #composer-wrap, .msg-foot, .turn-note, #load-panel, #rpane, .cmp-label button { display: none !important; }
   html, body, #app, #main { height: auto; overflow: visible; display: block; }
@@ -1284,6 +1294,15 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
 .rv-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
 .rv-head .spacer { flex: 1; }
 .rv-head button { padding: 2px 8px; font-size: 11.5px; }
+/* Stage 5: retrieval (sources) */
+.retr-name { font-size: 11.5px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.retr-name:empty { display: none; }
+#btn-retr[aria-pressed="true"] { color: var(--acc); }
+.rt-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--bd); font-size: 13px; }
+.rt-row .rt-meta { color: var(--mut); font-size: 12px; flex: 1; min-width: 160px; }
+details.retr-src { font-size: 12.5px; margin-bottom: 6px; }
+details.retr-src summary { cursor: pointer; color: var(--acc); }
+details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 .cp-opt { display: flex; gap: 12px; align-items: center; justify-content: space-between; border: 1px solid var(--bd); border-radius: 9px; padding: 9px 12px; }
 #cp-text { width: 100%; font-size: 13px; }
 #btn-engine.warn { color: var(--warn); border-color: var(--warn); }
@@ -1330,7 +1349,7 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
     </div>
     <div class="sb-search">
       <input type="text" id="conv-search" placeholder="Search chats..." aria-label="Filter the chat list" autocomplete="off">
-      <button class="btn" id="btn-search-all" title="Search all conversations, reasoning and project files (Ctrl+Shift+F)">Search all</button>
+      <button class="btn needs-api12" id="btn-search-all" title="Search all conversations, reasoning and project files (Ctrl+Shift+F)">Search all</button>
     </div>
     <div class="conv-list" id="conv-list"></div>
 
@@ -1413,6 +1432,7 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
         <div class="comp-row">
           <input type="file" id="file-picker" multiple style="display:none;">
           <button class="icon" id="btn-attach" title="Attach files or images (or drag & drop / paste)" aria-label="Attach files">&#128206;</button>
+          <button class="icon" id="btn-retr" hidden aria-pressed="false" title="Sources: answer from a local search index (/sources)" aria-label="Sources">&#128218;<span id="retr-name" class="retr-name"></span></button>
           <button class="icon" id="btn-folder" title="Load a folder or files with a token budget (/folder)" aria-label="Load a folder or files">&#128193;</button>
           <button class="icon" id="btn-compare" title="Compare two answers: two seeds or two settings, side by side" aria-label="Compare two answers">&#8644;</button>
           <button class="icon" id="btn-prompts" title="Prompt library (/prompts)" aria-label="Prompt library">/</button>
@@ -1453,7 +1473,7 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
     <div class="rp-foot">
       <span id="rp-badge"></span>
       <span class="spacer"></span>
-      <button class="btn" id="rp-stop" hidden title="End the thinking now and make the model write its answer (changes the output)">Stop thinking, answer now</button>
+      <button class="btn needs-api12" id="rp-stop" hidden title="End the thinking now and make the model write its answer (changes the output)">Stop thinking, answer now</button>
     </div>
   </aside>
 </div>
@@ -1506,7 +1526,7 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
         <label for="s-topk">Top-k (0 = off)</label>
         <input id="s-topk" type="number" min="0" step="1" value="0">
       </div>
-      <div class="field">
+      <div class="field needs-api12">
         <label for="s-rbudget">Thinking budget (tokens)</label>
         <input id="s-rbudget" type="number" min="1" step="64" placeholder="none">
       </div>
@@ -1571,11 +1591,11 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
         <option value="full">Full: the whole answer, once</option>
       </select>
     </div>
-    <div class="check-row">
+    <div class="check-row needs-api12">
       <label for="s-unc">Uncertainty view: ask for token probabilities (logprobs, top 5)</label>
       <input type="checkbox" id="s-unc">
     </div>
-    <span class="hint-txt">Answers then show an Uncertainty button: tokens coloured by probability, alternatives on hover. The tokens are the same; the engine is a little slower.</span>
+    <span class="hint-txt needs-api12">Answers then show an Uncertainty button: tokens coloured by probability, alternatives on hover. The tokens are the same; the engine is a little slower.</span>
     <div class="check-row">
       <span>Statistics strip (shown here only, nothing is sent)</span>
       <input type="checkbox" id="s-tel" checked>
@@ -1982,6 +2002,39 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
   </div>
 </div>
 
+<!-- Stage 5: retrieval (local search indexes, contract B6) -->
+<div class="modal" id="retr-modal" role="dialog" aria-modal="true" aria-labelledby="rt-title">
+  <div class="modal-card" style="width:680px;">
+    <div class="modal-head">
+      <span id="rt-title">Sources (local search)</span>
+      <button class="icon" id="rt-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <span class="hint-txt">Your question is searched in the chosen index; the best passages are put at the top of your message, and the model is asked to cite them as [1], [2]. Nothing leaves this machine.</span>
+      <div class="field">
+        <label for="rt-use">Use for the next messages</label>
+        <select id="rt-use"></select>
+      </div>
+      <div id="rt-list" aria-live="polite"></div>
+      <h4 class="tl-h">New index</h4>
+      <div class="field-row">
+        <div class="field"><label for="rt-name">Name</label><input id="rt-name" placeholder="thesis" maxlength="64"></div>
+        <div class="field"><label for="rt-folder">Folder (from the tool settings)</label><select id="rt-folder"></select></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label for="rt-sub">Sub-folder (optional)</label><input id="rt-sub" placeholder="thesis/"></div>
+        <div class="field"><label for="rt-globs">File patterns (optional)</label><input id="rt-globs" placeholder="*.md *.tex"></div>
+      </div>
+      <span class="hint-txt" id="rt-status" role="status"></span>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn" id="rt-cancel">Close</button>
+      <button class="primary" id="rt-build">Build the index</button>
+    </div>
+  </div>
+</div>
+
 <!-- Stage 4: engine status -->
 <div class="modal" id="eng-modal" role="dialog" aria-modal="true" aria-labelledby="eng-title">
   <div class="modal-card" style="width:620px;">
@@ -2340,6 +2393,7 @@ function applyPreset(p) {
 }
 async function loadPresets() {
   try {
+    if (state.api12 === false) throw new Error("1.1.0 server");     // no /api/presets there: browser storage
     const r = await fetch("/api/presets", { headers: authHeaders(false) });
     if (r.ok) {
       const j = await r.json();
@@ -3302,6 +3356,7 @@ function buildMessageEl(msg, opts) {
       return wrap;
     }
     if (msg.attachments && msg.attachments.length) bub.appendChild(attachmentsEl(msg.attachments));
+    if (msg.retrieval && msg.retrieval.results) bub.appendChild(retrChip(msg.retrieval));
     if (msg.content) bub.appendChild(el("div", "", msg.content));
     wrap.appendChild(bub);
     if (sw) { foot.appendChild(sw); wrap.classList.add("has-br"); }
@@ -3328,7 +3383,7 @@ function buildMessageEl(msg, opts) {
   else renderMarkdown(body, msg.content || "");
   bub.appendChild(det); bub.appendChild(body);
   if (msg.tool_calls && msg.tool_calls.length) bub.appendChild(toolCallsEl(msg.tool_calls));
-  if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), msg.note));
+  if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), tNote(msg.note)));
   foot.appendChild(el("span", "", msg.stats || ""));
   foot.appendChild(el("span", "spacer"));
   if (sw) foot.appendChild(sw);
@@ -3374,7 +3429,7 @@ function buildMessageEl(msg, opts) {
     const rg = btn("Regenerate", () => regenerateNode(msg), "Write this answer again; the current one stays as a branch");
     rg.disabled = !state.ready;
     foot.appendChild(rg);
-    if (opts.isLast && msg.finish === "length") {
+    if (opts.isLast && msg.finish === "length" && state.api12 !== false) {
       const ct = btn("Continue", () => continueAnswer(msg), "Go on from where the length limit cut this answer", "cont");
       ct.disabled = !state.ready;
       foot.appendChild(ct);
@@ -3766,6 +3821,7 @@ async function buildApiMessages(conv) {
     };
     if (firstUser && state.vision) for (const im of projImages) await addImg(im);
     firstUser = false;
+    if (m.retrieval && m.retrieval.context) textBlocks.push(m.retrieval.context);     // B6: at the top of the message
     for (const att of (m.attachments || [])) {
       if (att.is_image) await addImg(att);
       else {
@@ -3807,7 +3863,7 @@ function requestBody(apiMsgs, s) {
   // only fields that differ from the server's defaults, so a default request is the 1.1.0 request
   if (s.top_k > 0) b.top_k = s.top_k;
   if (s.seed !== null && s.seed !== undefined) b.seed = s.seed;
-  if (s.max_reasoning_tokens) b.max_reasoning_tokens = s.max_reasoning_tokens;
+  if (s.max_reasoning_tokens && state.api12 !== false) b.max_reasoning_tokens = s.max_reasoning_tokens;
   return b;
 }
 function samplerFromRecipe(r) {
@@ -3860,6 +3916,7 @@ async function send() {
   const un = addNode(conv, { id: uid("n"), role: "user", content: text, attachments: atts, created: Date.now() }, conv.active_leaf);
   if (conv.messages.length === 1 && conv.nodes.length === 1 && !conv.session) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
   state.note = null;
+  if (text && !conv.session) await retrAttach(un, text);
   renderChat({ bottom: true });
   await persistConv(conv);             // the question is on disk before the request: an error cannot lose it
   const arm = state.cmpArm;
@@ -4088,7 +4145,7 @@ async function runAssistantTurn(conv, opts) {
     const allR = rbase + reasoning;
     gen.thinking = !!tFirst && !!reasoning && !tThinkEnd && !base;
     if (!gen.thinking && rbase && !base && !content && tFirst && !tThinkEnd) gen.thinking = true;
-    stopThink.style.display = gen.thinking && !gen.early ? "" : "none";
+    stopThink.style.display = gen.thinking && !gen.early && state.api12 !== false ? "" : "none";
     if (allR) {
       det.style.display = "";
       rbody.textContent = allR;
@@ -4303,7 +4360,7 @@ async function runAssistantTurn(conv, opts) {
 // max_reasoning_tokens 1, so the engine closes the reasoning and writes the answer.
 async function earlyStopThinking() {
   const g = state.gen;
-  if (!g || !g.thinking || g.early) return;
+  if (!g || !g.thinking || g.early || state.api12 === false) return;
   g.early = true;
   if (g.reqId) {
     try { await fetch("/v1/requests/" + encodeURIComponent(g.reqId) + "/cancel", { method: "POST", headers: authHeaders(true), body: "{}" }); } catch (_) {}
@@ -4655,6 +4712,15 @@ async function pollHealth() {
   $("vision-pill").style.display = state.vision ? "" : "none";
   if (j.context_length) state.ctx = j.context_length;
   if (j.features) state.features = Object.assign({}, j.features, state.features.tokenize === false ? { tokenize: false } : {});
+  // A 1.1.0 server has no "version" object in /health and none of the 1.2 extensions (continue, thinking budget,
+  // logprobs, cancel, search...): the controls that need them hide themselves (class needs-api12).
+  const api12 = !!j.version;
+  if (api12 !== state.api12) {
+    state.api12 = api12;
+    document.body.classList.toggle("api-legacy", !api12);
+    if (!api12) state.features = { tokenize: false };      // no /v1/tokenize either: the meters show estimates
+    if (state.booted) renderChat();
+  }
   if (j.version && j.version.system_fingerprint) {
     state.fingerprint = j.version.system_fingerprint;
     $("model-name").title = "Build " + state.fingerprint;
@@ -4826,6 +4892,34 @@ function autoResize() {
 
 // ------------------------------------------------------------------ Strings dictionaries (English is the page text)
 const I18N = { fr: {
+  "Sources (local search)": "Sources (recherche locale)", "Sources": "Sources",
+  "Sources: answer from a local search index (/sources)": "Sources : répondre à partir d'un index de recherche local (/sources)",
+  "Your question is searched in the chosen index; the best passages are put at the top of your message, and the model is asked to cite them as [1], [2]. Nothing leaves this machine.":
+    "Votre question est cherchée dans l'index choisi ; les meilleurs passages sont placés en tête du message, et le modèle doit les citer comme [1], [2]. Rien ne quitte cette machine.",
+  "Use for the next messages": "Utiliser pour les messages suivants", "New index": "Nouvel index", "Name": "Nom",
+  "Folder (from the tool settings)": "Dossier (des réglages des outils)", "Sub-folder (optional)": "Sous-dossier (facultatif)",
+  "File patterns (optional)": "Motifs de fichiers (facultatif)", "Build the index": "Construire l'index", "None": "Aucun",
+  "No index yet. Build one below from a folder of the tool settings.": "Aucun index pour l'instant. Construisez-en un ci-dessous à partir d'un dossier des réglages des outils.",
+  "Delete this index (the files are not touched)": "Supprimer cet index (les fichiers ne sont pas touchés)",
+  "Add a folder in Tools first: an index is built from a folder of the tool settings.": "Ajoutez d'abord un dossier dans Outils : un index se construit à partir d'un dossier des réglages des outils.",
+  "The name may use letters, digits, - and _ only.": "Le nom ne peut contenir que des lettres, des chiffres, - et _.",
+  "The index found nothing for this question; it is sent without sources.": "L'index n'a rien trouvé pour cette question ; elle est envoyée sans sources.",
+  // stage 5: answer notes (translated sentence by sentence, see tNote) and 1.1.0 fallbacks
+  "Thinking stopped early.": "Réflexion arrêtée tôt.", "Stopped.": "Arrêté.",
+  "The answer was cut off: the connection to the engine ended before the answer was complete.": "La réponse a été coupée : la connexion au moteur s'est fermée avant la fin de la réponse.",
+  "Is the engine still running?": "Le moteur tourne-t-il encore ?",
+  "The answer reached the length limit (Max tokens in Settings).": "La réponse a atteint la limite de longueur (Jetons max dans les Réglages).",
+  "Continue goes on from here.": "Continuer reprend à partir d'ici.",
+  "The model used the whole length limit for thinking and wrote no answer.": "Le modèle a utilisé toute la limite de longueur pour réfléchir et n'a pas écrit de réponse.",
+  "Continue lets it go on, or raise Max tokens, then Regenerate.": "Continuer le laisse poursuivre ; sinon augmentez Jetons max, puis Régénérer.",
+  "The thinking budget was reached: the answer was made to start.": "Le budget de réflexion est atteint : la réponse a été lancée.",
+  "Continued from the engine's state: the same tokens as one uncut answer.": "Poursuivi depuis l'état du moteur : les mêmes jetons qu'une réponse non coupée.",
+  "Continued from the text (rendered): not identical to one uncut answer.": "Poursuivi depuis le texte (rendu) : pas identique à une réponse non coupée.",
+  "Thinking was stopped early and the answer was made to start (changes the output).": "La réflexion a été arrêtée tôt et la réponse lancée (cela change la sortie).",
+  "The engine returned an empty answer.": "Le moteur a renvoyé une réponse vide.",
+  "Stopped during the tool calls.": "Arrêté pendant les appels d'outils.",
+  "This server does not list its requests.": "Ce serveur ne liste pas ses requêtes.",
+  "This nc serve cannot render PDF pages (it needs version 1.2 or later).": "Ce nc serve ne sait pas rendre les pages PDF (il faut la version 1.2 ou plus).",
   // stage 4
   "Tools": "Outils", "Engine": "Moteur", "Library": "Bibliothèque", "Compact": "Compacter", "Check": "Vérifier", "Uncertainty": "Incertitude",
   "Load a folder or files": "Charger un dossier ou des fichiers", "Add a folder or files to the library": "Ajouter un dossier ou des fichiers à la bibliothèque",
@@ -5006,6 +5100,9 @@ const I18N = { fr: {
   "The language changes when the page is reloaded.": "La langue change au prochain chargement de la page.", "Search all": "Tout chercher", "math (TeX)": "maths (TeX)", "code": "code"
 } };
 const I18N_RX = { fr: [
+  [/^(?:([\d,\u202f ]+) reused · )?([\d,\u202f ]+) to read(?: · about (.+))?$/, (_, r, n, t2) => (r ? r + " réutilisés · " : "") + n + " à lire" + (t2 ? " · environ " + t2 : "")],
+  [/^Identical tokens to the earlier answer \(output ids hash (\w+)\)\.$/, "Jetons identiques à la réponse précédente (empreinte des ids $1)."],
+  [/^The tokens differ from the earlier answer \((.+) before, (.+) now\)\.$/, "Les jetons diffèrent de la réponse précédente ($1 avant, $2 maintenant)."],
   [/^Thought for (.+)$/, "A réfléchi $1"],
   [/^(Writing|Thinking) · (.+) tokens(.*)$/, (_, a, n, r) => (a === "Writing" ? "Écriture" : "Réflexion") + " · " + n + " jetons" + r.replace("tokens/s", "jetons/s")],
   [/^Reading the prompt · (.+)$/, "Lecture du prompt · $1"], [/^Continuing · (.+)$/, "Poursuite · $1"],
@@ -5032,6 +5129,7 @@ function expandPrompt(text, vals) { return String(text || "").replace(PROMPT_VAR
 function cmdName(s) { return String(s || "").toLowerCase().replace(/^\/+/, "").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40); }
 async function loadPrompts() {
   try {
+    if (state.api12 === false) throw new Error("1.1.0 server");     // no /api/prompts there: browser storage
     const r = await fetch("/api/prompts", { headers: authHeaders(false) });
     if (!r.ok) throw new Error(String(r.status));
     state.prompts = ((await r.json()).data || []).filter(p => p && p.id && p.name);
@@ -5380,6 +5478,12 @@ function pickLang() {
   const v = localStorage.getItem("nc.lang") || "auto";
   if (v === "en" || v === "fr") return v;
   return /^fr\b/i.test(navigator.language || "") ? "fr" : "en";
+}
+// A note made of several fixed sentences ("... limit. Continue goes on from here."): each sentence is looked up.
+function tNote(s) {
+  if (LANG === "en" || typeof s !== "string") return s;
+  const whole = t(s);
+  return whole !== s ? whole : s.split(/(?<=[.?])\s+/).map(x => t(x)).join(" ");
 }
 function t(s) {
   if (LANG === "en" || typeof s !== "string") return s;
@@ -5759,7 +5863,7 @@ async function decorateRequest(b, conv, opts) {
     const t = await loadToolDefs();
     if (t.length) b.tools = t;
   }
-  if (state.uncOn && !opts.noLogprobs) { b.logprobs = true; b.top_logprobs = 5; }
+  if (state.uncOn && !opts.noLogprobs && state.api12 !== false) { b.logprobs = true; b.top_logprobs = 5; }
   if (conv && conv.session) {
     b.session = conv.session;
     const sc = await sessionSidecar(conv.session).catch(() => null);
@@ -6705,6 +6809,7 @@ function engUpdate(j) {
   $("btn-engine").classList.toggle("warn", !!mode || !!(g && g.throttle && g.throttle.length));
   $("btn-library").hidden = !j.features || !j.features.sessions;
   $("btn-tools").hidden = !toolsAvailable();
+  retrSyncBtn();
   $("btn-tools").setAttribute("aria-pressed", state.toolsOn && toolsAvailable() ? "true" : "false");
   if ($("eng-modal").classList.contains("show")) engFill();
 }
@@ -6776,9 +6881,14 @@ async function engApply() {
 async function engQueue() {
   const box = $("eng-queue");
   let j;
+  // a 1.1.0 server (or one without the route) is asked once, not every second
+  if (state.api12 === false || state.noQueueRoute) { box.textContent = "This server does not list its requests."; return; }
   try {
     const r = await fetch("/v1/requests", { headers: authHeaders(false) });
-    if (!r.ok) { box.textContent = routeMissing(r.status) ? "This server does not list its requests." : "The queue could not be read (" + r.status + ")."; return; }
+    if (!r.ok) {
+      if (routeMissing(r.status)) state.noQueueRoute = true;
+      box.textContent = routeMissing(r.status) ? "This server does not list its requests." : "The queue could not be read (" + r.status + ")."; return;
+    }
     j = await r.json();
   } catch (_) { box.textContent = "The engine does not answer."; return; }
   const list = j.data || [];
@@ -6899,6 +7009,7 @@ function imageChipExtras(a, info) {
 function isPdf(f) { return f.type === "application/pdf" || /\.pdf$/i.test(f.name || ""); }
 async function pdfOpen(file) {
   if (!state.workspaceApi) { alert("PDF pages need the disk store of nc serve (/api/files)."); return; }
+  if (state.api12 === false) { alert("This nc serve cannot render PDF pages (it needs version 1.2 or later)."); return; }
   $("comp-status").textContent = "Uploading the PDF...";
   try {
     const url = await blobToDataUrl(file);
@@ -7032,9 +7143,112 @@ SLASH_BUILTINS.push(
   { cmd: "library", desc: "Open the library of read documents", run: () => openShelf() },
   { cmd: "compact", desc: "Compact this conversation", run: () => openCompact() },
   { cmd: "tools", desc: "Tools, web access and MCP settings", run: () => openTools() },
-  { cmd: "engine", desc: "Engine status, game mode and queue", run: () => openEngine() }
+  { cmd: "engine", desc: "Engine status, game mode and queue", run: () => openEngine() },
+  { cmd: "sources", desc: "Answer from a local search index", run: () => { if (retrAvailable()) openRetr(); } }
 );
-const STAGE4_MODALS = ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "pdf-modal", "apr-modal", "crop-modal"];
+
+// ================================================================== Retrieval (contract B6; stage 5)
+// The page asks the index with the question, puts the returned <sources> block at the top of the user message and
+// keeps it on the user node (retrieval), so a regenerate sends exactly the same text.
+state.retrUse = lsRead("nc.retr", "") || "";
+function retrAvailable() { return !!state.features.retrieval && state.api12 !== false; }
+function retrSyncBtn() {
+  const b = $("btn-retr");
+  b.hidden = !retrAvailable();
+  const on = retrAvailable() && !!state.retrUse;
+  b.setAttribute("aria-pressed", on ? "true" : "false");
+  $("retr-name").textContent = on ? state.retrUse : "";
+  b.title = on ? "Sources: each question is searched in the index \"" + state.retrUse + "\" (/sources)" : "Sources: answer from a local search index (/sources)";
+}
+function retrList(j) { return Array.isArray(j) ? j : (j && (j.data || j.indexes)) || []; }
+async function retrFill() {
+  const box = $("rt-list"), sel = $("rt-use");
+  let list = [];
+  try { list = retrList(await apiReq("GET", "/api/retrieval/indexes")); }
+  catch (e) { box.textContent = "The indexes could not be read: " + e.message; return; }
+  box.textContent = "";
+  if (!list.length) box.appendChild(el("div", "hint-txt", "No index yet. Build one below from a folder of the tool settings."));
+  for (const x of list) {
+    const row = el("div", "rt-row");
+    row.appendChild(el("b", "", x.name));
+    const st = x.state === "building" ? "building" + (typeof x.progress === "number" ? " " + Math.round(100 * x.progress) + "%" : "")
+             : x.state === "failed" ? "failed" + (x.error ? ": " + x.error : "") : "ready";
+    row.appendChild(el("span", "rt-meta", st + (x.files ? " · " + fmtInt(x.files) + " files" : "") + (x.chunks ? " · " + fmtInt(x.chunks) + " chunks" : "") +
+      (x.bytes ? " · " + fmtBytes(x.bytes) : "") + (x.built_at ? " · " + new Date(x.built_at * 1000).toLocaleString() : "")));
+    row.appendChild(btn("Delete", () => retrDelete(x.name), "Delete this index (the files are not touched)", "btn"));
+    box.appendChild(row);
+  }
+  const keep = state.retrUse;
+  sel.textContent = "";
+  const none = el("option", "", "None"); none.value = ""; sel.appendChild(none);
+  for (const x of list.filter(x => x.state === "ready")) { const o = el("option", "", x.name); o.value = x.name; sel.appendChild(o); }
+  sel.value = list.some(x => x.name === keep && x.state === "ready") ? keep : "";
+  clearTimeout(state.retrTimer);
+  if (list.some(x => x.state === "building")) state.retrTimer = setTimeout(() => { if ($("retr-modal").classList.contains("show")) retrFill(); }, 1500);
+}
+async function retrFolders() {
+  const sel = $("rt-folder");
+  sel.textContent = "";
+  let folders = [];
+  try { folders = (await apiReq("GET", "/api/tools/settings")).folders || []; } catch (_) {}
+  for (const f of folders) { const o = el("option", "", f.name); o.value = f.name; sel.appendChild(o); }
+  $("rt-build").disabled = !folders.length;
+  if (!folders.length) $("rt-status").textContent = "Add a folder in Tools first: an index is built from a folder of the tool settings.";
+}
+async function openRetr() {
+  $("rt-status").textContent = "";
+  openModalEl("retr-modal", "rt-use");
+  await Promise.all([retrFill(), retrFolders()]);
+}
+async function retrBuild() {
+  const name = $("rt-name").value.trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { $("rt-status").textContent = "The name may use letters, digits, - and _ only."; return; }
+  const body = { name, folder: $("rt-folder").value };
+  const sub = $("rt-sub").value.trim();
+  if (sub) body.sub = sub;
+  const globs = $("rt-globs").value.split(/[\s,;]+/).filter(Boolean);
+  if (globs.length) body.globs = globs;
+  $("rt-build").disabled = true;
+  try { await apiReq("POST", "/api/retrieval/indexes", body); $("rt-status").textContent = "Building \"" + name + "\"..."; $("rt-name").value = ""; }
+  catch (e) { $("rt-status").textContent = "Not built: " + e.message; }
+  $("rt-build").disabled = false;
+  await retrFill();
+}
+async function retrDelete(name) {
+  if (!confirm("Delete the index \"" + name + "\"? The files themselves are not touched.")) return;
+  try { await apiReq("DELETE", "/api/retrieval/indexes/" + encodeURIComponent(name)); } catch (e) { alert("Not deleted: " + e.message); }
+  if (state.retrUse === name) { state.retrUse = ""; lsWrite("nc.retr", ""); retrSyncBtn(); }
+  await retrFill();
+}
+async function retrAttach(node, text) {
+  if (!retrAvailable() || !state.retrUse) return;
+  $("comp-status").textContent = "Searching the index \"" + state.retrUse + "\"...";
+  try {
+    const j = await apiReq("POST", "/api/retrieval/indexes/" + encodeURIComponent(state.retrUse) + "/query", { query: text, k: 8, max_tokens: 24000 });
+    if (j.context && (j.results || []).length) {
+      node.retrieval = { index: state.retrUse, snapshot: j.snapshot || "", tokens: j.tokens || 0, context: j.context,
+                         results: (j.results || []).map(r => ({ id: r.id, path: r.path, start_line: r.start_line, end_line: r.end_line })) };
+    }
+    $("comp-status").textContent = node.retrieval ? STATUS_IDLE : "The index found nothing for this question; it is sent without sources.";
+  } catch (e) {
+    $("comp-status").textContent = "The index could not be searched (" + e.message + "); the question is sent without sources.";
+  }
+}
+function retrChip(r) {
+  const d = el("details", "retr-src");       // "source(s)" reads the same in French
+  const n = r.results.length;
+  d.appendChild(el("summary", "", n + (n === 1 ? " source" : " sources") + " · " + r.index));
+  const ul = el("ul");
+  for (const x of r.results) ul.appendChild(el("li", "", "[" + x.id + "] " + x.path + (x.start_line ? " (" + x.start_line + "-" + x.end_line + ")" : "")));
+  d.appendChild(ul);
+  return d;
+}
+$("btn-retr").onclick = () => openRetr();
+$("rt-close").onclick = $("rt-cancel").onclick = () => closeModal("retr-modal");
+$("rt-build").onclick = () => retrBuild();
+$("rt-use").onchange = () => { state.retrUse = $("rt-use").value; lsWrite("nc.retr", state.retrUse); retrSyncBtn(); };
+$("retr-modal").addEventListener("click", e => { if (e.target === $("retr-modal")) closeModal("retr-modal"); });
+const STAGE4_MODALS = ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "pdf-modal", "apr-modal", "crop-modal", "retr-modal"];
 function stage4Esc() {
   // true when Esc was used by a stage-4 dialog
   if ($("apr-modal").classList.contains("show")) { if (state.aprResolve) state.aprResolve("deny"); return true; }

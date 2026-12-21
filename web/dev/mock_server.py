@@ -58,7 +58,7 @@ STATE = {
     "lookups": 0,
     "last_finish": "", "last_seed": None, "last_body": None,
     "projects": {}, "conversations": {}, "files": {}, "prompts": {}, "presets": {},
-    "sessions": {}, "last_msgs": None, "approvals": {}, "audit": [], "vram_mode": "normal", "vram_gb": 2,
+    "sessions": {}, "indexes": {}, "last_msgs": None, "approvals": {}, "audit": [], "vram_mode": "normal", "vram_gb": 2,
     "tool_settings": {"version": 1, "enabled": True, "folders": [{"name": "notes", "path": "D:/notes", "write": False}],
                       "web": {"fetch": True, "allowed_hosts": [], "search": {"provider": "none", "url": "", "tool": ""}},
                       "exec": {"powershell": False, "python": False, "timeout_s": 30, "memory_mb": 1024},
@@ -398,6 +398,9 @@ class H(BaseHTTPRequestHandler):
             return self.health()
         if path == "/mock/last":
             return self.send(200, STATE["last_body"] or {})
+        if ARGS.legacy and not (path in ("/v1/models", "/v1/chat/completions") or
+                                path.startswith(("/api/projects", "/api/conversations", "/api/files"))):
+            return self.err(404, "unknown route " + path, "not_found")     # 1.1.0 has no other route
         if not self.authed():
             return
         body = self.body_json() if method in ("POST", "PUT") else {}
@@ -445,6 +448,10 @@ class H(BaseHTTPRequestHandler):
             h["vision"] = True
         if not ARGS.no_workspace:
             h["workspace"] = True
+        if ARGS.legacy:     # the 1.1.0 /health: no version, no features, no status other than ok
+            h = {k: h[k] for k in ("status", "model", "busy", "queued", "vision", "workspace") if k in h}
+            if load:
+                return self.err(503, "loading")
         if load:
             h["status"] = "error" if load.get("error") else "loading"
             h["loading"] = load
@@ -452,7 +459,7 @@ class H(BaseHTTPRequestHandler):
             h["version"]["checkpoint_id"] = "pending"
             return self.send(200, h)
         h["features"] = {"tokenize": True, "sessions": True, "prompt_cache": bool(ARGS.prompt_cache), "tools": not ARGS.no_tools,
-                         "mcp": not ARGS.no_tools, "retrieval": False, "game_mode": not ARGS.no_game}
+                         "mcp": not ARGS.no_tools, "retrieval": not ARGS.no_tools, "game_mode": not ARGS.no_game}
         h["queued"] = 0
         h["config"] = {"file": "nc.toml", "profile": "daily"}
         h["gpu"] = {"name": "NVIDIA GeForce RTX 5070 Ti", "temperature_c": 55 + (12 if STATE["busy"] else 0) + random.randint(0, 3),
@@ -472,6 +479,8 @@ class H(BaseHTTPRequestHandler):
                        "experts_in_vram": 2210, "experts_in_ram": 5100, "experts_total": 8192,
                        "vram_used_bytes": 14_800_000_000, "vram_total_bytes": 17_100_000_000,
                        "ram_experts_bytes": 17_000_000_000}
+        if ARGS.legacy:
+            h = {k: h[k] for k in ("status", "model", "busy", "queued", "vision", "workspace", "engine") if k in h}
         return self.send(200, h)
 
     # -- /v1/tokenize
@@ -505,6 +514,10 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(msgs, list) or not msgs:
             return self.err(400, "'messages' must be a non-empty array", param="messages")
         STATE["last_body"] = b
+        if ARGS.legacy:     # 1.1.0 ignores the 1.2 extensions
+            b = {k: v for k, v in b.items() if k not in ("continue", "max_reasoning_tokens", "logprobs", "top_logprobs", "tools",
+                                                         "tool_choice", "session", "save_prompt_state", "stop")}
+            b["stream_options"] = {k: v for k, v in (b.get("stream_options") or {}).items() if k != "include_progress"}
         if b.get("continue") and msgs[-1].get("role") != "assistant":
             return self.err(400, "'continue' needs an assistant message last", param="messages")
         last_user = ""
@@ -601,7 +614,7 @@ class H(BaseHTTPRequestHandler):
         ing_rate = 300.0 if "!slow" not in last_user else 60.0
         ing_s = min(8.0, to_read / ing_rate) if to_read > 0 else 0.02
         created = int(time.time())
-        fp = VERSION["system_fingerprint"]
+        fp = None if ARGS.legacy else VERSION["system_fingerprint"]
 
         def chunk(delta, fin=None, extra=None):
             c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": "mistral-5-nano",
@@ -618,7 +631,8 @@ class H(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Request-Id", cid)
+            if not ARGS.legacy:
+                self.send_header("X-Request-Id", cid)
             self.end_headers()
         # ingestion
         t0 = time.time()
@@ -704,6 +718,7 @@ class H(BaseHTTPRequestHandler):
                             "experts_in_vram": 2210, "experts_in_ram": 5100, "experts_total": 8192}}
         if cont_mode:
             usage["engine"]["continue"] = cont_mode
+
         recipe = {"seed": seed, "temperature": temp, "top_p": b.get("top_p", 1), "min_p": b.get("min_p", 0.005),
                   "top_k": b.get("top_k", 0), "reasoning_effort": effort, "max_tokens": max_tokens,
                   "max_reasoning_tokens": b.get("max_reasoning_tokens"), "penalties": False,
@@ -711,7 +726,7 @@ class H(BaseHTTPRequestHandler):
                   "ingest": usage["engine"]["ingest"], "prompt_ids_hash": fnv(ids), "output_ids_hash": fnv(gen_ids),
                   "reproducible": cont_mode != "rendered"}
         if stream:
-            fc = json.loads(chunk({}, finish, {"recipe": recipe})[6:])
+            fc = json.loads(chunk({}, finish, None if ARGS.legacy else {"recipe": recipe})[6:])
             if truncated:
                 fc["choices"][0]["reasoning_truncated"] = True
             w("data: " + json.dumps(fc) + "\n\n")
@@ -728,6 +743,50 @@ class H(BaseHTTPRequestHandler):
                                          "finish_reason": finish, "reasoning_truncated": truncated}], "usage": usage},
                       headers={"X-Request-Id": cid})
 
+    # -- /api/retrieval (B6): canned indexes that become ready 3 s after their creation
+    def retrieval(self, method, parts, body):
+        def view(x):
+            age = time.time() - x["created"]
+            v = dict(x)
+            v.pop("created")
+            if age < 3:
+                v.update(state="building", progress=round(age / 3, 2))
+            else:
+                v.update(state="ready", files=12, chunks=40, bytes=180000, built_at=int(x["created"]) + 3, snapshot="5f1c0a2b9d3e4f60")
+            return v
+        idx = STATE["indexes"]
+        if len(parts) == 2 and parts[1] == "indexes":
+            if method == "GET":
+                return self.send(200, {"data": [view(x) for x in idx.values()]})
+            if method == "POST":
+                name = str(body.get("name") or "")
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+                    return self.err(400, "bad index name", param="name")
+                if body.get("folder") not in [f["name"] for f in STATE["tool_settings"]["folders"]]:
+                    return self.err(403, "the folder is not in tools.json", "path_not_allowed", param="folder")
+                idx[name] = {"name": name, "folder": body["folder"], "sub": body.get("sub", ""), "globs": body.get("globs", []), "created": time.time()}
+                return self.send(202, {"name": name, "state": "building"})
+        if len(parts) >= 3 and parts[1] == "indexes":
+            x = idx.get(parts[2])
+            if not x:
+                return self.err(404, "no index named " + parts[2], "not_found")
+            if len(parts) == 3 and method == "GET":
+                return self.send(200, view(x))
+            if len(parts) == 3 and method == "DELETE":
+                del idx[parts[2]]
+                return self.send(200, {"name": parts[2], "deleted": True})
+            if len(parts) == 4 and parts[3] == "query" and method == "POST":
+                if view(x)["state"] != "ready":
+                    return self.err(409, "the index is still building", "not_ready")
+                q = str(body.get("query") or "")
+                res = [{"id": 1, "path": x["folder"] + "/ch2.md", "start_line": 10, "end_line": 80, "score": 12.3},
+                       {"id": 2, "path": x["folder"] + "/notes/todo.md", "start_line": 1, "end_line": 22, "score": 7.9}]
+                ctx = "<sources>\n" + "".join('<source id="%d" path="%s" lines="%d-%d">\nMock passage %d about: %s\n</source>\n'
+                                              % (r["id"], r["path"], r["start_line"], r["end_line"], r["id"], q[:80]) for r in res)
+                ctx += "</sources>\nCite the sources you use as [1], [2]."
+                return self.send(200, {"results": res, "context": ctx, "tokens": len(tok(ctx)), "snapshot": "5f1c0a2b9d3e4f60"})
+        return self.err(404, "unknown route /api/" + "/".join(parts), "not_found")
+
     # -- /api/*
     def api(self, method, path, query, body):
         parts = [p for p in path.split("/") if p][1:]     # after "api"
@@ -742,6 +801,10 @@ class H(BaseHTTPRequestHandler):
                 return self.err(404, "unknown route " + path, "not_found")
             return self.send(200, {"data": [{"name": "files", "transport": "stdio", "state": "ready", "error": None, "tools": ["list", "read"]},
                                             {"name": "search", "transport": "http", "state": "failed", "error": "connection refused (mock)", "tools": []}]})
+        if coll == "retrieval":
+            if ARGS.no_tools:
+                return self.err(404, "unknown route " + path, "not_found")
+            return self.retrieval(method, parts, body)
         if coll == "pdf" and oid == "render" and method == "POST":
             if ARGS.no_pdf:
                 return self.err(501, "PDF rendering is not in this build (mock)", "not_implemented")
@@ -1075,6 +1138,7 @@ def main():
     ap.add_argument("--no-tools", action="store_true", help="no /api/tools or /api/mcp (features.tools false)")
     ap.add_argument("--no-pdf", action="store_true", help="/api/pdf/render answers 501")
     ap.add_argument("--no-game", action="store_true", help="no game mode (features.game_mode false, /api/admin/vram 501)")
+    ap.add_argument("--legacy", action="store_true", help="behave as 1.1.0: only its routes and /health fields, no extensions")
     ap.add_argument("--verbose", action="store_true")
     ARGS = ap.parse_args()
     srv = ThreadingHTTPServer(("127.0.0.1", ARGS.port), H)
