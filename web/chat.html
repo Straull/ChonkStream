@@ -410,8 +410,8 @@ header {
   height: 30px;
 }
 
-/* ------------------------------------------------------------------ Telemetry strip */
-#telemetry {
+/* ------------------------------------------------------------------ Engine statistics strip */
+#engine-stats {
   background: var(--panel);
   border-bottom: 1px solid var(--bd);
   padding: 6px 16px;
@@ -423,7 +423,7 @@ header {
   color: var(--mut);
   flex-shrink: 0;
 }
-#telemetry.hidden { display: none; }
+#engine-stats.hidden { display: none; }
 .tel-item {
   display: flex;
   align-items: center;
@@ -1035,7 +1035,7 @@ details.reason summary:hover { color: var(--fg); }
       </div>
     </header>
 
-    <div id="telemetry">
+    <div id="engine-stats">
       <div class="tel-item">VRAM <span class="tel-val" id="t-vram">-</span></div>
       <div class="tel-item">RAM <span class="tel-val" id="t-ram">-</span></div>
       <div class="tel-item" title="Expert hit distribution (VRAM / RAM / SSD)">
@@ -1127,7 +1127,7 @@ details.reason summary:hover { color: var(--fg); }
       </select>
     </div>
     <div class="check-row">
-      <span>Show engine telemetry bar</span>
+      <span>Engine statistics (shown here only, nothing is sent)</span>
       <input type="checkbox" id="s-tel" checked>
     </div>
     <div class="field">
@@ -1276,7 +1276,7 @@ function loadPrefs() {
   applyTheme(th);
   const tel = localStorage.getItem("cs_tel") !== "0";
   $("s-tel").checked = tel;
-  $("telemetry").classList.toggle("hidden", !tel);
+  $("engine-stats").classList.toggle("hidden", !tel);
 }
 function savePrefs() {
   localStorage.setItem("cs_key", $("s-key").value);
@@ -2350,7 +2350,7 @@ async function runAssistantTurn() {
   $("input").focus();
 }
 
-// ------------------------------------------------------------------ Telemetry & Health polling
+// ------------------------------------------------------------------ Engine statistics & health polling
 function setStatus(s) {
   for (const id of ["sb-dot", "h-dot"]) {
     const el = $(id);
@@ -2522,7 +2522,7 @@ for (const id of ["s-temp", "s-topp", "s-minp", "s-maxt", "effort", "s-key"]) {
   $(id).onchange = savePrefs;
 }
 $("s-theme").onchange = () => { applyTheme($("s-theme").value); savePrefs(); };
-$("s-tel").onchange = () => { $("telemetry").classList.toggle("hidden", !$("s-tel").checked); savePrefs(); };
+$("s-tel").onchange = () => { $("engine-stats").classList.toggle("hidden", !$("s-tel").checked); savePrefs(); };
 $("s-sys").onchange = () => { if (state.activeConv && state.activeConv.id) persistActiveConv(); };
 $("s-proj").onchange = async () => {
   if (state.activeConv) {

@@ -381,6 +381,16 @@ StoreResult WorkspaceStore::get_project(std::string_view id) {
     return {200, "application/json", std::move(raw), ""};
 }
 
+// field caps of a project: every list call returns every project in full, so each one must stay small
+static std::string project_limits(const std::string& desc, const std::string& sys, const std::string& color,
+                                  const std::vector<std::string>& fids) {
+    const size_t kText = (size_t)64 << 10;
+    if (desc.size() > kText || sys.size() > kText) return "project 'description' and 'system_prompt' are limited to 64 KB each";
+    if (color.size() > 64) return "project 'color' is limited to 64 bytes";
+    if (fids.size() > 256) return "a project holds at most 256 files";
+    return "";
+}
+
 StoreResult WorkspaceStore::create_project(const Json& body) {
     if (!body.is_object()) return err_res(400, "project body must be a JSON object");
     std::string name = body.string_or("name", "");
@@ -393,6 +403,7 @@ StoreResult WorkspaceStore::create_project(const Json& body) {
     if (const Json* f = body.find("file_ids"); f && !f->is_null()) {
         if (!extract_string_array(f, fids)) return err_res(400, "'file_ids' must be an array of file ids");
     }
+    if (std::string e = project_limits(desc, sys, color, fids); !e.empty()) return err_res(400, e);
     std::lock_guard<std::mutex> lk(mu_);
     const std::string id = new_id("proj");
     const i64 ts = now_ms();
@@ -423,6 +434,7 @@ StoreResult WorkspaceStore::update_project(std::string_view id, const Json& body
     } else {
         extract_string_array(cur.find("file_ids"), fids);
     }
+    if (std::string e = project_limits(desc, sys, color, fids); !e.empty()) return err_res(400, e);
     const i64 created_at = cur.i64_or("created_at", now_ms());
     const i64 updated_at = now_ms();
     std::string raw = serialize_project(std::string(id), name, desc, sys, color, fids, created_at, updated_at);

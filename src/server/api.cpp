@@ -671,6 +671,7 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
     // messages
     const Json* ms = j.find("messages");
     if (!ms || !ms->is_array() || ms->size() == 0) return B("'messages' must be a non-empty array", "messages");
+    int n_imgs_req = 0;      // images in the whole request: the encoded-image cache holds 16
     for (size_t i = 0; i < ms->size(); i++) {
         const Json& m = ms->at(i);
         std::string p = "messages[" + std::to_string(i) + "]";
@@ -718,6 +719,8 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
                         return B(pp + ": image_url parts are only allowed in user messages", pp);
                     if (++n_imgs > 16)
                         return B(pp + ": at most 16 images per message are supported", pp);
+                    if (++n_imgs_req > 16)
+                        return B(pp + ": at most 16 images per request are supported", pp);
                     const Json* iu = part.find("image_url");
                     const Json* url = (iu && iu->is_object()) ? iu->find("url") : (iu && iu->is_string() ? iu : nullptr);
                     if (!url || !url->is_string())
@@ -1020,6 +1023,22 @@ static std::string query_param(std::string_view query, std::string_view key) {
 void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
     const std::string& path = rq.path;
     const bool is_get = rq.method == "GET" || rq.method == "HEAD";
+    // writes from another web site are refused: a browser sends Origin with every cross-site POST/PUT/DELETE, and a
+    // "simple" cross-site POST (text/plain, form) needs no preflight, so both the origin and the JSON type are checked
+    if (!is_get) {
+        const std::string* org = rq.header("origin");
+        const std::string* hst = rq.header("host");
+        if (org && !(hst && (http::iequals(*org, "http://" + *hst) || http::iequals(*org, "https://" + *hst))))
+            return send_error(ex, 403, "cross-origin writes to the workspace are refused", "", "forbidden");
+        if (const std::string* sfs = rq.header("sec-fetch-site"); sfs && http::iequals(*sfs, "cross-site"))
+            return send_error(ex, 403, "cross-origin writes to the workspace are refused", "", "forbidden");
+        if (rq.method != "DELETE") {
+            const std::string* ct = rq.header("content-type");
+            std::string mt = ct ? http::to_lower(ct->substr(0, ct->find(';'))) : std::string();
+            while (!mt.empty() && (mt.back() == ' ' || mt.back() == '\t')) mt.pop_back();
+            if (mt != "application/json") return send_error(ex, 415, "Content-Type must be application/json");
+        }
+    }
     auto parse_body = [&](Json& out) -> bool {
         std::string verr = json_validate(rq.body);
         if (!verr.empty()) { send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json"); return false; }
