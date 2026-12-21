@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "common/config.h"
+#include "common/opsrt.h"
 #include "gpu/linear.h"
 #include "load/json.h"
 #include "model/check.h"
@@ -578,6 +579,7 @@ static std::string exe_dir() {
 static const u64 kKernelCacheMaxBytes = 512ull << 20;
 static std::string g_kcache_opt = "auto";      // what was asked (run.json)
 static void configure_kernel_cache(const Args& a) {
+    if (a.cmd == "serve") opsrt::start_serve();                  // GPU status, keep-awake, sleep / resume, device loss
     std::string v = a.str("kernel-cache");
     if (v.empty()) { const char* e = getenv("NC_KERNEL_CACHE"); if (e && *e) v = e; }
     if (v.empty()) v = "auto";

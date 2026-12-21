@@ -78,3 +78,59 @@ at parse time.
 - main() got a minimal generic hook-command dispatch so that `nc config` works on this branch. At integration, keep
   the api lane's main() dispatch (contract E5). It must also look up `hooks::commands()`.
 - parse_args does not read the file for `help`, `--help` or `--version`.
+
+## GPU status (temperature, power, throttling)
+
+`nc serve` reads the GPU's status every 2 s through NVML, the monitoring library that ships with the NVIDIA driver
+(`nvml.dll`, loaded at run time from the system folder or the driver's NVSMI folder). It only reads; it never changes
+a GPU setting, and it does not touch what the engine computes. Without NVML the members are simply absent.
+
+- `/health`: `"gpu":{"name":"NVIDIA GeForce RTX 5070 Ti","temperature_c":61,"power_w":182.4,"power_limit_w":300,
+  "fan_pct":42,"clock_mhz":2610,"throttle":["power"],"util_pct":97}`. A value the board does not report is left out.
+  `throttle` lists what holds the clock down: `power` (power limit), `thermal` (software or hardware thermal
+  slowdown), `hw_slowdown`, `power_brake`. Idle and fixed application clocks are not listed.
+- `/metrics`: `nc_gpu_temperature_celsius`, `nc_gpu_power_watts`, and `nc_gpu_throttle{reason="power|thermal|hw_slowdown|power_brake"}`
+  (0 or 1).
+- `/health` `features`: `gpu_status` (true when NVML answers), `keep_awake` (always true in this build).
+- The device read is NVML index 0, which is the engine's GPU on a one-GPU machine.
+
+## Sleep, resume and keep-awake
+
+- While a request is being worked on, the engine asks Windows not to put the PC to sleep (the display may still turn
+  off). When the request ends, the PC may sleep again as usual. Sleep that you choose yourself (Start menu, lid, power
+  button) is not prevented.
+- A request that spans a sleep keeps running after the PC wakes up.
+- `/health`: `"power":{"keep_awake":true,"last_suspend":1766300000,"last_resume":1766300100}`. `keep_awake` is true
+  while a request holds the PC awake. The times are Unix seconds, or `null` before the first sleep or wake-up of this
+  run. The engine's log gets one line on each sleep and wake-up.
+
+## When the GPU is lost (driver reset, device removed)
+
+- If the GPU fails in a way the engine cannot recover from (a driver reset or timeout, a device that was removed, an
+  illegal address), the engine prints one `fatal: the GPU was lost ...` line. Every request then gets
+  `503 {"error":{...,"code":"device_lost"}}`, and after 2 s the engine exits with **exit code 3**.
+- `start.ps1` restarts the engine when it exits with code 3. It waits 5 s before the first restart, 30 s before the
+  second and 120 s before the third. After 3 restarts within 10 minutes it gives up and says so. While it waits,
+  Q or Ctrl+C stops it. The chat page sees the connection drop, then the model loading again, then normal answers.
+- Other exit codes are not restarted, as before.
+- `nc run` and the other commands are unchanged: a GPU error still ends them with exit code 1.
+
+### Notes for the other lanes and the integrator
+
+- New files: `src/gpu/nvml.h/.cpp` (NVML reader and formatting) and `src/common/opsrt.h/.cpp` (registrations in
+  `hooks.h`: `on_busy`, two `health` members, `metrics`, two `features`). The sampler thread, the sleep/resume
+  notification and the device-loss handler are only started for `nc serve` (`opsrt::start_serve()` at the top of
+  `configure_kernel_cache` in main.cpp). main.cpp gets one `#include "common/opsrt.h"`.
+- `src/gpu/cuda.h`: `gpu::is_device_lost_error(code)` and `gpu::set_device_lost_handler(fn)`. When a CUDA call fails
+  with a sticky code and a handler is installed, the handler runs on that thread. It sets `hooks::device_lost()`,
+  waits 2 s, then ends the process with code 3, without running exit handlers, because they would call into the dead
+  context. The failing thread never returns. The api lane must check `hooks::device_lost()` before each job, and also
+  while it waits for a running job, because the engine thread is stuck in the handler and never finishes that job.
+  Without a handler, the behaviour is as before (`fatal: CUDA error ...`, exit code 1).
+- Sticky codes: 3, 4, 46, 101, 214, 700, 702, 709, 714-719, 999. Out of memory (2) is not one of them. A failed
+  `cuMemAlloc` with a sticky code now reports the CUDA error instead of "GPU out of memory".
+- On a device loss, the usage statistics of that run are not saved, because the process ends without its normal
+  shutdown.
+- start.ps1 restarts the relay together with the engine, because the relay is given the engine's process id.
+- The api lane calls `hooks::on_busy()` on the engine thread around each job (contract E3). Until it does, keep-awake
+  does nothing.

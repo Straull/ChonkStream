@@ -32,6 +32,15 @@ void set_kernel_cache(const std::vector<std::string>& candidates, u64 max_bytes)
 std::string kernel_cache_dir();     // after init(): the folder chosen by set_kernel_cache, "" = the driver's default
 std::string kernel_cache_desc();    // after init(): one line, e.g. "C:\x\kernel-cache (engine folder, limit 512 MB)"
 const char* device_name();
+
+// Device loss. A sticky CUDA error (launch failure, illegal address, device removed or reset, ...) leaves the context
+// unusable: every later call fails too. is_device_lost_error() names those codes. When a handler is installed (nc serve),
+// a failing call with such a code calls it instead of dying with exit code 1; the handler must not return (if it does,
+// the call dies as before). No handler: unchanged behaviour. The handler is called on the thread that saw the error.
+using DeviceLostFn = void (*)(int code, const char* what);
+bool is_device_lost_error(int code);
+void set_device_lost_handler(DeviceLostFn f);
+
 size_t mem_free();
 size_t mem_total();
 

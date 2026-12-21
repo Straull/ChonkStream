@@ -79,10 +79,43 @@ template <class T> static void bind(HMODULE h, const char* n, T& fp) {
 }
 #define BIND(h, f) bind(h, #f, f)
 
+// sticky errors (cuda.h): the context is unusable after them
+bool is_device_lost_error(int code) {
+    switch (code) {
+    case 3:     // CUDA_ERROR_NOT_INITIALIZED (the driver was reset under the process)
+    case 4:     // CUDA_ERROR_DEINITIALIZED
+    case 46:    // CUDA_ERROR_DEVICES_UNAVAILABLE
+    case 101:   // CUDA_ERROR_INVALID_DEVICE (the device went away)
+    case 214:   // CUDA_ERROR_ECC_UNCORRECTABLE
+    case 700:   // CUDA_ERROR_ILLEGAL_ADDRESS
+    case 702:   // CUDA_ERROR_LAUNCH_TIMEOUT (watchdog)
+    case 709:   // CUDA_ERROR_CONTEXT_IS_DESTROYED
+    case 714:   // CUDA_ERROR_HARDWARE_STACK_ERROR
+    case 715:   // CUDA_ERROR_ILLEGAL_INSTRUCTION
+    case 716:   // CUDA_ERROR_MISALIGNED_ADDRESS
+    case 717:   // CUDA_ERROR_INVALID_ADDRESS_SPACE
+    case 718:   // CUDA_ERROR_INVALID_PC
+    case 719:   // CUDA_ERROR_LAUNCH_FAILED
+    case 999:   // CUDA_ERROR_UNKNOWN (what a driver reset usually returns)
+        return true;
+    default:
+        return false;
+    }
+}
+static std::atomic<DeviceLostFn> g_lost_fn{nullptr};
+void set_device_lost_handler(DeviceLostFn f) { g_lost_fn.store(f); }
+
 static void ck(CUresult r, const char* what) {
     if (r == 0) return;
     const char* s = nullptr;
     if (cuGetErrorString) cuGetErrorString(r, &s);
+    if (is_device_lost_error(r)) {
+        if (DeviceLostFn f = g_lost_fn.load()) {
+            char msg[512];
+            snprintf(msg, sizeof msg, "CUDA error %d (%s) in %s", r, s ? s : "?", what);
+            f(r, msg);
+        }
+    }
     die("CUDA error %d (%s) in %s", r, s ? s : "?", what);
 }
 #define CK(call) ck((call), #call)
@@ -251,6 +284,7 @@ size_t mem_total() { return g_total; }
 dptr alloc(size_t bytes) {
     dptr p = 0;
     CUresult r = cuMemAlloc_v2(&p, bytes ? bytes : 16);
+    if (r && is_device_lost_error(r)) ck(r, "cuMemAlloc_v2");
     if (r) die("GPU out of memory: wanted %.1f MB, %.1f MB free", bytes / 1e6, mem_free() / 1e6);
     return p;
 }

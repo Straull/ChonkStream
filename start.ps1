@@ -507,41 +507,91 @@ function Invoke-SelfTest([string]$Base) {
 
 # ---------------------------------------------------------------------------------------------- start
 $script:eng = $null; $script:rel = $null
-function Invoke-Run {
-    Write-Say ''
-    Write-Say "ChonkStream: starting Mistral 5 Nano (model files: $ModelDir)" 'Cyan'
+# Exit code 3 = the engine lost the GPU (driver reset, device removed, sticky CUDA error) and asked to be started again.
+# start.ps1 restarts it after 5 s, then 30 s, then 120 s, and gives up after 3 restarts in 10 minutes.
+$script:restarts = New-Object System.Collections.Generic.List[datetime]
+function Get-RestartDelay([int]$Code, [datetime]$Now = (Get-Date)) {
+    # seconds to wait before the next restart, or -1 = do not restart
+    if ($Code -ne 3) { return -1 }
+    $recent = @($script:restarts | Where-Object { ($Now - $_).TotalMinutes -lt 10 })
+    if ($recent.Count -ge 3) { return -1 }
+    return @(5, 30, 120)[$recent.Count]
+}
+function Start-Engine {
     $script:eng = Start-Child $engine $serveArgs $engineLog
     if ($mode -eq 'relay') {
+        Stop-Child $script:rel 5 'The relay'                # a restarted engine has a new process id
         $ra = $relayArgs -replace '\{ENGINE_PID\}', [string]$script:eng.P.Id
         $script:rel = Start-Child $py[0] $ra $relayLog
     }
-    $eng = $script:eng
+}
+# After the engine exited: 'restarted' (a new engine is loading), 'no' (not a restartable exit, or too many) or 'stop'.
+function Restart-AfterLoss {
+    $code = $script:eng.P.ExitCode
+    $wait = Get-RestartDelay $code
+    if ($wait -lt 0) {
+        if ($code -eq 3) { Write-Say 'The engine lost the GPU 3 times in 10 minutes; not restarting it again. Restart the PC if the GPU keeps failing.' 'Red' }
+        return 'no'
+    }
+    Write-Say ''
+    Write-Say ("{0}  The engine lost the GPU (exit code 3); restarting it in {1} s (Q or Ctrl+C to stop)..." -f (Get-Date -Format 'HH:mm'), $wait) 'Yellow'
     $t0 = Get-Date
+    while (((Get-Date) - $t0).TotalSeconds -lt $wait) {
+        if (Test-StopKey) { return 'stop' }
+        [void](Read-Child $script:rel)
+        Start-Sleep -Milliseconds 200
+    }
+    $script:restarts.Add((Get-Date))
+    Start-Engine
+    return 'restarted'
+}
+# Waits until the engine answers /health: 'ready', 'exited' (the engine stopped), 'relay' (the relay stopped) or 'stop'.
+function Wait-Ready {
+    $eng = $script:eng
     $lastPoll = [datetime]::MinValue
     while ($true) {
         foreach ($l in (Read-Child $eng)) { Show-EngineLine $l; if ($l -match '^serve: http') { $lastPoll = [datetime]::MinValue } }
         [void](Read-Child $script:rel)
-        if ($eng.P.HasExited) {
-            Start-Sleep -Milliseconds 300; foreach ($l in (Read-Child $eng)) { Show-EngineLine $l }
-            Write-Host ''
-            Write-Say "The engine stopped while loading (exit code $($eng.P.ExitCode)). Its last lines:" 'Red'
-            $eng.Lines | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-            Write-Say (Get-FailureHint $eng.Lines $eng.P.ExitCode) 'Yellow'
-            return 1
-        }
+        if ($eng.P.HasExited) { Start-Sleep -Milliseconds 300; foreach ($l in (Read-Child $eng)) { Show-EngineLine $l }; return 'exited' }
         if ($script:rel -and $script:rel.P.HasExited) {
             [void](Read-Child $script:rel)
             Write-Say ('The chat page relay stopped: ' + (($script:rel.Lines | Select-Object -Last 3) -join ' ')) 'Red'
-            return 1
+            return 'relay'
         }
         if (((Get-Date) - $lastPoll).TotalSeconds -ge 2) {
             $lastPoll = Get-Date
             $h = Invoke-Local "http://127.0.0.1:$enginePort/health" 1500
-            if ($h.Status -eq 200) { break }
+            if ($h.Status -eq 200) { return 'ready' }
         }
-        if (Test-StopKey) { Write-Say "`nStopping before the model finished loading..." 'Yellow'; return 0 }
+        if (Test-StopKey) { Write-Say "`nStopping before the model finished loading..." 'Yellow'; return 'stop' }
         Start-Sleep -Milliseconds 150
     }
+}
+# Wait-Ready, then restarts after a device loss until ready: 0 = ready, otherwise the exit code of start.ps1 (-1 = stop).
+function Wait-ReadyOrRestart {
+    while ($true) {
+        $w = Wait-Ready
+        if ($w -eq 'ready') { return 0 }
+        if ($w -eq 'stop') { return -1 }
+        if ($w -eq 'relay') { return 1 }
+        $r = Restart-AfterLoss
+        if ($r -eq 'restarted') { continue }
+        if ($r -eq 'stop') { return -1 }
+        Write-Host ''
+        Write-Say "The engine stopped while loading (exit code $($script:eng.P.ExitCode)). Its last lines:" 'Red'
+        $script:eng.Lines | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+        Write-Say (Get-FailureHint $script:eng.Lines $script:eng.P.ExitCode) 'Yellow'
+        return 1
+    }
+}
+function Invoke-Run {
+    Write-Say ''
+    Write-Say "ChonkStream: starting Mistral 5 Nano (model files: $ModelDir)" 'Cyan'
+    Start-Engine
+    $t0 = Get-Date
+    $w = Wait-ReadyOrRestart
+    if ($w -eq -1) { return 0 }
+    if ($w -ne 0) { return $w }
     $secs = [int]((Get-Date) - $t0).TotalSeconds
     $url = "http://127.0.0.1:$Port/"
     if ($script:rel) {
@@ -560,17 +610,29 @@ function Invoke-Run {
     Write-Say ''
     if (-not $NoBrowser) { Start-Process $url }
     while ($true) {
-        foreach ($l in (Read-Child $eng)) { Show-EngineLine $l }
+        foreach ($l in (Read-Child $script:eng)) { Show-EngineLine $l }
         [void](Read-Child $script:rel)
-        if ($eng.P.HasExited) {
-            Write-Say "The engine stopped unexpectedly (exit code $($eng.P.ExitCode)). Its last lines:" 'Red'
-            $eng.Lines | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-            Write-Say (Get-FailureHint $eng.Lines $eng.P.ExitCode) 'Yellow'
+        if ($script:eng.P.HasExited) {
+            foreach ($l in (Read-Child $script:eng)) { Show-EngineLine $l }
+            if ($script:eng.P.ExitCode -eq 3) {
+                $r = Restart-AfterLoss
+                if ($r -eq 'stop') { return 0 }
+                if ($r -eq 'restarted') {
+                    $w = Wait-ReadyOrRestart
+                    if ($w -eq -1) { return 0 }
+                    if ($w -ne 0) { return $w }
+                    Write-Say ("{0}  The engine is ready again: {1}" -f (Get-Date -Format 'HH:mm'), $url) 'Green'
+                    continue
+                }
+            }
+            Write-Say "The engine stopped unexpectedly (exit code $($script:eng.P.ExitCode)). Its last lines:" 'Red'
+            $script:eng.Lines | Select-Object -Last 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+            Write-Say (Get-FailureHint $script:eng.Lines $script:eng.P.ExitCode) 'Yellow'
             return 1
         }
         if ($script:rel -and $script:rel.P.HasExited) {
             Write-Say 'The chat page relay stopped unexpectedly; restarting it.' 'Yellow'
-            $ra = $relayArgs -replace '\{ENGINE_PID\}', [string]$eng.P.Id
+            $ra = $relayArgs -replace '\{ENGINE_PID\}', [string]$script:eng.P.Id
             $script:rel = Start-Child $py[0] $ra $relayLog
         }
         $k = Test-StopKey -Open $url
