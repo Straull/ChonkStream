@@ -123,6 +123,9 @@ part hashes the canonical bytes of experts 0, 256 and 511 of ordinal 0 (read unb
 Proof that the replica is exact: `ident_full` = 0x47FBBE6B05BF0F99 = the identity the engine wrote into `build/usage.bin`
 (header offset 24). The tier manager only computes the content part when a usage path is set
 (`tier.cpp:669-672`); the reader accepts either identity (`Expect::ident_has_content`), the full one is recommended.
+The identity covers the shard sizes, the tensor layout and three experts of ordinal 0, not every byte: two
+checkpoints with the same shard sizes, layout and expert tensors have the same identity, and a file built from one
+of them is accepted with the other.
 
 ## 5. Tool `xf_expfile.exe` (`& .\build.ps1 xf_expfile` writes `build\xf_expfile.exe`; `tools\expfile\build.ps1` writes it with its test into `build\xf\`)
 
@@ -152,22 +155,23 @@ is not, e.g. a copy interrupted after the size was set), `stored_hash(g)`. `offs
 argument: a read at or past the end returns no data (error 38) and a read that straddles the end is short, so the tier
 worker's failure and short-read checks must stay in place for direct reads. `layout_probe(cpu)` and `checkpoint_identity(ck)` are helpers for callers that do not have the values.
 
-## 7. The file as built (19 Dec 2026, 01:21-01:38)
+## 7. The file as built (20 Dec 2026)
 
-All runs inside the GPU lock (`tools/gpu_lock.ps1`), in sections under 3 minutes.
+All runs inside the GPU lock (`tools/gpu_lock.ps1`), in sections under 4 minutes.
 
 | Phase | Result |
 |---|---|
 | `selftest` | XXH64: 4/4 reference vectors; probe record: `to_record` cached == streaming == `ek::convert_expert`; probe hash 67216ff1f8f09071 |
 | Identity | full 47FBBE6B05BF0F99 (= the identity in the engine's `build/usage.bin`), layout 94407B9D27590A24 |
 | Scratch proof (300 experts, PARTIAL file) | self-terminated build at 96 committed records (write in flight), resumed and killed from outside at 160, resumed to completion; 300/300 byte-identical to shard + `to_record` and 300/300 to `ek::convert_expert`; a one-bit flip in a record and in a table entry made both verifications fail; scratch file deleted |
-| Build, section 1 | 10,880 records, 36.36 GB in 171.7 s; shard reads 36.4 GB in 8.7 s busy (~4.2 GB/s), conversion + hash 4.2 s |
-| Build, section 2 | 3,968 records, 13.26 GB in 110.8 s; 106.0 s inside WriteFile (0.13 GB/s) |
-| Sustained write rate | 49.63 GB in 282.5 s = **0.18 GB/s on average**: ~1.2-1.5 GB/s for the first ~3.5 GB (the drive's SLC cache), then 0.09-0.26 GB/s per ordinal. The drive is a Sandisk PC SN5100S 1 TB; an earlier estimate of 3.2-4.9 GB/s was measured on 2 GB only. The pipeline is write-bound (reads and conversion took 17 s of the 282) |
+| Build, section 1 | 8,128 records, 27.17 GB in 199.9 s; shard reads 27.20 GB in 7.3 s busy (~3.7 GB/s), conversion + hash 3.0 s; 189.5 s inside WriteFile (0.14 GB/s) |
+| Build, section 2 | 5,536 records, 18.50 GB in 221.7 s; 213.7 s inside WriteFile (0.09 GB/s) |
+| Build, section 3 | 1,184 records, 3.96 GB in 85.5 s; 83.6 s inside WriteFile (0.05 GB/s) |
+| Sustained write rate | 49.63 GB in 507.8 s = **0.10 GB/s on average**: 1.27 GB/s for the first ordinal (the drive's SLC cache), then 0.05-0.26 GB/s per ordinal. The drive is a Sandisk PC SN5100S 1 TB; an earlier estimate of 3.2-4.9 GB/s was measured on 2 GB only. The pipeline is write-bound (reads and conversion took 20 s of the 508) |
 | Scale bytes 255 | 0 in all 14,848 experts |
 | `verify --against-shards` (all 29 ordinals, 2 sections) | 14,848 / 14,848 records byte-identical to shard + `to_record`, 14,848 checksums and entries ok, 928 / 928 identical to `ek::convert_expert` (every 16th record); 99.3 GB read in 29.2 s (3.4 GB/s) |
-| `verify --checksums` | 14,848 / 14,848 ok, 49.6 GB in 7.8 s (6.4 GB/s) |
-| Header sector SHA-256 | a8241ac3d193f9106f06d76832d402ae0d5d673ee4928d1346b7bf0f3a869267 (by the tool through BCrypt, and by `Get-FileHash` on a dumped copy) |
+| `verify --checksums` | 14,848 / 14,848 ok, 49.6 GB in 8.0 s (6.2 GB/s) |
+| Header sector SHA-256 | 71ab67bb48ce2c8ab13765dbbdd301eba962383845d7c4b4f82d8b5b4ea71f2e (by the tool through BCrypt, at the end of the build and by `info`) |
 | `bench --n 60` (cold, random, never repeated, completion port) | 1 record: median 0.86 ms, p90 0.93 ms. Bursts of 2 / 4 / 10: per-record completion median 1.31 / 1.93 / 4.13 ms (p90 1.49 / 2.56 / 5.73); whole burst median 1.43 / 2.54 / 5.82 ms = 0.72 / 0.64 / 0.58 ms per record |
 | `t_expfile` (first version; 26 checks today) | 23 / 23 pass: 294 experts over the 29 ordinals bit-identical through the reader's handle on a completion port vs shard + `to_record`; all refusal cases. Mutation 1 (wrong expert on the normal path) fails the identity test 0/294; mutation 2 (mutations not applied) fails 16 refusal tests |
 | Left on disk | `data/experts.ncx` (49,628,053,504 bytes) and small logs and executables in `build/xf/`; no other file above 500 MB |

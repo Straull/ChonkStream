@@ -4,10 +4,10 @@
 
 **72 tokens/s · 16 GB VRAM · 32 GB RAM · no speculative decoding**
 
-72.1 tokens/s is the median of 12 runs (four prompts x 3, 256 tokens each) with `--ram-gb 21 --vram-reserve-mb 256`
-on a 32 GB machine with nothing else running; **71.6 tokens/s with no option at all**. [Conditions](#benchmarks).
+72.5 tokens/s is the median of 12 runs (four prompts x 3, 256 tokens each) with `--ram-gb 21 --vram-reserve-mb 256`
+on a 32 GB machine with nothing else running; **71.4 tokens/s with no option at all**. [Conditions](#benchmarks).
 
-**Only two thirds of the experts fit in memory, yet 98.6 % of expert lookups need no on-demand SSD read.**
+**Only two thirds of the experts fit in memory, yet 98.7 % of expert lookups need no on-demand SSD read.**
 
 ChonkStream is a standalone C++20 and CUDA inference engine for Mistral 5 Nano (a 95B-parameter mixture of experts,
 63 GB checkpoint), written from scratch for memory-constrained consumer hardware.
@@ -37,44 +37,44 @@ download them yourself, under the model's own licence.
 
 **Measured on:** RTX 5070 Ti 16 GB (also driving the display; driver 621.47), Ryzen 7 9800X3D (8 cores, AVX-512),
 32 GB DDR5-6000, Sandisk PC SN5100S 1 TB NVMe SSD, Windows 11; `nc.exe` 1.0.1; `bench\run_bench.ps1 -Profile
-standard`, 20 December 2026: 61 runs at 21 GiB (1 flagged and left out), 12 at default settings (none flagged).
+standard`, 20 December 2026: 55 runs at 21 GiB (1 flagged and left out), 12 at default settings (none flagged).
 
-**Conditions:** nothing else running, 24.1 to 24.9 GiB of RAM free at the start (the suite drops any run where other
+**Conditions:** nothing else running, 23.3 to 24.5 GiB of RAM free at the start (the suite drops any run where other
 programs used more than one CPU core). One process per run, model load excluded; expert file in use; 256 generated
 tokens; fixed prompts and seeds; median (min to max). Usage statistics: those the suite's own 8 short teaching runs
 produce. "Fresh installation" = expert file already built, no usage statistics yet (without the expert file the engine
 is slower, as experts are then read from the checkpoint files; not measured). **Maximum** = `--ram-gb 21
---vram-reserve-mb 256`; **default** = no option (the engine chose a 20.9 to 21.6 GiB arena, 1024 MB VRAM reserve).
+--vram-reserve-mb 256`; **default** = no option (the engine chose a 21.1 to 21.5 GiB arena, 1024 MB VRAM reserve).
 
 | What | Maximum (21 GiB, 256 MB) | Default settings | Conditions |
 |---|---|---|---|
-| Generation, four prompts x 3 runs | **72.11 tokens/s** (65.70 to 78.13) | **71.57** (64.43 to 77.98) | code / French / story / maths: 65.71 / 72.81 / 78.07 / 71.66 at the maximum, 65.11 / 72.20 / 77.97 / 71.04 at default |
-| Time between generated tokens | median 13.36 ms, 99th percentile 21.81 ms | 13.38 / 21.81 ms | same 12 runs |
-| Time to first token, short prompt | 1.30 s (0.90 to 1.92) | 1.32 s (0.91 to 2.13) | 77 to 132 prompt tokens |
-| Long prompt, time to first token | 6.70 s for 4,113 tokens, 13.66 s for 16,394, 51.86 s for 66,066 | 6.68 s (13.52 s on a first run), 13.72 s, 52.00 s | layer-major pass inside the engine (618, 1,205 and 1,275 tokens/s at the maximum); single runs, two at default 4K |
-| Ten prompts the statistics never saw | 70.30 (64.41 to 77.11); fresh installation 63.21 (53.04 to 66.04) | not measured | 1 run per prompt and start |
-| Expert lookups without a demand read | 98.59 % (3.92 SSD misses per token) | 98.58 % (3.97) | the generation runs above |
-| Other arenas, prompt `code` | 67.88 at 22.5 GiB, against 65.71 at 21 | 65.11 | 3 runs per point. Smaller arenas, 1024 MB reserve, version 1.0: 57.77 at 17 GiB, 47.68 at 12, 32.15 at 6 |
+| Generation, four prompts x 3 runs | **72.46 tokens/s** (66.26 to 78.27) | **71.39** (65.87 to 77.40) | code / French / story / maths: 67.42 / 72.45 / 78.16 / 72.47 at the maximum, 66.26 / 71.11 / 77.09 / 71.68 at default |
+| Time between generated tokens | median 13.16 ms, 99th percentile 23.41 ms | 13.38 / 23.61 ms | same 12 runs |
+| Time to first token, short prompt | 1.33 s (0.92 to 1.93) | 1.34 s (0.92 to 2.10) | 77 to 132 prompt tokens |
+| Long prompt, time to first token | 7.22 s for 4,113 tokens, 13.66 s for 16,394, 51.97 s for 66,066 | 6.68 s (13.52 s on a first run), 13.72 s, 52.00 s | layer-major pass inside the engine (574, 1,205 and 1,273 tokens/s at the maximum); single runs, two at default 4K |
+| Ten prompts the statistics never saw | 69.87 (64.93 to 76.55); fresh installation 62.16 (51.24 to 64.22) | not measured | 1 run per prompt and start |
+| Expert lookups without a demand read | 98.69 % (3.66 SSD misses per token) | 98.66 % (3.78) | the generation runs above |
+| Other arenas, prompt `code` | 69.81 at 22.5 GiB, against 67.42 at 21 | 66.26 | 3 runs per point. Smaller arenas, 1024 MB reserve: 58.18 at 17 GiB, 46.16 at 12, 30.92 at 6 |
 
-Determinism: identical tokens in all 21 groups of repeated runs of the two configurations (other RAM sizes, starting
-statistics, processes), with the same hashes as the first measurement run at 17 GiB.
+Determinism: identical tokens in all 20 groups of repeated runs of the two configurations (other RAM sizes, starting
+statistics, processes).
 
 <!-- BENCH:END -->
 
-**The trade-off above 21 GiB.** On a 32 GB machine a larger arena still makes generation a little faster (73.24
+**The trade-off above 21 GiB.** On a 32 GB machine a larger arena still makes generation a little faster (73.58
 tokens/s at 22 GiB, same four prompts), but long prompts can no longer count on the fast ingestion pass: at 22 GiB a
 4,113-token prompt still went through it with 1.94 GB of RAM left at the lowest; with a little less free RAM or a
 longer prompt the pass is refused and the prompt is fed token by token, about ten times slower.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/chart-memory-dark.svg">
-  <img alt="Generation speed against the RAM given to the experts, prompt code, median of 3 runs: with the default 1024 MB VRAM reserve (version 1.0) 32.15 tokens/s at 6 GiB, 47.68 at 12 GiB, 57.77 at 17 GiB; at default settings (1.0.1, arena chosen by the engine, median 21.48 GiB) 65.11; with a 256 MB VRAM reserve (1.0.1) 65.71 at 21 GiB, 67.22 at 22 GiB, 67.88 at 22.5 GiB" src="docs/img/chart-memory-light.svg" width="100%">
+  <img alt="Generation speed against the RAM given to the experts, prompt code, median of 3 runs: with the default 1024 MB VRAM reserve 30.92 tokens/s at 6 GiB, 46.16 at 12 GiB, 58.18 at 17 GiB; at default settings (arena chosen by the engine, median 21.31 GiB) 66.26; with a 256 MB VRAM reserve 67.42 at 21 GiB, 68.99 at 22 GiB, 69.81 at 22.5 GiB" src="docs/img/chart-memory-light.svg" width="100%">
 </picture>
 
 **Context window:** 262,144 tokens, the largest the engine is configured and validated for; the largest context
 reached in generation is 258,987 tokens: at the maximum configuration a 258,924-token prompt (two processes through a
-session) was ingested in 233.37 s, then 64 tokens at 43.90 tokens/s. 130,407 tokens at 17 GiB (1.0): 104.32 s, then
-43.43 tokens/s.
+session) was ingested in 233.31 s, then 64 tokens at 41.76 tokens/s. 130,407 tokens at 17 GiB: 104.32 s, then
+39.23 tokens/s.
 
 A generation rate is generated tokens minus one, divided by the time from the end of the prompt to the last sampled
 token. Every table and how to reproduce it: [docs/PERFORMANCE.md](docs/PERFORMANCE.md). To measure your own machine
@@ -134,8 +134,8 @@ Building `nc.exe` takes about 30 s on the development machine. The default build
 AVX-512 or AVX2 at start-up; to build the all-AVX-512 Zen 5 reference binary (or tune for your own CPU), set
 `$env:NC_MARCH = 'znver5'` (or `'native'`) and add `-Rebuild` to `.\start.bat`.
 
-**First-use costs.** The first conversations are slower while the engine learns which experts you use (63.21 against
-70.30 tokens/s on ten new prompts at the maximum configuration above; keep `usage.bin`). The first long prompt after a
+**First-use costs.** The first conversations are slower while the engine learns which experts you use (62.16 against
+69.87 tokens/s on ten new prompts at the maximum configuration above; keep `usage.bin`). The first long prompt after a
 build can take about 8 s more, once (the driver translates the ingestion kernels and keeps them in its cache), and the
 first long prompt of a series has sometimes taken twice the usual time for a reason not yet found
 ([open points](docs/PERFORMANCE.md)).
@@ -163,13 +163,13 @@ to programs from `GET /health`. Options, sessions, the API: [docs/USAGE.md](docs
 
 Per token the model reads all of its dense weights (6.1 GB in VRAM once packed) but only 280 of its 14,336 routed
 experts (28 layers x 10 of 512, 3.34 MB each). The dense weights stay in VRAM; the experts are spread over a VRAM
-**slab** (on the tested card 2,784 with a 256 MB VRAM reserve, 2,560 at default settings; run on the GPU), a pinned
+**slab** (on the tested card 2,784 with a 256 MB VRAM reserve, 2,528 at default settings; run on the GPU), a pinned
 RAM **arena** (6,746 more at 21 GiB, run by the AVX-512 kernel) and the NVMe SSD, read on a **miss** in about 1 ms.
 
 At the maximum configuration the two memory tiers hold 9,530 experts, about two thirds, yet in the 12 generation
-runs only 1.40 % of the expert lookups waited for a read from the SSD (67.40 % from VRAM, 31.12 % from RAM, 0.07 % by
-a read the lookahead had already started): 3.92 misses per generated token among 280. At default settings: 65.82 %
-of the experts held (median), 98.58 % of the lookups without a demand read, 3.97 misses per token.
+runs only 1.31 % of the expert lookups waited for a read from the SSD (67.96 % from VRAM, 30.69 % from RAM, 0.04 % by
+a read the lookahead had already started): 3.66 misses per generated token among 280. At default settings: 65.48 %
+of the experts held (median), 98.66 % of the lookups without a demand read, 3.78 misses per token.
 
 While the CPU evaluates its experts, the GPU runs the layer's mixer and shared expert. Every routed expert is computed
 in one canonical arithmetic, bit for bit the same on GPU and CPU, so **the output does not depend on where an expert
@@ -182,14 +182,14 @@ last usable core, away from logical CPU 0. Details: [docs/HOW-IT-WORKS.md](docs/
 weights are packed reversibly (verified after upload); layers with an FP8 block scale are rounded to it at load, as
 the vendor's reference does. Not bit-exact with respect to fp32 everywhere:
 
-- the default FP8 attention cache agrees with fp32 caches on 98.47 % of top-1 predictions (11 texts, 5,300
-  positions; perplexity 4.576 against 4.574);
+- the default FP8 attention cache agrees with fp32 caches on 98.53 % of top-1 predictions (11 texts, 5,300
+  positions; perplexity 4.558 against 4.555);
 - a prompt of 150 tokens or more is ingested by a pass that rounds differently from token-by-token feeding, so with
   the default FP8 cache the generated text can differ from the token path's, both being equally close to fp32;
 - activations are computed in fp32 where the vendor's implementation rounds to BF16, and accumulation orders differ;
 - **no numerical comparison with the vendor's implementation was made.**
 
-`nc check` compares every intermediate array with the project's own NumPy reference (final logits within 2.2e-6 of
+`nc check` compares every intermediate array with the project's own NumPy reference (final logits within 2.4e-6 of
 the largest logit); final logits agree on top-1 at all 85 positions compared with fp32 caches and 53 with FP8, a
 limited set. Details: [docs/CORRECTNESS.md](docs/CORRECTNESS.md).
 

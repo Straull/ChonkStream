@@ -581,8 +581,8 @@ tier provider at 6 GB and 12 GB with the file on, off, with `--miss-split 4 --ex
 (`build\s1\logits_summary.txt`). `nc check --provider tier --ref build\e2_real.npz --tol 1e-3 --ram-gb 12`: ALL PASS with
 the file on and off, packing off and on, identical figures (final logits 2.196e-06; `check_summary.txt`). Generated-ids
 hashes of the four reference conversations: identical for the previous binary, file on, file off, 1 / 4 / 12 pieces, at
-17 GB and 6 GB, with `ref_usage0.bin`, with the held-out conversation-count files and on a cold start (2a6578d82404cb5b,
-e18fd24ec4cb4d01, a7ca1b9d689b3270, 27638c4af185b6f2 in every one of the ~150 runs below).
+17 GB and 6 GB, with `ref_usage0.bin`, with the held-out conversation-count files and on a cold start (127858a998403ae7,
+18987368ad747b4e, 807ddd7f8bb1604a, 0039b0ee6327c38d in every one of the ~150 runs below).
 
 *Measured* (`build\s1\s1_series.ps1`, a copy of the runner of the review of the sessions step: same conversations, seeds and 500 tokens, starting
 usage file copied before every run, 2528 VRAM slots, configurations back to back under one lock acquisition per
@@ -858,7 +858,7 @@ review runner: 500 tokens, 17 GB arena, `ref_usage0.bin` copied before every run
 under one lock acquisition per conversation, pass 2 in reverse order, a run with more than 6.5 s of other processes' CPU
 repeated (2 such, dropped); 2 undisturbed runs per cell, at most 5.9 s of other CPU; `s2r_summary.txt`). Their prompts
 (37-54 tokens) stay on token steps, and the generated-ids hashes are the previous ones in all 16 kept runs:
-2a6578d82404cb5b, e18fd24ec4cb4d01, a7ca1b9d689b3270, 27638c4af185b6f2. Tokens/s prev -> new: code1 58.94 / 59.08 ->
+127858a998403ae7, 18987368ad747b4e, 807ddd7f8bb1604a, 0039b0ee6327c38d. Tokens/s prev -> new: code1 58.94 / 59.08 ->
 59.09 / 59.22, fr1 57.75 / 58.88 -> 58.89 / 59.56, story1 65.64 / 66.51 -> 66.03 / 66.74, math1 60.90 / 60.78 -> 61.57 /
 62.00; mean 61.06 -> 61.64 (+0.9 %, within the run-to-run spread), 17.10 -> 16.95 ms per token: no cost for prompts that do
 not use the pass.
@@ -1045,7 +1045,7 @@ file copied before every run, one engine at a time, the two passes in opposite o
 
 The first code1 pair at the default arena is confounded by a 0.58 GiB arena difference (the default arena follows the
 RAM available at start); the second pair (equal arenas) gives -0.60 ms per generated token, story1 -0.54 / -0.50.
-Every run gave the reference ids hashes (2a6578d82404cb5b, e18fd24ec4cb4d01, a7ca1b9d689b3270, 27638c4af185b6f2).
+Every run gave the reference ids hashes (127858a998403ae7, 18987368ad747b4e, 807ddd7f8bb1604a, 0039b0ee6327c38d).
 
 #### `nc serve --page FILE`
 

@@ -65,19 +65,19 @@ usage file decides which ones are worth memory.
 </picture>
 
 - **GPU (16 GB):** the dense weights of all 40 blocks and the output head (6.1 GB), the expert slab (on the tested
-  card 2,560 slots, 8.56 GB, when 1 GB is left to the desktop, the default; 2,784 slots, 9.3 GB, with
+  card 2,528 slots, 8.45 GB, when 1 GB is left to the desktop, the default; 2,784 slots, 9.3 GB, with
   `--vram-reserve-mb 256`), and the attention caches, which grow with the context.
 - **CPU and RAM:** routing, sampler, tokenizer and scheduler; the arena (by default the available RAM minus 3 GB)
   with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores; the embedding table. With the
-  default arena on the 32 GB test machine (20.9 to 21.6 GiB with nothing else running), 6,724 to 6,941 experts are in
+  default arena on the 32 GB test machine (21.1 to 21.5 GiB with nothing else running), 6,765 to 6,915 experts are in
   RAM.
 - **NVMe SSD:** `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one 3.3 MB read.
 
 With a 21 GiB arena and a 256 MB VRAM reserve, 2,784 experts live in VRAM and 6,746 in RAM: 66.48 % of the experts,
 but the ones that carry most of the traffic. In the benchmark's generation runs at that setting a generated token had
-3.92 misses on average among its 280 routed experts: 98.59 % of the expert lookups were served without a demand read
-from the SSD (67.40 % from VRAM, 31.12 % from RAM, 0.07 % by a lookahead read already under way; at default settings
-98.58 %, and 98.03 % with a 17 GiB arena; conditions in [PERFORMANCE.md](PERFORMANCE.md#how-often-the-ssd-is-needed)). Holding every expert that is not in
+3.66 misses on average among its 280 routed experts: 98.69 % of the expert lookups were served without a demand read
+from the SSD (67.96 % from VRAM, 30.69 % from RAM, 0.04 % by a lookahead read already under way; at default settings
+98.66 %, and 98.03 % with a 17 GiB arena; conditions in [PERFORMANCE.md](PERFORMANCE.md#how-often-the-ssd-is-needed)). Holding every expert that is not in
 VRAM would take an arena of about 40 GB.
 
 ## What a miss costs
@@ -103,13 +103,15 @@ the slab. Results are bit-identical with and without the file.
 
 - The build is resumable: run the same command again after an interruption; it never takes an unfinished file for a
   finished one (exit code 3 means "not finished, run it again"). The one full build on the development machine took
-  4.7 minutes (0.18 GB/s on average; the drive slowed to 0.1 to 0.26 GB/s once its write cache was full).
-- `verify --checksums` reads the file only (49.6 GB, 7.7 s on the development machine); `verify --against-shards`
+  8.5 minutes of builder time (0.10 GB/s on average; the drive slowed to 0.05 to 0.26 GB/s once its write cache was
+  full).
+- `verify --checksums` reads the file only (49.6 GB, 8.0 s on the development machine); `verify --against-shards`
   re-derives every record from the checkpoint and compares all bytes (99 GB read, 28 s). Exit code 4 means a
   difference. `info` and `verify` take `--file FILE`; `build` takes `--out FILE`.
 - The file is only valid for the checkpoint it was built from: the engine refuses a file that does not match, is
-  incomplete or is damaged, says so in one line, and reads the checkpoint instead. It is derived from the weights:
-  never share it.
+  incomplete or is damaged, says so in one line, and reads the checkpoint instead. The match is checked through an
+  identity of the shard sizes, the tensor layout and three of the experts: model files that share these have the
+  same identity, so the check does not tell them apart. The file is derived from the weights: never share it.
 
 ## Lossless 12-bit packing
 

@@ -76,8 +76,8 @@ dist\nc.exe run --prompt "Explain in three sentences what a mixture-of-experts m
 What you should see:
 
 1. Start-up: the dense weights are loaded into VRAM and the GPU kernels compiled, then the RAM arena is pinned and
-   filled, and one warm-up token is computed. On the development machine this took 14.5 s with a 21 GiB arena and
-   14.6 s at default settings (medians of the 1.0.1 benchmark runs, from process start to the end of the warm-up). A
+   filled, and one warm-up token is computed. On the development machine this took 16.0 s with a 21 GiB arena and
+   16.1 s at default settings (medians of the 1.0.1 benchmark runs, from process start to the end of the warm-up). A
    line starting with `tiers:` reports how many experts went to VRAM, to the RAM arena and to the SSD, and how much
    RAM was available; a line starting with `cpu experts` names the CPU kernel in use (`AVX-512` or `AVX2`) and says how many expert
    threads run and where. Without an
@@ -144,7 +144,7 @@ Windows PowerShell 5.1: they write UTF-16, which the engine reads as garbage wit
 ## Choosing how much RAM the experts get
 
 By default the engine pins **the RAM available at start-up minus 3 GiB** (on a quiet 32 GB machine, about 21 GiB:
-20.93 to 21.61 GiB in the 1.0.1 benchmark, with 24.35 to 24.87 GiB free). More arena means fewer misses and faster
+21.06 to 21.52 GiB in the 1.0.1 benchmark, with 24.34 to 24.86 GiB free). More arena means fewer misses and faster
 generation; the price is that the rest of the system runs with about 3 GB of free RAM while the engine runs (2.8 to
 3.0 GB measured during generation with version 1.0, against about 6 GB with a 17 GiB arena). Measured speeds per arena
 size: [PERFORMANCE.md](PERFORMANCE.md#ram-given-to-the-experts).
@@ -169,15 +169,15 @@ dist\nc.exe run --ram-gb 21 --vram-reserve-mb 256                 # or serve, wi
 .\start.bat -RamGB 21 -EngineArgs '--vram-reserve-mb 256'           # the same through start.bat
 ```
 
-It gave 72.11 tokens/s against 71.57 at default settings (four prompts x 3 runs, learnt statistics, 24.1 to 24.9 GiB
+It gave 72.46 tokens/s against 71.39 at default settings (four prompts x 3 runs, learnt statistics, 23.3 to 24.5 GiB
 free at the start: [PERFORMANCE.md](PERFORMANCE.md#generation)). On such an empty machine the default arena is
-already about 21 GiB, so most of the gain comes from the smaller VRAM reserve: 2,784 experts in VRAM instead of 2,560.
+already about 21 GiB, so most of the gain comes from the smaller VRAM reserve: 2,784 experts in VRAM instead of 2,528.
 `-EngineArgs` passes any engine options to `start.ps1`'s engine command, split at spaces (no quoted paths).
 
 - **`--ram-gb 21`** fixes the arena instead of letting the engine take the available RAM minus 3 GiB. Close everything
-  first: the measurements started with 24.1 to 24.9 GiB available. With less, the engine reduces the arena or stops
+  first: the measurements started with 23.3 to 24.5 GiB available. With less, the engine reduces the arena or stops
   with the largest `--ram-gb` that would work; use the default instead.
-- **Above 21 GiB** generation gains a little more (73.24 tokens/s at 22 GiB; 67.88 against 65.71 at 21 GiB for the
+- **Above 21 GiB** generation gains a little more (73.58 tokens/s at 22 GiB; 69.81 against 67.42 at 21 GiB for the
   `code` prompt at 22.5 GiB), but long prompts can no longer count on the ingestion pass: at 22 GiB a 4,113-token
   prompt still went through it with 1.94 GB of RAM left at the lowest; with a little less free RAM, or a longer
   prompt, the pass is refused and the prompt is fed token by token, about ten times slower
@@ -192,7 +192,7 @@ already about 21 GiB, so most of the gain comes from the smaller VRAM reserve: 2
   responding" message, and keep it on a machine where other programs may take VRAM while the engine runs: during
   development, filling the VRAM from a second program once froze the machine.
 - **`--ingest-keep-gb X`** (default 1.5, at least 0.5) is the RAM that must stay available while the pass of a long
-  prompt runs. At 21 GiB the pass of a 66,066-token prompt kept at least 2.61 GB available, so the default is enough.
+  prompt runs. At 21 GiB the pass of a 66,066-token prompt kept at least 2.71 GB available, so the default is enough.
   A lower value lets the pass run with an even larger arena but leaves Windows almost no free memory; it was not
   measured.
 ## Long contexts
@@ -243,7 +243,7 @@ on the release engine a 1,020-token prompt reaches its first token 3.2 times soo
 
 Verified at length: a 258,924-token prompt (fed in two processes through a session) followed by 64 generated tokens
 at 258,987 tokens of context, with 1.36 GB of FP8 caches (1.0.1 at `--ram-gb 21 --vram-reserve-mb 256`; also with
-version 1.0 at 17 GiB); 130,407 tokens in one process (1.0, 17 GiB).
+version 1.0 at 17 GiB); 130,407 tokens in one process (17 GiB).
 
 ## Sessions
 

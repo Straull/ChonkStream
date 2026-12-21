@@ -62,8 +62,8 @@ re-read from the checkpoint and the file is dropped).
 **The PC feels sluggish.**
 By default the engine leaves only about 3 GB of RAM to everything else (2.8 to 3.0 GB measured during generation).
 Give it less with `--ram-gb`, or keep more free with `--reserve-gb 6`. Each GiB given back cost roughly 0.4 ms per
-token between the default arena and 17 GiB in the measurements of version 1.0 (63.45 against 57.77 tokens/s for the
-`code` prompt), more below.
+token between the default arena and 17 GiB (`code` prompt: 63.45 tokens/s at the default arena of version 1.0, 58.18
+at 17 GiB), more below.
 
 **The screen froze or flickered, or Windows reported that the display driver stopped responding.**
 The GPU also drives the desktop. The engine leaves 1 GB of VRAM free for it (`--vram-reserve-mb 1024`). If you lowered
@@ -149,8 +149,8 @@ to run on other configurations, but no speed can be promised.
 
 | If you have | What to expect, and what to try |
 |---|---|
-| **More RAM (48 or 64 GB)** | A larger default arena, fewer misses: on the 32 GB machine each GiB above 17 removed about 0.4 ms per token up to the 20.6 GiB of the default arena (version 1.0), and 22.5 GiB still gave 67.88 tokens/s against 65.71 at 21 GiB (prompt `code`, 1.0.1). Holding every expert that is not in VRAM would take an arena of about 40 GB. Not measured |
-| **Less RAM (16 GB)** | A small arena and many misses. On the 32 GB machine a 6 GiB arena gave 32.15 tokens/s (prompt `code`, against 57.77 at 17 GiB; version 1.0); less RAM than that has not been tried. Close everything else and keep the expert file |
+| **More RAM (48 or 64 GB)** | A larger default arena, fewer misses: on the 32 GB machine each GiB above 17 removed about 0.4 ms per token up to the 20.6 GiB of the default arena (version 1.0), and 22.5 GiB still gave 69.81 tokens/s against 67.42 at 21 GiB (prompt `code`, 1.0.1). Holding every expert that is not in VRAM would take an arena of about 40 GB. Not measured |
+| **Less RAM (16 GB)** | A small arena and many misses. On the 32 GB machine a 6 GiB arena gave 30.92 tokens/s (prompt `code`, against 58.18 at 17 GiB); less RAM than that has not been tried. Close everything else and keep the expert file |
 | **A 24 GB or larger card** | More expert slots; less waiting for the CPU and the SSD. Not tried. A card that does not drive a screen could also use a smaller `--vram-reserve-mb` |
 | **A 12 GB card** | The dense weights need the same 6.1 GB whatever the card, so far fewer expert slots would remain, and more work would fall on the CPU and the SSD. Not tried. Below 12 GB the model is not expected to fit with a useful slab |
 | **A processor without AVX-512 (x86-64-v3: AVX2, FMA, BMI2)** | Supported by the default `x86-64-v3` build through the AVX2 fallback kernel (chosen automatically at start-up via CPUID and XCR0; bit-identical to the canonical arithmetic and to the AVX-512 kernel). **Not tried on such a processor.** Measured on the development machine (Ryzen 7 9800X3D) with the fallback forced (`NC_CPU_KERNEL=avx2`): the kernel alone, on records that left the caches, takes 183 to 190 µs per expert on one thread against 95 to 111 with AVX-512 (about 1.9 times slower; `tools\bench_kernel.cpp` on synthetic records and the same measurement on real ones) and is 5 to 27 % slower on 7 threads, where memory bandwidth limits both kernels; generation over the four reference conversations gave 64.62 against 64.67 tokens/s at a 17 GiB arena (12 paired runs) and 72.55 against 72.86 at 21 GiB with `--vram-reserve-mb 256` (8 paired runs), with 2 to 3.5 % more time in the CPU experts, and a 4,113-token prompt reached its first token in 7.0 s with either kernel. A processor with fewer cores or slower memory may lose more. Processors older than x86-64-v3 (lacking AVX2, FMA or BMI2) are not supported and `nc.exe` says so in one line at start-up |

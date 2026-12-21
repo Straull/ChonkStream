@@ -93,9 +93,10 @@ check of the final logits, not a broad validation.
 What the figures mean: with fp32 caches the engine and the reference make the same arithmetic choices
 (`docs/DESIGN.md` section 3) but sum in other orders, so the rows are close, not equal. Measured on the short dumps
 (up to 53 tokens): about 1e-6 of the largest logit. On the 2,169-token prompt (sparse attention: each row attends to
-2,048 positions chosen by an indexer) the order differences accumulate to a few 1e-4 of the largest logit; the
-project's own long check (`nc check` on that dump) uses a 1e-3 tolerance. Top-1 agreement and KL show whether such
-differences matter for the output. With FP8 caches a value within an fp32 rounding error of an E4M3 boundary can round
+2,048 positions chosen by an indexer) the rows up to position 1,023 stay within about 4e-6 of the largest logit;
+further on the differences grow up to 0.034 of it (1.04), with the same top-1 at every compared row. Top-1 agreement
+and KL show whether such differences matter for the output. With FP8 caches a value within an fp32 rounding error
+of an E4M3 boundary can round
 either way, and one such flip spreads: after a few hundred tokens the reference itself, perturbed by 1e-6, moves logits
 by up to 0.4 (DESIGN.md section 3). FP8 rows of a long sequence are therefore reported, not judged (`"judged": false` in `refs.json`: shown in the table,
 left out of the totals).

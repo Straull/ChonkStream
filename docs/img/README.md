@@ -17,8 +17,9 @@ a results folder of the benchmark suite (`bench\results\<date-time>\summary.json
 | `chart-domain-*.svg` | Generation speed by kind of prompt (code, French, story, mathematics) | same command |
 | `chart-ingestion-*.svg` | Prompt ingestion speed inside the engine against prompt length (logarithmic axis), layer-major pass and token steps | same command for the profile's sizes (1K to 16K in `standard`). The published chart adds the 64K, 128K and 256K prompts, measured beside the suite: each was appended to the summary's `context` list as one more entry (its `target`, `prompt_tokens` and `ingest_tps` read from the run's JSON report, and a `source` naming the command), and the caption was replaced through the summary's optional `plot.captions` key before running the same command |
 
-The published charts combine several results folders of 20 December 2026 (the `standard` profile at 21 GiB with a
-256 MB VRAM reserve, at default settings and at 22 GiB, and the first run at 17 GiB), so their inputs were assembled
+The published charts combine several results folders of 20 and 21 December 2026 (the `standard` profile at 21 GiB
+with a 256 MB VRAM reserve, at default settings, at 22 and 22.5 GiB, the memory sweep and the token steps at 17 GiB,
+the 128K prompt, and the first run at 17 GiB), so their inputs were assembled
 by hand from those folders' `summary.json`, with the optional `plot` keys and per-point keys that `bench/plot.py`
 documents at its top (series and their legends, label placement, two decimals, the axis start of the memory chart),
 then drawn with the same command. The README's benchmark block is a hand-trimmed version of the generated block. A chart whose scenario is missing from the summary, or has fewer than two measured points,

@@ -83,7 +83,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
    - If you downloaded the source repository, `install.ps1` downloads `llvm-mingw-20261215-ucrt-x86_64.zip` (191 MB,
      pinned SHA-256) into `C:\nc-tc` (changeable with `-ToolchainDir`), builds `nc.exe` and `xf_expfile.exe`, and
      copies `nc.exe` into `dist\`.
-6. **Optional expert file (`data\experts.ncx`, 49.6 GB, ~5 min on NVMe):** runs `xf_expfile selftest`, builds
+6. **Optional expert file (`data\experts.ncx`, 49.6 GB, ~8.5 min on NVMe):** runs `xf_expfile selftest`, builds
    `data\experts.ncx` (resumable if interrupted), and verifies its checksums. Pass `-SkipExpertFile` to skip it, or if
    less than ~110 GB are free on its drive `install.ps1` skips it automatically and runs directly from the checkpoint.
 7. **Start and chat:** saves your folders in `start.settings.json`, launches `start.ps1`, loads the model (~15 s with
@@ -129,8 +129,8 @@ Then your browser opens the chat page. Type a message and press Enter.
   computer. You can bookmark it.
 - **The first answers are slower.** The engine learns which experts your conversations use and keeps them in
   memory next time (`usage.bin` next to `nc.exe`). On the development PC, with a 21 GiB arena and a 256 MB VRAM
-  reserve, generation ran at 63.21 tokens/s on ten new prompts from a fresh installation and 70.30 once the engine had
-  learnt from eight short conversations; at default settings 71.57 over the four benchmark prompts. The first long
+  reserve, generation ran at 62.16 tokens/s on ten new prompts from a fresh installation and 69.87 once the engine had
+  learnt from eight short conversations; at default settings 71.39 over the four benchmark prompts. The first long
   prompt after a new build can take about 8 seconds more, once.
 - To check the whole installation without the browser, run `.\start.bat -SelfTest`: it starts the engine, sends a
   short question and a cancelled one through the chat page's address, prints `PASS` or `FAIL` for each, and stops.
@@ -304,7 +304,7 @@ window where `. .\env.ps1` already ran.
 
 ### Step 5. Build the expert file (recommended)
 
-Needs ~110 GB free on its drive while building; 49.6 GB remain used afterwards (~5 min on NVMe, resumable if
+Needs ~110 GB free on its drive while building; 49.6 GB remain used afterwards (~8.5 min on NVMe, resumable if
 interrupted):
 
 ```powershell
@@ -321,6 +321,10 @@ build\xf_expfile.exe verify --checksums
 
 To place the expert file on another drive, add `--out E:\nc-data\experts.ncx` to `build` and
 `--file E:\nc-data\experts.ncx` to `verify`, then start once with `.\start.bat -ExpertFile E:\nc-data\experts.ncx`.
+
+The engine uses the file only with the model files it was built from. It recognises them by an identity computed
+from the shard sizes, the tensor layout and three of the experts; model files that share these have the same
+identity, so the check does not tell them apart.
 
 ### Step 6. Start and chat
 

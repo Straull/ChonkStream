@@ -42,8 +42,8 @@ DESC = ("Diagram. Top: where the weights live. The graphics card (16 GB) holds t
         "expert is evicted, back to the SSD by default. Bottom: in each of the 28 mixture-of-experts blocks, the GPU "
         "computes router scores, the processor picks 10 of 512 experts and splits them by tier, VRAM experts run on the "
         "GPU, RAM experts and misses on the processor while the GPU runs the mixer and shared expert, and one kernel "
-        "adds the 10 outputs in router order. 280 experts per token, 3.92 misses on average at a 21 GiB arena with a 256 MB "
-        "VRAM reserve: 98.59 % of the expert lookups are served without a demand read from the SSD.")
+        "adds the 10 outputs in router order. 280 experts per token, 3.66 misses on average at a 21 GiB arena with a 256 MB "
+        "VRAM reserve: 98.69 % of the expert lookups are served without a demand read from the SSD.")
 
 
 def esc(s):
@@ -156,7 +156,7 @@ def draw(theme):
     d.text(ex - 12, 104 + 15, "back to the SSD", N, "ink", anchor="end")
 
     d.lines(40, 604, ["Bars are to scale within each device; the SSD bar shows the expert file only. At 21 GiB, VRAM and RAM",
-                      "hold 66.48 % of the experts and serve 98.59 % of the expert lookups without a demand read."], N, "ink2", lh=20)
+                      "hold 66.48 % of the experts and serve 98.69 % of the expert lookups without a demand read."], N, "ink2", lh=20)
     d.p.append('<line x1="40" y1="642" x2="1160" y2="642" stroke="%s" stroke-width="1"/>' % d.c["line"])
 
     # ---------------------------------------------------------------- one token
@@ -191,8 +191,8 @@ def draw(theme):
     d.arrow([(bx4 + 180, by + 56), (bx4 + 204, by + 56)])
     d.lines(bx4 + 210, by + 28, ["after 28", "blocks: output", "head, sampling"], 16, lh=22)
 
-    d.lines(40, 912, ["Per token: 28 x 10 = 280 experts (0.94 GB). At a 21 GiB arena 3.92 of them are misses on average:",
-                      "98.59 % of the lookups need no demand read from the SSD."], 16, "ink", lh=22)
+    d.lines(40, 912, ["Per token: 28 x 10 = 280 experts (0.94 GB). At a 21 GiB arena 3.66 of them are misses on average:",
+                      "98.69 % of the lookups need no demand read from the SSD."], 16, "ink", lh=22)
     return d.svg()
 
 

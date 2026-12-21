@@ -33,9 +33,9 @@ vendor's implementation.
   bit-identical to the vendor's, nor to a plain fp32 computation.
 - **FP8 attention cache** (the default). A close variant of the vendor's serving format, and a lossy one. The
   vendor's code rounds values to BF16 before quantising them, this engine does not, so about 1 cached code in 30
-  differs by one step. Against fp32 caches, FP8 caches agreed on 98.47 % of top-1 predictions over the 11 texts of
-  the [fidelity benchmark](#the-fidelity-benchmark) (5,219 of 5,300 positions; where they disagree, the fp32 margin
-  between the two best tokens was at most 0.35), for a perplexity of 4.576 against 4.574.
+  differs by one step. Against fp32 caches, FP8 caches agreed on 98.53 % of top-1 predictions over the 11 texts of
+  the [fidelity benchmark](#the-fidelity-benchmark) (5,222 of 5,300 positions; where they disagree, the fp32 margin
+  between the two best tokens was at most 0.54), for a perplexity of 4.558 against 4.555.
 - **Prompt ingestion.** A prompt of 150 tokens or more is ingested by the layer-major pass, which adds numbers in
   another order than token-by-token feeding. With fp32 caches the difference stays in the last bits (during
   development, on a 3,000-token prompt: logits within 6.3e-5, the same top-1 at all 32 positions compared). With the
@@ -66,7 +66,7 @@ dist\nc.exe check --provider tier --ref dump.npz --tol 1e-3 --usage check_usage.
 - By default `nc check` uses the settings of the reference: fp32 caches, no 12-bit packing. `--pack12 on` checks the
   packed weights. FP8-cache dumps need a two-step procedure described in [DESIGN.md](DESIGN.md), section 3.
 - On the project's 53-token acceptance dump, through all 40 blocks, the final logits of the release engine differ
-  from the reference by 2.2e-6 of the largest logit (2.5e-6 with 12-bit packing), with no routing difference,
+  from the reference by 2.4e-6 of the largest logit (2.3e-6 with 12-bit packing), with no routing difference,
   against a tolerance of 1e-3. The same figure holds with and without the expert file.
 
 ## The fidelity benchmark
@@ -77,10 +77,10 @@ engine (36 engine runs, 15 minutes, every check PASS):
 
 | Part | Result |
 |---|---|
-| Perplexity, 11 texts (English, French, code, mathematics, conversation, technical text), 5,300 scored tokens | fp32 caches: 4.574 (mean NLL 1.5204); FP8 caches: 4.576 (1.5209) |
-| FP8 against fp32 caches | top-1 agreement 98.47 %; mean KL 0.0016 nats, max 0.078 (667 full rows); NLL +0.0005 nats per token |
-| Engine against the NumPy reference, final logits | fp32 caches: top-1 agrees at 85 of 85 positions (3 distinct sequences up to 2,169 tokens), largest difference 0.0073; FP8 caches: 53 of 53 (one 53-token sequence), 3.8e-5 |
-| Exactness (55 full logit rows, SHA-256) | identical in a second process, at `--ram-gb 6`, at `--vram-gb 2` and with the expert file off; with 12-bit packing on: largest difference 3.5e-5, same top-1 at 55 of 55 |
+| Perplexity, 11 texts (English, French, code, mathematics, conversation, technical text), 5,300 scored tokens | fp32 caches: 4.555 (mean NLL 1.5163); FP8 caches: 4.558 (1.5169) |
+| FP8 against fp32 caches | top-1 agreement 98.53 %; mean KL 0.0016 nats, max 0.037 (667 full rows); NLL +0.0006 nats per token |
+| Engine against the NumPy reference, final logits | fp32 caches: top-1 agrees at 85 of 85 positions (3 distinct sequences up to 2,169 tokens), largest difference 1.04 (on the 2,169-token sequence beyond position 1,023; at most 1.2e-4 up to it); FP8 caches: 53 of 53 (one 53-token sequence), 0.018 |
+| Exactness (55 full logit rows, SHA-256) | identical in a second process, at `--ram-gb 6`, at `--vram-gb 2` and with the expert file off; with 12-bit packing on: largest difference 2.5e-5, same top-1 at 55 of 55 |
 | Determinism (`nc run`, seed 1234, 64 tokens, at 12, 12 and 6 GiB) | identical ids |
 
 The comparison with the reference is a spot check of the final logits on a limited number of positions, not a broad
