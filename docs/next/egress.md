@@ -92,7 +92,7 @@ the user's own question goes in, a search query that repeats it will ask every t
   passes on what it receives (search engines, pastebins, URL shorteners, open redirectors on an allowed host).
   Keep the allow-list short.
 - **The proxy only covers clients that use it.** Programs that ignore the proxy settings can still open sockets
-  directly, unless the sandbox blocks direct network access (the exec tools of 1.2 have no network isolation).
+  directly, unless the sandbox blocks direct network access (it does at levels 0 and 1, not at level 2).
   The proxy is an exit for well-behaved clients plus a ledger. It is not a firewall.
 - **The proxy token can be read by other local processes.** Any local process that learns a token can use the proxy
   under that client's name, with the same rules. The private tunnel of a fetch does not have this weakness because

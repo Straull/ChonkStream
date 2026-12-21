@@ -1,63 +1,62 @@
-// web.h - web_fetch and web_search (contract B2) on the system HTTP stack (WinHTTP, loaded at run time with
-// LoadLibraryW / GetProcAddress, so nothing new is linked).
+// web.h - web_fetch and web_search (contract B2). Every request goes through the egress module (src/net/egress.h),
+// the single network exit of the engine: this file opens no socket and calls no HTTP library itself.
 //
-// Safety of a fetch:
-//   * http and https only, no user:password in the URL, ports 1..65535;
-//   * the host is resolved first (getaddrinfo): every address must be public; loopback, private (10/8, 172.16/12,
-//     192.168/16), CGNAT (100.64/10), link-local, multicast, "this network", ULA (fc00::/7), site-local and IPv4-mapped
-//     forms of these are refused. After the connection is made, the address WinHTTP really connected to is read back
-//     (WINHTTP_OPTION_CONNECTION_INFO) and checked again before a byte of the body is read (DNS rebinding);
-//   * no proxy (WINHTTP_ACCESS_TYPE_NO_PROXY), so the checked address is the server's;
-//   * redirects are followed by hand, at most 5, each one checked as above; a redirect to another host is followed only
-//     if FetchOptions::host_ok accepts it (an allowed host), otherwise the fetch stops and reports the new URL;
-//   * at most 8 MB are read, and the whole fetch has a 20 s deadline;
-//   * no cookies, no credentials, a fixed generic User-Agent.
+// web_fetch:
+//   * egress rules on every hop: http and https only, strict URL syntax, the name resolved once and every address
+//     checked (loopback, private, link-local, CGNAT, multicast, reserved, mapped forms ... refused), ports 80 and 443,
+//     at most 5 redirects, https never redirects to http, 20 s, 8 MB on the wire, 16 MB decoded, a content-type
+//     allow-list, no cookies, no credentials;
+//   * host policy: tools.json web.allowed_hosts plus the host the user approved for this call. A redirect to another
+//     host, or a request that carries what looks like private data (long base64 / hex runs, text the read tools
+//     returned in this conversation), stops before anything is sent there and becomes a new approval of the same call
+//     (ToolOut::reask);
+//   * the page becomes text with net::page_text(): hidden elements and invisible characters dropped, the text wrapped
+//     in <untrusted_content> (data, never an instruction);
+//   * one ledger line per request in <data>\tools\egress.jsonl (no query string, no body).
+// web_search (SearXNG): the provider is a service the user configured (net::configured_endpoint), so its own address
+// may be private or loopback; only that host and port, no redirect; the query is checked for signals like a fetch.
 #pragma once
-#include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include "settings.h"
 #include "tjson.h"
+#include "toolbox.h"
 #include "types.h"
+
+namespace nc::net { class Ledger; class PrivateContext; }
 
 namespace nc::tools {
 
+// URL syntax for configuration values (mcp.json, --url, the search provider): http(s) only, no user information.
 struct Url {
     std::string scheme, host, path_query;   // host lower-case, without brackets for IPv6
     int port = 0;
     std::string str() const;
 };
 bool parse_url(std::string_view s, Url& u, std::string& err);
+std::string url_encode_component(std::string_view s);
 
-struct FetchOptions {
-    size_t max_bytes = 8u << 20;
-    int timeout_ms = 20000;
-    int max_redirects = 5;
-    bool allow_private = false;                         // the configured search provider (and tests) only
-    std::function<bool(const std::string& host)> host_ok; // may a redirect go to this other host? (empty = no)
-};
-struct FetchResult {
-    int status = 0;
-    std::string url;             // final URL
-    std::string content_type;    // lower-case media type, without parameters
-    std::string charset;         // lower-case, "" if not given
-    std::string body;
-    bool truncated = false;      // more than max_bytes
-    std::string redirect_blocked;   // set when a redirect to another host was not followed
-};
-// GET. Returns false with err on any failure (including a refused address).
-bool http_get(const std::string& url, const FetchOptions& o, FetchResult& r, std::string& err);
+// <data>\tools\egress.jsonl (rotated at 16 MB, 5 kept), shared by the web tools and the MCP client
+net::Ledger& egress_ledger();
 
-// HTML to readable text: scripts, styles and comments dropped; block elements become line breaks; list items get "- ";
-// links keep their text; entities decoded; runs of blank space collapsed. title receives <title>.
-std::string html_to_text(std::string_view html, std::string* title);
+// Text the read, exec and MCP tools returned in a conversation ("" = no conversation id), kept as hashes for the
+// exfiltration signal of later web requests (at most 64 conversations, the oldest is dropped).
+void private_context_add(const std::string& conversation, std::string_view text);
+std::shared_ptr<const net::PrivateContext> private_context(const std::string& conversation);
+
+// The rules of web_fetch for the first URL, before any question: "" when it may be asked about (host and the full
+// normalised URL to show are filled), else why it is refused (syntax, port, a private or reserved address).
+std::string web_check_url(const std::string& url, std::string& host, std::string& shown);
 
 // The tools.
-ToolOut web_fetch(const Settings& s, const tj::Value& args, const std::string& approved_host);
-ToolOut web_search(const Settings& s, const tj::Value& args);
+ToolOut web_fetch(const Settings& s, const tj::Value& args, const CallCtx& c);
+ToolOut web_search(const Settings& s, const tj::Value& args, const CallCtx& c);
 
-// For the test program only: lets web_fetch reach loopback addresses (a local test server). Never set by nc serve.
-void web_allow_loopback_for_tests(bool on);
+// For the test programs only: lets web_fetch reach 127.0.0.1 on any port (a local test server), and resolves the names
+// given in hosts (name -> IPv4 address) instead of the system. Never set by nc serve.
+void web_allow_loopback_for_tests(bool on, std::map<std::string, std::string> hosts = {});
 
 } // namespace nc::tools

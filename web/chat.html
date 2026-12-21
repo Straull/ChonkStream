@@ -1899,11 +1899,12 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 </div>
 
 <!-- Stage 4: tool approval -->
-<div class="modal" id="apr-modal" role="alertdialog" aria-modal="true" aria-labelledby="apr-h" aria-describedby="apr-summary">
+<div class="modal" id="apr-modal" role="alertdialog" aria-modal="true" aria-labelledby="apr-h" aria-describedby="apr-warn apr-summary">
   <div class="modal-card" style="width:600px;">
     <div class="modal-head"><span id="apr-h">The model wants to use a tool</span></div>
     <div class="modal-body">
       <dl class="kv"><dt>Tool</dt><dd id="apr-tool"></dd><dt>Risk</dt><dd id="apr-risk"></dd></dl>
+      <div class="msg-note bad" id="apr-warn" hidden></div>
       <pre class="apr-summary no-i18n" id="apr-summary"></pre>
       <details><summary>Arguments as the model wrote them</summary><pre class="tool-args no-i18n" id="apr-args"></pre></details>
       <span class="hint-txt" id="apr-exp"></span>
@@ -1938,6 +1939,8 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
         <h5 class="tl-h">Web access</h5>
         <div class="check-row"><label for="tl-fetch">Let the model fetch web pages (web_fetch)</label><input type="checkbox" id="tl-fetch"></div>
         <div class="field"><label for="tl-hosts">Hosts allowed without asking (one per line)</label><textarea id="tl-hosts" rows="3"></textarea></div>
+        <div class="field" id="tl-phosts-f" hidden><label for="tl-phosts">Hosts allowed only in the project of this conversation (one per line)</label><textarea id="tl-phosts" rows="2"></textarea></div>
+        <span class="hint-txt">An allowed site can receive whatever the model puts in the address it asks for, so keep these lists short. Addresses of this computer and of your local network are always refused.</span>
         <div class="field-row">
           <div class="field"><label for="tl-sprov">Web search provider</label>
             <select id="tl-sprov"><option value="none">None</option><option value="searxng">SearXNG</option><option value="mcp">An MCP tool</option></select></div>
@@ -1945,9 +1948,11 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
           <div class="field" id="tl-stool-f"><label for="tl-stool">MCP tool (server/tool)</label><input id="tl-stool" placeholder="search/web_search"></div>
         </div>
         <h5 class="tl-h">Running programs</h5>
-        <div class="msg-note bad">Programs run with a time and memory limit but WITHOUT network isolation: a script can reach the network. Every run asks you first.</div>
+        <div class="msg-note">Programs run in a sandbox: no network at all (internet, local network, this server), a time and memory limit, and they cannot read your files or change anything unless you allow it below. Without the sandbox program (nc-sandbox.exe) nothing runs. Every run asks you first.</div>
         <div class="check-row"><label for="tl-ps">PowerShell scripts (run_powershell)</label><input type="checkbox" id="tl-ps"></div>
         <div class="check-row"><label for="tl-py">Python code (run_python, if python.exe is on PATH)</label><input type="checkbox" id="tl-py"></div>
+        <div class="check-row"><label for="tl-xread">Programs may read the folders listed above (read only)</label><input type="checkbox" id="tl-xread"></div>
+        <div class="check-row"><label for="tl-xwrite">Programs may write in a temporary folder, deleted after each run</label><input type="checkbox" id="tl-xwrite"></div>
         <div class="field-row">
           <div class="field"><label for="tl-tmo">Time limit (s)</label><input id="tl-tmo" type="number" min="1" step="1"></div>
           <div class="field"><label for="tl-mem">Memory limit (MB)</label><input id="tl-mem" type="number" min="64" step="64"></div>
@@ -1959,7 +1964,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
       <h4 class="tl-h">Tools offered to the model</h4>
       <div id="tl-list"></div>
       <h4 class="tl-h">MCP servers</h4>
-      <span class="hint-txt">Servers are configured by hand in mcp.json in the data folder and start only with nc serve --mcp on. The page cannot add or start them.</span>
+      <span class="hint-txt">Servers are configured by hand in mcp.json in the data folder and start only with nc serve --mcp on. The page cannot add or start them. A local server runs in the sandbox, without network, unless mcp.json marks it as needing the network. A server with network access can send out anything it can read, and the engine cannot limit where; it gets no folder unless mcp.json says so explicitly.</span>
       <div id="tl-mcp"></div>
       <h4 class="tl-h">Audit log</h4>
       <div><button class="btn" id="tl-audit-btn">Show the last 100 calls</button></div>
@@ -4932,6 +4937,9 @@ const I18N = { fr: {
   "New chat on it": "Nouvelle discussion dessus", "Load now": "Charger maintenant", "Add a folder or files...": "Ajouter un dossier ou des fichiers...",
   "Save this conversation's engine state": "Enregistrer l'état moteur de cette discussion", "Title": "Titre", "Close": "Fermer",
   "The model wants to use a tool": "Le modèle veut utiliser un outil", "Tool": "Outil", "Risk": "Risque", "Deny": "Refuser",
+  "Programs may read the folders listed above (read only)": "Les programmes peuvent lire les dossiers ci-dessus (lecture seule)",
+  "Programs may write in a temporary folder, deleted after each run": "Les programmes peuvent écrire dans un dossier temporaire, supprimé après chaque exécution",
+  "Hosts allowed only in the project of this conversation (one per line)": "Sites autorisés seulement dans le projet de cette discussion (un par ligne)",
   "Allow once": "Autoriser une fois", "Always allow": "Toujours autoriser", "Arguments as the model wrote them": "Arguments tels que le modèle les a écrits",
   "Tools, web access and MCP": "Outils, accès web et MCP", "Let the model use tools in this page": "Laisser le modèle utiliser des outils dans cette page",
   "Server settings (tools.json)": "Réglages du serveur (tools.json)", "Tools enabled on the server": "Outils activés sur le serveur",
@@ -5920,14 +5928,18 @@ function toolNodeEl(msg) {
   return wrap;
 }
 // The approval dialog. Resolves with allow_once | allow_always | deny | expired, or null when the turn is stopped.
-function askApproval(j, call, signal) {
+function askApproval(j, call, signal, projectId) {
   return new Promise(resolve => {
     $("apr-tool").textContent = (call.function && call.function.name) || "?";
     $("apr-risk").textContent = j.risk || "";
     $("apr-summary").textContent = j.summary || "";
     $("apr-args").textContent = (call.function && call.function.arguments) || "";
     $("apr-always").hidden = !j.can_always;
-    $("apr-always").textContent = j.host ? "Always allow " + j.host : "Always allow this tool";
+    $("apr-always").textContent = j.host ? "Always allow " + j.host + (projectId ? " in this project" : "") : "Always allow this tool";
+    const warn = $("apr-warn");
+    warn.textContent = "";
+    for (const w of (Array.isArray(j.warnings) ? j.warnings : [])) warn.appendChild(el("div", "", String(w)));
+    warn.hidden = !warn.childNodes.length;
     let left = j.expires_in || 300;
     const tick = () => { $("apr-exp").textContent = "Without an answer the request expires in " + fmtSec(left) + "."; };
     tick();
@@ -5949,19 +5961,23 @@ function askApproval(j, call, signal) {
 async function toolCall(call, conv, ctl) {
   const post = (path, body) => fetch(path, { method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(body) });
   const r = await post("/api/tools/call", { call_id: call.id, name: (call.function && call.function.name) || "",
-                                           arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "" });
+                                           arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "",
+                                           project_id: conv.project_id || "" });
   if (!r.ok) throw await errorFrom(r);
   let j = await r.json();
-  if (j.status === "needs_approval") {
-    const decision = await askApproval(j, call, ctl.signal);
+  // one call may ask more than once: a redirect to another site, or a request that seems to carry private data
+  let last = "";
+  while (j.status === "needs_approval") {
+    const decision = await askApproval(j, call, ctl.signal, conv.project_id || "");
     if (decision === null) return { aborted: true };
     if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", decision };
     const r2 = await post("/api/tools/approvals/" + encodeURIComponent(j.approval_id), { decision });
     if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", decision: "expired" };
     if (!r2.ok) throw await errorFrom(r2);
     j = await r2.json();
-    j.decision = decision;
+    last = decision;
   }
+  if (last) j.decision = last;
   return j;
 }
 // Runs the calls of an answer, adds one tool node per call, then asks for the next answer.
@@ -6038,6 +6054,12 @@ function toolsFill(s) {
   $("tl-stool").value = se.tool || "";
   $("tl-ps").checked = !!ex.powershell;
   $("tl-py").checked = !!ex.python;
+  $("tl-xread").checked = !!ex.read_folders;
+  $("tl-xwrite").checked = !!ex.scratch_write;
+  const pid = (state.activeConv && state.activeConv.project_id) || "";
+  $("tl-phosts-f").hidden = !pid;
+  $("tl-phosts").dataset.project = pid;
+  $("tl-phosts").value = (pid && w.project_hosts && w.project_hosts[pid] || []).join("\n");
   $("tl-tmo").value = ex.timeout_s || 30;
   $("tl-mem").value = ex.memory_mb || 1024;
   $("tl-trusted").value = (s.mcp_trusted || []).join("\n");
@@ -6075,7 +6097,10 @@ async function toolsSave() {
   }).filter(f => f.name || f.path);
   s.web = Object.assign({}, s.web || {}, { fetch: $("tl-fetch").checked, allowed_hosts: lines($("tl-hosts").value),
     search: { provider: $("tl-sprov").value, url: $("tl-surl").value.trim(), tool: $("tl-stool").value.trim() } });
+  const pid = $("tl-phosts").dataset.project;
+  if (pid) s.web.project_hosts = Object.assign({}, s.web.project_hosts || {}, { [pid]: lines($("tl-phosts").value) });
   s.exec = Object.assign({}, s.exec || {}, { powershell: $("tl-ps").checked, python: $("tl-py").checked,
+    read_folders: $("tl-xread").checked, scratch_write: $("tl-xwrite").checked,
     timeout_s: Math.max(1, Math.floor(numOrNull($("tl-tmo").value) || 30)), memory_mb: Math.max(64, Math.floor(numOrNull($("tl-mem").value) || 1024)) });
   s.mcp_trusted = lines($("tl-trusted").value);
   s.audit_content = $("tl-auditc").checked;
@@ -6120,6 +6145,10 @@ async function mcpRender() {
     row.appendChild(el("span", "pill mcp-" + (s.state || ""), s.state || "?"));
     row.appendChild(el("span", "hint-txt", (s.transport || "") + (s.tools && s.tools.length ? " · tools: " + s.tools.join(", ") : "")));
     if (s.error) row.appendChild(el("span", "msg-note bad", s.error));
+    const risky = !!(s.sandbox && s.sandbox.network);
+    for (const n of (s.notes || [])) row.appendChild(el("span", risky ? "msg-note bad" : "hint-txt", n));
+    if (s.sandbox && (s.sandbox.folders_not_granted || []).length)
+      row.appendChild(el("span", "hint-txt", "Not readable, because the server has network access: " + s.sandbox.folders_not_granted.join(", ")));
     box.appendChild(row);
   }
 }

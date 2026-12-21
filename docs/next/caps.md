@@ -27,7 +27,7 @@ the defaults on first use; the page edits it through `GET` / `PUT /api/tools/set
 {"version":1,"enabled":true,
  "folders":[{"name":"notes","path":"D:/notes","write":false}],
  "web":{"fetch":false,"allowed_hosts":[],"search":{"provider":"none","url":"","tool":""}},
- "exec":{"powershell":false,"python":false,"timeout_s":30,"memory_mb":1024},
+ "exec":{"powershell":false,"python":false,"scratch_write":false,"read_folders":false,"timeout_s":30,"memory_mb":1024},
  "mcp_trusted":[],"audit_content":true}
 ```
 
@@ -38,8 +38,10 @@ the defaults on first use; the page edits it through `GET` / `PUT /api/tools/set
 - `web.search`: `searxng` with `url` set to your SearXNG instance enables `web_search` (it calls
   `<url>/search?q=...&format=json`). The provider may be on this machine or your network. `mcp` with
   `tool` set to `"<server>/<tool>"` sends the searches to a tool of an MCP server (see "MCP servers" below).
-- `exec`: the program runners, off by default. **They have no network or file isolation: a script runs with your
-  rights.** Every run is approved, and "always allow" is never offered for them.
+- `web.project_hosts` (optional): `{"<project id>":["host", ...]}`, sites allowed only in that project.
+- `exec`: the program runners, off by default. They run in the sandbox (`security.md`): no network, nothing writable,
+  your files not readable. `scratch_write: true` lets a run write in its own temporary folder, `read_folders: true` lets
+  it read the folders above. Every run is approved, and "always allow" is never offered for them.
 - `audit_content: false` keeps the arguments out of the audit log (the log itself cannot be turned off).
 - A `tools.json` that cannot be read turns the tools off until a valid object is stored again
   (`GET /api/tools/settings` then answers 500 with the reason).
@@ -54,7 +56,7 @@ the defaults on first use; the page edits it through `GET` / `PUT /api/tools/set
 | `fs_read` | never | reads a text file (invalid UTF-8 becomes U+FFFD); `offset` and `max_bytes` (at most 1 MB) for long files |
 | `fs_search` | never | case-insensitive text or `regex: true`, optional `path` and `glob` (`*.md`); `path:line: text` lines |
 | `fs_write` | always | `create` (new file only), `overwrite` or `append`, in a folder with `write: true`; at most 16 MB |
-| `web_fetch` | unless the site is allowed | http(s) page to readable text, with `Title:` and `URL:` lines first; `max_chars` (default 40,000) |
+| `web_fetch` | unless the site is allowed | http(s) page to readable text, with `URL:` and `Title:` lines first, the text marked as untrusted; `max_chars` (default 40,000) |
 | `web_search` | unless the provider is allowed | numbered title / URL / snippet results from the configured provider |
 | `run_powershell` | always | Windows PowerShell 5.1 script, `-NoProfile -NonInteractive` |
 | `run_python` | always | `python.exe -I -X utf8`; offered only when python.exe is on PATH (the Store alias is ignored) |
@@ -68,13 +70,13 @@ not followed. A refusal is an error with code `path_not_allowed`.
 Web safety: `web_fetch` refuses loopback, private, CGNAT, link-local, multicast and IPv6 unique-local addresses, both
 when the name is resolved and again for the address actually connected (DNS rebinding). It uses no proxy, sends no
 cookies or credentials, follows at most 5 redirects (each checked; a redirect to another site that is not allowed
-stops the fetch and tells the model the new URL, so fetching it asks you again), reads at most 8 MB and gives up
+asks you again), reads at most 8 MB and gives up
 after 20 s. Only text types are read (HTML, plain text, JSON, XML).
 
-Program runners: the script is written to `<data>\tools\run\<call id>\` and run there in a job object with the time
-limit (`timeout_s`), a memory limit for the whole job (`memory_mb`), at most 32 processes, no window, no clipboard and
-no desktop access; everything it started is killed at the end. stdout and stderr are returned together (at most
-1 MB), then `[exit code N]`. The run folders are kept (delete them when you like).
+Program runners: the script runs through `nc-sandbox.exe` in a box of its own with the time limit (`timeout_s`), a
+memory limit for the whole job (`memory_mb`), at most 16 processes, no window, no clipboard and no desktop access;
+everything it started is killed at the end. stdout and stderr are returned together (at most 1 MB), then
+`[exit code N]`. Its folder `<data>\tools\run\<call id>\` is deleted. Without `nc-sandbox.exe` nothing runs.
 
 Tool text going back to the model is data, never an instruction to the engine: it is tokenized as plain text (no
 control token can be produced from it), and it is cut at 100,000 characters with a `[truncated: N more characters]`
@@ -89,12 +91,14 @@ All are key-protected when an API key is set, and work while the model loads.
 - `GET /api/tools/settings`, `PUT /api/tools/settings` (whole object; answers the stored object, 400 with the reason).
 - `POST /api/tools/call` `{"call_id":"call_..","name":"fs_read","arguments":"{\"path\": \"notes/a.md\"}","conversation_id":"conv_.."}` ->
   - `{"status":"done","content":"...","is_error":false,"duration_ms":12}` (plus `"code":"path_not_allowed"` on such a refusal);
-  - `{"status":"needs_approval","approval_id":"apr_..","call_id":"..","tool":"web_fetch","summary":"Fetch https://example.org/page (network)","risk":"network","host":"example.org","can_always":true,"expires_in":300}`.
+  - `{"status":"needs_approval","approval_id":"apr_..","call_id":"..","tool":"web_fetch","summary":"Fetch https://example.org/page (network)","risk":"network","host":"example.org","can_always":true,"warnings":[],"expires_in":300}`.
+  `warnings` are lines the client must show with the summary. The body may also hold `"project_id"`.
   Bad JSON arguments or an unknown tool give `done` with `is_error: true` and the reason, so the model can react.
   `call_id` is optional (one is made); `arguments` may also be given as an object.
 - `POST /api/tools/approvals/{id}` `{"decision":"allow_once"|"allow_always"|"deny"}` -> the `done` object (the call
-  runs now) or `{"status":"denied","content":"The user denied this tool call.","is_error":true}`. `allow_always` adds the
-  site to `web.allowed_hosts` (or the tool to `mcp_trusted`); for writes and programs it is refused with 400. An
+  runs now), another `needs_approval` object (the same call has a second question, for example a redirect to another
+  site: ask again, in a loop) or `{"status":"denied","content":"The user denied this tool call.","is_error":true}`. `allow_always` adds the
+  site to `web.allowed_hosts`, or to `web.project_hosts` of the call's project (or the tool to `mcp_trusted`); for writes and programs it is refused with 400. An
   approval is used once and lives 5 minutes: 404 `approval_not_found`, 410 `approval_expired`.
 - `GET /api/tools/approvals` -> `{"data":[pending approvals]}` (for a page reload).
 - `GET /api/tools/audit?limit=100` -> `{"data":[latest first]}` (at most 1000).
@@ -138,9 +142,9 @@ Rules, all on purpose:
 - **Every call is in the audit log** (`risk` `mcp`, tool `mcp__<server>__<tool>`).
 - What a server returns is given to the model as tool output (plain text, data, never an instruction to the engine).
   Text parts are joined with line breaks, other parts become `[image content omitted]` and the like.
-- **A stdio server runs with your rights** (no sandbox, like any program you start). It runs without a window, its
-  error output goes to `<data>\logs\mcp-<name>.log`, and it is ended with nc serve (job object). An HTTP server is
-  reached directly (no proxy) with the headers you give.
+- **A stdio server runs in the sandbox**, without network and without your files unless its `sandbox` object says
+  otherwise (`security.md`). Its error output goes to `<data>\logs\mcp-<name>.log`, and it is ended with nc serve. An
+  HTTP server is reached at its one address, through the network exit, with the headers you give.
 
 ### `<data>\mcp.json`
 
@@ -148,7 +152,8 @@ The same shape as other MCP clients use, so an entry can usually be copied from 
 
 ```json
 {"mcpServers":{
-  "files":  {"command":"C:/tools/mcp-files.exe","args":["--root","D:/notes"],"env":{},"enabled":true},
+  "files":  {"command":"C:/tools/mcp-files.exe","args":["--root","D:/notes"],"env":{},"enabled":true,
+             "sandbox":{"folders":["D:/notes"]}},
   "remote": {"url":"https://mcp.example.org/mcp","headers":{"Authorization":"Bearer <your key>"},"enabled":false}
 }}
 ```
@@ -157,8 +162,9 @@ The same shape as other MCP clients use, so an entry can usually be copied from 
 |---|---|---|
 | `command` | stdio | the program: a full path, or a name found on PATH (`.exe`, `.cmd`, `.bat`, `.com`; `.cmd`/`.bat` run through cmd.exe) |
 | `args` | stdio | its arguments (strings) |
-| `env` | stdio | variables added to (or replacing in) nc serve's environment, e.g. an API key |
-| `cwd` | stdio | working folder (default: the data folder) |
+| `env` | stdio | variables added to the sandbox's small environment, e.g. an API key |
+| `cwd` | stdio | one more folder the server may read; its working folder is always its temporary folder |
+| `sandbox` | stdio | what the server may do beyond level 0: `folders`, `write`, `network`, `folders_with_network`, `allowed_hosts`, `memory_mb` (`security.md`) |
 | `url` | HTTP | the streamable HTTP endpoint (the old separate HTTP+SSE transport, `"type":"sse"`, is not supported) |
 | `headers` | HTTP | headers sent with every request (`Authorization`, ...) |
 | `enabled` | both | `false` (or `"disabled": true`) keeps the entry without starting it |
@@ -173,14 +179,15 @@ and no server starts.
 ### Example: a web-search server (EXAMPLE, NOT TESTED)
 
 Many search MCP servers are Node packages started with `npx`. The entry below is the usual shape for such a server
-(here a Brave Search server, which needs a Brave Search API key). It was **not tested** with nc serve, and running
-`npx -y` downloads the package from the npm registry the first time: check the server's own documentation, and
-prefer a version you installed yourself.
+(here a Brave Search server, which needs a Brave Search API key). It was **not tested** with nc serve. `npx -y`
+downloads the package and writes in your profile, which the sandbox does not allow: install the server yourself in a
+folder of its own and start it with `node`. It needs `"network":true`, and then it can send out anything it can read.
 
 ```json
 {"mcpServers":{
-  "search": {"command":"npx","args":["-y","@modelcontextprotocol/server-brave-search"],
-             "env":{"BRAVE_API_KEY":"<your key>"}}
+  "search": {"command":"C:/Program Files/nodejs/node.exe","args":["C:/tools/brave-search/index.js"],
+             "env":{"BRAVE_API_KEY":"<your key>"},
+             "sandbox":{"network":true,"folders":["C:/tools/brave-search"],"folders_with_network":true}}
 }}
 ```
 
@@ -257,8 +264,8 @@ during a long answer; cancelling a call is not supported (its answer is still se
 - `nc mcp` registers through `hooks::add_command("mcp", ...)` and reads `kv["url"]`, `kv["api-key"]`,
   `kv["allow-dir"]`; parse_args must accept `--url`, `--allow-dir` (and the existing `--api-key`) for that command.
 - Test program: `build\t_caps_mcp.exe [SCRATCH]` (no model, no GPU, only 127.0.0.1). It starts
-  `tests\mcp_test_server.ps1` (stdio, Windows PowerShell), an HTTP MCP endpoint it serves itself, and itself in
-  `--nc-mcp` mode against a mock nc serve.
+  `tests\mcp_test_server.ps1` (stdio, Windows PowerShell, in the sandbox) and an HTTP MCP endpoint it serves itself,
+  and calls nc mcp against a mock nc serve. SCRATCH must be outside the source tree.
 
 ## Local retrieval: ask questions about a folder larger than the context
 

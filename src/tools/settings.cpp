@@ -62,20 +62,17 @@ unsigned long long fnv1a64(const void* p, size_t n) {
     return h;
 }
 std::string random_id(const char* prefix) {
-    static std::atomic<unsigned long long> counter{0};
-    unsigned long long x = (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count() ^
-                           (++counter * 0x9E3779B97F4A7C15ull) ^ ((unsigned long long)GetCurrentProcessId() << 32);
+    // the system's cryptographic generator: whoever knows an approval id can answer it, so it must not be guessable
+    typedef BOOLEAN(APIENTRY * GenRandom)(PVOID, ULONG);
+    static GenRandom gen = [] {
+        HMODULE h = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return h ? (GenRandom)(void*)GetProcAddress(h, "SystemFunction036") : nullptr;     // RtlGenRandom
+    }();
+    unsigned char r[12];
+    if (!gen || !gen(r, sizeof r)) { fprintf(stderr, "tools: the system random generator is not available\n"); abort(); }
+    static const char* hx = "0123456789abcdef";
     std::string s = prefix;
-    for (int k = 0; k < 2; k++) {
-        x += 0x9E3779B97F4A7C15ull;
-        unsigned long long z = x;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        z ^= z >> 31;
-        char b[24];
-        if (k == 0) snprintf(b, sizeof b, "%016llx", z); else snprintf(b, sizeof b, "%08llx", z & 0xFFFFFFFFull);
-        s += b;
-    }
+    for (unsigned char c : r) { s += hx[c >> 4]; s += hx[c & 15]; }
     return s;
 }
 
@@ -111,6 +108,15 @@ tj::Value Settings::to_json() const {
     Value hs = Value::array();
     for (auto& h : allowed_hosts) hs.push(Value::string(h));
     web.set("allowed_hosts", std::move(hs));
+    if (!project_hosts.empty()) {
+        Value ph = Value::object();
+        for (auto& [p, l] : project_hosts) {
+            Value a = Value::array();
+            for (auto& h : l) a.push(Value::string(h));
+            ph.set(p, std::move(a));
+        }
+        web.set("project_hosts", std::move(ph));
+    }
     Value se = Value::object();
     se.set("provider", Value::string(search_provider));
     se.set("url", Value::string(search_url));
@@ -120,6 +126,8 @@ tj::Value Settings::to_json() const {
     Value ex = Value::object();
     ex.set("powershell", Value::boolean(exec_powershell));
     ex.set("python", Value::boolean(exec_python));
+    ex.set("scratch_write", Value::boolean(exec_scratch_write));
+    ex.set("read_folders", Value::boolean(exec_read_folders));
     ex.set("timeout_s", Value::integer(timeout_s));
     ex.set("memory_mb", Value::integer(memory_mb));
     j.set("exec", std::move(ex));
@@ -137,6 +145,43 @@ bool Settings::host_allowed(const std::string& host) const {
     std::string h = lower(host);
     for (auto& a : allowed_hosts) if (a == h) return true;
     return false;
+}
+Settings Settings::for_project(const std::string& project) const {
+    Settings s = *this;
+    if (project.empty()) return s;
+    if (auto it = project_hosts.find(project); it != project_hosts.end())
+        for (auto& h : it->second) if (!s.host_allowed(h)) s.allowed_hosts.push_back(h);
+    return s;
+}
+bool valid_project_id(const std::string& p) {
+    if (p.empty() || p.size() > 64) return false;
+    for (char c : p) if (!(isalnum((unsigned char)c) || c == '_' || c == '-')) return false;
+    return true;
+}
+
+// the real location of an existing folder, lower case, ending with one backslash ("" when it cannot be opened)
+static std::wstring real_dir(const std::string& p) {
+    HANDLE h = CreateFileW(widen(p).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    wchar_t b[32768];
+    DWORD n = GetFinalPathNameByHandleW(h, b, 32768, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (!n || n >= 32768) return L"";
+    std::wstring s(b, n);
+    CharLowerBuffW(s.data(), (DWORD)s.size());
+    if (s.back() != L'\\') s += L'\\';
+    return s;
+}
+// A tool folder must not hold the engine's own files: the data folder has the keys of mcp.json, the conversations and
+// the tool settings themselves; the program folder has the programs the engine starts.
+static bool holds_engine_files(const std::string& path) {
+    std::wstring f = real_dir(path), d = real_dir(data_dir());
+    wchar_t b[32768];
+    std::string exe = narrow(std::wstring(b, GetModuleFileNameW(nullptr, b, 32768)));
+    std::wstring e = real_dir(exe.substr(0, exe.find_last_of('\\')));
+    if (f.empty()) return false;       // it does not exist: refused by the caller
+    if (!d.empty() && (d.compare(0, f.size(), f) == 0 || f.compare(0, d.size(), d) == 0)) return true;
+    return !e.empty() && e.compare(0, f.size(), f) == 0;
 }
 
 bool settings_from_json(const tj::Value& j, Settings& out, std::string& err, bool check_folders) {
@@ -182,6 +227,7 @@ bool settings_from_json(const tj::Value& j, Settings& out, std::string& err, boo
             abs = abs || (fo.path.size() > 2 && fo.path[0] == '/' && fo.path[1] == '/');
             if (!abs) { err = "folder path must be absolute: " + fo.path; return false; }
             if (check_folders && !is_directory(fo.path)) { err = "folder does not exist: " + fo.path; return false; }
+            if (check_folders && holds_engine_files(fo.path)) { err = "this folder holds the program or its data folder, which the tools never open; choose a smaller folder: " + fo.path; return false; }
             if (!want_bool(x, "write", fo.write, "folders[].")) return false;
             s.folders.push_back(std::move(fo));
         }
@@ -190,6 +236,15 @@ bool settings_from_json(const tj::Value& j, Settings& out, std::string& err, boo
         if (!w->is_obj()) { err = "web must be an object"; return false; }
         if (!want_bool(*w, "fetch", s.web_fetch, "web.")) return false;
         if (!want_strs(w->get("allowed_hosts"), s.allowed_hosts, "web.allowed_hosts", true)) return false;
+        if (const Value* ph = w->get("project_hosts"); ph && !ph->is_null()) {
+            if (!ph->is_obj() || ph->o.size() > 1000) { err = "web.project_hosts must be an object: project id -> array of host names"; return false; }
+            for (auto& [p, l] : ph->o) {
+                if (!valid_project_id(p)) { err = "invalid project id in web.project_hosts: " + p.substr(0, 80); return false; }
+                std::vector<std::string> hs;
+                if (!want_strs(&l, hs, "web.project_hosts", true)) return false;
+                if (!hs.empty()) s.project_hosts[p] = std::move(hs);
+            }
+        }
         if (const Value* se = w->get("search"); se && !se->is_null()) {
             if (!se->is_obj()) { err = "web.search must be an object"; return false; }
             s.search_provider = se->str_or("provider", "none");
@@ -211,6 +266,8 @@ bool settings_from_json(const tj::Value& j, Settings& out, std::string& err, boo
         if (!e->is_obj()) { err = "exec must be an object"; return false; }
         if (!want_bool(*e, "powershell", s.exec_powershell, "exec.")) return false;
         if (!want_bool(*e, "python", s.exec_python, "exec.")) return false;
+        if (!want_bool(*e, "scratch_write", s.exec_scratch_write, "exec.")) return false;
+        if (!want_bool(*e, "read_folders", s.exec_read_folders, "exec.")) return false;
         s.timeout_s = (int)e->int_or("timeout_s", 30);
         s.memory_mb = (int)e->int_or("memory_mb", 1024);
         if (s.timeout_s < 1 || s.timeout_s > 600) { err = "exec.timeout_s must be 1..600"; return false; }
@@ -299,6 +356,11 @@ void set_data_dir(const std::string& dir) {
     g_data_dir = dir;
     for (auto& c : g_data_dir) if (c == '/') c = '\\';
     while (g_data_dir.size() > 3 && g_data_dir.back() == '\\') g_data_dir.pop_back();
+    if (!g_data_dir.empty()) {      // absolute: the sandbox compares and grants full paths only
+        wchar_t b[4096];
+        DWORD n = GetFullPathNameW(widen(g_data_dir).c_str(), 4096, b, nullptr);
+        if (n && n < 4096) g_data_dir = narrow(std::wstring(b, n));
+    }
     g_loaded = false;
 }
 bool tools_switch() { return g_switch.load(); }
@@ -323,15 +385,17 @@ bool settings_put(const tj::Value& j, Settings& stored, std::string& err) {
     stored = s;
     return true;
 }
-bool settings_allow_host(const std::string& host, std::string& err) {
+bool settings_allow_host(const std::string& host, const std::string& project, std::string& err) {
     std::lock_guard<std::mutex> g(g_mu);
     load_locked();
     if (!g_load_error.empty()) { err = g_load_error; return false; }
     Settings s = g_settings;
     std::string h = lower(host);
     if (!valid_host(h)) { err = "invalid host"; return false; }
-    if (s.host_allowed(h)) return true;
-    s.allowed_hosts.push_back(h);
+    if (s.for_project(project).host_allowed(h)) return true;
+    if (project.empty()) s.allowed_hosts.push_back(h);
+    else if (!valid_project_id(project)) { err = "invalid project id"; return false; }
+    else s.project_hosts[project].push_back(h);
     return store_locked(s, err);
 }
 bool settings_trust_tool(const std::string& tool, std::string& err) {

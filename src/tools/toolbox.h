@@ -21,16 +21,22 @@
 namespace nc::tools {
 
 struct CallCtx {
-    std::string call_id, conversation_id;
+    std::string call_id, conversation_id, project;   // project: "" or the workspace project of the conversation
     std::string approved_host;      // network tools: the host the user approved (or that is allowed)
+    std::vector<std::string> approved_hosts;   // more hosts the user approved for this call (redirects)
+    std::vector<std::string> approved_urls;    // URLs the user approved although they raised an exfiltration signal
+    int reasks = 0;                             // questions asked again during this call (bounded)
 };
 
 struct Check {
     std::string refuse, refuse_code;    // non-empty: the call ends at once as a tool error
     bool ask = false;
     std::string summary;                // what the user approves (full URL, path, script, server/tool/arguments)
+    std::vector<std::string> warnings;  // shown on the approval card above the summary (sandbox and network notes)
     std::string host;                   // network: the host; "" otherwise
     bool can_always = false;
+    bool sends_out = false;             // MCP: the arguments leave the machine (HTTP server, or a sandbox with network): the
+                                        // exfiltration signals are checked, and one of them asks even for a trusted tool
     std::string trust;                  // "always allow" puts this tool name in mcp_trusted (default: the tool itself;
                                         // network tools with a host allow the host instead)
 };
@@ -54,7 +60,7 @@ void add_tool(ToolDef d);
 std::string tools_list_json();
 // POST /api/tools/call: the body object of the 200 answer
 std::string tool_call(const std::string& call_id, const std::string& name, const std::string& arguments,
-                      const std::string& conversation_id);
+                      const std::string& conversation_id, const std::string& project = "");
 // POST /api/tools/approvals/{id}: sets status (200, 400, 404, 410) and returns the body
 std::string approval_decide(const std::string& approval_id, const std::string& decision, int& status);
 // GET /api/tools/approvals body

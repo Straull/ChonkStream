@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <initializer_list>
 
 namespace nc::net {
 
@@ -128,6 +129,33 @@ bool is_dropped(const std::string& t) {
 }
 bool is_raw_text(const std::string& t) { return t == "script" || t == "style" || t == "textarea" || t == "title" || t == "xmp" || t == "noembed" || t == "noframes" || t == "plaintext"; }
 
+// Does the tag <name> (or </name>) end an open <open> whose own end tag was left out? (HTML optional end tags.)
+bool ends_implicitly(const std::string& open, const std::string& name, bool end) {
+    auto in = [&](std::initializer_list<const char*> l) { for (const char* x : l) if (name == x) return true; return false; };
+    if (end && in({"body", "html"})) return true;
+    if (open == "p") {
+        if (end) return in({"div", "section", "article", "main", "aside", "header", "footer", "nav", "blockquote", "td", "th", "li", "dd", "form", "details", "fieldset", "figure"});
+        return name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6' ? true
+             : in({"address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figcaption", "figure", "footer",
+                   "form", "header", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul"});
+    }
+    if (open == "li") return end ? in({"ul", "ol", "menu"}) : name == "li";
+    if (open == "dt" || open == "dd") return end ? name == "dl" : in({"dt", "dd"});
+    if (open == "td" || open == "th") return end ? in({"tr", "tbody", "thead", "tfoot", "table"}) : in({"td", "th", "tr", "tbody", "tfoot"});
+    if (open == "tr") return end ? in({"tbody", "thead", "tfoot", "table"}) : in({"tr", "tbody", "tfoot"});
+    if (open == "tbody" || open == "thead" || open == "tfoot") return end ? name == "table" : in({"tbody", "tfoot"});
+    if (open == "head") return !end && name == "body";
+    return false;
+}
+
+// is <name> a container whose own items do not belong to the open <open> around it?
+bool nests_in(const std::string& name, const std::string& open) {
+    if (open == "li") return name == "ul" || name == "ol" || name == "menu";
+    if (open == "dt" || open == "dd") return name == "dl";
+    if (open == "td" || open == "th" || open == "tr" || open == "tbody" || open == "thead" || open == "tfoot") return name == "table";
+    return false;
+}
+
 std::string squash(std::string_view s) {   // "display : none" -> "display:none"
     std::string o;
     for (char c : s) if (c != ' ' && c != '\t' && c != '\n' && c != '\r') o += (char)std::tolower((unsigned char)c);
@@ -193,7 +221,7 @@ std::string strip_hidden_chars(std::string_view s, size_t* removed) {
 std::string html_to_text(std::string_view h, const Url* base, std::string* title) {
     std::string out;
     std::string skip;          // name of the hidden / dropped element being skipped
-    int skip_depth = 0;
+    int skip_depth = 0, skip_nest = 0;
     int pre = 0;
     std::vector<std::string> links;   // href of open <a> (absolute http(s) or "")
     auto nl = [&](int n) {
@@ -206,8 +234,12 @@ std::string html_to_text(std::string_view h, const Url* base, std::string* title
         char c = h[i];
         if (c == '<') {
             if (h.compare(i, 4, "<!--") == 0) {
-                size_t e = h.find("-->", i + 4);
-                i = e == std::string_view::npos ? h.size() : e + 3;
+                // "<!-->" and "<!--->" are complete comments; a comment also ends at "--!>"
+                if (h.compare(i + 4, 1, ">") == 0) { i += 5; continue; }
+                if (h.compare(i + 4, 2, "->") == 0) { i += 6; continue; }
+                size_t e = h.find("-->", i + 4), e2 = h.find("--!>", i + 4);
+                if (e2 < e) i = e2 + 4;
+                else i = e == std::string_view::npos ? h.size() : e + 3;
                 continue;
             }
             if (i + 1 < h.size() && (h[i + 1] == '!' || h[i + 1] == '?')) {
@@ -262,14 +294,23 @@ std::string html_to_text(std::string_view h, const Url* base, std::string* title
                 else if (aname == "aria-hidden") a_aria_hidden = lower(aval) == "true";
             }
             i = j < h.size() ? j + 1 : h.size();
-            (void)self_close;
-
-            if (!skip.empty()) {   // inside a skipped element: only track nesting of the same name
-                if (name == skip) {
-                    if (end) { if (--skip_depth == 0) skip.clear(); }
-                    else if (!is_void(name)) skip_depth++;
+            if (!skip.empty()) {   // inside a skipped element
+                // an element whose end tag may be left out ends where a browser ends it: <p hidden>..<p> shows the
+                // second paragraph. The tag that ends it is then handled below as usual.
+                if (nests_in(name, skip)) {      // a list inside a hidden list item, a table inside a hidden cell: all hidden
+                    if (!end) { skip_nest++; continue; }
+                    if (skip_nest > 0) { skip_nest--; continue; }
                 }
-                continue;
+                if (skip_nest > 0) continue;
+                bool implied = skip_depth == 1 && ends_implicitly(skip, name, end);
+                if (implied) { skip.clear(); skip_depth = 0; }
+                else {
+                    if (name == skip) {
+                        if (end) { if (--skip_depth == 0) skip.clear(); }
+                        else if (!is_void(name) && !(self_close && (skip == "svg" || skip == "math"))) skip_depth++;
+                    }
+                    continue;
+                }
             }
             if (end) {
                 if (name == "a" && !links.empty()) {
@@ -314,7 +355,8 @@ std::string html_to_text(std::string_view h, const Url* base, std::string* title
             }
             bool hidden = a_hidden || a_aria_hidden || (!a_style.empty() && style_hides(a_style)) || (name == "input" && a_type == "hidden");
             if (hidden || is_dropped(name)) {
-                if (!is_void(name)) { skip = name; skip_depth = 1; }
+                // <svg/> and <math/> are complete; in HTML the slash means nothing on other elements
+                if (!is_void(name) && !(self_close && (name == "svg" || name == "math"))) { skip = name; skip_depth = 1; skip_nest = 0; }
                 continue;
             }
             if (name == "br") out += '\n';
@@ -384,14 +426,24 @@ bool content_type_is_text(std::string_view ct) {
     return false;
 }
 
-static std::string to_utf8(const std::string& body, const std::string& content_type) {
+static std::string to_utf8(const std::string& body, const std::string& content_type, bool html) {
     std::string ct = lower(content_type);
     size_t p = ct.find("charset=");
+    if (p == std::string::npos && html) {     // <meta charset=..> or <meta http-equiv content="..; charset=..">
+        std::string head = lower(std::string_view(body).substr(0, 1024));
+        size_t m = head.find("<meta");
+        while (m != std::string::npos) {
+            size_t e = head.find('>', m);
+            if (e == std::string::npos) break;
+            std::string tag = head.substr(m, e - m);
+            if (size_t q = tag.find("charset="); q != std::string::npos) { ct = tag.substr(q); p = 0; break; }
+            m = head.find("<meta", e);
+        }
+    }
     if (p == std::string::npos) return body;
     std::string cs = ct.substr(p + 8);
-    cs = cs.substr(0, cs.find_first_of("; "));
-    if (!cs.empty() && cs.front() == '"') cs.erase(cs.begin());
-    if (!cs.empty() && cs.back() == '"') cs.pop_back();
+    if (!cs.empty() && (cs.front() == '"' || cs.front() == '\'')) cs.erase(cs.begin());
+    cs = cs.substr(0, cs.find_first_of("; \"'/"));
     UINT cp = 0;
     if (cs == "utf-8" || cs == "utf8" || cs == "us-ascii" || cs == "ascii") return body;
     if (cs == "iso-8859-1" || cs == "latin1" || cs == "windows-1252" || cs == "cp1252") cp = 1252;
@@ -429,10 +481,10 @@ PageText page_text(const FetchResult& r, size_t max_chars) {
     PageText pt;
     if (!r.ok) { pt.why = r.error; return pt; }
     if (!r.content_type.empty() && !content_type_is_text(r.content_type)) { pt.why = "content type not allowed"; return pt; }
-    std::string body = to_utf8(r.body, r.content_type);
     std::string ct = lower(r.content_type);
     bool html = ct.find("html") != std::string::npos ||
-                (ct.empty() && body.find("<html") != std::string::npos);
+                (ct.empty() && lower(std::string_view(r.body).substr(0, 4096)).find("<html") != std::string::npos);
+    std::string body = to_utf8(r.body, r.content_type, html);
     Url base;
     std::string why;
     bool have_base = parse_url(r.final_url, base, why);

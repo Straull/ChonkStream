@@ -61,7 +61,7 @@ STATE = {
     "sessions": {}, "indexes": {}, "last_msgs": None, "approvals": {}, "audit": [], "vram_mode": "normal", "vram_gb": 2,
     "tool_settings": {"version": 1, "enabled": True, "folders": [{"name": "notes", "path": "D:/notes", "write": False}],
                       "web": {"fetch": True, "allowed_hosts": [], "search": {"provider": "none", "url": "", "tool": ""}},
-                      "exec": {"powershell": False, "python": False, "timeout_s": 30, "memory_mb": 1024},
+                      "exec": {"powershell": False, "python": False, "scratch_write": False, "read_folders": False, "timeout_s": 30, "memory_mb": 1024},
                       "mcp_trusted": [], "audit_content": True},
 }
 TOOLS = [
@@ -1032,6 +1032,13 @@ class H(BaseHTTPRequestHandler):
                 res = {"status": "denied", "content": "The user denied this tool call.", "is_error": True}
                 audit(call, "user_deny", res)
                 return self.send(200, res)
+            if call["name"] == "web_fetch" and d == "allow_once" and not ap.get("second"):   # one call may ask again (a redirect)
+                aid = "apr_" + "".join(random.choice("0123456789abcdef") for _ in range(24))
+                summ = "Fetch https://other.example.net/landing (network)\n\nhttps://example.org redirects to this other host."
+                STATE["approvals"][aid] = {"approval_id": aid, "call": call, "created": time.time(), "summary": summ, "second": True}
+                return self.send(200, {"status": "needs_approval", "approval_id": aid, "summary": summ, "risk": "network",
+                                       "host": "other.example.net", "can_always": False, "expires_in": 300,
+                                       "warnings": ["The request may send private data (text from your files or this conversation) to other.example.net."]})
             res = run(call["name"], call.get("arguments"))
             audit(call, "user_" + d, res)
             return self.send(200, res)

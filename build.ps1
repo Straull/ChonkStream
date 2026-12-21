@@ -60,7 +60,7 @@ $alias = @{ 'test' = 't_engine'; 'canon' = 't_canon'; 'kvadv' = 't_kvadv'; 'tier
 # tests that need neither the model nor a generated file, with their arguments ({out} = a scratch folder under build\)
 $checkList = @(
     @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_vision'), @('t_workspace'), @('t_ops_config'), @('t_ops_power'), @('t_ops_game'), @('t_load', '--no-real'), @('t_base'), @('t_stream'),
-    @('t_caps_tools', '{out}\caps_tools'), @('t_caps_mcp', '{out}\caps_mcp'), @('t_caps_retrieval', '{out}\caps_retrieval'), @('t_egress'),
+    @('t_caps_tools', '{out}\caps_tools'), @('t_caps_mcp'), @('t_sec'), @('t_caps_retrieval', '{out}\caps_retrieval'), @('t_egress'),
     @('t_avx2'), @('t_compact', '--no-real'), @('t_attnb'), @('t_attn'), @('t_gdp'), @('t_gemm'), @('t_ffn1'), @('t_head2'),
     @('t_engine')
 )
@@ -90,6 +90,7 @@ foreach ($t in $Targets) {
         }
     }
 }
+if ($want.Contains('nc') -or $want.Contains('t_caps_tools') -or $want.Contains('t_caps_mcp') -or $want.Contains('t_sec')) { $want.Add('nc-sandbox') }   # nc starts tools only through it
 $want = @($want | Select-Object -Unique)
 
 # ------------------------------------------------------------------------------------------------ sources
@@ -191,9 +192,6 @@ if ($flagsOld -ne $flagsNow) {
 # that the check runs before the C runtime and every static initialiser.
 $extraSrc = @{ 'nc' = @((Join-Path $root 'src\common\cpufeat.cpp'), (Join-Path $root 'src\common\cpucheck.cpp')) }
 $extraSrc['t_cpucheck'] = $extraSrc['nc']            # the order test of the check is linked like nc
-# The network exit (src\net\egress*.cpp): linked into nc so that it builds with the engine's flags, until the web tools
-# include it (then the include closure finds it too). t_egress finds it from its includes.
-$extraSrc['nc'] = @($extraSrc['nc']) + @('src\net\egress.cpp', 'src\net\egress_text.cpp', 'src\net\egress_cli.cpp' | ForEach-Object { Join-Path $root $_ })
 $extraLink = @{ 'nc' = @('-Wl,--entry=nc_cpucheck_entry'); 't_cpucheck' = @('-Wl,--entry=nc_cpucheck_entry') }
 $baselineUnits = @{ ([System.IO.Path]::GetFullPath((Join-Path $root 'src\common\cpucheck.cpp'))) = 1 }
 $baseFlags = @($flags | Where-Object { $_ -notmatch '^-march=' -and $_ -notmatch '^-mtune=' }) + @('-march=x86-64')

@@ -16,6 +16,9 @@
 #include <set>
 #include <thread>
 
+#include "../net/egress.h"
+#include "../tools/exec.h"
+#include "../tools/sandbox_client.h"
 #include "../tools/settings.h"
 #include "../tools/toolbox.h"
 #include "../tools/web.h"
@@ -69,20 +72,6 @@ struct Transport {
     std::atomic<bool>* stopping = nullptr;
 };
 
-std::wstring quote_arg(const std::wstring& a) {
-    if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos) return a;
-    std::wstring o = L"\"";
-    size_t bs = 0;
-    for (wchar_t c : a) {
-        if (c == L'\\') { bs++; continue; }
-        if (c == L'"') { o.append(bs * 2 + 1, L'\\'); o += c; bs = 0; continue; }
-        o.append(bs, L'\\');
-        bs = 0;
-        o += c;
-    }
-    o.append(bs * 2, L'\\');
-    return o + L"\"";
-}
 bool file_exists(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
@@ -115,29 +104,131 @@ std::wstring resolve_command(const std::string& cmd) {
         if (dir.empty()) continue;
         if (dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
         std::wstring r = try_base(dir + w);
-        // the Microsoft Store alias stubs (WindowsApps) are skipped only for python, as exec.cpp does; other names are kept
-        if (!r.empty()) return r;
+        // the Microsoft Store alias stubs (WindowsApps) cannot start inside the sandbox
+        if (!r.empty() && lower_w(r).find(L"\\microsoft\\windowsapps\\") == std::wstring::npos) return r;
     }
     return L"";
 }
-std::vector<wchar_t> environment_block(const std::vector<std::pair<std::string, std::string>>& extra) {
-    std::vector<std::wstring> vars;
-    if (wchar_t* env = GetEnvironmentStringsW()) {
-        for (wchar_t* p = env; *p; p += wcslen(p) + 1) vars.emplace_back(p);
-        FreeEnvironmentStringsW(env);
+std::wstring slashes(std::wstring p) { for (auto& c : p) if (c == L'/') c = L'\\'; return p; }
+std::wstring folder_of(const std::wstring& p) {
+    size_t k = p.find_last_of(L"\\/");
+    return k == std::wstring::npos ? std::wstring() : p.substr(0, k);
+}
+bool reserved_env(const std::string& k) {
+    std::string K;
+    for (char c : k) K += (char)toupper((unsigned char)c);
+    for (const char* r : {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "HTTP_PROXY",
+                          "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NC_SANDBOX_LEVEL", "NC_SANDBOX_ISOLATION"})
+        if (K == r) return true;
+    return false;
+}
+
+} // namespace
+
+int sandbox_level(const ServerConf& c) { return c.network ? 2 : c.write ? 1 : 0; }
+bool folders_granted(const ServerConf& c) { return !c.network || c.folders_with_network; }
+
+std::vector<std::string> sandbox_warnings(const ServerConf& c) {
+    std::vector<std::string> w;
+    if (c.http) {
+        tools::Url u;
+        std::string e;
+        w.push_back("This server is reached over HTTP at " + (tools::parse_url(c.url, u, e) ? u.scheme + "://" + u.host + ":" + std::to_string(u.port) : std::string("?")) +
+                    ": the arguments below are sent to it.");
+        return w;
     }
-    for (auto& [k, v] : extra) {
-        std::wstring wk = lower_w(tools::widen(k));
-        vars.erase(std::remove_if(vars.begin(), vars.end(), [&](const std::wstring& e) {
-                       size_t eq = e.find(L'=', 1);
-                       return eq != std::wstring::npos && lower_w(e.substr(0, eq)) == wk;
-                   }), vars.end());
-        vars.push_back(tools::widen(k) + L"=" + tools::widen(v));
+    if (c.network) {
+        w.push_back("This MCP server has network access (sandbox level 2): it can send anything it can read to the internet. "
+                    "That includes its own program folder and the arguments below. The engine cannot force its traffic through the egress proxy.");
+        if (folders_granted(c) && !c.folders.empty())
+            w.push_back("It can read these folders, and send them out: " + [&] {
+                std::string t;
+                for (auto& f : c.folders) t += (t.empty() ? "" : ", ") + f;
+                return t;
+            }() + ".");
+    } else {
+        w.push_back(std::string("This MCP server runs in the sandbox without network access (level ") + (c.write ? "1: it writes only in its own scratch folder)." : "0: it writes nowhere)."));
     }
-    std::vector<wchar_t> b;
-    for (auto& v : vars) { b.insert(b.end(), v.begin(), v.end()); b.push_back(0); }
-    b.push_back(0);
-    if (b.size() == 1) b.push_back(0);
+    return w;
+}
+
+// The broker command line of a stdio server: the sandbox is built from mcp.json, the engine and data folders are
+// deny roots, and the fallback token is never allowed.
+bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::string& proxy, const std::string& call_id,
+                     std::wstring& broker, std::wstring& cmdline, std::vector<std::pair<std::wstring, std::wstring>>& extra_env,
+                     std::string& err) {
+    extra_env.clear();
+    using nc::sandbox::detail::quote;
+    wchar_t b[4096];
+    DWORD n = GetModuleFileNameW(nullptr, b, 4096);
+    broker = folder_of(std::wstring(b, n)) + L"\\nc-sandbox.exe";
+    if (GetFileAttributesW(broker.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        err = "nc-sandbox.exe was not found next to the engine: local MCP servers do not start without the sandbox";
+        return false;
+    }
+    std::wstring app = exe;
+    std::vector<std::wstring> args;
+    std::wstring ext = lower_w(exe.substr(exe.find_last_of(L'.') == std::wstring::npos ? exe.size() : exe.find_last_of(L'.')));
+    if (ext == L".cmd" || ext == L".bat") {
+        wchar_t sys[MAX_PATH];
+        UINT k = GetSystemDirectoryW(sys, MAX_PATH);
+        app = std::wstring(sys, k) + L"\\cmd.exe";
+        args = {L"/d", L"/c", exe};
+    }
+    for (auto& a : c.args) args.push_back(tools::widen(a));
+    std::string runs = tools::data_dir() + "\\mcp\\run", logs = tools::data_dir() + "\\logs";
+    tools::make_dirs(runs);
+    tools::make_dirs(logs);
+    std::wstring a = L"run --stream --level " + std::to_wstring(sandbox_level(c)) + L" --fallback no";
+    a += L" --scratch-base " + quote(tools::widen(runs)) + L" --log " + quote(tools::widen(logs + "\\sandbox.jsonl"));
+    a += L" --call-id " + quote(tools::widen(call_id));
+    a += L" --mem-mb " + std::to_wstring(c.memory_mb) + L" --cpu-s 31536000 --wall-s 31536000 --procs 64";
+    for (auto& d : tools::sandbox_deny_roots()) a += L" --deny-root " + quote(d);
+    std::wstring pdir = folder_of(exe);
+    if (tools::personal_folder(pdir)) {
+        err = "the program " + tools::narrow(exe) + " lies directly in a personal folder, which the sandbox does not open: move it to a folder of its own";
+        return false;
+    }
+    if (!pdir.empty() && !tools::readable_by_app_packages(pdir))   // the server's own program folder (read-only)
+        a += L" --grant " + quote(pdir) + L" --allow-root " + quote(pdir) + L" --path-add " + quote(pdir);
+    if (folders_granted(c)) {
+        std::vector<std::string> fl = c.folders;
+        if (!c.cwd.empty()) fl.push_back(c.cwd);
+        for (auto& f : fl) { std::wstring w = slashes(tools::widen(f)); a += L" --grant " + quote(w) + L" --allow-root " + quote(w); }
+    }
+    for (auto& [k, v] : c.env) {
+        if (reserved_env(k)) { err = "the variable " + k + " cannot be set for a sandboxed server"; return false; }
+        a += L" --env-pass " + quote(tools::widen(k));
+        extra_env.push_back({L"NC_SBX_ENV_" + tools::widen(k), tools::widen(v)});
+    }
+    if (c.network && !proxy.empty()) {
+        a += L" --proxy-pass";
+        extra_env.push_back({L"NC_SBX_PROXY", tools::widen(proxy)});
+    }
+    a += L" -- " + quote(app);
+    for (auto& x : args) a += L" " + quote(x);
+    cmdline = quote(broker) + L" " + a;
+    return true;
+}
+
+namespace {
+
+// the engine's environment plus extra (names compared without case), as a CreateProcess block
+std::wstring environment_with(const std::vector<std::pair<std::wstring, std::wstring>>& extra) {
+    std::vector<std::wstring> v;
+    if (wchar_t* e = GetEnvironmentStringsW()) {
+        for (wchar_t* p = e; *p; p += wcslen(p) + 1) {
+            std::wstring kv = p;
+            if (_wcsnicmp(kv.c_str(), L"NC_SBX_", 7) != 0) v.push_back(kv);
+        }
+        FreeEnvironmentStringsW(e);
+    }
+    for (auto& [k, x] : extra) v.push_back(k + L"=" + x);
+    auto key = [](const std::wstring& s) { return s.substr(0, s.find(L'=', 1)); };   // "=C:=C:\\dir" entries start with '='
+    std::stable_sort(v.begin(), v.end(), [&](const std::wstring& a, const std::wstring& b) { return _wcsicmp(key(a).c_str(), key(b).c_str()) < 0; });
+    std::wstring b;
+    for (auto& s : v) { b += s; b.push_back(L'\0'); }
+    b.push_back(L'\0');
     return b;
 }
 
@@ -149,18 +240,28 @@ class Stdio : public Transport {
     bool open(std::string& err) override {
         std::wstring exe = resolve_command(c_.command);
         if (exe.empty()) { err = "cannot find the program \"" + c_.command + "\" (give a full path, or put it on PATH)"; return false; }
-        std::wstring ext = lower_w(exe.substr(exe.find_last_of(L'.')));
-        std::wstring cl = quote_arg(exe);
-        for (auto& a : c_.args) cl += L" " + quote_arg(tools::widen(a));
-        std::wstring app;
-        if (ext == L".cmd" || ext == L".bat") {
-            wchar_t sys[MAX_PATH];
-            UINT n = GetSystemDirectoryW(sys, MAX_PATH);
-            app = std::wstring(sys, n) + L"\\cmd.exe";
-            cl = quote_arg(app) + L" /d /s /c \"" + cl + L"\"";
-        } else app = exe;
-        std::string dir = c_.cwd.empty() ? tools::data_dir() : c_.cwd;
-        tools::make_dirs(dir);
+        tools::sandbox_cleanup_once();
+        // level 2: an egress proxy of its own, with the hosts of mcp.json. It is advice: the sandboxed process may
+        // ignore it, and an AppContainer cannot even reach 127.0.0.1 (see docs/next/security.md)
+        std::string proxy;
+        if (c_.network) {
+            net::Policy pp;
+            pp.allowed_hosts = c_.allowed_hosts;
+            pp.ask_other_hosts = false;
+            eg_ = std::make_unique<net::Egress>(pp, net::Limits{}, &tools::egress_ledger());
+            px_ = std::make_unique<net::Proxy>(*eg_);
+            std::string why;
+            if (!px_->start(why)) { err = "the egress proxy of this server could not start: " + why; return false; }
+            std::string tok = px_->add_client("mcp:" + c_.name);
+            if (tok.empty()) { err = "no secure random number for the proxy token"; return false; }
+            proxy = "nc:" + tok + "@127.0.0.1:" + std::to_string(px_->port());
+        }
+        std::string id = "mcp-" + safe_file_name(c_.name).substr(0, 24) + "-" + tools::random_id("").substr(0, 8);
+        std::wstring app, cmdline;
+        std::vector<std::pair<std::wstring, std::wstring>> extra_env;
+        if (!sandbox_command(c_, exe, proxy, id, app, cmdline, extra_env, err)) return false;
+        std::wstring envb = environment_with(extra_env);
+        std::wstring cl = cmdline;
         job_ = CreateJobObjectW(nullptr, nullptr);
         if (!job_) { err = "CreateJobObject failed"; return false; }
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
@@ -192,18 +293,19 @@ class Stdio : public Transport {
         si.StartupInfo.hStdOutput = out_w;
         si.StartupInfo.hStdError = errh;
         si.lpAttributeList = attrs;
-        std::vector<wchar_t> env = environment_block(c_.env);
+        // the broker gets the server's stdin, stdout and the log file as its own handles (--stream), and builds the
+        // server's environment from scratch
         PROCESS_INFORMATION pi{};
         BOOL started = attr_ok && errh != INVALID_HANDLE_VALUE &&
                        CreateProcessW(app.c_str(), cl.data(), nullptr, nullptr, TRUE,
                                       CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                                      env.data(), tools::widen(dir).c_str(), &si.StartupInfo, &pi);
+                                      envb.data(), tools::widen(tools::data_dir()).c_str(), &si.StartupInfo, &pi);
         DWORD cerr = GetLastError();
         if (attr_ok) DeleteProcThreadAttributeList(attrs);
         CloseHandle(in_r);
         CloseHandle(out_w);
         if (errh != INVALID_HANDLE_VALUE) CloseHandle(errh);
-        if (!started) { err = "cannot start " + tools::narrow(exe) + " (error " + std::to_string(cerr) + ")"; return false; }
+        if (!started) { err = "cannot start the sandbox broker for " + tools::narrow(exe) + " (error " + std::to_string(cerr) + ")"; return false; }
         if (!AssignProcessToJobObject(job_, pi.hProcess)) {
             TerminateProcess(pi.hProcess, 1);
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
@@ -276,12 +378,15 @@ class Stdio : public Transport {
             std::lock_guard<std::mutex> g(wmu_);
             if (in_w_) { CloseHandle(in_w_); in_w_ = nullptr; }     // EOF on the server's stdin: the polite way to stop
         }
-        if (proc_ && WaitForSingleObject(proc_, 2000) != WAIT_OBJECT_0 && job_) TerminateJobObject(job_, 1);
+        // the broker removes its grants after the server exits; if it is ended here instead, the next start's
+        // cleanup removes them
+        if (proc_ && WaitForSingleObject(proc_, 5000) != WAIT_OBJECT_0 && job_) TerminateJobObject(job_, 1);
         if (job_) TerminateJobObject(job_, 1);        // anything the server started
         if (reader_.joinable()) reader_.join();
         if (out_r_) { CloseHandle(out_r_); out_r_ = nullptr; }
         if (proc_) { CloseHandle(proc_); proc_ = nullptr; }
         if (job_) { CloseHandle(job_); job_ = nullptr; }
+        if (px_) px_->stop();
     }
 
   private:
@@ -345,13 +450,16 @@ class Stdio : public Transport {
         if (proc_) { WaitForSingleObject(proc_, 1000); GetExitCodeProcess(proc_, &code); }
         std::lock_guard<std::mutex> g(mu_);
         dead_ = true;
-        dead_why_ = "the MCP server exited" + (code == STILL_ACTIVE ? std::string() : " (exit code " + std::to_string((long)code) + ")") +
+        dead_why_ = code == 2 ? "the sandbox refused to start the MCP server (its reason is the last line of logs\\mcp-" + safe_file_name(c_.name) + ".log)"
+                  : "the MCP server exited" + (code == STILL_ACTIVE ? std::string() : " (exit code " + std::to_string((long)code) + ")") +
                     "; see logs\\mcp-" + safe_file_name(c_.name) + ".log";
         cv_.notify_all();
     }
 
     ServerConf c_;
     HANDLE job_ = nullptr, proc_ = nullptr, in_w_ = nullptr, out_r_ = nullptr;
+    std::unique_ptr<net::Egress> eg_;      // before px_: the proxy uses it
+    std::unique_ptr<net::Proxy> px_;
     std::thread reader_;
     std::mutex mu_, wmu_;
     std::condition_variable cv_;
@@ -399,6 +507,8 @@ class Http : public Transport {
         HttpRequest rq;
         rq.method = "DELETE";
         rq.url = c_.url;
+        rq.ledger = &tools::egress_ledger();
+        rq.client = "mcp:" + c_.name;
         rq.headers = c_.headers;
         rq.headers.push_back({"Mcp-Session-Id", s});
         rq.timeout_ms = 3000;
@@ -411,6 +521,8 @@ class Http : public Transport {
     bool post(const tj::Value& m, int64_t want, tj::Value* out, std::string& err, int timeout_ms, bool* lost) {
         HttpRequest rq;
         rq.url = c_.url;
+        rq.ledger = &tools::egress_ledger();
+        rq.client = "mcp:" + c_.name;
         rq.body = m.dump();
         rq.timeout_ms = timeout_ms;
         rq.want_headers = {"Mcp-Session-Id"};
@@ -549,7 +661,10 @@ std::string short_text(const std::string& s, size_t n) {
     return cut < s.size() ? s.substr(0, cut) + " [...]" : s;
 }
 
-void register_tool(const std::string& server, const Tool& t) {
+void register_tool(const ServerConf& conf, const Tool& t) {
+    const std::string& server = conf.name;
+    std::vector<std::string> warn = sandbox_warnings(conf);
+    bool out = conf.http || conf.network;
     tools::ToolDef d;
     d.name = t.exposed;
     d.risk = "mcp";
@@ -560,11 +675,13 @@ void register_tool(const std::string& server, const Tool& t) {
     d.offered = [srv, tool](const tools::Settings&) { return tool_ready(srv, tool); };
     d.description = [desc](const tools::Settings&) { return desc; };
     d.parameters = [schema](const tools::Settings&) { return schema; };
-    d.check = [srv, tool, exposed](const tools::Settings& s, const tj::Value& a) {
+    d.check = [srv, tool, exposed, warn, out](const tools::Settings& s, const tj::Value& a) {
         tools::Check c;
         c.ask = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), exposed) == s.mcp_trusted.end();
         c.can_always = true;
         c.summary = "Call the tool \"" + tool + "\" of the MCP server \"" + srv + "\" with these arguments:\n" + short_text(a.dump(), 4000);
+        c.warnings = warn;
+        c.sends_out = out;
         return c;
     };
     d.run = [srv, tool](const tools::Settings&, const tj::Value& a, const tools::CallCtx&) { return call_tool(srv, tool, a); };
@@ -574,7 +691,8 @@ void register_tool(const std::string& server, const Tool& t) {
 void run_server(std::shared_ptr<Server> sp) {
     Server& s = *sp;
     std::string err;
-    if (!s.t->open(err) || !initialize(s, err)) { set_state(s, "failed", err); log_line(s.conf.name + ": " + err); return; }
+    // a server that cannot be used does not keep running
+    if (!s.t->open(err) || !initialize(s, err)) { set_state(s, "failed", err); log_line(s.conf.name + ": " + err); s.t->close(); return; }
     std::vector<Tool> list;
     std::set<std::string> seen;
     std::string cursor;
@@ -582,7 +700,7 @@ void run_server(std::shared_ptr<Server> sp) {
         tj::Value p = tj::Value::object();
         if (!cursor.empty()) p.set("cursor", tj::Value::string(cursor));
         tj::Value r;
-        if (!s.t->request("tools/list", p, r, err, s.conf.timeout_s * 1000, nullptr)) { set_state(s, "failed", "tools/list failed: " + err); return; }
+        if (!s.t->request("tools/list", p, r, err, s.conf.timeout_s * 1000, nullptr)) { set_state(s, "failed", "tools/list failed: " + err); s.t->close(); return; }
         if (const tj::Value* ts = r.get("tools"); ts && ts->is_arr()) {
             for (auto& x : ts->a) {
                 if (list.size() >= 500) break;
@@ -602,7 +720,21 @@ void run_server(std::shared_ptr<Server> sp) {
         cursor = r.str_or("nextCursor", "");
         if (cursor.empty()) break;
     }
-    for (auto& t : list) register_tool(s.conf.name, t);
+    {
+        // a name of another server is never taken over ("a"/"b__c" and "a__b"/"c" are exposed alike): the user may
+        // have trusted it there
+        static std::mutex mu;
+        static std::map<std::string, std::string> owner;
+        std::lock_guard<std::mutex> g(mu);
+        std::vector<Tool> keep;
+        for (auto& t : list) {
+            auto it = owner.emplace(t.exposed, s.conf.name).first;
+            if (it->second == s.conf.name) keep.push_back(std::move(t));
+            else log_line(s.conf.name + ": the tool name " + t.exposed + " already belongs to the server " + it->second + "; ignored");
+        }
+        list = std::move(keep);
+    }
+    for (auto& t : list) register_tool(s.conf, t);
     {
         std::lock_guard<std::mutex> g(s.mu);
         s.tools = std::move(list);
@@ -686,6 +818,28 @@ bool parse_config(const std::string& text, std::vector<ServerConf>& out, std::st
             if (!string_map(v.get("env"), "env", c.env, err)) { err = where + err; return false; }
             c.cwd = v.str_or("cwd", "");
             if (!c.cwd.empty() && !tools::is_directory(c.cwd)) { err = where + "\"cwd\" is not a folder"; return false; }
+            for (auto& [k, x] : c.env) if (reserved_env(k)) { err = where + "the variable " + k + " cannot be set for a sandboxed server"; return false; }
+        }
+        // a member of "sandbox" with a wrong type or an unknown name is an error, never a silent default
+        if (const tj::Value* sb = v.get("sandbox"); sb && !sb->is_null()) {
+            if (c.http) { err = where + "\"sandbox\" is for local servers (\"command\"), not for \"url\""; return false; }
+            if (!sb->is_obj()) { err = where + "\"sandbox\" must be an object"; return false; }
+            for (auto& [k, x] : sb->o) {
+                bool* flag = k == "network" ? &c.network : k == "write" ? &c.write : k == "folders_with_network" ? &c.folders_with_network : nullptr;
+                std::vector<std::string>* list = k == "folders" ? &c.folders : k == "allowed_hosts" ? &c.allowed_hosts : nullptr;
+                if (flag) {
+                    if (!x.is_bool()) { err = where + "\"sandbox." + k + "\" must be true or false"; return false; }
+                    *flag = x.b;
+                } else if (list) {
+                    bool ok = x.is_arr();
+                    if (ok) for (auto& y : x.a) { if (!y.is_str() || y.s.empty()) ok = false; else list->push_back(y.s); }
+                    if (!ok) { err = where + "\"sandbox." + k + "\" must be an array of strings"; return false; }
+                } else if (k == "memory_mb") {
+                    int64_t mb = sb->int_or("memory_mb", 0);
+                    if (mb < 64 || mb > 65536) { err = where + "\"sandbox.memory_mb\" must be 64..65536"; return false; }
+                    c.memory_mb = (int)mb;
+                } else { err = where + "unknown member \"sandbox." + k + "\""; return false; }
+            }
         }
         c.enabled = v.bool_or("enabled", true) && !v.bool_or("disabled", false);
         c.timeout_s = (int)std::clamp<int64_t>(v.int_or("timeout_s", 60), 1, 3600);
@@ -758,6 +912,18 @@ std::string servers_json() {
         o += "{\"name\":" + tj::quoted(s->conf.name) + ",\"transport\":\"" + (s->conf.http ? "http" : "stdio") + "\",\"state\":" +
              tj::quoted(s->state) + ",\"error\":" + (s->error.empty() ? std::string("null") : tj::quoted(s->error)) + ",\"tools\":[";
         for (size_t k = 0; k < s->tools.size(); k++) { if (k) o += ","; o += tj::quoted(s->tools[k].name); }
+        o += "]";
+        if (!s->conf.http) {
+            const ServerConf& c = s->conf;
+            o += ",\"sandbox\":{\"level\":" + std::to_string(sandbox_level(c)) + ",\"network\":" + (c.network ? "true" : "false") + ",\"folders\":[";
+            if (folders_granted(c)) for (size_t k = 0; k < c.folders.size(); k++) o += (k ? "," : "") + tj::quoted(c.folders[k]);
+            o += "],\"folders_not_granted\":[";
+            if (!folders_granted(c)) for (size_t k = 0; k < c.folders.size(); k++) o += (k ? "," : "") + tj::quoted(c.folders[k]);
+            o += "]}";
+        }
+        o += ",\"notes\":[";
+        std::vector<std::string> notes = sandbox_warnings(s->conf);
+        for (size_t k = 0; k < notes.size(); k++) o += (k ? "," : "") + tj::quoted(notes[k]);
         o += "]}";
     }
     o += "]";
@@ -781,6 +947,11 @@ bool tool_ready(const std::string& server, const std::string& tool, tj::Value* s
     for (auto& t : s->tools)
         if (t.name == tool) { if (schema) *schema = t.schema; return true; }
     return false;
+}
+
+std::vector<std::string> server_warnings(const std::string& server) {
+    auto s = find_server(server);
+    return s ? sandbox_warnings(s->conf) : std::vector<std::string>();
 }
 
 tools::ToolOut call_tool(const std::string& server, const std::string& tool, const tj::Value& args) {

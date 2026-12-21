@@ -605,7 +605,10 @@ struct Opts {
     std::vector<std::wstring> args;
     uint64_t mem_mb = 1024, cpu_s = 30, wall_s = 30, procs = 16, out_max = 1 << 20;
     std::string fallback = "no";                             // no | auto | only
+    std::wstring stdin_file;
     bool stdin_fwd = false, keep_scratch = false, log_args = false;
+    bool stream = false;                                     // the command uses this program's own standard handles
+                                                             // (a long-lived server); the result goes to stderr
     int test_hold_ms = 0;                                    // tests only: sleep after the grants (crash simulation)
 };
 static void usage() {
@@ -621,13 +624,22 @@ static void usage() {
         "    --log FILE           one JSON line per call is appended to FILE\n"
         "    --proxy HOST:PORT    level 2: HTTP_PROXY, HTTPS_PROXY, ALL_PROXY (and lower-case) point there\n"
         "    --mem-mb N (1024) --cpu-s N (30, user-mode CPU time) --wall-s N (30) --procs N (16)\n"
+        "                         (times: at most one year, for long-lived servers)\n"
         "    --out-max BYTES (1048576, for stdout and for stderr)\n"
         "    --path-add DIR       appended to the PATH of the command (it must be readable to it: grant or runtime grant)\n"
         "    --env NAME=VALUE     extra variable (not PATH, SystemRoot, TEMP, TMP, the proxy variables)\n"
+        "    --env-pass NAME      extra variable whose value is this program's own variable NC_SBX_ENV_<NAME>: a key or a\n"
+        "                         password is not visible on a command line\n"
+        "    --proxy-pass         as --proxy, with the value of this program's own variable NC_SBX_PROXY\n"
         "    --fallback no|auto|only   no (default): AppContainer or refuse; auto: restricted low-integrity token when\n"
         "                         the AppContainer cannot be set up or the command fails to start in it; only: that token\n"
         "                         (the token gives NO network isolation: see the JSON field network)\n"
+        "    --stdin-file NAME    write this program's standard input (at most 16 MB) to the file NAME of the scratch folder\n"
+        "                         before the command starts; the command itself reads end of file\n"
         "    --stdin              forward this program's standard input to the command (else it reads end of file)\n"
+        "    --stream             the command gets this program's own stdin, stdout and stderr (a long-lived server\n"
+        "                         speaking on its pipes, such as an MCP server); no output cap; the JSON result is\n"
+        "                         written to stderr at the end instead of stdout\n"
         "    --keep-scratch       keep the scratch folder (its path is in the result); default: deleted\n"
         "    --call-id ID         [A-Za-z0-9_-]{1,40}; default random\n"
         "    --log-args           also log the arguments (default: their count and a hash only)\n"
@@ -1007,6 +1019,27 @@ static int run_call(Opts& o, Result& R) {
         free_sid(); R.granted.clear(); R.scratch.clear();
         return 2;
     }
+    if (!o.stdin_file.empty()) {                             // the script of the call, readable but not writable at level 0
+        bool fok = o.stdin_file.size() <= 64 && !o.stream && !o.stdin_fwd && o.stdin_file[0] != L'.';
+        for (wchar_t ch : o.stdin_file) fok = fok && (iswalnum(ch) || ch == L'.' || ch == L'_' || ch == L'-');
+        HANDLE f = fok ? CreateFileW((R.scratch + L"\\" + o.stdin_file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE;
+        fok = f != INVALID_HANDLE_VALUE;
+        HANDLE src = GetStdHandle(STD_INPUT_HANDLE);
+        std::vector<char> buf(65536);
+        DWORD n = 0, w = 0;
+        uint64_t total = 0;
+        while (fok && src && ReadFile(src, buf.data(), (DWORD)buf.size(), &n, nullptr) && n) {
+            total += n;
+            fok = total <= (16u << 20) && WriteFile(f, buf.data(), n, &w, nullptr) && w == n;
+        }
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        if (!fok) {
+            R.refused_reason = "stdin_file_failed";
+            undo();
+            free_sid(); R.granted.clear(); R.scratch.clear();
+            return 2;
+        }
+    }
     if (o.test_hold_ms > 0) Sleep(o.test_hold_ms);           // tests: the broker is killed here to leave stale grants
 
     // 4. job object
@@ -1034,11 +1067,29 @@ static int run_call(Opts& o, Result& R) {
 
     // 5. pipes and the process (AppContainer first; the fallback token only if allowed)
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE in_r, in_w, out_r, out_w, err_r, err_w;
-    CreatePipe(&in_r, &in_w, &sa, 0); CreatePipe(&out_r, &out_w, &sa, 0); CreatePipe(&err_r, &err_w, &sa, 0);
-    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE in_r = nullptr, in_w = nullptr, out_r = nullptr, out_w = nullptr, err_r = nullptr, err_w = nullptr;
+    if (o.stream) {
+        // the command speaks on our own pipes: inheritable copies of the three standard handles
+        HANDLE self_p = GetCurrentProcess();
+        HANDLE* dst[3] = {&in_r, &out_w, &err_w};
+        DWORD which[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+        bool hok = true;
+        for (int k = 0; k < 3; k++) {
+            HANDLE h = GetStdHandle(which[k]);
+            if (!h || h == INVALID_HANDLE_VALUE || !DuplicateHandle(self_p, h, self_p, dst[k], 0, TRUE, DUPLICATE_SAME_ACCESS)) hok = false;
+        }
+        if (!hok) {
+            for (HANDLE* p : dst) if (*p) CloseHandle(*p);
+            R.refused_reason = "stream_handles_unavailable";
+            CloseHandle(job); CloseHandle(port); undo(); free_sid(); R.granted.clear(); R.scratch.clear();
+            return 2;
+        }
+    } else {
+        CreatePipe(&in_r, &in_w, &sa, 0); CreatePipe(&out_r, &out_w, &sa, 0); CreatePipe(&err_r, &err_w, &sa, 0);
+        SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    }
     Child c;
     std::string why;
     bool started = create_child(o, lowbox, lowbox ? ac_sid : fb_sid, job, in_r, out_w, err_w, R.scratch, c, why);
@@ -1050,7 +1101,9 @@ static int run_call(Opts& o, Result& R) {
     CloseHandle(in_r); CloseHandle(out_w); CloseHandle(err_w);
     if (!started) {
         R.refused_reason = lowbox ? "appcontainer_start_failed:" + why : "fallback_start_failed:" + why;
-        CloseHandle(in_w); CloseHandle(out_r); CloseHandle(err_r);
+        if (in_w) CloseHandle(in_w);
+        if (out_r) CloseHandle(out_r);
+        if (err_r) CloseHandle(err_r);
         CloseHandle(job); CloseHandle(port); undo(); free_sid(); R.granted.clear(); R.scratch.clear();
         return 2;
     }
@@ -1058,15 +1111,17 @@ static int run_call(Opts& o, Result& R) {
     if (lowbox) R.network = o.level == 2 ? "internet_direct_not_blocked;loopback_blocked;private_network_blocked" : "blocked";
     else R.network = "not_isolated";
     if (lowbox && o.level == 2 && !o.proxy.empty()) {
-        std::wstring h = lc(o.proxy.substr(0, o.proxy.rfind(L':')));
+        std::wstring hp = o.proxy.substr(o.proxy.find(L'@') == std::wstring::npos ? 0 : o.proxy.find(L'@') + 1);   // user:token@host:port
+        std::wstring h = lc(hp.substr(0, hp.rfind(L':')));
         if (h == L"localhost" || h.compare(0, 4, L"127.") == 0 || h == L"[::1]" || h == L"::1") R.proxy_note = "loopback_proxy_unreachable_from_appcontainer";
     }
 
     Reader ro, re;
     ro.h = out_r; ro.cap = o.out_max; re.h = err_r; re.cap = o.out_max;
-    ro.start(); re.start();
+    if (!o.stream) { ro.start(); re.start(); }
     std::thread tin;
-    if (o.stdin_fwd) {
+    if (o.stream) { /* the command holds our own handles */ }
+    else if (o.stdin_fwd) {
         tin = std::thread([in_w] {
             HANDLE src = GetStdHandle(STD_INPUT_HANDLE);
             char buf[16384]; DWORD n = 0, w = 0;
@@ -1138,6 +1193,7 @@ static int run_call(Opts& o, Result& R) {
     if (QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr)) R.peak_mem = li.PeakJobMemoryUsed;
     CloseHandle(c.process);
     for (Reader* r : {&ro, &re}) {
+        if (o.stream) break;
         ULONGLONG until = GetTickCount64() + 3000;
         while (GetTickCount64() < until) { DWORD avail = 0; if (!PeekNamedPipe(r->h, nullptr, 0, nullptr, &avail, nullptr)) break; Sleep(20); }
         CancelSynchronousIo(r->t.native_handle());
@@ -1193,7 +1249,11 @@ static std::string result_json(const Opts& o, const Result& R, bool for_log) {
     s += ",\"limits_hit\":[";
     for (size_t i = 0; i < R.limits_hit.size(); i++) s += (i ? "," : "") + json_str(R.limits_hit[i]);
     s += "]";
-    if (o.level == 2) s += ",\"proxy\":" + jw(o.proxy);
+    if (o.level == 2) {   // a proxy token (user:token@host:port) is never written out
+        size_t at = o.proxy.find(L'@');
+        s += ",\"proxy\":" + jw(at == std::wstring::npos ? o.proxy : L"[token]@" + o.proxy.substr(at + 1));
+    }
+    if (o.stream) s += ",\"stream\":true";
     if (!R.proxy_note.empty()) s += ",\"proxy_note\":" + json_str(R.proxy_note);
     if (R.refused_reason.empty()) {
         s += ",\"exit_code\":" + std::to_string((long long)(int)R.exit_code) + ",\"exit_reason\":" + json_str(R.exit_reason);
@@ -1292,16 +1352,21 @@ static int wmain_impl(int argc, wchar_t** argv) {
         else if (a == L"--path-add") o.path_add.push_back(need(L"--path-add"));
         else if (a == L"--call-id") { o.call_id = need(L"--call-id"); if (!valid_id(o.call_id)) { fputs("nc-sandbox: bad --call-id\n", stderr); return 1; } }
         else if (a == L"--mem-mb") { if (!parse_u64(need(L"--mem-mb"), o.mem_mb, 16, 1 << 20)) { fputs("nc-sandbox: bad --mem-mb\n", stderr); return 1; } }
-        else if (a == L"--cpu-s") { if (!parse_u64(need(L"--cpu-s"), o.cpu_s, 1, 86400)) { fputs("nc-sandbox: bad --cpu-s\n", stderr); return 1; } }
-        else if (a == L"--wall-s") { if (!parse_u64(need(L"--wall-s"), o.wall_s, 1, 86400)) { fputs("nc-sandbox: bad --wall-s\n", stderr); return 1; } }
+        else if (a == L"--cpu-s") { if (!parse_u64(need(L"--cpu-s"), o.cpu_s, 1, 31536000)) { fputs("nc-sandbox: bad --cpu-s\n", stderr); return 1; } }
+        else if (a == L"--wall-s") { if (!parse_u64(need(L"--wall-s"), o.wall_s, 1, 31536000)) { fputs("nc-sandbox: bad --wall-s\n", stderr); return 1; } }
         else if (a == L"--procs") { if (!parse_u64(need(L"--procs"), o.procs, 1, 1024)) { fputs("nc-sandbox: bad --procs\n", stderr); return 1; } }
         else if (a == L"--out-max") { if (!parse_u64(need(L"--out-max"), o.out_max, 0, 256ull << 20)) { fputs("nc-sandbox: bad --out-max\n", stderr); return 1; } }
         else if (a == L"--fallback") {
             o.fallback = w2u(need(L"--fallback"));
             if (o.fallback != "no" && o.fallback != "auto" && o.fallback != "only") { fputs("nc-sandbox: --fallback no|auto|only\n", stderr); return 1; }
         }
-        else if (a == L"--env") {
-            std::wstring kv = need(L"--env");
+        else if (a == L"--proxy-pass") o.proxy = env_w(L"NC_SBX_PROXY");
+        else if (a == L"--env" || a == L"--env-pass") {
+            std::wstring kv = need(a.c_str());
+            if (a == L"--env-pass") {
+                if (kv.find(L'=') != std::wstring::npos) { fputs("nc-sandbox: --env-pass takes a name only\n", stderr); return 1; }
+                kv += L"=" + env_w((L"NC_SBX_ENV_" + kv).c_str());
+            }
             size_t eq = kv.find(L'=');
             std::wstring k = eq == std::wstring::npos ? L"" : kv.substr(0, eq);
             bool ok = !k.empty() && (iswalpha(k[0]) || k[0] == L'_');
@@ -1314,6 +1379,8 @@ static int wmain_impl(int argc, wchar_t** argv) {
             o.env.push_back({k, kv.substr(eq + 1)});
         }
         else if (a == L"--stdin") o.stdin_fwd = true;
+        else if (a == L"--stdin-file") o.stdin_file = need(L"--stdin-file");
+        else if (a == L"--stream") o.stream = true;
         else if (a == L"--keep-scratch") o.keep_scratch = true;
         else if (a == L"--log-args") o.log_args = true;
         else if (a == L"--test-hold-ms") { uint64_t v; if (!parse_u64(need(L"--test-hold-ms"), v, 0, 600000)) return 1; o.test_hold_ms = (int)v; }
@@ -1332,9 +1399,10 @@ static int wmain_impl(int argc, wchar_t** argv) {
     int rc;
     try { rc = run_call(o, R); } catch (...) { R.refused_reason = "internal_error"; rc = 3; }
     std::string js = result_json(o, R, false);
-    fwrite(js.data(), 1, js.size(), stdout);
-    fputc('\n', stdout);
-    fflush(stdout);
+    FILE* dst = o.stream ? stderr : stdout;   // stream: stdout belongs to the command's protocol
+    fwrite(js.data(), 1, js.size(), dst);
+    fputc('\n', dst);
+    fflush(dst);
     append_line(o.log, result_json(o, R, true));
     return rc;
 }

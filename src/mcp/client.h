@@ -8,8 +8,13 @@
 //     puts it in tools.json "mcp_trusted";
 //   * what a server sends back (tool descriptions, schemas, results) is data for the model, never an instruction to
 //     the engine: results are plain text in a tool message, and descriptions and schemas are size-limited;
-//   * a stdio server runs with the user's rights (there is no sandbox), in a job object that kills it and its
-//     children when nc serve ends; only its three pipe or file handles are inherited.
+//   * a stdio server runs inside the tool sandbox (nc-sandbox.exe --stream): its own AppContainer, level 0 by default
+//     (no network, nothing writable, reads only Windows, Program Files and its program's folder), level 1 with
+//     "sandbox":{"write":true}, level 2 (internet) only with "sandbox":{"network":true}, and then no folder grant
+//     unless "folders_with_network"; the engine and data folders are never granted. Without nc-sandbox.exe it does
+//     not start (fail closed). The broker runs in a job object that kills it, the server and its children when nc
+//     serve ends;
+//   * an HTTP server is reached through the egress module (net::configured_endpoint: only its host and port).
 //
 // Transports: stdio (newline-delimited JSON-RPC 2.0 on the child's stdin / stdout; stderr goes to
 // <data>\logs\mcp-<name>.log) and streamable HTTP (POST with "Accept: application/json, text/event-stream"; a JSON
@@ -31,12 +36,24 @@ struct ServerConf {
     bool http = false;                                            // "url" given
     std::string command;                                          // stdio
     std::vector<std::string> args;
-    std::vector<std::pair<std::string, std::string>> env;        // added to (or replacing in) the inherited environment
-    std::string cwd;                                              // optional working folder (default: the data folder)
+    std::vector<std::pair<std::string, std::string>> env;        // added to the sandbox's minimal environment
+    std::string cwd;                                              // granted read-only like "folders"; the working folder
+                                                                  // itself is always the server's scratch folder
     std::string url;                                              // http
     std::vector<std::pair<std::string, std::string>> headers;
     bool enabled = true;
     int timeout_s = 60;
+    // the sandbox of a stdio server (mcp.json "sandbox" object; every member optional):
+    //   "network": true            level 2: outbound internet (loopback and LAN stay blocked). Default false: level 0/1,
+    //                              no network at all
+    //   "write": true              level 1: it may write in its own scratch folder (deleted when it stops)
+    //   "folders": ["D:/notes"]    read-only grants (refused for a network server unless "folders_with_network")
+    //   "folders_with_network": true   the user accepts that a network server can send out what it reads
+    //   "allowed_hosts": [..]      what its egress proxy accepts (the proxy is advice only: see docs/next/security.md)
+    //   "memory_mb": 2048
+    bool network = false, write = false, folders_with_network = false;
+    std::vector<std::string> folders, allowed_hosts;
+    int memory_mb = 2048;
 };
 
 // Reads an mcp.json text. A missing "mcpServers" is an empty list. Returns false with a message on the first error.
@@ -59,6 +76,19 @@ std::string health_json();
 // The exposed name of a server's tool: mcp__<server>__<tool>, characters outside [A-Za-z0-9_-] become '_', cut to 64.
 std::string exposed_name(const std::string& server, const std::string& tool);
 
+// The sandbox of a stdio server: its level (0, 1 or 2), whether its folders are granted, the warnings of its approval
+// card, and the broker command line (exposed for the tests). Neither the values of "env" (often API keys) nor the
+// proxy token are on that command line, which other programs of the user can read: they go in extra_env, variables of
+// the broker process (nc-sandbox --env-pass, --proxy-pass). proxy: "nc:<token>@127.0.0.1:<port>" or "".
+int sandbox_level(const ServerConf& c);
+bool folders_granted(const ServerConf& c);
+std::vector<std::string> sandbox_warnings(const ServerConf& c);
+bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::string& proxy, const std::string& call_id,
+                     std::wstring& broker, std::wstring& cmdline, std::vector<std::pair<std::wstring, std::wstring>>& extra_env,
+                     std::string& err);
+
+// The warnings of a configured server by name (empty when there is none).
+std::vector<std::string> server_warnings(const std::string& server);
 // Calls a tool of a ready server (for the registered tools and for web_search with provider "mcp").
 tools::ToolOut call_tool(const std::string& server, const std::string& tool, const tj::Value& args);
 // Is <server>/<tool> a tool of a ready server? schema receives its inputSchema when it is.

@@ -3,7 +3,7 @@
 //   GET  /api/tools                       the enabled tools as OpenAI tool objects (sorted by name) + meta
 //   GET  /api/tools/settings              tools.json
 //   PUT  /api/tools/settings              replace it (the whole object; folders must exist)
-//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id"} -> done | needs_approval
+//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id","project_id"} -> done | needs_approval
 //   GET  /api/tools/approvals             pending approvals
 //   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"deny"}
 //   GET  /api/tools/audit?limit=100       latest audit lines first
@@ -18,11 +18,13 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <thread>
 
 #include "../mcp/client.h"
 #include "../mcp/server.h"
 #include "../retrieval/index.h"
 #include "../server/hooks.h"
+#include "exec.h"
 #include "settings.h"
 #include "tjson.h"
 #include "toolbox.h"
@@ -31,7 +33,12 @@ namespace nc::caps {
 
 void set_data_dir(const std::string& dir) { tools::set_data_dir(dir); }
 void set_tools(bool on) { tools::set_tools_switch(on); }
-void start_mcp(bool on) { mcp::start(on); }
+void start_mcp(bool on) {
+    // access entries left by a sandbox broker that died (crash, power loss) are removed at every server start, on a
+    // thread of its own; the first sandboxed program waits for it (sandbox_cleanup_once)
+    std::thread([] { tools::sandbox_cleanup_once(); }).detach();
+    mcp::start(on);
+}
 void stop_mcp() { mcp::stop(); }
 
 namespace {
@@ -111,7 +118,9 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         if (!call_id.empty() && !valid_id(call_id, 64)) { r = hooks::error_reply(400, "\"call_id\" must match ^[A-Za-z0-9_-]{1,64}$"); return true; }
         std::string conv = j.str_or("conversation_id", "");
         if (conv.size() > 128) { r = hooks::error_reply(400, "\"conversation_id\" is too long"); return true; }
-        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv));
+        std::string project = j.str_or("project_id", "");
+        if (!project.empty() && !tools::valid_project_id(project)) { r = hooks::error_reply(400, "\"project_id\" must match ^[A-Za-z0-9_-]{1,64}$"); return true; }
+        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv, project));
         return true;
     }
     if (p == "/api/tools/approvals") {

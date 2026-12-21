@@ -4,7 +4,7 @@
 // (*.nc-test.net -> 127.0.0.1) with a TEST-ONLY address override; the address rules themselves are tested on the
 // parser, the classifier and the resolver check. No GPU, no model, no network.
 //   t_egress                 run the tests, prints "ALL: PASS" and returns 0 on success
-//   t_egress real <url>      one real fetch through the egress (allowed host = the URL's host), prints the page text
+//   t_egress real <url> [ledger] [body file]   one real fetch through the egress (allowed host = the URL's host), prints the page text
 //   t_egress cli ...         the `nc egress` command line
 //   t_egress probe <port>    (child of the test) tries to use a private fetch tunnel from another process
 #define WIN32_LEAN_AND_MEAN
@@ -347,6 +347,33 @@ static void test_text() {
                                   " is for use.<p><a href=\"https://iana.org/domains/example\">Learn more</a></div></body></html>",
                                   &base, nullptr);
     CHECK(t3.find("# Example Domain") != std::string::npos && t3.find("Learn more") != std::string::npos, "example page 2: %s", t3.c_str());
+    // varied markup: in every page the heading, the paragraph and the link must all come back, and nothing hidden
+    struct Page { const char* what; const char* html; };
+    const Page pages[] = {
+        {"optional tags left out", "<!doctype html><title>T</title><h1>Heading</h1><p>Middle<p><a href=https://e.example.org/x>Link</a>"},
+        {"upper case, line breaks in tags", "<HTML><BODY><H1\n CLASS=a>Heading</H1\n><P>Middle</P><A\n HREF='https://e.example.org/x'\n>Link</A></BODY></HTML>"},
+        {"hidden p without end tag", "<body><p hidden>SECRET<h1>Heading</h1><p>Middle<p style=\"display:none\">SECRET<p><a href=\"https://e.example.org/x\">Link</a>"},
+        {"hidden li, td", "<ul><li hidden>SECRET<li>Middle</ul><table><tr><td hidden>SECRET<td>x</table><h1>Heading</h1><a href=\"https://e.example.org/x\">Link</a>"},
+        {"list and table inside hidden items", "<ul><li hidden>SECRET<ul><li>SECRET<li>SECRET</ul>SECRET<li>Middle</ul><table><tr><td hidden><table><tr><td>SECRET</table>SECRET"
+                                               "<td>x</table><h1>Heading</h1><a href=\"https://e.example.org/x\">Link</a>"},
+        {"self-closed svg", "<svg/><h1><svg viewBox='0 0 1 1' />Heading</h1><p>Middle</p><a href=\"https://e.example.org/x\"><svg><path/></svg>Link</a>"},
+        {"short comments", "<!--><h1>Heading</h1><!---><p>Middle</p><!-- SECRET --!><a href=\"https://e.example.org/x\">Link</a>"},
+        {"conditional comments", "<!--[if IE]><p>SECRET</p><![endif]--><!--[if !IE]><!--><h1>Heading</h1><!--<![endif]--><p>Middle</p><a href=\"https://e.example.org/x\">Link</a>"},
+        {"nested markup, entities", "<div><header><h1><span>Hea</span>ding</h1></header><p>Mid<b>dle</b></p><p><a href=\"https://e.example.org/x?a=1&amp;b=2\"><em>Li</em>nk</a></p></div>"},
+        {"half-transparent block, sizes above zero", "<div style=\"opacity:0.8;width:60vw;min-height:0\"><h1 style=\"font-size:1.5em\">Heading</h1><p>Middle</p><a style='color:#348' href=\"https://e.example.org/x\">Link</a></div>"},
+        {"script and style with tags inside", "<style>a>b{}/*</p>*/</style><script>if(a<b)document.write('<h1>SECRET</h1>')</script><h1>Heading</h1><p>Middle</p><a href=\"https://e.example.org/x\">Link</a>"},
+    };
+    for (const Page& p : pages) {
+        std::string x = html_to_text(p.html, &base, nullptr);
+        CHECK(x.find("# Heading") != std::string::npos && x.find("Middle") != std::string::npos && x.find("Link [https://e.example.org/x") != std::string::npos &&
+                  x.find("SECRET") == std::string::npos, "%s: [%s]", p.what, x.c_str());
+    }
+    {
+        FetchResult fr;
+        fr.ok = true; fr.status = 200; fr.final_url = "https://e.example.org/"; fr.content_type = "text/html";
+        fr.body = "<html><head><meta charset=\"windows-1252\"><title>T</title></head><body><p>caf\xE9</p></body></html>";
+        CHECK(page_text(fr).text.find("caf\xC3\xA9") != std::string::npos, "meta charset: %s", page_text(fr).text.c_str());
+    }
     CHECK(content_type_is_text("text/html; charset=UTF-8") && content_type_is_text("application/json") &&
               !content_type_is_text("application/octet-stream") && !content_type_is_text("image/svg+xml") &&
               !content_type_is_text("application/javascript"),
@@ -706,6 +733,7 @@ int main(int argc, char** argv) {
         printf("ok=%d status=%d type=%s bytes=%zu wire_out=%llu wire_in=%llu error=%s\n", r.ok, r.status, r.content_type.c_str(),
                r.body.size(), (unsigned long long)r.bytes_out, (unsigned long long)r.bytes_in, r.error.c_str());
         if (r.ok) printf("%s", page_text(r, 2000).text.c_str());
+        if (argc >= 5) if (FILE* f = fopen(argv[4], "wb")) { fwrite(r.body.data(), 1, r.body.size(), f); fclose(f); }   // the page as received
         if (l) printf("%s\n", read_file(lp).c_str());
         return r.ok ? 0 : 1;
     }

@@ -17,6 +17,7 @@
 #include "fstools.h"
 #include "web.h"
 #include "../mcp/client.h"
+#include "../net/egress.h"
 
 namespace nc::tools {
 
@@ -81,8 +82,10 @@ void audit(const Settings& s, const CallCtx& c, const std::string& tool, const s
 // ------------------------------------------------------------------------------------------------ approvals
 struct Pending {
     std::string id, name, risk, arguments, summary, host, trust;
+    std::vector<std::string> warnings;
     CallCtx ctx;
     bool can_always = false;
+    std::string reask_host, reask_url;      // a question asked again by the egress module during the call
     std::chrono::steady_clock::time_point created;
     double created_s = 0;
 };
@@ -124,6 +127,29 @@ bool find_tool(const std::string& name, ToolDef& out) {
     return true;
 }
 
+std::string warnings_json(const std::vector<std::string>& w) {
+    std::string o = "[";
+    for (size_t k = 0; k < w.size(); k++) { if (k) o += ","; o += tj::quoted(w[k]); }
+    return o + "]";
+}
+std::string needs_approval_body(const Pending& p) {
+    long long ttl = g_ttl_ms.load() / 1000;
+    return "{\"status\":\"needs_approval\",\"approval_id\":" + tj::quoted(p.id) + ",\"call_id\":" + tj::quoted(p.ctx.call_id) +
+           ",\"tool\":" + tj::quoted(p.name) + ",\"summary\":" + tj::quoted(p.summary) + ",\"risk\":" + tj::quoted(p.risk) +
+           ",\"host\":" + (p.host.empty() ? std::string("null") : tj::quoted(p.host)) + ",\"can_always\":" +
+           (p.can_always ? "true" : "false") + ",\"warnings\":" + warnings_json(p.warnings) + ",\"expires_in\":" + std::to_string(ttl) + "}";
+}
+// stores a pending approval; "" when too many are waiting
+std::string add_pending(Pending& p) {
+    p.id = random_id("apr_");
+    p.created = std::chrono::steady_clock::now();
+    p.created_s = now_s();
+    std::lock_guard<std::mutex> g(g_apr_mu);
+    if (g_pending.size() >= 64) return "";
+    g_pending[p.id] = p;
+    return p.id;
+}
+
 // runs the tool (approval already settled), caps the output, writes the audit line
 std::string run_and_audit(const ToolDef& d, const Settings& s, const tj::Value& args, const CallCtx& c,
                           const std::string& arguments, const char* decision) {
@@ -134,8 +160,32 @@ std::string run_and_audit(const ToolDef& d, const Settings& s, const tj::Value& 
     } catch (const std::exception& e) {
         o = ToolOut::error(std::string("the tool failed: ") + e.what());
     }
-    o.content = cap_output(o.content);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (o.reask) {
+        // the egress module needs the user: a redirect to another host, or a request that may carry private data.
+        // Nothing was sent there. The same call waits for a new approval (at most 6 questions per call).
+        if (c.reasks >= 6) o = ToolOut::error("The request stopped: too many approvals were needed for one call.");
+        else {
+            Pending p;
+            p.name = d.name;
+            p.risk = d.risk;
+            p.arguments = arguments;
+            p.summary = o.reask_summary;
+            p.warnings = o.reask_warnings;
+            p.host = o.reask_host;
+            p.reask_host = o.reask_host;
+            p.reask_url = o.reask_url;
+            p.can_always = !o.reask_host.empty() && o.reask_url.empty();
+            p.ctx = c;
+            p.ctx.reasks = c.reasks + 1;
+            audit(s, c, d.name, d.risk, "asked_again", arguments, 0, false, ms);
+            if (!add_pending(p).empty()) return needs_approval_body(p);
+            o = ToolOut::error("Too many tool calls are waiting for approval.");
+        }
+    }
+    // text the read tools return becomes private context: a later web request that carries it raises a signal
+    if (!o.is_error && (d.risk == "read" || d.risk == "exec" || d.risk == "mcp")) private_context_add(c.conversation_id, o.content);
+    o.content = cap_output(o.content);
     audit(s, c, d.name, d.risk, decision, arguments, o.content.size(), o.is_error, ms);
     return done_body(o, ms);
 }
@@ -200,12 +250,13 @@ std::string tools_list_json() {
 }
 
 std::string tool_call(const std::string& call_id0, const std::string& name, const std::string& arguments,
-                      const std::string& conversation_id) {
+                      const std::string& conversation_id, const std::string& project) {
     sweep_expired();
     CallCtx c;
     c.call_id = call_id0.empty() ? random_id("call_") : call_id0;
     c.conversation_id = conversation_id;
-    Settings s = settings_get();
+    c.project = project;
+    Settings s = settings_get().for_project(project);
     ToolDef d;
     if (!tools_switch() || !s.enabled) {
         ToolOut o = ToolOut::error("The tools are turned off on this server.");
@@ -234,33 +285,31 @@ std::string tool_call(const std::string& call_id0, const std::string& name, cons
         audit(s, c, name, d.risk, "policy", arguments, o.content.size(), true, 0);
         return done_body(o, 0);
     }
+    if (ck.sends_out) {
+        // a trusted tool never carries private data out silently: the question comes back when the arguments do
+        auto ctx = private_context(conversation_id);
+        std::vector<std::string> sig = net::exfil_signals(args.dump(), ctx.get());
+        if (!sig.empty()) {
+            ck.ask = true;
+            ck.can_always = false;
+            ck.warnings.insert(ck.warnings.begin(), "The arguments may carry private data (text from your files or this conversation), and they leave this computer.");
+            ck.warnings.insert(ck.warnings.end(), sig.begin(), sig.end());
+        }
+    }
     c.approved_host = ck.host;
     if (!ck.ask) return run_and_audit(d, s, args, c, arguments, "policy");
     Pending p;
-    p.id = random_id("apr_");
     p.name = d.name;
     p.risk = d.risk;
     p.arguments = arguments;
     p.summary = ck.summary;
+    p.warnings = ck.warnings;
     p.host = ck.host;
     p.trust = ck.trust;
     p.can_always = ck.can_always && d.risk != "write" && d.risk != "exec";
     p.ctx = c;
-    p.created = std::chrono::steady_clock::now();
-    p.created_s = now_s();
-    {
-        std::lock_guard<std::mutex> g(g_apr_mu);
-        if (g_pending.size() >= 64) {
-            ToolOut o = ToolOut::error("Too many tool calls are waiting for approval.");
-            return done_body(o, 0);
-        }
-        g_pending[p.id] = p;
-    }
-    long long ttl = g_ttl_ms.load() / 1000;
-    return "{\"status\":\"needs_approval\",\"approval_id\":" + tj::quoted(p.id) + ",\"call_id\":" + tj::quoted(c.call_id) +
-           ",\"tool\":" + tj::quoted(d.name) + ",\"summary\":" + tj::quoted(p.summary) + ",\"risk\":" + tj::quoted(p.risk) +
-           ",\"host\":" + (p.host.empty() ? std::string("null") : tj::quoted(p.host)) + ",\"can_always\":" +
-           (p.can_always ? "true" : "false") + ",\"expires_in\":" + std::to_string(ttl) + "}";
+    if (add_pending(p).empty()) return done_body(ToolOut::error("Too many tool calls are waiting for approval."), 0);
+    return needs_approval_body(p);
 }
 
 std::string approval_decide(const std::string& id, const std::string& decision, int& status) {
@@ -297,10 +346,14 @@ std::string approval_decide(const std::string& id, const std::string& decision, 
     }
     if (decision == "allow_always") {
         std::string e;
-        bool ok = p.risk == "network" && p.trust.empty() ? settings_allow_host(p.host, e) : settings_trust_tool(p.trust.empty() ? p.name : p.trust, e);
+        bool ok = p.risk == "network" && p.trust.empty() ? settings_allow_host(p.host, p.ctx.project, e) : settings_trust_tool(p.trust.empty() ? p.name : p.trust, e);
         (void)ok;     // the call still runs once even if the settings could not be written
         s = settings_get();
     }
+    s = s.for_project(p.ctx.project);
+    // a question asked again during the call: the answer holds for this call only
+    if (!p.reask_host.empty()) p.ctx.approved_hosts.push_back(p.reask_host);
+    if (!p.reask_url.empty()) p.ctx.approved_urls.push_back(p.reask_url);
     ToolDef d;
     if (!find_tool(p.name, d) || !offered_now(d, s)) {
         ToolOut o = ToolOut::error("The tool " + p.name + " is no longer enabled.");
@@ -328,7 +381,8 @@ std::string approvals_json() {
         o += "{\"approval_id\":" + tj::quoted(id) + ",\"call_id\":" + tj::quoted(p.ctx.call_id) + ",\"conversation_id\":" +
              tj::quoted(p.ctx.conversation_id) + ",\"tool\":" + tj::quoted(p.name) + ",\"summary\":" + tj::quoted(p.summary) +
              ",\"risk\":" + tj::quoted(p.risk) + ",\"host\":" + (p.host.empty() ? std::string("null") : tj::quoted(p.host)) +
-             ",\"can_always\":" + (p.can_always ? "true" : "false") + ",\"created\":" + b + ",\"expires_in\":" +
+             ",\"can_always\":" + (p.can_always ? "true" : "false") + ",\"warnings\":" + warnings_json(p.warnings) +
+             ",\"created\":" + b + ",\"expires_in\":" +
              std::to_string(std::max(0LL, left)) + "}";
     }
     return o + "]}";
@@ -502,16 +556,15 @@ void register_builtins() {
     };
     d.check = [](const Settings& s, const tj::Value& a) {
         Check c;
-        Url u;
-        std::string e;
-        if (!parse_url(a.str_or("url", ""), u, e)) { c.refuse = e; return c; }
-        c.host = u.host;
-        c.ask = !s.host_allowed(u.host);
+        std::string shown;
+        c.refuse = web_check_url(a.str_or("url", ""), c.host, shown);    // the rules first: no question about a refused URL
+        if (!c.refuse.empty()) return c;
+        c.ask = !s.host_allowed(c.host);
         c.can_always = true;
-        c.summary = "Fetch " + u.str() + " (network)";
+        c.summary = "Fetch " + shown + " (network)";
         return c;
     };
-    d.run = [](const Settings& s, const tj::Value& a, const CallCtx& c) { return web_fetch(s, a, c.approved_host); };
+    d.run = [](const Settings& s, const tj::Value& a, const CallCtx& c) { return web_fetch(s, a, c); };
     add_tool(d);
 
     d = ToolDef();
@@ -540,7 +593,9 @@ void register_builtins() {
             c.trust = mcp::exposed_name(srv, tool);
             c.ask = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), c.trust) == s.mcp_trusted.end();
             c.can_always = true;
+            c.sends_out = true;
             c.summary = "Search the web for " + tj::quoted(q) + " through the tool \"" + tool + "\" of the MCP server \"" + srv + "\" (network)";
+            c.warnings = mcp::server_warnings(srv);
             return c;
         }
         if (!parse_url(s.search_url, u, e)) { c.refuse = "the search provider URL is invalid: " + e; return c; }
@@ -550,27 +605,28 @@ void register_builtins() {
         c.summary = "Search the web for " + tj::quoted(q) + " through " + u.str() + " (network)";
         return c;
     };
-    d.run = [](const Settings& s, const tj::Value& a, const CallCtx&) {
+    d.run = [](const Settings& s, const tj::Value& a, const CallCtx& c) {
         if (s.search_provider == "mcp") return web_search_mcp(s, a);
-        return web_search(s, a);
+        return web_search(s, a, c);
     };
     add_tool(d);
 
     d = ToolDef();
     d.name = "run_powershell"; d.risk = "exec"; d.offered = [](const Settings& s) { return s.exec_powershell; };
     d.description = [](const Settings& s) {
-        return "Run a Windows PowerShell script. The user approves every run. Limits: " + std::to_string(s.timeout_s) + " s, " +
-               std::to_string(s.memory_mb) + " MB, no window. Returns stdout and stderr, then the exit code.";
+        return "Run a Windows PowerShell script in a sandbox. The user approves every run. Limits: " + std::to_string(s.timeout_s) + " s, " +
+               std::to_string(s.memory_mb) + " MB, no window. " + exec_sandbox_text(s) + " Returns stdout and stderr, then the exit code.";
     };
     d.parameters = [](const Settings&) {
         return std::string(R"({"type":"object","properties":{"script":{"type":"string"}},"required":["script"]})");
     };
-    d.check = [](const Settings&, const tj::Value& a) {
+    d.check = [](const Settings& s, const tj::Value& a) {
         Check c;
         const tj::Value* sc = a.get("script");
         if (!sc || !sc->is_str() || sc->s.empty()) { c.refuse = "\"script\" must be a non-empty string"; return c; }
         c.ask = true;
-        c.summary = "Run this PowerShell script with your rights (no network or file isolation):\n\n" + sc->s;
+        c.summary = "Run this PowerShell script in the sandbox:\n\n" + sc->s;
+        c.warnings.push_back(exec_sandbox_text(s));
         return c;
     };
     d.run = [](const Settings& s, const tj::Value& a, const CallCtx& c) { return run_powershell(s, a, c.call_id); };
@@ -586,18 +642,19 @@ void register_builtins() {
         return found;
     };
     d.description = [](const Settings& s) {
-        return "Run Python code (python.exe -I). The user approves every run. Limits: " + std::to_string(s.timeout_s) + " s, " +
-               std::to_string(s.memory_mb) + " MB. Returns stdout and stderr, then the exit code.";
+        return "Run Python code (python.exe -I) in a sandbox. The user approves every run. Limits: " + std::to_string(s.timeout_s) + " s, " +
+               std::to_string(s.memory_mb) + " MB. " + exec_sandbox_text(s) + " Returns stdout and stderr, then the exit code.";
     };
     d.parameters = [](const Settings&) {
         return std::string(R"({"type":"object","properties":{"code":{"type":"string"}},"required":["code"]})");
     };
-    d.check = [](const Settings&, const tj::Value& a) {
+    d.check = [](const Settings& s, const tj::Value& a) {
         Check c;
         const tj::Value* sc = a.get("code");
         if (!sc || !sc->is_str() || sc->s.empty()) { c.refuse = "\"code\" must be a non-empty string"; return c; }
         c.ask = true;
-        c.summary = "Run this Python code with your rights (no network or file isolation):\n\n" + sc->s;
+        c.summary = "Run this Python code in the sandbox:\n\n" + sc->s;
+        c.warnings.push_back(exec_sandbox_text(s));
         return c;
     };
     d.run = [](const Settings& s, const tj::Value& a, const CallCtx& c) { return run_python(s, a, c.call_id); };
