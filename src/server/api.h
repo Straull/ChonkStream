@@ -45,8 +45,14 @@
 //   temperature [0,2], top_p (0,1], seed (integer, any int64), stream (bool), stream_options.include_usage (bool)
 //   reasoning_effort    extension: "low" | "high" | "max" (default GeneratorInfo::default_effort)
 //   top_k (integer >= 0), min_p [0,1)    extensions (same meaning as the CLI sampler)
-//   accepted only with their neutral value (else 400): n = 1, stop = null/""/[], presence_penalty = frequency_penalty
-//   = 0, logprobs = false, response_format = {"type":"text"}, logit_bias = {}.
+//   stop                a string or an array of at most 4 strings of 1..256 bytes ("" / [] / null = none): the answer
+//                       ends before the earliest match in the CONTENT (never streamed); the choice gets "stop_reason"
+//                       (the matched string, or null) whenever the request had stop strings.
+//   logprobs (bool), top_logprobs 0..20 (> 0 needs logprobs): choice "logprobs":{"content":[...],"reasoning_content":
+//                       [...]} of the raw logits (full-row sampling, same tokens); per chunk when streaming.
+//   presence_penalty, frequency_penalty [-2, 2]; logit_bias {"<id>": [-100, 100]} (at most 1024, -100 = banned):
+//                       opt-in, they change the tokens (full-row sampling).
+//   accepted only with their neutral value (else 400): n = 1, response_format = {"type":"text"}.
 // Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
 // wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local),
 // 404, 405, 413 (body > http.max_body_bytes), 415 (not application/json), 503 (queue full, Retry-After: 1).
@@ -146,7 +152,23 @@ struct ChatRequest {
     bool stream = false;                 // informative only (the sink is the same)
     std::string tools_json;              // "" = no tools; else tools_json_canonical() of the request's "tools"
     bool tool_choice_none = false;       // tool_choice "none" with tools: [TOOL_CALLS] is banned (full-logit path)
+    // A7: up to 4 stop strings (1..256 bytes each), matched on the decoded content only (StopMatcher). Empty = none.
+    std::vector<std::string> stop;
+    // A8: log-probabilities of the raw logits (forces the full-row path; the tokens are unchanged)
+    bool logprobs = false;
+    int top_logprobs = 0;                // 0..20, > 0 only with logprobs
+    // A9 (opt-in, changes the tokens): penalties in [-2, 2]; logit_bias (token id, [-100, 100]), zero entries dropped
+    float presence_penalty = 0.0f, frequency_penalty = 0.0f;
+    std::vector<std::pair<int, float>> logit_bias;
     std::string id;                      // "chatcmpl-..." (for logs)
+};
+
+// A8: one generated token. bytes = its exact bytes; logprob = log-softmax of the raw logits (temperature 1, before any
+// filter or penalty) in double; top = the top_logprobs most likely tokens (bytes, logprob), most likely first.
+struct TokenLogprob {
+    std::string bytes;
+    double logprob = 0;
+    std::vector<std::pair<std::string, double>> top;
 };
 
 // POST /v1/tokenize with "messages": the rendered prompt and the size of its parts (see PromptCounts in chat.h).
@@ -170,6 +192,11 @@ class TokenSink {
     // text in pieces as generated; the sink strips the surrounding white space. Calls come in index order.
     virtual void tool_call(int index, std::string_view name) { (void)index; (void)name; }
     virtual void tool_args(int index, std::string_view piece) { (void)index; (void)piece; }
+    // A8 (only when ChatRequest::logprobs): one generated non-control token of channel 0 (content) or 1 (reasoning),
+    // called BEFORE the text of that token is given to content() / reasoning(). Tool-call tokens are not reported.
+    virtual void logprob(int channel, const TokenLogprob& lp) { (void)channel; (void)lp; }
+    // A7: the stop string that ended the answer, called just before finish(FinishReason::Stop, ...).
+    virtual void stop_matched(std::string_view stop) { (void)stop; }
     // Exactly one of finish() / error() ends a generation; later calls are ignored.
     virtual void finish(FinishReason why, const Usage& usage) = 0;
     // status: 400 for a request the model cannot serve (code e.g. "context_length_exceeded"), 500 for a failure.
@@ -288,6 +315,22 @@ class Utf8Stream {
 // of its own, and nc.exe links both modules.
 std::string api_utf8_sanitize(std::string_view bytes);
 bool utf8_valid(std::string_view bytes);
+// A7: stop strings over a text stream. push() returns the text that can be emitted now: everything before the earliest
+// match (then matched() is true and every later push returns ""), or everything except the longest suffix that could
+// still be the start of a stop string (held back). flush() returns the held text (end of the content channel).
+class StopMatcher {
+  public:
+    explicit StopMatcher(std::vector<std::string> stops = {}) : stops_(std::move(stops)) {}
+    bool enabled() const { return !stops_.empty(); }
+    std::string push(std::string_view text);
+    std::string flush();
+    bool matched() const { return matched_ >= 0; }
+    const std::string& which() const;            // the matched string ("" if none)
+  private:
+    std::vector<std::string> stops_;
+    std::string buf_;
+    int matched_ = -1;
+};
 // Appends `s` as a JSON string literal (with quotes). Invalid UTF-8 becomes U+FFFD; control characters, '"', '\\',
 // U+2028 and U+2029 are escaped; '<' '>' '&' are escaped too, so that the output is safe inside HTML <script>.
 void json_quote(std::string& out, std::string_view s);

@@ -25,6 +25,7 @@
 #include "load/json.h"
 #include "server/api.h"
 #include "server/hooks.h"
+#include "model/sampler.h"
 
 using namespace nc;
 using Clock = std::chrono::steady_clock;
@@ -150,6 +151,28 @@ struct Mock : Generator {
             s.tool_call(1, "noargs");
             us.completion_tokens = 9;
             s.finish(u == "toolcall-len" ? FinishReason::Length : FinishReason::ToolCalls, us);
+        } else if (starts("stopseq")) {        // A7, as the engine generator does it: content through a StopMatcher
+            StopMatcher sm(r.stop);
+            for (const char* piece : {"Hello ", "wor", "ld", " EN", "D tail"}) {
+                if (r.logprobs) { TokenLogprob lp; lp.bytes = piece; lp.logprob = -0.5; s.logprob(0, lp); }
+                s.content(sm.push(piece));
+                if (sm.matched()) break;
+            }
+            if (sm.matched()) s.stop_matched(sm.which()); else s.content(sm.flush());
+            us.completion_tokens = 5;
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("logprob")) {         // A8: entries before the text they belong to
+            TokenLogprob a; a.bytes = "th"; a.logprob = -0.25; a.top = {{"th", -0.25}, {"\xC3", -2.0}};
+            s.logprob(1, a);
+            s.reasoning("th");
+            TokenLogprob b; b.bytes = "\xC3"; b.logprob = -1.0;
+            s.logprob(0, b);
+            s.content("\xC3");
+            TokenLogprob c; c.bytes = "\xA9"; c.logprob = -INFINITY;
+            s.logprob(0, c);
+            s.content("\xA9");
+            us.completion_tokens = 3;
+            s.finish(FinishReason::Stop, us);
         } else if (starts("utf8split")) {
             for (const char* piece : {"a\xC3", "\xA9" "b", "\xE2\x82", "\xAC", "\xF0\x9F", "\x98", "\x80", "z"}) s.content(piece);
             us.completion_tokens = 8;
@@ -982,9 +1005,14 @@ static void test_errors(Fixture& f) {
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":\"yes\"}", 400, "stream"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":\"medium\"}", 400, "reasoning_effort"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":2}", 400, "n = 1"},
-        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[\"\\n\"]}", 400, "stop"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}", 400, "stop"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[\"\"]}", 400, "stop"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"presence_penalty\":2.5}", 400, "presence_penalty"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"logit_bias\":{\"x\":1}}", 400, "logit_bias"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"logit_bias\":{\"5\":101}}", 400, "logit_bias"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"top_logprobs\":21,\"logprobs\":true}", 400, "top_logprobs"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{}]}", 400, "tools"},
-        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"logprobs\":true}", 400, "logprobs"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"top_logprobs\":2}", 400, "top_logprobs"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"response_format\":{\"type\":\"json_object\"}}", 400, "response_format"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\xFF\"}]}", 400, "UTF-8"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\xC0\x80\"}]}", 400, "UTF-8"},
@@ -2592,6 +2620,87 @@ static void test_night_tools() {
     CHECK(r.status == 400 && r.body.find("\"invalid_conversation\"") != std::string::npos, "tool after a plain answer: %d %s", r.status, r.body.c_str());
 }
 
+static void test_night_sampling() {
+    printf("[1.2] stop, logprobs, penalties (A7-A9)\n");
+    {   // StopMatcher alone
+        StopMatcher sm({"END", "ld E"});
+        std::string out = sm.push("Hello wor");
+        out += sm.push("ld");          // "ld" may start "ld E": held
+        CHECK(out == "Hello wor" && !sm.matched(), "stop hold: '%s'", out.c_str());
+        out += sm.push(" EN");
+        CHECK(sm.matched() && sm.which() == "ld E" && out == "Hello wor", "stop earliest match: '%s' %s", out.c_str(), sm.which().c_str());
+        StopMatcher sn({"xyz"});
+        std::string o2 = sn.push("abx");
+        o2 += sn.push("y");
+        o2 += sn.flush();
+        CHECK(o2 == "abxy" && !sn.matched(), "stop flush: '%s'", o2.c_str());
+    }
+    Fixture f(test_options());
+    const int P = f.port;
+    Json j;
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("stopseq", false, 20, ",\"stop\":[\"END\",\"zz\"]")));
+    bool ok = r.status == 200 && parse_json(r.body, j);
+    CHECK(ok && j.at("choices").at(0).at("message").at("content").as_string() == "Hello world " &&
+              j.at("choices").at(0).at("stop_reason").as_string() == "END" && j.at("choices").at(0).at("finish_reason").as_string() == "stop",
+          "stop (json): %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("stopseq", true, 20, ",\"stop\":\"END\"")));
+    Sse sse = parse_sse(r.body);
+    CHECK(sse.ok && sse.done && sse.content == "Hello world " && r.body.find("\"stop_reason\":\"END\"") != std::string::npos,
+          "stop (stream): %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("stopseq", false, 20, ",\"stop\":\"nothere\"")));
+    CHECK(r.status == 200 && r.body.find("\"content\":\"Hello world END tail\"") != std::string::npos && r.body.find("\"stop_reason\":null") != std::string::npos,
+          "stop not matched: %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("stopseq", false, 20)));
+    CHECK(r.status == 200 && r.body.find("stop_reason") == std::string::npos && r.body.find("logprobs") == std::string::npos,
+          "no stop_reason / logprobs by default: %s", r.body.c_str());
+    // logprobs (json): channels, sanitised token, exact bytes, -inf as -9999
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("logprob", false, 20, ",\"logprobs\":true,\"top_logprobs\":2")));
+    ok = r.status == 200 && parse_json(r.body, j);
+    if (ok) {
+        const Json& lp = j.at("choices").at(0).at("logprobs");
+        const Json& c = lp.at("content");
+        const Json& rs = lp.at("reasoning_content");
+        ok = c.size() == 2 && rs.size() == 1 && rs.at(0).at("token").as_string() == "th" && rs.at(0).at("top_logprobs").size() == 2 &&
+             c.at(0).at("bytes").size() == 1 && c.at(0).at("bytes").at(0).as_i64() == 0xC3 && c.at(0).at("token").as_string() == "\xEF\xBF\xBD" &&
+             c.at(1).at("logprob").as_double() == -9999.0 && j.at("choices").at(0).at("message").at("content").as_string() == "\xC3\xA9";
+    }
+    CHECK(ok, "logprobs (json): %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("logprob", true, 20, ",\"logprobs\":true")));
+    sse = parse_sse(r.body);
+    int n_c = 0, n_r = 0;
+    for (const Json& e : sse.events) {
+        const Json* ch = e.find("choices");
+        if (!ch || ch->size() == 0) continue;
+        const Json* lp = ch->at(0).find("logprobs");
+        if (!lp) continue;
+        if (const Json* c = lp->find("content")) n_c += (int)c->size();
+        if (const Json* c = lp->find("reasoning_content")) n_r += (int)c->size();
+    }
+    CHECK(sse.ok && sse.done && n_c == 2 && n_r == 1 && sse.content == "\xC3\xA9", "logprobs (stream): %d %d %s", n_c, n_r, r.body.c_str());
+    // penalties and logit_bias reach the generator (zero biases dropped)
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions",
+                         chat_body("x", false, 3, ",\"presence_penalty\":0.5,\"frequency_penalty\":-1,\"logit_bias\":{\"7\":-100,\"9\":0,\"11\":2.5}")));
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        const ChatRequest& q = f.mock.last;
+        CHECK(r.status == 200 && q.presence_penalty == 0.5f && q.frequency_penalty == -1.0f && q.logit_bias.size() == 2 && q.logit_bias[0].first == 7 &&
+                  q.logit_bias[0].second == -100.0f && q.logit_bias[1].first == 11, "penalties reach the generator: %d %s", r.status, r.body.c_str());
+    }
+    {   // Sampler::adjust
+        f32 row[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        LogitAdjust a;
+        a.presence = 0.5f;
+        a.frequency = 0.25f;
+        a.bias = {{0, -100.0f}, {2, 1.0f}, {9, 3.0f}};
+        CHECK(a.active() && !LogitAdjust().active(), "LogitAdjust::active");
+        SamplerParams sp;
+        Sampler smp(sp);
+        smp.adjust(row, 4, a, {0, 2, 1, 0});
+        CHECK(row[0] == -INFINITY && row[1] == 2.0f - 1.0f && row[2] == 3.0f - 0.75f + 1.0f && row[3] == 4.0f, "Sampler::adjust: %g %g %g %g",
+              row[0], row[1], row[2], row[3]);
+    }
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA w;
@@ -2618,6 +2727,7 @@ int main(int argc, char** argv) {
     test_page_and_stats();
     test_night_api();
     test_night_tools();
+    test_night_sampling();
     {
         Fixture f(test_options());
         printf("server on 127.0.0.1:%d\n", f.port);

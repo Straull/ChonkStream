@@ -77,6 +77,42 @@ std::string api_utf8_sanitize(std::string_view b) {
     r += u.flush();
     return r;
 }
+std::string StopMatcher::push(std::string_view text) {
+    if (matched_ >= 0) return "";
+    buf_.append(text);
+    if (stops_.empty()) { std::string r; r.swap(buf_); return r; }
+    // the earliest match (first listed among those starting at the same byte)
+    size_t best = std::string::npos;
+    for (size_t k = 0; k < stops_.size(); k++) {
+        const size_t at = buf_.find(stops_[k]);
+        if (at != std::string::npos && (best == std::string::npos || at < best)) { best = at; matched_ = (int)k; }
+    }
+    if (best != std::string::npos) {
+        std::string r = buf_.substr(0, best);
+        buf_.clear();
+        return r;
+    }
+    // hold the longest suffix that is a proper prefix of a stop string
+    size_t hold = 0;
+    for (const std::string& s : stops_) {
+        const size_t lim = std::min(s.size() - 1, buf_.size());
+        for (size_t h = lim; h > hold; h--)
+            if (buf_.compare(buf_.size() - h, h, s, 0, h) == 0) { hold = h; break; }
+    }
+    std::string r = buf_.substr(0, buf_.size() - hold);
+    buf_.erase(0, buf_.size() - hold);
+    return r;
+}
+std::string StopMatcher::flush() {
+    std::string r;
+    r.swap(buf_);
+    return matched_ >= 0 ? std::string() : r;
+}
+const std::string& StopMatcher::which() const {
+    static const std::string none;
+    return matched_ >= 0 ? stops_[(size_t)matched_] : none;
+}
+
 bool utf8_valid(std::string_view b) {
     const uchar* p = (const uchar*)b.data();
     size_t n = b.size(), i = 0, bad;
@@ -403,9 +439,10 @@ const char* chat_page_html() { return kPage; }
 namespace {
 
 struct Ev {
-    enum Kind { CONTENT, REASONING, FINISH, ERROR, TOOL, ARGS } k;
-    std::string text;           // CONTENT / REASONING; ERROR message; TOOL name; ARGS piece
-    int index = 0;              // TOOL / ARGS: the call index
+    enum Kind { CONTENT, REASONING, FINISH, ERROR, TOOL, ARGS, LOGPROB } k;
+    std::string text;           // CONTENT / REASONING; ERROR message; TOOL name; ARGS piece; LOGPROB its JSON object;
+                                // FINISH the matched stop string (A7)
+    int index = 0;              // TOOL / ARGS: the call index; LOGPROB: 0 content, 1 reasoning
     FinishReason why = FinishReason::Stop;
     Usage usage;
     int status = 0;
@@ -509,10 +546,35 @@ struct Job final : TokenSink {
         if (piece.empty() || index != args_index) return;
         args_text(u_args.push(piece));
     }
+    void logprob(int channel, const TokenLogprob& lp) override {
+        if (!req.logprobs || (channel != 0 && channel != 1)) return;
+        auto num = [](double v) { return std::isfinite(v) ? strf("%.9g", v) : std::string("-9999.0"); };
+        auto entry = [&](std::string& o, const std::string& b, double v) {
+            o += "{\"token\":";
+            json_quote(o, api_utf8_sanitize(b));
+            o += ",\"logprob\":" + num(v) + ",\"bytes\":[";
+            for (size_t i = 0; i < b.size(); i++) { if (i) o += ','; o += std::to_string((unsigned)(u8)b[i]); }
+            o += "]";
+        };
+        std::string o;
+        entry(o, lp.bytes, lp.logprob);
+        o += ",\"top_logprobs\":[";
+        for (size_t i = 0; i < lp.top.size(); i++) {
+            if (i) o += ',';
+            entry(o, lp.top[i].first, lp.top[i].second);
+            o += "}";
+        }
+        o += "]}";
+        Ev e{Ev::LOGPROB, std::move(o)};
+        e.index = channel;
+        push(std::move(e));
+    }
+    std::string stop_hit;                // generation thread; sent with the FINISH event
+    void stop_matched(std::string_view s) override { stop_hit.assign(s.data(), s.size()); }
     void finish(FinishReason why, const Usage& u) override {
         flush_text();
         end_args();
-        Ev e{Ev::FINISH};
+        Ev e{Ev::FINISH, stop_hit};
         e.why = why;
         e.usage = u;
         push(std::move(e));
@@ -1196,12 +1258,52 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
     }
     // neutral-only parameters
     if (const Json* v = present("n"); v && !(v->is_int() && v->as_i64() == 1)) return B("only n = 1 is supported", "n");
-    if (const Json* v = present("stop"); v && !((v->is_string() && v->as_string().empty()) || (v->is_array() && v->size() == 0)))
-        return B("stop sequences are not supported", "stop");
-    for (const char* k : {"presence_penalty", "frequency_penalty"})
-        if (const Json* v = present(k); v && !(v->is_number() && (v->is_int() ? v->as_i64() == 0 : v->as_double() == 0.0)))
-            return B(std::string("'") + k + "' is not supported (only 0)", k);
-    if (const Json* v = present("logprobs"); v && !(v->is_bool() && !v->as_bool())) return B("logprobs are not supported", "logprobs");
+    // A7 stop strings ("" alone, [] and null: none, as in 1.1.0)
+    if (const Json* v = present("stop")) {
+        if (v->is_string()) { if (!v->as_string().empty()) r.stop.push_back(v->as_string()); }
+        else if (v->is_array()) {
+            if (v->size() > 4) return B("'stop' takes at most 4 strings", "stop");
+            for (size_t k = 0; k < v->size(); k++) {
+                const Json& s = v->at(k);
+                if (!s.is_string() || s.as_string().empty() || s.as_string().size() > 256)
+                    return B("each 'stop' entry must be a string of 1 to 256 bytes", "stop");
+                r.stop.push_back(s.as_string());
+            }
+        } else return B("'stop' must be a string or an array of strings", "stop");
+        for (const std::string& s : r.stop)
+            if (s.size() > 256) return B("each 'stop' entry must be a string of 1 to 256 bytes", "stop");
+    }
+    // A9 penalties and logit_bias (opt-in)
+    if (!num("presence_penalty", -2, 2, false, false, r.presence_penalty)) return false;
+    if (!num("frequency_penalty", -2, 2, false, false, r.frequency_penalty)) return false;
+    if (const Json* v = present("logit_bias")) {
+        if (!v->is_object()) return B("'logit_bias' must be an object {\"<token id>\": bias}", "logit_bias");
+        if (v->size() > 1024) return B("'logit_bias' takes at most 1024 entries", "logit_bias");
+        const int vocab = gen.vocab_size();
+        for (size_t k = 0; k < v->size(); k++) {
+            const std::string& key = v->keys[k];
+            bool digits = !key.empty() && key.size() <= 9;
+            for (char c : key) digits = digits && c >= '0' && c <= '9';
+            const long long id = digits ? std::stoll(key) : -1;
+            if (id < 0 || (vocab > 0 && id >= vocab))
+                return B("logit_bias key '" + key + "' is not a token id" + (vocab > 0 ? strf(" in [0, %d)", vocab) : std::string()), "logit_bias");
+            const Json& b = v->items[k];
+            if (!b.is_number()) return B("logit_bias values must be numbers in [-100, 100]", "logit_bias");
+            const double d = b.is_int() ? (double)b.as_i64() : b.as_double();
+            if (!(d >= -100.0 && d <= 100.0)) return B("logit_bias values must be numbers in [-100, 100]", "logit_bias");
+            if ((float)d != 0.0f) r.logit_bias.push_back({(int)id, (float)d});
+        }
+    }
+    // A8 logprobs
+    if (const Json* v = present("logprobs")) {
+        if (!v->is_bool()) return B("'logprobs' must be a boolean", "logprobs");
+        r.logprobs = v->as_bool();
+    }
+    if (const Json* v = present("top_logprobs")) {
+        if (!v->is_int() || v->as_i64() < 0 || v->as_i64() > 20) return B("'top_logprobs' must be an integer in [0, 20]", "top_logprobs");
+        r.top_logprobs = (int)v->as_i64();
+        if (r.top_logprobs > 0 && !r.logprobs) return B("'top_logprobs' needs 'logprobs': true", "top_logprobs");
+    }
     if (const Json* v = present("tools")) {
         std::string te = tools_error(*v);
         if (!te.empty()) return B(te, "tools", "invalid_tools");
@@ -1214,7 +1316,6 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
             return B("tool_choice \"required\" and a named function are not supported (only \"auto\" and \"none\")", "tool_choice", "not_supported");
         else return B("'tool_choice' must be \"auto\" or \"none\"", "tool_choice");
     }
-    if (const Json* v = present("logit_bias"); v && !(v->is_object() && v->size() == 0)) return B("logit_bias is not supported", "logit_bias");
     if (const Json* v = present("response_format")) {
         const Json* t = v->is_object() ? v->find("type") : nullptr;
         if (!t || !t->is_string() || t->as_string() != "text") return B("only response_format {\"type\":\"text\"} is supported", "response_format");
@@ -1284,11 +1385,26 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     struct Call { std::string id, name, args; };
     std::vector<Call> calls;            // tool calls (the arguments only for a non-streaming answer)
     bool started = false, ended = false, client_left = false;
-    auto chunk = [&](const std::string& delta, const char* fin) {
+    auto chunk = [&](const std::string& delta, const char* fin, const std::string& extra = std::string()) {
         std::string s = "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
                         ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" +
-                        (fin ? std::string("\"") + fin + "\"" : std::string("null")) + "}]}\n\n";
+                        (fin ? std::string("\"") + fin + "\"" : std::string("null")) + extra + "}]}\n\n";
         return s;
+    };
+    // A8: logprob entries not yet sent (streaming: with the next delta of their channel; JSON: all at the end)
+    std::string lp_pend[2];
+    auto lp_member = [&](bool c, bool rs) {      // ",\"logprobs\":{...}" with the pending entries of the channels asked
+        std::string m = ",\"logprobs\":{";
+        bool any = false;
+        if (c) { m += "\"content\":[" + lp_pend[0] + "]"; lp_pend[0].clear(); any = true; }
+        if (rs) { m += std::string(any ? "," : "") + "\"reasoning_content\":[" + lp_pend[1] + "]"; lp_pend[1].clear(); }
+        return m + "}";
+    };
+    auto stop_member = [&](const std::string& hit) {
+        if (r.stop.empty()) return std::string();
+        std::string m = ",\"stop_reason\":";
+        if (hit.empty()) m += "null"; else json_quote(m, hit);
+        return m;
     };
     auto abandon = [&]() {
         job->cancel = true;
@@ -1353,9 +1469,18 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 out += chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
             }
             started = true;
+            if (e.k == Ev::LOGPROB) {
+                std::string& pend = lp_pend[e.index == 1 ? 1 : 0];
+                if (!pend.empty()) pend += ',';
+                pend += e.text;
+                continue;
+            }
             if (e.k == Ev::CONTENT || e.k == Ev::REASONING) {
-                if (r.stream) out += chunk(std::string(e.k == Ev::CONTENT ? "{\"content\":" : "{\"reasoning_content\":") + jq(e.text) + "}", nullptr);
-                else (e.k == Ev::CONTENT ? content : reasoning) += e.text;
+                const bool c = e.k == Ev::CONTENT;
+                if (r.stream)
+                    out += chunk(std::string(c ? "{\"content\":" : "{\"reasoning_content\":") + jq(e.text) + "}", nullptr,
+                                 r.logprobs ? lp_member(c, !c) : std::string());
+                else (c ? content : reasoning) += e.text;
                 continue;
             }
             if (e.k == Ev::TOOL) {
@@ -1381,7 +1506,9 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                      r.stream ? "stream" : "json", r.messages.size(), finish_str(e.why), e.usage.prompt_tokens, e.usage.cached_tokens,
                      e.usage.completion_tokens, sec, calls.empty() ? "" : strf(", %zu tool call(s)", calls.size()).c_str()));
             if (r.stream) {
-                out += chunk("{}", finish_str(e.why));
+                std::string ex_m = stop_member(e.text);
+                if (r.logprobs && (!lp_pend[0].empty() || !lp_pend[1].empty())) ex_m += lp_member(!lp_pend[0].empty(), !lp_pend[1].empty());
+                out += chunk("{}", finish_str(e.why), ex_m);
                 if (job->include_usage)
                     out += "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
                            ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[],\"usage\":" + usage_json(e.usage) + "}\n\n";
@@ -1400,7 +1527,8 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                     }
                     b += "]";
                 }
-                b += "},\"finish_reason\":\"" + std::string(finish_str(e.why)) + "\"}],\"usage\":" + usage_json(e.usage) + "}";
+                b += "},\"finish_reason\":\"" + std::string(finish_str(e.why)) + "\"" + stop_member(e.text) +
+                     (r.logprobs ? lp_member(true, true) : std::string()) + "}],\"usage\":" + usage_json(e.usage) + "}";
                 ex.respond(200, "application/json", b, rid_h);
                 return;
             }

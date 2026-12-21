@@ -3288,6 +3288,34 @@ struct EngineGenerator : Generator {
         out.cache_hit_tokens = 0;
         return "";
     }
+    // A8: log-softmax of the raw row (temperature 1, no filter, no penalty) in double, for token t and the `top` most
+    // likely ids (ties: lower id first). NaN logits count as -inf.
+    TokenLogprob token_logprob(const f32* row, int n, int t, int top) const {
+        double mx = -INFINITY;
+        for (int i = 0; i < n; i++) if (row[i] > mx) mx = (double)row[i];
+        double sum = 0.0;
+        if (std::isfinite(mx)) for (int i = 0; i < n; i++) { const double v = (double)row[i]; if (v > -INFINITY) sum += std::exp(v - mx); }
+        const double lse = std::isfinite(mx) && sum > 0 ? mx + std::log(sum) : 0.0;
+        auto lp = [&](int i) { const double v = (double)row[i]; return v > -INFINITY && std::isfinite(lse) ? v - lse : -INFINITY; };
+        TokenLogprob out;
+        out.bytes = tok.token_bytes(t);
+        out.logprob = lp(t);
+        if (top > 0) {
+            auto before = [&](int a, int b) {
+                const f32 va = std::isnan(row[a]) ? -INFINITY : row[a], vb = std::isnan(row[b]) ? -INFINITY : row[b];
+                return va > vb || (va == vb && a < b);
+            };
+            std::vector<int> best;          // a small sorted list: one pass over the row
+            best.reserve((size_t)top + 1);
+            for (int i = 0; i < n; i++) {
+                if ((int)best.size() == top && !before(i, best.back())) continue;
+                best.insert(std::upper_bound(best.begin(), best.end(), i, before), i);
+                if ((int)best.size() > top) best.pop_back();
+            }
+            for (int i : best) out.top.push_back({tok.token_bytes(i), lp(i)});
+        }
+        return out;
+    }
     void chat(const ChatRequest& r, TokenSink& sink) override {
         struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};     // every way out
         chat_impl(r, sink);
@@ -3445,7 +3473,19 @@ struct EngineGenerator : Generator {
         // tool_choice "none" (A6, opt-in): [TOOL_CALLS] gets logit -inf, so the full row is needed (no GPU candidates)
         const int ban = r.tool_choice_none ? tok.find_special("[TOOL_CALLS]") : -1;
         std::vector<f32> banned_row;
-        const bool gs = g_gpu_sample && ban < 0 && smp.cand_delta(&delta);
+        // A9 (opt-in): penalties / logit_bias on a copy of the raw row; A8: logprobs of the raw row. Both need the
+        // whole row (no GPU candidates); with neither, the 1.1.0 path runs unchanged.
+        LogitAdjust adj;
+        adj.presence = r.presence_penalty;
+        adj.frequency = r.frequency_penalty;
+        adj.bias = r.logit_bias;
+        const bool adjust = adj.active();
+        std::vector<int> gen_counts;
+        if (adjust && (adj.presence != 0.0f || adj.frequency != 0.0f)) gen_counts.assign((size_t)eng.cfg().vocab, 0);
+        const bool want_lp = r.logprobs;
+        StopMatcher stopm(r.stop);
+        bool stopped = false;
+        const bool gs = g_gpu_sample && ban < 0 && !adjust && !want_lp && smp.cand_delta(&delta);
         const f32* logits = nullptr;
         const LogitCands* cd = nullptr;
         auto step_logits = [&](int tk, const f32* emb = nullptr) {
@@ -3512,19 +3552,31 @@ struct EngineGenerator : Generator {
         std::vector<OutputParser::Delta> d;
         std::string content, reasoning;
         int announced = -1;           // tool calls whose name was given to the sink (sink.tool_call)
+        // A7: content goes through the stop matcher; its held text is given out when another channel speaks or at the end
+        auto give_content = [&](const std::string& t) { if (!t.empty()) { sink.content(t); content += t; } };
+        auto flush_stop = [&] { if (stopm.enabled()) give_content(stopm.flush()); };
         auto announce = [&](int upto) {
             while (announced < upto && announced + 1 < (int)p.tool_calls.size()) {
                 announced++;
+                flush_stop();
                 sink.tool_call(announced, strip_space(p.tool_calls[(size_t)announced].name));
             }
         };
         auto emit = [&] {
             for (auto& x : d) {
-                if (x.channel == OutputParser::REASONING) { sink.reasoning(x.text); reasoning += x.text; }
-                else if (x.channel == OutputParser::CONTENT) { sink.content(x.text); content += x.text; }
+                if (stopped) break;
+                if (x.channel == OutputParser::REASONING) { flush_stop(); sink.reasoning(x.text); reasoning += x.text; }
+                else if (x.channel == OutputParser::CONTENT) {
+                    if (!stopm.enabled()) give_content(x.text);
+                    else {
+                        give_content(stopm.push(x.text));
+                        if (stopm.matched()) stopped = true;
+                    }
+                }
                 else if (x.channel == OutputParser::TOOL_ARGS) { announce(x.tool_index); sink.tool_args(x.tool_index, x.text); }
             }
             d.clear();
+            if (stopped) return;
             // a name is complete once [ARGS] arrived (A6) or a later call began
             announce((int)p.tool_calls.size() - (p.state == OutputParser::TOOL_ARGS ? 1 : 2));
         };
@@ -3543,20 +3595,26 @@ struct EngineGenerator : Generator {
             int t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
             if (t < 0) {
                 if (!logits) logits = eng.fetch_logits();
-                if (ban >= 0 && ban < eng.cfg().vocab) {
-                    banned_row.assign(logits, logits + eng.cfg().vocab);
-                    banned_row[(size_t)ban] = -INFINITY;
-                    t = smp.sample(banned_row.data(), eng.cfg().vocab);
-                } else t = smp.sample(logits, eng.cfg().vocab);
+                const int V = eng.cfg().vocab;
+                if ((ban >= 0 && ban < V) || adjust) {
+                    banned_row.assign(logits, logits + V);
+                    if (adjust) smp.adjust(banned_row.data(), V, adj, gen_counts);
+                    if (ban >= 0 && ban < V) banned_row[(size_t)ban] = -INFINITY;
+                    t = smp.sample(banned_row.data(), V);
+                } else t = smp.sample(logits, V);
             }
             if (t_ref >= 0 && t_ref != t) die("head2 verify: serve token %d sampled %d from the candidates, %d from the full row", k, t, t_ref);
+            if (!gen_counts.empty() && t >= 0 && t < (int)gen_counts.size()) gen_counts[(size_t)t]++;
             u.completion_tokens++;
             if (live) { live->tokens++; live->publish(s); }
             const bool was_r = p.state == OutputParser::REASONING;
+            const bool was_c = p.state == OutputParser::CONTENT;
+            if (want_lp && logits && !tok.is_special(t) && (was_r || was_c)) sink.logprob(was_r ? 1 : 0, token_logprob(logits, eng.cfg().vocab, t, r.top_logprobs));
             const bool more = p.feed(t, &d);
             if (was_r || p.state == OutputParser::REASONING) u.reasoning_tokens++;
             sink.counts(u.prompt_tokens, n_cached, u.prompt_tokens - n_cached, u.completion_tokens, u.reasoning_tokens);
             emit();
+            if (stopped) { why = FinishReason::Stop; break; }         // A7: a stop string; this token is not fed
             if (!more) { why = p.tool_calls.empty() ? FinishReason::Stop : FinishReason::ToolCalls; break; }   // EOS: not fed (the next prompt contains it)
             if (k + 1 == r.max_tokens || eng.pos() >= ctx) break;     // the last token is not fed either
             step_logits(t);
@@ -3598,8 +3656,14 @@ struct EngineGenerator : Generator {
         u.engine_json += "}";
         p.finish(&d);
         emit();
-        announce((int)p.tool_calls.size() - 1);      // a call cut before its [ARGS] (length) is still reported
-        if (why != FinishReason::Length && !sink.cancelled()) {
+        if (!stopped) {
+            announce((int)p.tool_calls.size() - 1);      // a call cut before its [ARGS] (length) is still reported
+            flush_stop();
+        }
+        // A7: after a stop string the engine state holds text the client never sees: no message-level continuation
+        // (last_eos stays false; the held ids can still match as a token prefix, which is exact)
+        if (stopped) sink.stop_matched(stopm.which());
+        if (why != FinishReason::Length && !stopped && !sink.cancelled()) {
             // Strip raw encoded image bytes from last_msgs (only keep hash + size so RAM isn't wasted)
             last_msgs = r.messages;
             for (ChatMessage& lm : last_msgs)

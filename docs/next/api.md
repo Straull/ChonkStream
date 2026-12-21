@@ -160,3 +160,63 @@ conversation is not computed again:
   `arguments`.
 - Role `function` (the old OpenAI form) is still refused.
 - `/v1/tokenize` with `messages` takes the same `tools` and counts the tools block.
+
+## Stop sequences, logprobs, penalties and logit_bias
+
+### Stop sequences (`stop`)
+- `stop` is a string or an array of at most 4 strings of 1 to 256 bytes each. `""`, `[]` and `null` mean no stop
+  string, as in 1.1.0. An empty string inside an array, a fifth entry or a longer string is a 400.
+- Matching runs on the decoded answer text only: never on the reasoning, never on tool-call names or arguments.
+- The answer ends just before the earliest match. When two strings match at the same byte, the first one listed wins.
+  `finish_reason` is `"stop"` and the choice gets `"stop_reason":"<matched string>"`.
+- Text that could be the start of a stop string is held back until it is clear, so a stop string is never streamed.
+  Held text is released when the answer ends or when a tool call starts.
+- `stop_reason` is sent only when the request had stop strings. It is `null` when the answer ended another way
+  (EOS or length). A request without `stop` gets exactly the 1.1.0 response.
+- After a stop the engine state holds text the client never saw. The next request is therefore not continued at the
+  message level. The engine re-reads the conversation, unless its held tokens happen to be an exact token prefix of
+  the new prompt; reusing that prefix is always exact. Stop strings never change the tokens that are generated before
+  the match.
+
+### Log probabilities (`logprobs`, `top_logprobs`)
+- `logprobs: true` adds `choices[0].logprobs = {"content":[...],"reasoning_content":[...]}`. `top_logprobs` (0 to 20,
+  default 0) adds the most likely alternatives to each entry. `top_logprobs` above 0 without `logprobs: true` is a 400.
+- An entry is `{"token","logprob","bytes","top_logprobs":[{"token","logprob","bytes"},...]}`:
+  - `token` is the token's bytes made valid UTF-8, and `bytes` holds the exact bytes.
+  - The values are the log-softmax of the model's raw logits: temperature 1, before min_p, top_k, top_p and the
+    penalties, computed in double. They describe the model, not the sampler.
+  - A value of minus infinity is written as -9999.0. `top_logprobs` is always an array, empty when 0 alternatives
+    were asked.
+- Each generated token goes into the list of the channel it was produced in (answer or reasoning). Control tokens
+  ([THINK], [/THINK], [TOOL_CALLS], [ARGS], EOS) and the tokens of tool-call names and arguments are left out.
+- When streaming, each chunk carries `logprobs` for the tokens of its delta. Entries whose text is still held back
+  (an incomplete character or a possible stop string) come with the next delta of their channel, or in the final
+  chunk. The entries of the tokens that formed a matched stop string are still reported.
+- logprobs make the engine read the whole logit row for every token instead of the GPU candidates. The sampled tokens
+  are unchanged: the code1 reference request gives the same text with and without logprobs.
+
+### Penalties and `logit_bias` (opt-in: they change the tokens)
+- `presence_penalty` and `frequency_penalty` take values in [-2, 2]. `logit_bias` is an object
+  `{"<token id>": bias}` with at most 1024 entries; each bias is in [-100, 100].
+  - A key that is not a decimal token id below the vocabulary size is a 400.
+  - A bias of -100 bans the token (its logit becomes minus infinity). Entries with bias 0 are ignored.
+- They act on a copy of the raw logits, before the temperature:
+  - first the penalty: `presence * [c > 0] + frequency * c` is subtracted from every token generated `c > 0` times in
+    this request. All channels and control tokens count.
+  - then the bias is added. After that the normal sampling chain runs.
+- Any non-neutral value makes the request use the whole logit row. With the neutral values (absent, 0, `{}`) the
+  1.1.0 code path runs unchanged.
+- `Sampler::adjust` and `LogitAdjust` are declared in src/model/sampler.h.
+
+### Decisions
+- `stop_reason` appears only for requests that sent stop strings, so that 1.1.0 clients and tests see unchanged
+  bodies.
+- The contract's automatic `save_prompt_state` after a stop (prompt cache) is not done yet: the on-disk prompt cache
+  belongs to a later stage (A14). That stage should save the prompt state when `stop` is set and the prompt has at
+  least `--prompt-cache-min` tokens.
+- Tokens of tool calls get no logprob entry (the contract names only the two text channels).
+- The penalty is subtracted first and the bias added second, as two float operations. The contract's formula is the
+  same up to float rounding order.
+- The interface for these features is `ChatRequest::stop`, `logprobs`, `top_logprobs`, `presence_penalty`,
+  `frequency_penalty` and `logit_bias`, plus `TokenSink::logprob(channel, TokenLogprob)` and
+  `TokenSink::stop_matched(string)`, both with default no-ops. The `StopMatcher` helper is in src/server/api.h.
