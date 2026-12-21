@@ -74,7 +74,8 @@ if (Test-Path -LiteralPath $SettingsFile) {
 }
 function Save-Settings {
     $o = [ordered]@{ ModelDir = $script:ModelDir; ExpertFile = $script:ExpertFileSaved; ExpertFile2 = $script:ExpertFile2Saved
-                     ToolchainDir = $script:ToolchainDirSaved; SkipExpertFile2 = [bool]$saved.SkipExpertFile2 }
+                     ToolchainDir = $script:ToolchainDirSaved; SkipExpertFile2 = [bool]$saved.SkipExpertFile2
+                     Port = $Port }      # the last port used: read by the tray (tools\tray\nc_tray.cpp), not by this script
     try { ($o | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { Write-Say "warning: cannot write $SettingsFile ($($_.Exception.Message))" 'Yellow' }
 }
 

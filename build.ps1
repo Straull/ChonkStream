@@ -48,10 +48,12 @@ $programs = [ordered]@{
     'xf_expfile'   = 'tools\expfile\xf_expfile.cpp'
     'xf_expfile2'  = 'tools\expfile2\xf_expfile2.cpp'
     'bench_kernel' = 'tools\bench_kernel.cpp'
+    'nc_tray'      = 'tools\tray\nc_tray.cpp'
 }
 foreach ($f in Get-ChildItem (Join-Path $root 'tests') -Filter 't_*.cpp' | Sort-Object Name) { $programs[$f.BaseName] = "tests\$($f.Name)" }
 $testNames = @($programs.Keys | Where-Object { $_ -like 't_*' })
-$extraLibs = @{ 'xf_expfile' = @('-lbcrypt', '-lsynchronization'); 't_expfile' = @('-lbcrypt', '-lsynchronization') }
+$extraLibs = @{ 'xf_expfile' = @('-lbcrypt', '-lsynchronization'); 't_expfile' = @('-lbcrypt', '-lsynchronization')
+                'nc_tray' = @('-luser32', '-lgdi32', '-lshell32', '-mwindows', '-municode') }      # the notification-area tray (a GUI program)
 $alias = @{ 'test' = 't_engine'; 'canon' = 't_canon'; 'kvadv' = 't_kvadv'; 'tier' = 't_tier'; 'npzw' = 't_npzw'; 'ingest' = 't_ingest'; 'xfadv' = 't_xfadv' }
 # tests that need neither the model nor a generated file, with their arguments ({out} = a scratch folder under build\)
 $checkList = @(
