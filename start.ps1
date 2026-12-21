@@ -260,7 +260,7 @@ function Invoke-Local([string]$Url, [int]$TimeoutMs = 2000) {
 if ($Port -lt 1 -or $Port -gt 65534) { Stop-WithHint "-Port $Port is outside 1..65534." }
 if (-not $PrintOnly -and -not $Console -and -not (Test-PortFree $Port)) {
     $h = Invoke-Local "http://127.0.0.1:$Port/health"
-    if ($h.Status -eq 200 -and $h.Body -match '"status"\s*:\s*"ok"') {
+    if ($h.Status -eq 200 -and $h.Body -match '^\s*\{\s*"status"\s*:\s*"(ok|loading)"') {
         Write-Say "ChonkStream is already running at http://127.0.0.1:$Port/ (in another window). Opening the chat page." 'Green'
         if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$Port/" }
         exit 0
@@ -562,7 +562,8 @@ function Wait-Ready {
         if (((Get-Date) - $lastPoll).TotalSeconds -ge 2) {
             $lastPoll = Get-Date
             $h = Invoke-Local "http://127.0.0.1:$enginePort/health" 1500
-            if ($h.Status -eq 200) { return 'ready' }
+            # the engine answers while it loads: 200 with status loading (or error, just before it stops)
+            if ($h.Status -eq 200 -and $h.Body -notmatch '^\s*\{\s*"status"\s*:\s*"(loading|error)"') { return 'ready' }
         }
         if (Test-StopKey) { Write-Say "`nStopping before the model finished loading..." 'Yellow'; return 'stop' }
         Start-Sleep -Milliseconds 150

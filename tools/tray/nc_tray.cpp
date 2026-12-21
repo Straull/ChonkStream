@@ -280,6 +280,11 @@ Status g_status;
 Status poll_once() {
     Status s;
     HttpResult h = http_get(g_opt.port, "/health", 1500);
+    if (h.code == 200 && json_str(h.body, "status") == "loading") {      // the engine answers while it loads
+        s.st = State::Loading;
+        s.detail = wide(json_str(h.body, "phase"));
+        return s;
+    }
     if (h.code == 200) {
         s.st = json_true(h.body, "busy") ? State::Generating : State::Idle;
         if (s.st == State::Generating) s.detail = L"generating";
