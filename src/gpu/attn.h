@@ -130,7 +130,7 @@ dptr attn_qn_w(AttCore*);  dptr attn_qn_b(AttCore*);                      // dev
 void attn_step(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0);
 // Dynamic-pos0 B=1 entry point for CUDA Graph capture (no arr_grow, no attn_len mutation).
 int  attn_big_from(const AttCore*);
-void attn_step_dyn(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, dptr pos0_dev, bool sparse, bool big);
+void attn_step_dyn(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, dptr pos0_dev, bool sparse, bool big, int B = 1);
 void attn_advance_len(AttCore*, int pos0, int B);
 // Empty caches. With AttOpts::grow: releases every chunk but the first of each array (this waits for the queued
 // kernels, i.e. it syncs, when there is something to release).

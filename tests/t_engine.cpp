@@ -1958,6 +1958,108 @@ static void test_step_batch(const std::string& root) {
             e0.set_provider(nullptr); e1.set_provider(nullptr);
             check(bad == 0, "rollback %s a=%d: %d of 3 follow-up rows differ bit-for-bit", model, a, bad);
         }
+        // Regression test: enable_rollback=true WITH cuda_graph=true over >= 8 steps + step_batch + rollback
+        if (strcmp(model, "te_k") == 0) {
+            auto ropts = opts(false);
+            ropts.cuda_graph = true;
+            ropts.enable_rollback = true;
+            Engine e0(ck, opts(false)), e1(ck, ropts);
+            DirectOptions d; d.rule = GpuRule::EVEN;
+            DirectProvider p0(ck, d, e0.slab()), p1(ck, d, e1.slab());
+            e0.set_provider(&p0); e1.set_provider(&p1);
+            int bad = 0;
+            for (int t = 0; t < 10; t++) {
+                const int tok = ids[(size_t)t % ids.size()];
+                const f32* l0 = e0.step(tok, true);
+                const f32* l1 = e1.step(tok, true);
+                if (!l0 || !l1 || memcmp(l0, l1, (size_t)c.vocab * 4) != 0) bad++;
+            }
+            int bt[2] = {ids[10 % ids.size()], ids[11 % ids.size()]};
+            const f32* lout[4] = {};
+            e1.step_batch(bt, 2, true, false, 0.0f, nullptr, lout);
+            e1.rollback(11);
+            e0.step(bt[0], false);
+            const f32* f0 = e0.step(ids[12 % ids.size()], true);
+            const f32* f1 = e1.step(ids[12 % ids.size()], true);
+            if (!f0 || !f1 || memcmp(f0, f1, (size_t)c.vocab * 4) != 0) bad++;
+            e0.set_provider(nullptr); e1.set_provider(nullptr);
+            check(bad == 0, "rollback+cuda_graph %s (10 steps + B=2 + rollback): %d mismatches", model, bad);
+        }
+        // Regression test: keep_hidden (via enable_rollback or option) keeps hidden_dev(0) bit-identical on step(tok, false)
+        {
+            auto hopts = opts(false);
+            hopts.keep_hidden = true;
+            Engine e0(ck, opts(false)), e1(ck, hopts);
+            DirectOptions d; d.rule = GpuRule::EVEN;
+            DirectProvider p0(ck, d, e0.slab()), p1(ck, d, e1.slab());
+            e0.set_provider(&p0); e1.set_provider(&p1);
+            std::vector<f32> h0((size_t)c.dim), h1((size_t)c.dim);
+            int bad = 0;
+            for (int t = 0; t < 6; t++) {
+                const int tok = ids[(size_t)t % ids.size()];
+                e0.step(tok, true);
+                e1.step(tok, false);
+                gpu::download(h0.data(), e0.hidden_dev(0), (size_t)c.dim * sizeof(f32));
+                gpu::download(h1.data(), e1.hidden_dev(0), (size_t)c.dim * sizeof(f32));
+                if (memcmp(h0.data(), h1.data(), (size_t)c.dim * sizeof(f32)) != 0) bad++;
+            }
+            e0.set_provider(nullptr); e1.set_provider(nullptr);
+            check(bad == 0, "keep_hidden %s: %d of 6 step(false) hidden vectors differ bit-for-bit", model, bad);
+            // Also verify enable_rollback() sets keep_hidden implicitly
+            Engine e2(ck, opts(false)), e3(ck, opts(false));
+            e3.enable_rollback();
+            DirectProvider p2(ck, d, e2.slab()), p3(ck, d, e3.slab());
+            e2.set_provider(&p2); e3.set_provider(&p3);
+            int bad2 = 0;
+            for (int t = 0; t < 4; t++) {
+                const int tok = ids[(size_t)t % ids.size()];
+                e2.step(tok, true);
+                e3.step(tok, false);
+                gpu::download(h0.data(), e2.hidden_dev(0), (size_t)c.dim * sizeof(f32));
+                gpu::download(h1.data(), e3.hidden_dev(0), (size_t)c.dim * sizeof(f32));
+                if (memcmp(h0.data(), h1.data(), (size_t)c.dim * sizeof(f32)) != 0) bad2++;
+            }
+            e2.set_provider(nullptr); e3.set_provider(nullptr);
+            check(bad2 == 0, "enable_rollback implicit keep_hidden %s: %d of 4 hidden vectors differ", model, bad2);
+        }
+        // Regression test: step_batch(B=2,3,4) WITH cuda_graph=true AND enable_rollback=true (+ rollback + sparse on te_k)
+        for (int B : {2, 3, 4}) {
+            auto gopts = opts(true);
+            gopts.enable_rollback = true;
+            Engine e0(ck, opts(false)), e1(ck, gopts);
+            DirectOptions d; d.rule = GpuRule::EVEN;
+            DirectProvider p0(ck, d, e0.slab()), p1(ck, d, e1.slab());
+            e0.set_provider(&p0); e1.set_provider(&p1);
+            int bad = 0, rows = 0;
+            // Run 2 warmup B=1 steps, then B-sized batches covering dense + sparse boundary (te_k topk=8)
+            for (int t = 0; t < 2; t++) {
+                e0.step(ids[t], false);
+                e1.step(ids[t], false);
+            }
+            for (size_t pos = 2; pos + (size_t)B <= ids.size(); pos += (size_t)B) {
+                const f32* lout[4] = {};
+                e1.step_batch(ids.data() + pos, B, true, false, 0.0f, nullptr, lout);
+                for (int b = 0; b < B; b++) {
+                    const f32* l0 = e0.step(ids[pos + (size_t)b], true);
+                    rows++;
+                    if (!l0 || !lout[b] || memcmp(l0, lout[b], (size_t)c.vocab * 4) != 0) bad++;
+                }
+            }
+            // Extra batch + rollback + follow-up step to ensure graph launch keeps ring state exact
+            const int cur_p = e1.pos();
+            if (cur_p + B + 2 < 40) {
+                int bt[4] = {1 % c.vocab, 3 % c.vocab, 5 % c.vocab, 7 % c.vocab};
+                const f32* lout[4] = {};
+                e1.step_batch(bt, B, true, false, 0.0f, nullptr, lout);
+                e1.rollback(cur_p + 1);
+                e0.step(bt[0], false);
+                const f32* f0 = e0.step(2 % c.vocab, true);
+                const f32* f1 = e1.step(2 % c.vocab, true);
+                if (!f0 || !f1 || memcmp(f0, f1, (size_t)c.vocab * 4) != 0) bad++;
+            }
+            e0.set_provider(nullptr); e1.set_provider(nullptr);
+            check(bad == 0 && rows > 0, "step_batch+cuda_graph+rollback %s B=%d: %d of %d rows differ bit-for-bit", model, B, bad, rows);
+        }
     }
 }
 

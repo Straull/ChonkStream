@@ -816,6 +816,7 @@ struct Tiers::Impl {
         for (int s = 0; s < n_ram; s++) {
             const i32 g = ram_owner[(size_t)s];
             if (g < 0 || ram_pin[(size_t)s] == epoch || ram_pf[(size_t)s] == PF_FRESH || tier[(size_t)g] != RAM || ram_prot[(size_t)s]) continue;
+            if (opt.mtp_ord >= 0 && g / n_exp == opt.mtp_ord && n_ram >= 4 * n_exp) continue;
             const f32 h = heat[(size_t)g];
             if ((int)cand.size() == need && !(h < worst)) continue;
             auto it = std::upper_bound(cand.begin(), cand.end(), std::make_pair(h, s));
@@ -1230,7 +1231,7 @@ void Tiers::load_initial() {
     else std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return I.total[(size_t)a] > I.total[(size_t)b]; });
     std::vector<int> vram_order, ram_order;
     const int nv = std::min(I.n_vram, I.n), nr = std::min(I.n_ram, I.n - nv);
-    const int mtp_cap = (I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots > 0) ? I.opt.mtp_max_vram_slots : nv;
+    const int mtp_cap = (I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots >= 0) ? I.opt.mtp_max_vram_slots : nv;
     int mtp_nv = 0;
     for (int g : order) {
         const bool is_mtp = I.opt.mtp_ord >= 0 && (g / I.n_exp == I.opt.mtp_ord);
@@ -1242,20 +1243,21 @@ void Tiers::load_initial() {
         }
     }
     if (I.opt.mtp_ord >= 0 && I.opt.mtp_init_ram > 0 && nr > 0) {
-        u64 mtp_tot = 0;
-        const int base = I.opt.mtp_ord * I.n_exp;
-        for (int e = 0; e < I.n_exp; e++) mtp_tot += I.total[(size_t)(base + e)];
-        if (mtp_tot == 0) {
-            int want = std::min({I.opt.mtp_init_ram, nr / 16, I.n_exp});
-            int have = 0;
-            for (int g : ram_order) if (g / I.n_exp == I.opt.mtp_ord) have++;
+        const int want = std::min({I.opt.mtp_init_ram, nr / 8, I.n_exp});
+        int have = 0;
+        std::vector<u8> placed((size_t)I.n, 0);
+        for (int g : vram_order) placed[(size_t)g] = 1;
+        for (int g : ram_order) {
+            placed[(size_t)g] = 1;
+            if (g / I.n_exp == I.opt.mtp_ord) have++;
+        }
+        if (have < want) {
             std::vector<int> extra;
-            for (int e = 0; e < I.n_exp && have + (int)extra.size() < want; e++) {
-                const int g = base + e;
-                bool in_v = false, in_r = false;
-                for (int x : vram_order) if (x == g) { in_v = true; break; }
-                for (int x : ram_order) if (x == g) { in_r = true; break; }
-                if (!in_v && !in_r) extra.push_back(g);
+            extra.reserve((size_t)(want - have));
+            for (int g : order) {
+                if (g / I.n_exp != I.opt.mtp_ord || placed[(size_t)g]) continue;
+                extra.push_back(g);
+                if (have + (int)extra.size() >= want) break;
             }
             size_t rep = ram_order.size();
             for (int g : extra) {
@@ -2045,7 +2047,7 @@ int Tiers::rebalance(int max_moves) {
     for (; moves < max_moves; moves++) {
         int ps = -1;
         f32 ph = -1.0f;
-        const bool mtp_cap_hit0 = I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots > 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
+        const bool mtp_cap_hit0 = I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots >= 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
         f32 mtp_vh0 = 0;
         const int mtp_vs0 = mtp_cap_hit0 ? I.coldest_vram_mtp(&mtp_vh0) : -1;
         const f32 mtp_thr0 = mtp_cap_hit0 ? (mtp_vs0 >= 0 ? I.opt.promote_ratio * mtp_vh0 + I.opt.promote_margin * (f32)I.inc : 1e30f) : 0.0f;
@@ -2058,7 +2060,7 @@ int Tiers::rebalance(int max_moves) {
         if (ps < 0) break;
         const int p = I.ram_owner[(size_t)ps];
         const bool p_mtp = I.opt.mtp_ord >= 0 && (p / I.n_exp == I.opt.mtp_ord);
-        const bool mtp_cap_hit = p_mtp && I.opt.mtp_max_vram_slots > 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
+        const bool mtp_cap_hit = p_mtp && I.opt.mtp_max_vram_slots >= 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
         auto leave_ram = [&] {                                    // P leaves its RAM slot: a prefetched, unused P counts as used
             if (!I.ram_pf[(size_t)ps]) return;
             if (I.ram_pf[(size_t)ps] == PF_FRESH) { I.pf_fresh--; I.pf_live_remove(p); }
@@ -2130,7 +2132,7 @@ int Tiers::promote_async(int prepare) {
         const f32 ph = I.heat[(size_t)p];
         if (I.n_vram == 0) { I.promo_cancel(j); continue; }                 // the slab was handed over meanwhile
         const bool p_mtp = I.opt.mtp_ord >= 0 && (p / I.n_exp == I.opt.mtp_ord);
-        const bool mtp_cap_hit = p_mtp && I.opt.mtp_max_vram_slots > 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
+        const bool mtp_cap_hit = p_mtp && I.opt.mtp_max_vram_slots >= 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
         if (j->fill) {                                                      // refill_vram from the SSD: a free slot only
             if (mtp_cap_hit || I.tier[(size_t)p] != T_FILLING || I.vram_free.empty()) { I.promo_cancel(j); continue; }   // routed meanwhile / no slot
             const int vs = I.vram_free.back();
@@ -2203,7 +2205,7 @@ int Tiers::promote_async(int prepare) {
         const int vs = n_free_v > 0 ? -1 : I.coldest_vram(&vh);
         if (n_free_v > 0 || vs >= 0) {
             const f32 thr = n_free_v > 0 ? 0.0f : I.opt.promote_ratio * vh + I.opt.promote_margin * (f32)I.inc;
-            const bool mtp_cap_hit = I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots > 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
+            const bool mtp_cap_hit = I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots >= 0 && I.mtp_vram_count() >= I.opt.mtp_max_vram_slots;
             f32 mtp_vh = 0;
             const int mtp_vs = mtp_cap_hit ? I.coldest_vram_mtp(&mtp_vh) : -1;
             const f32 mtp_thr = mtp_cap_hit ? (mtp_vs >= 0 ? I.opt.promote_ratio * mtp_vh + I.opt.promote_margin * (f32)I.inc : 1e30f) : thr;
@@ -2254,7 +2256,7 @@ int Tiers::refill_vram(int max_prepare, bool ingest) {
     if (n_free <= 0) return 0;
     const int want = std::min(n_free, max_prepare);
     const int mtp_cur = I.mtp_vram_count();
-    int mtp_room = (I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots > 0) ? std::max(0, I.opt.mtp_max_vram_slots - mtp_cur) : want;
+    int mtp_room = (I.opt.mtp_ord >= 0 && I.opt.mtp_max_vram_slots >= 0) ? std::max(0, I.opt.mtp_max_vram_slots - mtp_cur) : want;
     for (const auto& j : I.promos)
         if (j->state == PR_PREP && I.opt.mtp_ord >= 0 && j->p / I.n_exp == I.opt.mtp_ord) mtp_room = std::max(0, mtp_room - 1);
     std::vector<std::pair<f32, int>> best;                                    // (heat, g), descending, at most `want`

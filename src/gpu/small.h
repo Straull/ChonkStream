@@ -40,6 +40,8 @@ void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr g
 struct DynMoe { u32 mask; f32 w[32]; };
 void moe_sum_rmsnorm_dyn(dptr yg, dptr yc, dptr dyn_moe_dev, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps);
 void moe_sum_rmsnorm_batch(dptr yg, dptr yc, const u32* gpu_masks, const f32* w_all, int B, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps);
+struct DynMoeBatch { u32 mask[4]; f32 w[4][32]; };
+void moe_sum_rmsnorm_batch_dyn(dptr yg, dptr yc, dptr dyn_ptr, int B, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps);
 
 // Start of a token. Replaces   streams_init(S, e, B, H) ; residual(S, B, H, 0, 0, 0, 0, reads, n_reads, eps)
 // by one launch: S[b][s][c] = e[b][c] for s = 0..2, then the n_reads (0..4) reads of linear.h's residual() taken from

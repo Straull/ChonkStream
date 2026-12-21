@@ -439,12 +439,10 @@ struct PairListYG {
     unsigned char tok[MAXP][4];
 };
 
-extern "C" __global__ void __launch_bounds__(32) ey_p1_grp(PairListYG pl, const float* __restrict__ r, int r_stride,
-                                                           float* __restrict__ g, float tc, float clamp) {
-    __shared__ int sdE[4][3][4][32];
-    __shared__ int sdO[4][3][4][32];
-    __shared__ float shs[4][32];
-    __shared__ float2 red[4][RU1][32];
+template <int MAXM>
+__device__ __forceinline__ void ey_p1_grp_impl(PairListYG pl, const float* __restrict__ r, int r_stride,
+                                               float* __restrict__ g, float tc, float clamp) {
+    __shared__ float2 red[MAXM][RU1][32];
     const int lane = threadIdx.x;
     const int p = blockIdx.x / NBLK1, rg = blockIdx.x - p * NBLK1;
     const int m = (int)pl.m[p];
@@ -452,6 +450,8 @@ extern "C" __global__ void __launch_bounds__(32) ey_p1_grp(PairListYG pl, const 
     const unsigned char* W = (const unsigned char*)pl.rec[p];
     const unsigned char* S = W + W1S_OFF;
     const bool active = lane < NB1;
+    int dE[MAXM][3][4], dO[MAXM][3][4];
+    float hs[MAXM];
     for (int j = 0; j < m; ++j) {
         if (active) {
             const float* rj = r + (size_t)pl.tok[p][j] * (size_t)r_stride + 32 * lane;
@@ -474,13 +474,15 @@ extern "C" __global__ void __launch_bounds__(32) ey_p1_grp(PairListYG pl, const 
             }
             for (int t = 0; t < 3; ++t)
                 for (int q = 0; q < 4; ++q) {
-                    sdE[j][t][q][lane] = (int)((u32)(d[t][8 * q] & 255) | ((u32)(d[t][8 * q + 2] & 255) << 8) | ((u32)(d[t][8 * q + 4] & 255) << 16) | ((u32)(d[t][8 * q + 6] & 255) << 24));
-                    sdO[j][t][q][lane] = (int)((u32)(d[t][8 * q + 1] & 255) | ((u32)(d[t][8 * q + 3] & 255) << 8) | ((u32)(d[t][8 * q + 5] & 255) << 16) | ((u32)(d[t][8 * q + 7] & 255) << 24));
+                    dE[j][t][q] = (int)((u32)(d[t][8 * q] & 255) | ((u32)(d[t][8 * q + 2] & 255) << 8) | ((u32)(d[t][8 * q + 4] & 255) << 16) | ((u32)(d[t][8 * q + 6] & 255) << 24));
+                    dO[j][t][q] = (int)((u32)(d[t][8 * q + 1] & 255) | ((u32)(d[t][8 * q + 3] & 255) << 8) | ((u32)(d[t][8 * q + 5] & 255) << 16) | ((u32)(d[t][8 * q + 7] & 255) << 24));
                 }
-            shs[j][lane] = pow2f(-k - 1);
+            hs[j] = pow2f(-k - 1);
+        } else {
+            for (int t = 0; t < 3; ++t) for (int q = 0; q < 4; ++q) { dE[j][t][q] = 0; dO[j][t][q] = 0; }
+            hs[j] = 0.0f;
         }
     }
-    __syncwarp();
     const int r0 = rg * R1, rn = min(R1, HIDDEN - r0);
     for (int rl = 0; rl < rn; rl += RU1) {
         uint4 wa[RU1]; u32 ws[RU1];
@@ -506,12 +508,12 @@ extern "C" __global__ void __launch_bounds__(32) ey_p1_grp(PairListYG pl, const 
                 if (active) {
                     int D0 = 0, D1 = 0, D2 = 0;
                     for (int q = 0; q < 4; ++q) {
-                        D0 = __dp4a(eq[q], sdE[j][0][q][lane], D0); D0 = __dp4a(oq[q], sdO[j][0][q][lane], D0);
-                        D1 = __dp4a(eq[q], sdE[j][1][q][lane], D1); D1 = __dp4a(oq[q], sdO[j][1][q][lane], D1);
-                        D2 = __dp4a(eq[q], sdE[j][2][q][lane], D2); D2 = __dp4a(oq[q], sdO[j][2][q][lane], D2);
+                        D0 = __dp4a(eq[q], dE[j][0][q], D0); D0 = __dp4a(oq[q], dO[j][0][q], D0);
+                        D1 = __dp4a(eq[q], dE[j][1][q], D1); D1 = __dp4a(oq[q], dO[j][1][q], D1);
+                        D2 = __dp4a(eq[q], dE[j][2][q], D2); D2 = __dp4a(oq[q], dO[j][2][q], D2);
                     }
                     const float f = __fmaf_rn(__int2float_rn(D2), 65536.0f, __int2float_rn(256 * D1 + D0));
-                    a = __fmul_rn(f, shs[j][lane]);
+                    a = __fmul_rn(f, hs[j]);
                 }
                 red[j][u][lane] = make_float2(a, s);
             }
@@ -527,9 +529,18 @@ extern "C" __global__ void __launch_bounds__(32) ey_p1_grp(PairListYG pl, const 
         __syncwarp();
     }
 }
+extern "C" __global__ void __launch_bounds__(32) ey_p1_grp2(PairListYG pl, const float* __restrict__ r, int r_stride,
+                                                            float* __restrict__ g, float tc, float clamp) {
+    ey_p1_grp_impl<2>(pl, r, r_stride, g, tc, clamp);
+}
+extern "C" __global__ void __launch_bounds__(32) ey_p1_grp4(PairListYG pl, const float* __restrict__ r, int r_stride,
+                                                            float* __restrict__ g, float tc, float clamp) {
+    ey_p1_grp_impl<4>(pl, r, r_stride, g, tc, clamp);
+}
 
-extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_p2_grp(PairListYG pl, const float* __restrict__ g, float* __restrict__ Y) {
-    __shared__ float red[4][R2][NT2];
+template <int MAXM>
+__device__ __forceinline__ void ey_p2_grp_impl(PairListYG pl, const float* __restrict__ g, float* __restrict__ Y) {
+    __shared__ float red[MAXM][R2][NT2];
     const int tid = threadIdx.x, lane = tid & 31;
     const int p = blockIdx.x / NBLK2, rg = blockIdx.x - p * NBLK2;
     const int m = (int)pl.m[p];
@@ -537,6 +548,7 @@ extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_p2_grp(PairListYG pl, 
     const unsigned char* W = (const unsigned char*)pl.rec[p] + W2_OFF;
     const unsigned char* S = (const unsigned char*)pl.rec[p] + W2S_OFF;
     const bool inb = tid < NB2;
+    float hr[MAXM][32];
     unsigned act_mask = 0u;
     if (inb) {
         for (int j = 0; j < m; ++j) {
@@ -544,6 +556,7 @@ extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_p2_grp(PairListYG pl, 
             bool aj = false;
             for (int i = 0; i < 8; ++i) {
                 const float4 v = hp[i];
+                hr[j][4 * i] = v.x; hr[j][4 * i + 1] = v.y; hr[j][4 * i + 2] = v.z; hr[j][4 * i + 3] = v.w;
                 aj |= (v.x != 0.0f) | (v.y != 0.0f) | (v.z != 0.0f) | (v.w != 0.0f);
             }
             if (aj) act_mask |= (1u << j);
@@ -567,12 +580,8 @@ extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_p2_grp(PairListYG pl, 
                 float lo = 0.0f;
                 if (lj) {
                     const u32 wq[4] = {wa[u].x, wa[u].y, wa[u].z, wa[u].w};
-                    const float4* hp = (const float4*)(g + (size_t)(goff + j) * HIDDEN + 32 * tid);
-                    for (int q = 0; q < 4; ++q) {
-                        const float4 v0 = hp[2 * q], v1 = hp[2 * q + 1];
-                        const float hv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-                        for (int k = 0; k < 8; ++k) lo = __fadd_rn(lo, __fmul_rn(dec_exact(wq[q], k), hv[k]));
-                    }
+                    for (int q = 0; q < 4; ++q)
+                        for (int k = 0; k < 8; ++k) lo = __fadd_rn(lo, __fmul_rn(dec_exact(wq[q], k), hr[j][8 * q + k]));
                 }
                 const float lo_o = __shfl_down_sync(FULL, lo, 1);
                 const float sl_o = __shfl_down_sync(FULL, sl, 1);
@@ -595,6 +604,12 @@ extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_p2_grp(PairListYG pl, 
         }
     }
 }
+extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_p2_grp2(PairListYG pl, const float* __restrict__ g, float* __restrict__ Y) {
+    ey_p2_grp_impl<2>(pl, g, Y);
+}
+extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_p2_grp4(PairListYG pl, const float* __restrict__ g, float* __restrict__ Y) {
+    ey_p2_grp_impl<4>(pl, g, Y);
+}
 )KS";
 
 // --------------------------------------------------------------------------------------------- host side
@@ -615,7 +630,7 @@ struct ExpertSlab {
     u32 nblk1 = 0, nblk2 = 0, t1 = 0, t2 = 0;
     ExpertTune tune;
     // canonical kernels, compiled on first use
-    Fn y1 = nullptr, y2 = nullptr, yg1 = nullptr, yg2 = nullptr;
+    Fn y1 = nullptr, y2 = nullptr, yg1_m2 = nullptr, yg2_m2 = nullptr, yg1_m4 = nullptr, yg2_m4 = nullptr;
     u32 ynblk1 = 0, ynblk2 = 0, yt2 = 0;
     size_t ypl_bytes = 0, ygpl_bytes = 0;
     std::vector<u64> yplbuf, ygplbuf;
@@ -877,8 +892,10 @@ static void y_init(ExpertSlab* s) {
     Module* m = compile("experty", EXPERTY_KSRC, defs);
     s->y1 = function(m, "ey_p1");
     s->y2 = function(m, "ey_p2");
-    s->yg1 = function(m, "ey_p1_grp");
-    s->yg2 = function(m, "ey_p2_grp");
+    s->yg1_m2 = function(m, "ey_p1_grp2");
+    s->yg2_m2 = function(m, "ey_p2_grp2");
+    s->yg1_m4 = function(m, "ey_p1_grp4");
+    s->yg2_m4 = function(m, "ey_p2_grp4");
     // PairListYG: u64 rec[maxp], u16 g_off[maxp], u16 row[maxp][4], u8 m[maxp], u8 tok[maxp][4]
     s->ygpl_bytes = ((size_t)s->maxp * (8 + 2 + 8 + 1 + 4) + 7) & ~(size_t)7;
     s->ygplbuf.assign(s->ygpl_bytes / 8, 0);
@@ -927,13 +944,14 @@ void experts_run_y_batch(ExpertSlab* s, dptr r, int r_stride_floats, dptr Y, int
     u16* row = g_off + s->maxp;
     u8* mm = (u8*)(row + (size_t)s->maxp * 4);
     u8* tok = mm + s->maxp;
-    int off = 0;
+    int off = 0, max_m = 1;
     for (int p = 0; p < n_groups; p++) {
         const ExpertYGroup& g = groups[p];
         if (g.slot < 0 || g.slot >= s->n_slots) die("experts_run_y_batch: group %d slot %d out of range", p, g.slot);
         if (!s->filled[g.slot]) die("experts_run_y_batch: group %d slot %d not filled", p, g.slot);
         if (g.m < 1 || g.m > 4) die("experts_run_y_batch: group %d m=%d out of range 1..4", p, g.m);
         if (off + g.m > s->maxp) die("experts_run_y_batch: total pairs exceed maxp (%d)", s->maxp);
+        if (g.m > max_m) max_m = g.m;
         rec[p] = slab_slot_ptr(s, g.slot);
         g_off[p] = (u16)off;
         mm[p] = (u8)g.m;
@@ -946,9 +964,9 @@ void experts_run_y_batch(ExpertSlab* s, dptr r, int r_stride_floats, dptr Y, int
     f32 tc = 2.0f / clamp;
     void* plarg = raw;
     void* a1[] = {plarg, &r, &r_stride_floats, &s->g, &tc, &clamp};
-    launch(s->yg1, (u32)n_groups * s->ynblk1, 1, 1, 32, 1, 1, 0, a1);
+    launch(max_m <= 2 ? s->yg1_m2 : s->yg1_m4, (u32)n_groups * s->ynblk1, 1, 1, 32, 1, 1, 0, a1);
     void* a2[] = {plarg, &s->g, &Y};
-    launch(s->yg2, (u32)n_groups * s->ynblk2, 1, 1, s->yt2, 1, 1, 0, a2);
+    launch(max_m <= 2 ? s->yg2_m2 : s->yg2_m4, (u32)n_groups * s->ynblk2, 1, 1, s->yt2, 1, 1, 0, a2);
 }
 
 } // namespace nc::gpu

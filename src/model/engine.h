@@ -120,6 +120,7 @@ struct EngineOptions {
     bool head_split = true;    // 2-pass exact Split-p12 output head (Phase 2.2)
     bool l3_warm = false;      // 3D V-Cache L3 pre-warming of predicted RAM experts during sync_a (Phase 2.3; opt-in)
     bool enable_rollback = false; // Phase 3.3: allocate O(1) GDP rollback ring before slab_create
+    bool keep_hidden = false;  // always compute m.h on step(..., false) for MTP
     // reset() grows the expert slab back towards its initial size when VRAM is free again (regrow_slab)
     bool regrow = true;
 };

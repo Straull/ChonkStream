@@ -1508,9 +1508,8 @@ extern "C" __global__ void __launch_bounds__(256) sh_finalize_dyn(const unsigned
 #define SH_W4C_B(D, cw, col) { \
     const float f0 = D(byte_at(cw, 0), Eb), f1 = D(byte_at(cw, 1), Eb), f2 = D(byte_at(cw, 2), Eb), f3 = D(byte_at(cw, 3), Eb); \
     for (int b = 0; b < BX; ++b) { \
-        const float* xb = x + (size_t)b * cols + 32 * tid + (col); \
-        p[b][0] = fmaf(f0, xb[0], p[b][0]); p[b][1] = fmaf(f1, xb[1], p[b][1]); \
-        p[b][2] = fmaf(f2, xb[2], p[b][2]); p[b][3] = fmaf(f3, xb[3], p[b][3]); \
+        p[b][0] = fmaf(f0, xr[b][(col)],     p[b][0]); p[b][1] = fmaf(f1, xr[b][(col) + 1], p[b][1]); \
+        p[b][2] = fmaf(f2, xr[b][(col) + 2], p[b][2]); p[b][3] = fmaf(f3, xr[b][(col) + 3], p[b][3]); \
     } }
 #define SH_BLKC_B(D, a, b) { \
     SH_W4C_B(D, a.x, 0) SH_W4C_B(D, a.y, 4) SH_W4C_B(D, a.z, 8) SH_W4C_B(D, a.w, 12) \
@@ -1522,9 +1521,8 @@ extern "C" __global__ void __launch_bounds__(256) sh_finalize_dyn(const unsigned
     const float f2 = D(byte_at(cw, 2), ((nw) >> ((sft) +  8)) & 15u, Eb); \
     const float f3 = D(byte_at(cw, 3), ((nw) >> ((sft) + 12)) & 15u, Eb); \
     for (int b = 0; b < BX; ++b) { \
-        const float* xb = x + (size_t)b * cols + 32 * tid + (col); \
-        p[b][0] = fmaf(f0, xb[0], p[b][0]); p[b][1] = fmaf(f1, xb[1], p[b][1]); \
-        p[b][2] = fmaf(f2, xb[2], p[b][2]); p[b][3] = fmaf(f3, xb[3], p[b][3]); \
+        p[b][0] = fmaf(f0, xr[b][(col)],     p[b][0]); p[b][1] = fmaf(f1, xr[b][(col) + 1], p[b][1]); \
+        p[b][2] = fmaf(f2, xr[b][(col) + 2], p[b][2]); p[b][3] = fmaf(f3, xr[b][(col) + 3], p[b][3]); \
     } }
 #define SH_BLKF_B(D, a, b, n) { \
     SH_W4F_B(D, a.x, n.x,  0, 0)  SH_W4F_B(D, a.y, n.x, 16, 4) \
@@ -1541,6 +1539,7 @@ __device__ __forceinline__ void sh_pass1_b_impl(const unsigned char* __restrict_
     float* red = smem;                     // [BX * R1 * nw]
     float* xred = smem + BX * R1 * nw;     // [nw]
     const bool active = tid < nb;
+    float xr[BX][32];
     float h_norm[BX];
     for (int b = 0; b < BX; ++b) {
         float ss = 0.0f;
@@ -1548,8 +1547,11 @@ __device__ __forceinline__ void sh_pass1_b_impl(const unsigned char* __restrict_
             const float4* xp = (const float4*)(x + (size_t)b * cols + 32 * tid);
             for (int i = 0; i < 8; ++i) {
                 const float4 v = xp[i];
+                xr[b][4 * i] = v.x; xr[b][4 * i + 1] = v.y; xr[b][4 * i + 2] = v.z; xr[b][4 * i + 3] = v.w;
                 ss = fmaf(v.x, v.x, ss); ss = fmaf(v.y, v.y, ss); ss = fmaf(v.z, v.z, ss); ss = fmaf(v.w, v.w, ss);
             }
+        } else {
+            for (int i = 0; i < 32; ++i) xr[b][i] = 0.0f;
         }
         ss = wsum(ss);
         if (lane == 0) xred[warp] = ss;
@@ -1635,6 +1637,18 @@ __device__ __forceinline__ void sh_mv_b_impl(const unsigned char* __restrict__ A
     extern __shared__ float red[];         // [BX * R1 * nw]
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
     const bool active = tid < nb;
+    float xr[BX][32];
+    for (int b = 0; b < BX; ++b) {
+        if (active) {
+            const float4* xp = (const float4*)(x + (size_t)b * cols + 32 * tid);
+            for (int i = 0; i < 8; ++i) {
+                const float4 v = xp[i];
+                xr[b][4 * i] = v.x; xr[b][4 * i + 1] = v.y; xr[b][4 * i + 2] = v.z; xr[b][4 * i + 3] = v.w;
+            }
+        } else {
+            for (int i = 0; i < 32; ++i) xr[b][i] = 0.0f;
+        }
+    }
     const int r0 = blockIdx.x * R1;
     const int rn = min(R1, rows - r0);
     for (int rl = 0; rl < rn; rl += RU1) {
@@ -2234,6 +2248,41 @@ void split_head_cands_batch(const SplitHead* sh, dptr x, int B, f32 delta, const
         launch(sh->f_p2, 256u, 1, 1, sh->T, 1, 1, shmem2, a2);
         void* a3[] = {(void*)&sh->dSurvIds, (void*)&sh->dSurvVal, (void*)&sh->dSurvN, &delta, &out_b, &cap};
         launch(sh->f_fin, 1u, 1, 1, 256u, 1, 1, 0, a3);
+    }
+}
+
+void split_head_cands_batch_dyn(const SplitHead* sh, dptr x, int B, dptr delta_dev, const dptr* outs, int cap) {
+    if (!sh || !x || !delta_dev || !outs) die("split_head_cands_batch_dyn: null pointer");
+    if (B < 1 || B > 4) die("split_head_cands_batch_dyn: B = %d outside 1..4", B);
+    if (x & 15) die("split_head_cands_batch_dyn: x not 16-byte aligned");
+    if (B == 1) { split_head_cands_dyn(sh, x, delta_dev, outs[0], cap); return; }
+    if (!sh->dHiB) {
+        sh->dHiB = alloc((size_t)4 * (size_t)sh->rows * 4);
+        sh->dPmaxB = alloc((size_t)4 * (size_t)sh->grid1 * 4);
+    }
+    const u32 nw = sh->T / 32;
+    const u32 shmem1 = 4u * ((u32)B * (u32)kShR1 + 1u) * nw;
+    const u32 shmem2 = 4u * nw;
+    int g1 = (int)sh->grid1, gf = (int)sh->gridf;
+    dptr xp = sh->n_exc ? sh->dTab : 0;
+    void* a1[] = {(void*)&sh->dA, (void*)&sh->dEps, &x, (void*)&sh->dHiB, (void*)&sh->dPmaxB,
+                  (void*)&sh->rows, (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a};
+    launch(sh->f_p1b[B - 2], sh->grid1, 1, 1, sh->T, 1, 1, shmem1, a1);
+    for (int b = 0; b < B; b++) {
+        if (!outs[b]) die("split_head_cands_batch_dyn: null outs[%d]", b);
+        dptr hi_b = sh->dHiB + (dptr)((size_t)b * (size_t)sh->rows * 4);
+        dptr pm_b = sh->dPmaxB + (dptr)((size_t)b * (size_t)sh->grid1 * 4);
+        dptr x_b = x + (dptr)((size_t)b * (size_t)sh->cols * 4);
+        dptr out_b = outs[b];
+        void* af[] = {&hi_b, (void*)&sh->rows, &pm_b, &g1, &delta_dev, (void*)&sh->dCnt, (void*)&sh->dStage};
+        launch(sh->f_fltd, sh->gridf, 1, 1, 256u, 1, 1, 0, af);
+        void* ag[] = {(void*)&sh->dCnt, &gf, (void*)&sh->dStage, (void*)&sh->dSurvIds, (void*)&sh->dSurvN};
+        launch(sh->f_gat, sh->gridf, 1, 1, 256u, 1, 1, 0, ag);
+        void* a2[] = {(void*)&sh->dA, (void*)&sh->dB, &xp, (void*)&sh->dEnt, &x_b, (void*)&sh->dSurvIds, (void*)&sh->dSurvN, (void*)&sh->dSurvVal,
+                      (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a, (void*)&sh->rb_b};
+        launch(sh->f_p2, 256u, 1, 1, sh->T, 1, 1, shmem2, a2);
+        void* a3[] = {(void*)&sh->dSurvIds, (void*)&sh->dSurvVal, (void*)&sh->dSurvN, &delta_dev, &out_b, &cap};
+        launch(sh->f_find, 1u, 1, 1, 256u, 1, 1, 0, a3);
     }
 }
 

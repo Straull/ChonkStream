@@ -177,6 +177,7 @@ void       split_head_mv_batch(const SplitHead* sh, dptr x, int B, dptr y);
 void       split_head_cands(const SplitHead* sh, dptr x, f32 delta, dptr out, int cap);
 void       split_head_cands_dyn(const SplitHead* sh, dptr x, dptr delta_dev, dptr out, int cap);
 void       split_head_cands_batch(const SplitHead* sh, dptr x, int B, f32 delta, const dptr* outs, int cap);
+void       split_head_cands_batch_dyn(const SplitHead* sh, dptr x, int B, dptr delta_dev, const dptr* outs, int cap);
 void       split_head_draft_argmax(const SplitHead* sh, dptr x, dptr out3); // writes {idx, max_bits, prob_bits} (Pass 1 only)
 
 // ---- 4-bit symmetric draft head (Phase 3.4: --mtp-head int4 | short64k)

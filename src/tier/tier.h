@@ -287,8 +287,8 @@ struct TierOptions {
     std::string usage_path;          // persistent usage counts; "" = none
     int n_moe = 0;                   // MoE ordinals managed: 0 = cfg.n_moe (trunk only); cfg.n_moe + 1 adds the MTP block
     int mtp_ord = -1;                // >= 0: ordinal index of the MTP block (heat/slot cap + decay decoupling)
-    int mtp_max_vram_slots = 128;    // cap VRAM slots held by mtp_ord experts (0 = unlimited)
-    int mtp_init_ram = 256;          // when mtp_ord has 0 usage history, seed up to this many MTP experts in RAM
+    int mtp_max_vram_slots = 0;      // cap VRAM slots held by mtp_ord experts (-1 = unlimited, 0 = RAM only, >0 = cap)
+    int mtp_init_ram = 512;          // seed & pin up to min(mtp_init_ram, nr/8, n_exp) mtp_ord experts in RAM (pinned when n_ram >= 4*n_exp)
     f32 mtp_heat_scale = 0.5f;       // heat increment multiplier for mtp_ord experts
     bool lock_memory = true;         // pin the arena and the staging buffers in physical memory
     bool interleave = false;         // load_initial: ties (no usage file) interleaved across the ordinals instead of

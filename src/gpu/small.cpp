@@ -206,6 +206,13 @@ extern "C" __global__ void __launch_bounds__(1024) moes_batch(const float* yg, c
     const size_t ooff = (size_t)b * (size_t)n;
     moes_body(yg ? yg + yoff : 0, yc ? yc + yoff : 0, bm.mask[b], bm.w[b], k, g, z ? z + ooff : 0, y + ooff, n, eps);
 }
+extern "C" __global__ void __launch_bounds__(1024) moes_batch_dyn(const float* yg, const float* yc, const BatchMoe* bm, int k, const float* g, float* z,
+                                                                  float* y, int n, float eps) {
+    const int b = blockIdx.x;
+    const size_t yoff = (size_t)b * (size_t)k * (size_t)n;
+    const size_t ooff = (size_t)b * (size_t)n;
+    moes_body(yg ? yg + yoff : 0, yc ? yc + yoff : 0, bm->mask[b], bm->w[b], k, g, z ? z + ooff : 0, y + ooff, n, eps);
+}
 )KS";
 
 const char* HOST_SRC = R"KS(
@@ -443,7 +450,7 @@ void add_rmsnorm(dptr a, dptr b, dptr gain, dptr z_out, dptr y, int B, int n, f3
     launch(k.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
 }
 
-static std::vector<KeyFn> g_moes, g_moes_dyn, g_moes_batch;
+static std::vector<KeyFn> g_moes, g_moes_dyn, g_moes_batch, g_moes_batch_dyn;
 void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps) {
     if (n < 1 || n > kMaxWidth) die("moe_sum_rmsnorm: n = %d outside 1..%d", n, kMaxWidth);
     if (k < 0 || k > 32) die("moe_sum_rmsnorm: k = %d outside 0..32", k);
@@ -506,6 +513,21 @@ void moe_sum_rmsnorm_batch(dptr yg, dptr yc, const u32* gpu_masks, const f32* w_
         for (int i = 0; i < k; i++) bm.w[b][i] = w_all[(size_t)b * (size_t)k + i];
     }
     void* args[] = {&yg, &yc, &bm, &k, &gain, &z_out, &y, &n, &eps};
+    launch(kf.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
+}
+
+void moe_sum_rmsnorm_batch_dyn(dptr yg, dptr yc, dptr dyn_ptr, int B, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps) {
+    if (B < 1 || B > kMaxB) die("moe_sum_rmsnorm_batch_dyn: B = %d outside 1..%d", B, kMaxB);
+    if (n < 1 || n > kMaxWidth) die("moe_sum_rmsnorm_batch_dyn: n = %d outside 1..%d", n, kMaxWidth);
+    if (k < 0 || k > 32) die("moe_sum_rmsnorm_batch_dyn: k = %d outside 0..32", k);
+    if (!dyn_ptr || !y) die("moe_sum_rmsnorm_batch_dyn: null pointer");
+    const int T = nominal_threads(n);
+    const int per = (n + T - 1) / T;
+    const KeyFn* kfp = find_fn(g_moes_batch_dyn, per, 0, 0, 0);
+    if (!kfp) kfp = &get_fn(g_moes_batch_dyn, MOES_SRC, "moes_batch_dyn", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_moes_bd_p%d", per));
+    const KeyFn& kf = *kfp;
+    if (kf.maxt < T) die("moe_sum_rmsnorm_batch_dyn: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
+    void* args[] = {&yg, &yc, &dyn_ptr, &k, &gain, &z_out, &y, &n, &eps};
     launch(kf.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
 }
 

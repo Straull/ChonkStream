@@ -259,10 +259,10 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, int qstr, co
     }
 }
 
-extern "C" __global__ void gdp_step_verify(const float* __restrict__ qkvg, int qstr, const float* __restrict__ db, int dstr, float* __restrict__ y,
-                                           float* __restrict__ S_ring, size_t nS, int cur_s, float* __restrict__ hist_ring, int h_head,
-                                           const float* __restrict__ conv, const float* __restrict__ negA, const float* __restrict__ dtb,
-                                           const float* __restrict__ onorm, int B, float eps)
+__device__ __forceinline__ void gdp_step_verify_body(const float* __restrict__ qkvg, int qstr, const float* __restrict__ db, int dstr, float* __restrict__ y,
+                                                     float* __restrict__ S_ring, size_t nS, int cur_s, float* __restrict__ hist_ring, int h_head,
+                                                     const float* __restrict__ conv, const float* __restrict__ negA, const float* __restrict__ dtb,
+                                                     const float* __restrict__ onorm, int B, float eps)
 {
     const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = t % GTPR;
@@ -423,6 +423,18 @@ extern "C" __global__ void gdp_step_verify(const float* __restrict__ qkvg, int q
             hist_ring[(size_t)((h_head + b) & 7) * CTOT + c] = qkvg[(size_t)b * (size_t)qstr + c];
     }
 }
+extern "C" __global__ void gdp_step_verify(const float* __restrict__ qkvg, int qstr, const float* __restrict__ db, int dstr, float* __restrict__ y,
+                                           float* __restrict__ S_ring, size_t nS, int cur_s, float* __restrict__ hist_ring, int h_head,
+                                           const float* __restrict__ conv, const float* __restrict__ negA, const float* __restrict__ dtb,
+                                           const float* __restrict__ onorm, int B, float eps) {
+    gdp_step_verify_body(qkvg, qstr, db, dstr, y, S_ring, nS, cur_s, hist_ring, h_head, conv, negA, dtb, onorm, B, eps);
+}
+extern "C" __global__ void gdp_step_verify_dyn(const float* __restrict__ qkvg, int qstr, const float* __restrict__ db, int dstr, float* __restrict__ y,
+                                               float* __restrict__ S_ring, size_t nS, const int* __restrict__ ring_idx, float* __restrict__ hist_ring,
+                                               const float* __restrict__ conv, const float* __restrict__ negA, const float* __restrict__ dtb,
+                                               const float* __restrict__ onorm, int B, float eps) {
+    gdp_step_verify_body(qkvg, qstr, db, dstr, y, S_ring, nS, ring_idx[0], hist_ring, ring_idx[1], conv, negA, dtb, onorm, B, eps);
+}
 
 extern "C" __global__ void gdp_hist_unpack(const float* __restrict__ hist, float* __restrict__ hist_ring, int C, int wm1, int h_head) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -440,7 +452,7 @@ extern "C" __global__ void gdp_hist_pack(const float* __restrict__ hist_ring, fl
 
 struct GdpCore {
     GdpDims d;
-    Fn fn = nullptr, fn_verify = nullptr, fn_hunpack = nullptr, fn_hpack = nullptr;
+    Fn fn = nullptr, fn_verify = nullptr, fn_verify_dyn = nullptr, fn_hunpack = nullptr, fn_hpack = nullptr;
     int threads = 0;
     int tpr = 0, cpt = 0;                    // row split of gdp_step (prefill reuses it: same summation order)
     Fn pf_prep = nullptr, pf_scan = nullptr, pf_norm = nullptr, pf_hist = nullptr;   // compiled on first prefill
@@ -529,6 +541,7 @@ GdpCore* gdp_create_geo(const GdpDims& d, const std::vector<f32>& conv, const st
     Module* mod = gdp_module(d, T, tpr, cpt);
     g->fn = function(mod, "gdp_step");
     g->fn_verify = function(mod, "gdp_step_verify");
+    g->fn_verify_dyn = function(mod, "gdp_step_verify_dyn");
     g->fn_hunpack = function(mod, "gdp_hist_unpack");
     g->fn_hpack = function(mod, "gdp_hist_pack");
     g->nS = (size_t)d.heads * d.dv * d.dk;
@@ -583,6 +596,30 @@ void gdp_step_verify(GdpCore* g, dptr qkvg, int qstr, dptr db, int dstr, dptr y,
     f32 eps = g->d.norm_eps;
     launch1(g->fn_verify, (u32)g->d.heads, (u32)g->threads, qkvg, qstr, db, dstr, y, g->S_ring, g->nS, g->cur_s,
             g->hist_ring, g->h_head, g->conv, g->negA, g->dtb, g->onorm, B, eps);
+    g->cur_s = (g->cur_s + B) % 5;
+    g->h_head = (g->h_head + B) & 7;
+}
+
+void gdp_step_verify_strided_dyn(GdpCore* g, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B, dptr ring_idx_dev) {
+    if (!g->rb_on) die("gdp_step_verify_strided_dyn: rollback ring not enabled");
+    if (B < 1 || B > NC_MAX_B) die("gdp_step_verify_strided_dyn: B=%d outside 1..%d", B, NC_MAX_B);
+    if (!qkvg || !db || !y || !ring_idx_dev) die("gdp_step_verify_strided_dyn: null device pointer");
+    if (qstr < g->d.qkvg_cols() || dstr < g->d.db_cols())
+        die("gdp_step_verify_strided_dyn: invalid strides qstr=%d dstr=%d", qstr, dstr);
+    f32 eps = g->d.norm_eps;
+    launch1(g->fn_verify_dyn, (u32)g->d.heads, (u32)g->threads, qkvg, qstr, db, dstr, y, g->S_ring, g->nS, ring_idx_dev,
+            g->hist_ring, g->conv, g->negA, g->dtb, g->onorm, B, eps);
+}
+
+void gdp_ring_state(const GdpCore* g, int* cur_s, int* h_head) {
+    if (!g->rb_on) die("gdp_ring_state: rollback ring not enabled");
+    if (cur_s) *cur_s = g->cur_s;
+    if (h_head) *h_head = g->h_head;
+}
+
+void gdp_advance_ring(GdpCore* g, int B) {
+    if (!g->rb_on) die("gdp_advance_ring: rollback ring not enabled");
+    if (B < 0 || B > NC_MAX_B) die("gdp_advance_ring: B=%d outside 0..%d", B, NC_MAX_B);
     g->cur_s = (g->cur_s + B) % 5;
     g->h_head = (g->h_head + B) & 7;
 }

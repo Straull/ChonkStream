@@ -260,8 +260,8 @@ extern "C" __global__ void attn_append(const float* __restrict__ qkv, const floa
                                        unsigned* __restrict__ hist, int pos0, float eps) {
     attn_append_body(qkv, ikw, K, V, IK, knw, knb, hist, pos0, eps);
 }
-__device__ __forceinline__ void calc_jn(int pos0, int use_topk, int& J, int& nblk) {
-    const int Llast = pos0 + 1;
+__device__ __forceinline__ void calc_jn(int pos0, int B, int use_topk, int& J, int& nblk) {
+    const int Llast = pos0 + B;
     const int nmax = use_topk ? TOPK : Llast;
     int j = ((nmax + NBLK_TGT - 1) / NBLK_TGT + 7) / 8 * 8;
     if (j < 8) j = 8;
@@ -269,8 +269,8 @@ __device__ __forceinline__ void calc_jn(int pos0, int use_topk, int& J, int& nbl
     J = j;
     nblk = (nmax + j - 1) / j;
 }
-__device__ __forceinline__ int calc_sj(int pos0) {
-    const int Llast = pos0 + 1;
+__device__ __forceinline__ int calc_sj(int pos0, int B) {
+    const int Llast = pos0 + B;
     int sj = ((Llast + SBMAX - 1) / SBMAX + 7) / 8 * 8;
     return sj < 8 ? 8 : sj;
 }
@@ -392,7 +392,7 @@ extern "C" __global__ void attn_part_dyn(const float* __restrict__ qkv, const fl
                                          const int* __restrict__ pos0_ptr, int use_topk, float eps) {
     const int pos0 = *pos0_ptr;
     int J = 8, nblk = 1;
-    calc_jn(pos0, use_topk, J, nblk);
+    calc_jn(pos0, (int)gridDim.y, use_topk, J, nblk);
     attn_part_body(qkv, ikw, K, V, IK, knw, knb, sel, part, pos0, 0x7fffffff, J, nblk, eps);
 }
 
@@ -437,7 +437,7 @@ extern "C" __global__ void attn_comb(const float* __restrict__ part, float* __re
 extern "C" __global__ void attn_comb_dyn(const float* __restrict__ part, float* __restrict__ o, const int* __restrict__ pos0_ptr, int use_topk) {
     const int pos0 = *pos0_ptr;
     int J = 8, nblk = 1;
-    calc_jn(pos0, use_topk, J, nblk);
+    calc_jn(pos0, (int)gridDim.y, use_topk, J, nblk);
     attn_comb_body(part, o, pos0, J, use_topk);
 }
 
@@ -591,7 +591,7 @@ extern "C" __global__ void attn_score_dyn(const float* __restrict__ iq, const fl
                                           const cache_t* __restrict__ IK, float* __restrict__ score,
                                           unsigned* __restrict__ hist, const int* __restrict__ pos0_ptr, int maxctx) {
     const int pos0 = *pos0_ptr;
-    attn_score_body(iq, ikw, IK, score, hist, pos0, maxctx, calc_sj(pos0));
+    attn_score_body(iq, ikw, IK, score, hist, pos0, maxctx, calc_sj(pos0, (int)gridDim.y));
 }
 
 // Block i: the TOPK candidates of [0, L) with the highest score, ties -> lower index, written in ascending order.
@@ -742,7 +742,7 @@ extern "C" __global__ void attn_sel_hist(const float* __restrict__ score, unsign
 extern "C" __global__ void attn_sel_hist_dyn(const float* __restrict__ score, unsigned* __restrict__ hist, unsigned* __restrict__ st,
                                              const int* __restrict__ pos0_ptr, int maxctx, int level) {
     const int pos0 = *pos0_ptr;
-    attn_sel_hist_body(score, hist, st, pos0, maxctx, calc_sj(pos0), level);
+    attn_sel_hist_body(score, hist, st, pos0, maxctx, calc_sj(pos0, (int)gridDim.y), level);
 }
 
 __device__ __forceinline__ void attn_sel_count_body(const float* __restrict__ score, const unsigned* __restrict__ hist, unsigned* __restrict__ st,
@@ -783,7 +783,7 @@ extern "C" __global__ void attn_sel_count(const float* __restrict__ score, const
 extern "C" __global__ void attn_sel_count_dyn(const float* __restrict__ score, const unsigned* __restrict__ hist, unsigned* __restrict__ st,
                                               int* __restrict__ cntbuf, const int* __restrict__ pos0_ptr, int maxctx) {
     const int pos0 = *pos0_ptr;
-    attn_sel_count_body(score, hist, st, cntbuf, pos0, maxctx, calc_sj(pos0));
+    attn_sel_count_body(score, hist, st, cntbuf, pos0, maxctx, calc_sj(pos0, (int)gridDim.y));
 }
 
 __device__ __forceinline__ void attn_sel_write_body(const float* __restrict__ score, const unsigned* __restrict__ st,
@@ -837,7 +837,7 @@ extern "C" __global__ void attn_sel_write(const float* __restrict__ score, const
 extern "C" __global__ void attn_sel_write_dyn(const float* __restrict__ score, const unsigned* __restrict__ st,
                                               const int* __restrict__ cntbuf, int* __restrict__ sel, const int* __restrict__ pos0_ptr, int maxctx) {
     const int pos0 = *pos0_ptr;
-    attn_sel_write_body(score, st, cntbuf, sel, pos0, maxctx, calc_sj(pos0));
+    attn_sel_write_body(score, st, cntbuf, sel, pos0, maxctx, calc_sj(pos0, (int)gridDim.y));
 }
 )CUDA";
 
@@ -1201,44 +1201,45 @@ void attn_advance_len(AttCore* a, int pos0, int B) {
     a->len = pos0 + B;
 }
 
-void attn_step_dyn(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, dptr pos0_dev, bool sparse, bool big) {
+void attn_step_dyn(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, dptr pos0_dev, bool sparse, bool big, int B) {
     const AttDims& d = a->d;
     AttShared* s = a->sh;
     if (!qkv || !ikw || !o || !pos0_dev) die("attn_step_dyn: null device pointer");
+    if (B < 1 || B > NC_MAX_B) die("attn_step_dyn: B=%d outside 1..%d", B, NC_MAX_B);
     f32 eps = d.idx_eps;
     dptr nohist = 0;
     if (!sparse) {
         dptr sel = 0;
-        launch1(s->append_dyn, 1u, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, nohist, pos0_dev, eps);
+        launch1(s->append_dyn, (u32)B, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, nohist, pos0_dev, eps);
         int use_topk = 0;
         void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0_dev, &use_topk, &eps};
-        launch(s->part_dyn, (u32)s->nblkmax, 1, 1, ATT_THREADS, 1, 1, 0, args);
+        launch(s->part_dyn, (u32)s->nblkmax, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
         void* cargs[] = {&s->dpart, &o, &pos0_dev, &use_topk};
-        launch(s->comb_dyn, (u32)d.heads, 1, 1, ATT_THREADS, 1, 1, 0, cargs);
+        launch(s->comb_dyn, (u32)d.heads, (u32)B, 1, ATT_THREADS, 1, 1, 0, cargs);
     } else {
         if (!iq) die("attn_step_dyn: sparse regime needs iq != 0");
         dptr hist = big ? s->dhist : 0;
-        launch1(s->append_dyn, 1u, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, hist, pos0_dev, eps);
+        launch1(s->append_dyn, (u32)B, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, hist, pos0_dev, eps);
         int maxctx = a->max_ctx;
         void* sargs[] = {&iq, &ikw, &a->IK, &s->dscore, &hist, &pos0_dev, &maxctx};
-        launch(s->score_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, sargs);
+        launch(s->score_dyn, (u32)SBMAX, (u32)B, 1, ATT_THREADS, 1, 1, 0, sargs);
         if (!big) {
-            launch1(s->select_dyn, 1u, (u32)SEL_THREADS, s->dscore, s->dsel, pos0_dev, maxctx);
+            launch1(s->select_dyn, (u32)B, (u32)SEL_THREADS, s->dscore, s->dsel, pos0_dev, maxctx);
         } else {
             for (int level = 2; level <= 3; level++) {
                 void* hargs[] = {&s->dscore, &s->dhist, &s->dst, &pos0_dev, &maxctx, &level};
-                launch(s->sel_hist_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, hargs);
+                launch(s->sel_hist_dyn, (u32)SBMAX, (u32)B, 1, ATT_THREADS, 1, 1, 0, hargs);
             }
             void* kargs[] = {&s->dscore, &s->dhist, &s->dst, &s->dcnt, &pos0_dev, &maxctx};
-            launch(s->sel_count_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, kargs);
+            launch(s->sel_count_dyn, (u32)SBMAX, (u32)B, 1, ATT_THREADS, 1, 1, 0, kargs);
             void* wargs[] = {&s->dscore, &s->dst, &s->dcnt, &s->dsel, &pos0_dev, &maxctx};
-            launch(s->sel_write_dyn, (u32)SBMAX, 1, 1, ATT_THREADS, 1, 1, 0, wargs);
+            launch(s->sel_write_dyn, (u32)SBMAX, (u32)B, 1, ATT_THREADS, 1, 1, 0, wargs);
         }
         int use_topk = 1;
         void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &s->dsel, &s->dpart, &pos0_dev, &use_topk, &eps};
-        launch(s->part_dyn, (u32)s->nblkmax, 1, 1, ATT_THREADS, 1, 1, 0, args);
+        launch(s->part_dyn, (u32)s->nblkmax, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
         void* cargs[] = {&s->dpart, &o, &pos0_dev, &use_topk};
-        launch(s->comb_dyn, (u32)d.heads, 1, 1, ATT_THREADS, 1, 1, 0, cargs);
+        launch(s->comb_dyn, (u32)d.heads, (u32)B, 1, ATT_THREADS, 1, 1, 0, cargs);
     }
 }
 

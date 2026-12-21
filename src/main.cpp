@@ -17,6 +17,7 @@
 #include "model/check.h"
 #include "model/direct.h"
 #include "model/engine.h"
+#include "model/mtp.h"
 #include "model/npzw.h"
 #include "model/replay.h"
 #include "model/sampler.h"
@@ -152,6 +153,10 @@ static const char* const USAGE =
     "            --cuda-graph on|off (default on: segmented CUDA Graphs for B=1 decode)\n"
     "            --head-split on|off (default on: 2-pass exact Split-p12 output head)\n"
     "            --l3-warm on|off (default off: opt-in pre-warm of predicted RAM experts into L3 during wait_flag)\n"
+    "            --mtp on|off (default off: speculative decoding with the MTP draft head, lossless)\n"
+    "            --draft-k 1..3 (draft tokens per MTP round, default 1)\n"
+    "            --mtp-head full|split|int4|short64k (draft unembedding mode, default short64k)\n"
+    "            --mtp-conf-thr X (confidence gate p(d_j) >= X to continue drafting, default 0.65)\n"
     "            --no-flush (do not flush the driver queue before CPU work: measurement only)  --quiet (no load log)\n"
     "            prompt ingestion: --ingest auto|pass|steps (run / chat turns / bench / serve: auto = a prompt whose part\n"
     "                          before its last token has at least --ingest-min tokens (default 150) goes through the layer-major\n"
@@ -206,7 +211,8 @@ static Args parse_args() {
                                                  "lookahead", "lookahead-depth", "lookahead-p2", "lookahead-min", "la-stats", "pf-inflight", "pf-queue",
                                                  "pack12", "rebalance-every", "promote-ratio", "promote-margin", "demote", "first-placement",
                                                  "rebalance-starved", "starved-loads", "sched", "fuse", "fuse-db", "gpu-sample",
-                                                 "rank-sum", "cpu-early", "cuda-graph", "head-split", "l3-warm", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
+                                                 "rank-sum", "cpu-early", "cuda-graph", "head-split", "l3-warm", "mtp", "draft-k", "mtp-head", "mtp-conf-thr",
+                                                 "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
                                                  "json", "force-ids", "save-session", "load-session", "save-at", "session-verify",
                                                  "port", "host", "api-key", "queue", "model-name", "full-pos", "topk",
                                                  "expfile", "expfile-vram", "expfile-spot", "miss-split", "miss-offload", "pf-split", "io-placement",
@@ -386,6 +392,12 @@ struct Session {
     std::unique_ptr<TierProvider> tprov;
     ExpertProvider* base = nullptr;              // the provider in use (prov or tprov); null when the model has no MoE block
     std::unique_ptr<ReplayProvider> replay;      // bench --replay only: wraps base
+    std::unique_ptr<MtpHead> mtp;                // --mtp on (destroyed before tprov/eng)
+    gpu::dptr mtp_h_cur = 0;                     // device buffer holding h_P [dim] across MTP calls
+    bool mtp_on = false;
+    int draft_k = 1;
+    f32 mtp_conf_thr = 0.65f;
+    std::string mtp_head_name = "short64k";
     DirectOptions dopt;
     // what open_session decided, for the run.json echo of the effective options
     EngineOptions eo;
@@ -396,7 +408,8 @@ struct Session {
     int slab_start = 0;                  // expert slab slots once the session is open (after ensure_free)
     bool thread_placement = false;       // --thread-placement (tier provider)
     size_t n_experts = 0;                // routed experts of the trunk (n_moe x n_experts), tier provider
-    void reset_provider_stats() { if (prov) prov->reset_stats(); if (tiers) tiers->reset_stats(); }
+    ~Session() { if (mtp_h_cur) { gpu::release(mtp_h_cur); mtp_h_cur = 0; } }
+    void reset_provider_stats() { if (prov) prov->reset_stats(); if (tiers) tiers->reset_stats(); if (mtp) mtp->reset_stats(); }
     std::string provider_stats() const { return replay ? replay->stats_line() : base ? base->stats_line() : std::string(); }
     void finish() { if (tiers) tiers->save_usage(); }
 };
@@ -477,6 +490,26 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.l3_warm = onoff("l3-warm", false);
         eo.regrow = onoff("regrow", true);
         eo.la_stats = onoff("la-stats", a.cmd == "bench");
+        s.mtp_on = onoff("mtp", false);
+        s.draft_k = a.integer("draft-k", 1);
+        if (s.draft_k < 1 || s.draft_k > 3) die("--draft-k must be in 1..3");
+        const double ct = a.num("mtp-conf-thr", 0.65);
+        if (ct < 0.0 || ct >= 1.0) die("--mtp-conf-thr must be in [0.0, 1.0)");
+        s.mtp_conf_thr = (f32)ct;
+        s.mtp_head_name = a.str("mtp-head", "short64k");
+        if (s.mtp_head_name != "full" && s.mtp_head_name != "split" && s.mtp_head_name != "int4" && s.mtp_head_name != "short64k")
+            die("--mtp-head must be full, split, int4 or short64k");
+        if (s.mtp_on && (!c.has_mtp || c.n_moe == 0))
+            die("--mtp on requested, but checkpoint has no MTP head");
+        if (s.mtp_on && (a.cmd == "run" || a.cmd == "bench")) {
+            eo.enable_rollback = true;
+            eo.keep_hidden = true;
+            const size_t dh_est = (s.mtp_head_name == "int4") ? ((size_t)440 << 20) :
+                                  (s.mtp_head_name == "short64k") ? ((size_t)112 << 20) : 0;
+            eo.vram_extra_reserve = ((size_t)112 << 20) + dh_est;
+        } else {
+            s.mtp_on = false;
+        }
     }
     {
         // layer-major ingestion: auto for run / chat / bench / serve, token steps elsewhere unless --ingest is given
@@ -542,6 +575,24 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
     }
     s.eng.reset(new Engine(s.ck, eo));
     eo.vram_slots = s.eng->slab_slots();
+    if (s.mtp_on) {
+        MtpOptions mo;
+        mo.max_ctx = eo.max_ctx;
+        mo.kv_fp8 = eo.kv_fp8;
+        mo.iq_fp8 = eo.iq_fp8;
+        mo.kv_grow = eo.kv_grow;
+        mo.kv_chunk = eo.kv_chunk;
+        mo.flush = eo.flush;
+        mo.verbose = eo.verbose;
+        mo.sched = eo.sched;
+        mo.rank_sum = eo.rank_sum;
+        mo.head_kind = s.mtp_head_name == "int4" ? MtpHeadKind::INT4 :
+                       s.mtp_head_name == "short64k" ? MtpHeadKind::SHORT64K :
+                       s.mtp_head_name == "split" ? MtpHeadKind::SPLIT : MtpHeadKind::FULL;
+        s.mtp.reset(new MtpHead(s.ck, s.eng->output_mat(), nullptr, s.eng->slab(), mo, s.eng->output_split()));
+        s.mtp_h_cur = gpu::alloc((size_t)c.dim * sizeof(f32));
+        eo.vram_slots = s.eng->slab_slots(); // refresh in case MtpHead triggered a VRAM handover
+    }
     if (a.has("route-log")) {       // binary trace of the routing: per MoE block evaluation, int32 block then top_k int32 expert ids
         FILE* rl = fopen(a.str("route-log").c_str(), "wb");
         if (!rl) die("cannot write %s", a.str("route-log").c_str());
@@ -566,14 +617,17 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         ms.dwLength = sizeof ms;
         GlobalMemoryStatusEx(&ms);
         const double gib = 1024.0 * 1024.0 * 1024.0;
-        const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;      // everything that is not in VRAM
+        const size_t n_exp_managed = s.mtp_on ? (size_t)(c.n_moe + 1) * (size_t)c.n_experts : n_exp;
+        const double rest = (double)(n_exp_managed - (size_t)eo.vram_slots) * (double)rec;      // everything that is not in VRAM
         double ram = a.has("ram-gb") ? a.num("ram-gb", 0) * gib : (double)ms.ullAvailPhys - a.num("reserve-gb", 3.0) * gib;
         ram = std::max(ram, 64.0 * (double)rec);
         to.ram_bytes = (size_t)std::min(rest, ram);
         to.vram_slots = eo.vram_slots;
         to.usage_path = a.str("usage", exe_dir() + "\\usage.bin");
         s.usage_present = file_exists(to.usage_path);
-        to.n_moe = 0;                       // trunk experts only (the MTP head is not used)
+        to.n_moe = s.mtp_on ? c.n_moe + 1 : 0;
+        to.max_batch = s.mtp_on ? 4 : 1;
+        to.mtp_ord = s.mtp_on ? c.n_moe : -1;
         to.lock_memory = !a.has("no-lock");
         to.half_life_tokens = a.num("half-life", 50.0);     // measured on real routing traces: 50 tokens halves the misses of 2000
         to.prefetch_inflight = a.integer("pf-inflight", to.prefetch_inflight);
@@ -657,7 +711,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
                     n_exp - (size_t)eo.vram_slots - std::min(n_exp - (size_t)eo.vram_slots, to.ram_bytes / rec));
         s.tiers.reset(new Tiers(s.ck, s.eng->slab(), *s.cpu, to));
         s.tiers->load_initial();
-        if (eo.lookahead > 0 && !a.has("lookahead") && (size_t)s.tiers->n_vram_slots() + (size_t)s.tiers->n_ram_slots() >= n_exp) {
+        const size_t n_exp_managed_chk = s.mtp_on ? (size_t)(c.n_moe + 1) * (size_t)c.n_experts : n_exp;
+        if (eo.lookahead > 0 && !a.has("lookahead") && (size_t)s.tiers->n_vram_slots() + (size_t)s.tiers->n_ram_slots() >= n_exp_managed_chk) {
             s.eng->set_lookahead(false);       // every expert is resident: nothing to prefetch, so do not pay for the prediction
             if (eo.verbose) fprintf(stderr, "lookahead: off (no expert on the SSD)\n");
         }
@@ -683,6 +738,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         s.tprov.reset(new TierProvider(*s.tiers, tpo));
         s.base = s.tprov.get();
         s.eng->set_provider(s.base);
+        if (s.mtp) s.mtp->set_provider(s.base, s.eng->slab());
         // VRAM hand-over: growing attention caches take slab slots back; the tier manager vacates them first
         const bool la_was_off = eo.lookahead > 0 && !a.has("lookahead") && !s.eng->lookahead_active();
         Session* sp = &s;
@@ -716,6 +772,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         s.prov.reset(new DirectProvider(s.ck, s.dopt, s.eng->slab()));
         s.base = s.prov.get();
         s.eng->set_provider(s.prov.get());
+        if (s.mtp) { s.mtp->set_provider(s.base, s.eng->slab()); s.eng->ensure_free(); }
     }
 }
 
@@ -727,6 +784,15 @@ static void warm_up(Session& s, int token, bool cands = false) {
     Timer t;
     if (cands) s.eng->step_cands(token, 0.0f);
     else s.eng->step(token, true);
+    if (s.mtp) {
+        s.mtp->step_dev(token, s.eng->hidden_dev(0), 0, true);
+        s.mtp->argmax();
+        int wt[2] = {token, token};
+        LogitCands wc[2];
+        s.eng->step_batch(wt, 2, true, cands, 0.0f, cands ? wc : nullptr, nullptr);
+        s.eng->rollback(0);
+        s.mtp->reset();
+    }
     // the warm-up token is not a conversation of the user's: without this every start of run / bench counted
     // one more "conversation" of the 280 experts the BOS token routes in the usage file (--place-by conv, conv_min)
     if (s.tiers) s.tiers->conversation_abort();
@@ -746,6 +812,17 @@ struct GenStats {
     // the layer-major pass over the prompt (all tokens but the last), when the policy chose it
     bool ing_tried = false;
     IngestStats ing;
+    // MTP speculative decoding stats
+    u64 mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0, mtp_emitted = 0, mtp_gate_skip = 0;
+    double mtp_draft_s = 0, mtp_verify_s = 0, mtp_catchup_s = 0;
+};
+
+struct MtpGenCfg {
+    MtpHead* mtp = nullptr;
+    gpu::dptr h_cur = 0;
+    int draft_k = 1;
+    f32 conf_thr = 0.65f;
+    std::vector<f32>* h_last_io = nullptr;
 };
 
 // Per generated token (means hide the bursts): wall time between two consecutive sampled tokens (one engine
@@ -862,11 +939,14 @@ struct GenCtl {
 // max_new <= 0 (prefill only): the last prompt position's logits are computed and downloaded, then generate returns.
 template <class F>
 static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed, int max_new, int eos, int* unfed, F&& on_token,
-                         bool all_logits = false, TokLog* tl = nullptr, GenCtl* ctl = nullptr) {
+                         bool all_logits = false, TokLog* tl = nullptr, GenCtl* ctl = nullptr, MtpGenCfg* mtp_cfg = nullptr) {
     GenStats g;
     GenCtl ctl_local;
     GenCtl& C = ctl ? *ctl : ctl_local;
     const int vocab = eng.cfg().vocab;
+    const int dim = eng.cfg().dim;
+    const bool has_mtp = mtp_cfg && mtp_cfg->mtp && mtp_cfg->h_cur;
+    const bool use_mtp = has_mtp && !all_logits && !C.force && !C.after_token && max_new > 0;
     g.n_prompt = (int)feed.size();
     *unfed = -1;
     C.c0 = C.c1 = C.c2 = cpu_snap();
@@ -889,6 +969,9 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
             logits = eng.step(tk, true);
         }
     };
+    const int pos_start = eng.pos();
+    if (has_mtp && pos_start > 0 && mtp_cfg->h_last_io && (int)mtp_cfg->h_last_io->size() == dim)
+        mtp_cfg->mtp->step(feed[0], mtp_cfg->h_last_io->data(), pos_start - 1, false);
     size_t first = 0;
     // everything but the last prompt token through the layer-major pass when the policy says so (the last token is a
     // token step: its logits, the sampler and the provider are the token path's own); when the pass is not run (plan does
@@ -897,17 +980,27 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         const int n_pass = (int)feed.size() - 1;
         if (g_ing.pass_for(n_pass)) {
             g.ing_tried = true;
-            if (eng.ingest(feed.data(), n_pass, g_ing.io, &g.ing) == n_pass) {
+            IngestOptions io = g_ing.io;
+            std::vector<f32> h_ing;
+            if (has_mtp) io.h_out = &h_ing;
+            if (eng.ingest(feed.data(), n_pass, io, &g.ing) == n_pass) {
+                if (has_mtp) {
+                    for (int p = 0; p < n_pass; p++)
+                        mtp_cfg->mtp->step(feed[(size_t)p + 1], h_ing.data() + (size_t)p * (size_t)dim, pos_start + p, false);
+                }
                 first = (size_t)n_pass;
                 if (C.fed) C.fed->insert(C.fed->end(), feed.begin(), feed.begin() + n_pass);
             } else warn_ingest_refused(g.ing);
         }
     }
     for (size_t i = first; i < feed.size(); i++) {
+        if (has_mtp && i > first)
+            mtp_cfg->mtp->step_dev(feed[i], mtp_cfg->h_cur, eng.pos() - 1, false);
         if (i + 1 == feed.size()) {
             if (max_new > 0) step_logits(feed[i]);
             else logits = eng.step(feed[i], true);      // prefill only: up to the last position's logits
         } else logits = eng.step(feed[i], all_logits);
+        if (has_mtp) gpu::copy(mtp_cfg->h_cur, eng.hidden_dev(0), (size_t)dim * sizeof(f32));
         if (C.fed) C.fed->push_back(feed[i]);
     }
     g.t_prefill = t.sec();
@@ -928,6 +1021,200 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         *m = s.misses;
         *l = s.misses + s.pf_used_inflight;
     };
+    if (use_mtp) {
+        MtpHead* mtp = mtp_cfg->mtp;
+        int tok = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+        if (tok < 0) {
+            if (!logits) logits = eng.fetch_logits();
+            tok = smp.sample(logits, vocab);
+        }
+        g.n_gen++;
+        g.t_gen = t.sec();
+        C.ttft = wall_now() - C.c0.wall;
+        t_prev = g.t_gen;
+        *unfed = tok;
+        on_token(tok);
+        if (tok == eos) { g.eos = true; }
+        int s = tok;
+        while (!g.eos && g.n_gen < max_new) {
+            if (eng.pos() >= eng.options().max_ctx) { g.ctx_full = true; break; }
+            const int P = eng.pos() - 1;
+            const int max_room = std::min({mtp_cfg->draft_k, max_new - g.n_gen - 1, eng.options().max_ctx - eng.pos() - 1});
+            if (max_room <= 0) {
+                counters(&m0, &l0);
+                mtp->step_dev(s, mtp_cfg->h_cur, P, false);
+                step_logits(s);
+                gpu::copy(mtp_cfg->h_cur, eng.hidden_dev(0), (size_t)dim * sizeof(f32));
+                if (C.fed) C.fed->push_back(s);
+                *unfed = -1;
+                tok = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+                if (tok < 0) {
+                    if (!logits) logits = eng.fetch_logits();
+                    tok = smp.sample(logits, vocab);
+                }
+                g.n_gen++;
+                g.t_gen = t.sec();
+                if (tl) {
+                    tl->ms.push_back((g.t_gen - t_prev) * 1e3);
+                    u64 m1, l1; counters(&m1, &l1);
+                    tl->misses.push_back((double)(m1 >= m0 ? m1 - m0 : m1));
+                    tl->loads.push_back((double)(l1 >= l0 ? l1 - l0 : l1));
+                }
+                t_prev = g.t_gen;
+                *unfed = tok; s = tok;
+                on_token(tok);
+                if (tok == eos) { g.eos = true; break; }
+                continue;
+            }
+            counters(&m0, &l0);
+            int d[3] = {0, 0, 0};
+            int k_used = 0;
+            {
+                Timer td;
+                mtp->step_dev(s, mtp_cfg->h_cur, P, true);
+                d[0] = mtp->argmax();
+                const f32 p0 = mtp->max_prob();
+                if (!(mtp_cfg->conf_thr > 0.0f && p0 < mtp_cfg->conf_thr)) {
+                    k_used = 1;
+                    for (int j = 1; j < max_room; j++) {
+                        mtp->step_dev(d[j - 1], mtp->hidden_dev(), P + j, true);
+                        const int dj = mtp->argmax();
+                        const f32 pj = mtp->max_prob();
+                        if (mtp_cfg->conf_thr > 0.0f && pj < mtp_cfg->conf_thr) break;
+                        d[j] = dj;
+                        k_used++;
+                    }
+                }
+                g.mtp_draft_s += td.sec();
+            }
+            if (k_used == 0) {
+                g.mtp_gate_skip++;
+                step_logits(s);
+                gpu::copy(mtp_cfg->h_cur, eng.hidden_dev(0), (size_t)dim * sizeof(f32));
+                if (C.fed) C.fed->push_back(s);
+                *unfed = -1;
+                tok = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+                if (tok < 0) {
+                    if (!logits) logits = eng.fetch_logits();
+                    tok = smp.sample(logits, vocab);
+                }
+                g.n_gen++;
+                g.t_gen = t.sec();
+                if (tl) {
+                    tl->ms.push_back((g.t_gen - t_prev) * 1e3);
+                    u64 m1, l1; counters(&m1, &l1);
+                    tl->misses.push_back((double)(m1 >= m0 ? m1 - m0 : m1));
+                    tl->loads.push_back((double)(l1 >= l0 ? l1 - l0 : l1));
+                }
+                t_prev = g.t_gen;
+                *unfed = tok; s = tok;
+                on_token(tok);
+                if (tok == eos) { g.eos = true; break; }
+                continue;
+            }
+            const int B = k_used + 1;
+            int vtok[4] = {s, d[0], d[1], d[2]};
+            LogitCands cands[4];
+            const f32* lrows[4] = {};
+            {
+                Timer tv;
+                eng.step_batch(vtok, B, true, gs, delta, gs ? cands : nullptr, lrows);
+                g.mtp_verify_s += tv.sec();
+            }
+            int a = 0, nxt = -1;
+            bool eos_in_draft = false;
+            auto sample_row = [&](int r) -> int {
+                int y = (gs && cands[r].n > 0) ? smp.sample_cands(cands[r].id, cands[r].val, cands[r].n, cands[r].max) : -1;
+                if (y < 0) {
+                    const f32* row = lrows[r] ? lrows[r] : eng.fetch_logits_row(r);
+                    y = smp.sample(row, vocab);
+                }
+                return y;
+            };
+            for (int j = 0; j < k_used; j++) {
+                const int y = sample_row(j);
+                if (y == d[j]) {
+                    a++;
+                    if (y == eos) { eos_in_draft = true; break; }
+                } else {
+                    nxt = y;
+                    break;
+                }
+            }
+            if (!eos_in_draft && a == k_used) nxt = sample_row(k_used);
+            g.mtp_rounds++;
+            g.mtp_drafted += (u64)k_used;
+            g.mtp_accepted += (u64)a;
+            if (eos_in_draft) {
+                eng.rollback(P + 1 + a);
+                if (C.fed) {
+                    C.fed->push_back(s);
+                    for (int j = 0; j < a - 1; j++) C.fed->push_back(d[j]);
+                }
+                gpu::copy(mtp_cfg->h_cur, eng.hidden_dev(a - 1), (size_t)dim * sizeof(f32));
+                {
+                    Timer tc;
+                    mtp->truncate(P + 1);
+                    for (int j = 0; j < a - 1; j++) mtp->step_dev(d[j], eng.hidden_dev(j), P + 1 + j, false);
+                    g.mtp_catchup_s += tc.sec();
+                }
+                g.t_gen = t.sec();
+                const double r_ms = (g.t_gen - t_prev) * 1e3;
+                u64 m1, l1; counters(&m1, &l1);
+                const double dm = (double)(m1 >= m0 ? m1 - m0 : m1) / (double)a;
+                const double dl = (double)(l1 >= l0 ? l1 - l0 : l1) / (double)a;
+                for (int j = 0; j < a; j++) {
+                    g.n_gen++;
+                    g.mtp_emitted++;
+                    if (tl) { tl->ms.push_back(r_ms / (double)a); tl->misses.push_back(dm); tl->loads.push_back(dl); }
+                    on_token(d[j]);
+                }
+                t_prev = g.t_gen;
+                *unfed = eos;
+                g.eos = true;
+                break;
+            }
+            if (a < k_used) eng.rollback(P + 2 + a);
+            if (C.fed) {
+                C.fed->push_back(s);
+                for (int j = 0; j < a; j++) C.fed->push_back(d[j]);
+            }
+            gpu::copy(mtp_cfg->h_cur, eng.hidden_dev(a), (size_t)dim * sizeof(f32));
+            {
+                Timer tc;
+                mtp->truncate(P + 1);
+                for (int j = 0; j < a; j++) mtp->step_dev(d[j], eng.hidden_dev(j), P + 1 + j, false);
+                g.mtp_catchup_s += tc.sec();
+            }
+            const int n_emit = a + 1;
+            g.t_gen = t.sec();
+            const double r_ms = (g.t_gen - t_prev) * 1e3;
+            u64 m1, l1; counters(&m1, &l1);
+            const double dm = (double)(m1 >= m0 ? m1 - m0 : m1) / (double)n_emit;
+            const double dl = (double)(l1 >= l0 ? l1 - l0 : l1) / (double)n_emit;
+            for (int j = 0; j < a; j++) {
+                g.n_gen++;
+                g.mtp_emitted++;
+                if (tl) { tl->ms.push_back(r_ms / (double)n_emit); tl->misses.push_back(dm); tl->loads.push_back(dl); }
+                on_token(d[j]);
+            }
+            g.n_gen++;
+            g.mtp_emitted++;
+            if (tl) { tl->ms.push_back(r_ms / (double)n_emit); tl->misses.push_back(dm); tl->loads.push_back(dl); }
+            on_token(nxt);
+            t_prev = g.t_gen;
+            *unfed = nxt;
+            s = nxt;
+            if (nxt == eos) { g.eos = true; break; }
+            if (g.n_gen >= max_new) break;
+        }
+        if (g.n_gen > 0) C.c2 = cpu_snap();
+        if (has_mtp && mtp_cfg->h_last_io && eng.pos() > 0) {
+            mtp_cfg->h_last_io->resize((size_t)dim);
+            gpu::download(mtp_cfg->h_last_io->data(), mtp_cfg->h_cur, (size_t)dim * sizeof(f32));
+        }
+        return g;
+    }
     while (g.n_gen < max_new) {
         int tok = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
         if (tok < 0) {                          // no candidates, or they cannot decide (non-finite maximum): the whole row
@@ -965,6 +1252,10 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         *unfed = -1;
     }
     if (g.n_gen > 0) C.c2 = cpu_snap();         // end of the generation window (the last sample + its on_token)
+    if (has_mtp && mtp_cfg->h_last_io && eng.pos() > 0) {
+        mtp_cfg->h_last_io->resize((size_t)dim);
+        gpu::download(mtp_cfg->h_last_io->data(), mtp_cfg->h_cur, (size_t)dim * sizeof(f32));
+    }
     return g;
 }
 
@@ -1014,6 +1305,16 @@ static void print_gen_stats(const GenStats& g, Session& s, const TokLog* tl = nu
            g.t_prefill > 0 ? g.n_prompt / g.t_prefill : 0.0, g.n_prompt, g.t_prefill, g.t_gen > 0 && g.n_gen > 1 ? (g.n_gen - 1) / g.t_gen : 0.0,
            g.n_gen > 0 ? g.n_gen - 1 : 0, g.n_gen, g.t_gen);
     if (g.ing_tried) printf("%s\n", ingest_line(g.ing).c_str());
+    if (g.mtp_rounds > 0) {
+        const double nr = (double)g.mtp_rounds;
+        printf("MTP: %llu rounds, %llu drafted, %llu accepted (%.1f%%, E[a]=%.3f, %.3f tok/round), gate_skip=%llu; "
+               "draft %.2f ms, verify %.2f ms, catchup %.2f ms / round (head %s, K=%d, conf>=%.2f)\n",
+               (unsigned long long)g.mtp_rounds, (unsigned long long)g.mtp_drafted, (unsigned long long)g.mtp_accepted,
+               g.mtp_drafted ? 100.0 * (double)g.mtp_accepted / (double)g.mtp_drafted : 0.0,
+               (double)g.mtp_accepted / nr, (double)g.mtp_emitted / nr, (unsigned long long)g.mtp_gate_skip,
+               g.mtp_draft_s * 1e3 / nr, g.mtp_verify_s * 1e3 / nr, g.mtp_catchup_s * 1e3 / nr,
+               s.mtp_head_name.c_str(), s.draft_k, (double)s.mtp_conf_thr);
+    }
     if (tl) print_tok_log(*tl);
     printf("dense weights: 12-bit packing %s; dense model %.3f GB of VRAM, expert slab %d slots\n", gpu::linear_pack12() ? "on" : "off",
            (double)s.eng->vram_dense_bytes() / 1e9, s.eng->slab_slots());
@@ -1288,6 +1589,10 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     cf.boolean("fuse", eo.fuse);
     cf.boolean("fuse_db", eo.fuse_db);
     cf.boolean("gpu_sample", g_gpu_sample);
+    cf.boolean("mtp", s.mtp_on);
+    cf.integer("draft_k", s.draft_k);
+    cf.str("mtp_head", s.mtp_head_name);
+    cf.num("mtp_conf_thr", (double)s.mtp_conf_thr);
     cf.boolean("regrow", eo.regrow);
     cf.str("ingest", g_ing.mode == 0 ? "auto" : g_ing.mode == 1 ? "pass" : "steps");
     cf.integer("ingest_min", g_ing.min_tokens);
@@ -1445,6 +1750,21 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     }
     o.boolean("disturbed", false);
     o.raw("generated_ids", json_ids(r.gen_ids));
+    if (g.mtp_rounds > 0) {
+        JObj mp(4);
+        const double nr = (double)g.mtp_rounds;
+        mp.u64v("rounds", g.mtp_rounds);
+        mp.u64v("drafted", g.mtp_drafted);
+        mp.u64v("accepted", g.mtp_accepted);
+        mp.u64v("emitted", g.mtp_emitted);
+        mp.u64v("gate_skip", g.mtp_gate_skip);
+        mp.num("mean_accepted", (double)g.mtp_accepted / nr);
+        mp.num("tok_per_round", (double)g.mtp_emitted / nr);
+        mp.num("draft_ms_round", g.mtp_draft_s * 1e3 / nr);
+        mp.num("verify_ms_round", g.mtp_verify_s * 1e3 / nr);
+        mp.num("catchup_ms_round", g.mtp_catchup_s * 1e3 / nr);
+        o.raw("mtp", mp.done());
+    }
     return o.done() + "\n";
 }
 
@@ -1481,7 +1801,33 @@ struct ConvState {
     int pending = -1;                  // the next id to feed: the last sampled token (never fed), or a prompt id held back
     bool pending_prompt = false;       // pending is a prompt id (a prefill-only save holds the last prompt id back, so
                                        // that the continuation computes its logits), not a sampled token
+    std::vector<f32> h_last;           // optional: h_{pos-1} for MTP continuation
 };
+
+static std::string hex_encode(const void* data, size_t n) {
+    static const char H[] = "0123456789abcdef";
+    const u8* p = (const u8*)data;
+    std::string s;
+    s.reserve(n * 2);
+    for (size_t i = 0; i < n; i++) { s.push_back(H[p[i] >> 4]); s.push_back(H[p[i] & 15]); }
+    return s;
+}
+static bool hex_decode(const std::string& s, void* dst, size_t n) {
+    if (s.size() != n * 2) return false;
+    auto hv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    u8* p = (u8*)dst;
+    for (size_t i = 0; i < n; i++) {
+        const int hi = hv(s[2 * i]), lo = hv(s[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        p[i] = (u8)((hi << 4) | lo);
+    }
+    return true;
+}
 
 static u64 g_ident = 0;
 static bool g_have_ident = false;
@@ -1509,11 +1855,12 @@ static std::string session_extra(const std::string& effort, const std::string& s
     o.str("top_p", strf("%.9g", (double)sp.top_p));
     o.integer("top_k", sp.top_k);
     o.u64v("seed", sp.seed);
+    if (!cs.h_last.empty()) o.str("h_last_hex", hex_encode(cs.h_last.data(), cs.h_last.size() * sizeof(f32)));
     return o.done();
 }
 struct SavedExtra {
     bool ok = false, pending_prompt = false;
-    std::string effort, system, temp, min_p, top_p;
+    std::string effort, system, temp, min_p, top_p, h_last_hex;
     int top_k = 0;
     u64 seed = 0;
 };
@@ -1532,6 +1879,7 @@ static SavedExtra parse_extra(const std::vector<u8>& x) {
     e.min_p = j.string_or("min_p", "0.005");
     e.top_p = j.string_or("top_p", "1");
     e.top_k = (int)j.i64_or("top_k", 0);
+    e.h_last_hex = j.string_or("h_last_hex", "");
     if (const Json* s = j.find("seed"); s && s->is_int()) e.seed = (u64)s->as_i64();
     else if (s && s->is_number()) e.seed = (u64)s->as_double();
     return e;
@@ -1547,7 +1895,14 @@ static bool session_save_conv(Session& s, const std::string& path, const ConvSta
     m.has_rng = true;
     for (int i = 0; i < 4; i++) m.rng[i] = smp.rng().s[i];
     m.extra.assign(extra.begin(), extra.end());
-    return session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), err, {}, st);
+    std::vector<gpu::AttCore*> att = s.eng->attn_cores();
+    SessionSaveOpts so;
+    if (s.mtp) {
+        s.mtp->truncate(std::min(s.mtp->len(), std::max(0, m.pos - 1)));
+        att.push_back(s.mtp->att());
+        so.aux_att = 1;
+    }
+    return session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), att, err, so, st);
 }
 
 // Loads a session into the engine (no reset first: session_load waits for the queued GPU work and empties the cores
@@ -1564,7 +1919,17 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
     SessionLoadOpts lo;
     lo.verify_first = verify;
     if (kept) *kept = false;
-    if (!session_load(path, id, s.eng->gdp_cores(), s.eng->attn_cores(), &m, err, lo, st)) {
+    std::vector<gpu::AttCore*> att_load = s.eng->attn_cores();
+    const size_t n_trunk_att = att_load.size();
+    SessionInfo info_peek;
+    if (session_peek(path, &info_peek, err)) {
+        if (s.mtp && info_peek.n_att == (int)n_trunk_att + 1) att_load.push_back(s.mtp->att());
+        else if (s.mtp && info_peek.n_att != (int)n_trunk_att + 1) {
+            if (err) *err = "session has no MTP cache state (start without --mtp on)";
+            return false;
+        }
+    }
+    if (!session_load(path, id, s.eng->gdp_cores(), att_load, &m, err, lo, st)) {
         // untouched attention cores still hold pos0 rows each; a failed filling pass leaves them empty (session.h)
         const std::vector<gpu::AttCore*> att = s.eng->attn_cores();
         bool intact = pos0 > 0 && !att.empty();
@@ -1574,6 +1939,7 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
             return false;
         }
         s.eng->reset();
+        if (s.mtp) s.mtp->reset();
         cs = ConvState();
         return false;
     }
@@ -1583,7 +1949,13 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
     if (s.eng->kv_stats().handovers == handovers0) s.eng->regrow_slab();
     cs.fed.assign(m.tokens.begin(), m.tokens.end());
     cs.pending = m.pending;
-    cs.pending_prompt = parse_extra(m.extra).pending_prompt;
+    SavedExtra sx = parse_extra(m.extra);
+    cs.pending_prompt = sx.pending_prompt;
+    cs.h_last.clear();
+    if (s.mtp && !sx.h_last_hex.empty()) {
+        cs.h_last.resize((size_t)s.ck.cfg.dim);
+        if (!hex_decode(sx.h_last_hex, cs.h_last.data(), cs.h_last.size() * sizeof(f32))) cs.h_last.clear();
+    }
     return true;
 }
 
@@ -1777,6 +2149,8 @@ static int cmd_run(const Args& a_in) {
                 cs.pending = -1;
             };
         GenStats g;
+        MtpGenCfg mg;
+        if (s.mtp) { mg.mtp = s.mtp.get(); mg.h_cur = s.mtp_h_cur; mg.draft_k = s.draft_k; mg.conf_thr = s.mtp_conf_thr; mg.h_last_io = &cs.h_last; }
         if (!ids.empty()) {
             g = generate(*s.eng, smp, ids, max_new, tok.eos, &unfed, [&](int t) {
                 for (int i = 0; i < 4; i++) id_hash = (id_hash ^ (u64)((t >> (8 * i)) & 0xFF)) * 0x100000001B3ull;
@@ -1784,7 +2158,7 @@ static int cmd_run(const Args& a_in) {
                 st.token(t);
                 if (ri.first_content_s < 0 && st.content_seen)       // the wall clock of CpuSnap alone (a full snapshot costs ~0.7 ms)
                     ri.first_content_s = wall_now() - ctl.c0.wall;
-            }, false, &tl, &ctl);
+            }, false, &tl, &ctl, s.mtp ? &mg : nullptr);
         } else {
             ctl.c0 = ctl.c1 = ctl.c2 = cpu_snap();
             ctl.e1 = s.eng->stats();
@@ -1840,7 +2214,7 @@ static int cmd_run(const Args& a_in) {
         fflush(stdout);
         std::string line;
         if (!read_line(line) || line.empty() || line == "/exit") break;
-        if (line == "/reset") { s.eng->reset(); fresh = true; carry.clear(); cs = ConvState(); printf("(new conversation)\n"); continue; }
+        if (line == "/reset") { s.eng->reset(); if (s.mtp) s.mtp->reset(); fresh = true; carry.clear(); cs = ConvState(); printf("(new conversation)\n"); continue; }
         if (line == "/save" || line.rfind("/save ", 0) == 0) {
             const std::string p = line.size() > 6 ? line.substr(6) : spath;
             if (p.empty()) printf("(/save FILE, or start with --save-session FILE)\n");
@@ -1881,7 +2255,9 @@ static int cmd_run(const Args& a_in) {
         s.eng->reset_stats();
         GenCtl ctl;
         ctl.fed = &cs.fed;
-        GenStats g = generate(*s.eng, smp, ids, max_new, tok.eos, &unfed, [&](int t) { st.token(t); }, false, nullptr, &ctl);
+        MtpGenCfg mg;
+        if (s.mtp) { mg.mtp = s.mtp.get(); mg.h_cur = s.mtp_h_cur; mg.draft_k = s.draft_k; mg.conf_thr = s.mtp_conf_thr; mg.h_last_io = &cs.h_last; }
+        GenStats g = generate(*s.eng, smp, ids, max_new, tok.eos, &unfed, [&](int t) { st.token(t); }, false, nullptr, &ctl, s.mtp ? &mg : nullptr);
         st.finish();
         if (g.ctx_full) { printf("(context full: %d of %d tokens used; /reset to start over)\n", s.eng->pos(), s.eng->options().max_ctx); if (g.n_gen == 0) continue; }
         carry.clear();
@@ -1945,6 +2321,7 @@ static int cmd_bench(const Args& a) {
     for (int r = 0; r < repeat; r++) {
         if (!kvpat.empty()) s.eng->set_kv_reserve(kvpat[(size_t)r % kvpat.size()] == '1' ? kvres : 0);
         s.eng->reset();
+        if (s.mtp) { s.mtp->reset(); s.mtp->reset_stats(); }
         gpu::sync();                 // the state reset is queued: keep it out of the first token's time
         s.eng->reset_stats();
         if (!(replay && r > 0)) s.reset_provider_stats();
@@ -1955,7 +2332,9 @@ static int cmd_bench(const Args& a) {
         tl.tiers = replay && r > 0 ? nullptr : s.tiers.get();
         GenCtl ctl;
         ctl.tiers = replay && r > 0 ? nullptr : s.tiers.get();
-        GenStats g = generate(*s.eng, smp, ids, n_new, eos, &unfed, [&](int t) { gen.push_back(t); }, all_logits, &tl, &ctl);
+        MtpGenCfg mg;
+        if (s.mtp) { mg.mtp = s.mtp.get(); mg.h_cur = s.mtp_h_cur; mg.draft_k = s.draft_k; mg.conf_thr = s.mtp_conf_thr; }
+        GenStats g = generate(*s.eng, smp, ids, n_new, eos, &unfed, [&](int t) { gen.push_back(t); }, all_logits, &tl, &ctl, s.mtp ? &mg : nullptr);
         if (g.ctx_full) die("bench: the sequence does not fit in the context (--ctx %d)", s.eng->options().max_ctx);
         printf("\n---- pass %d of %d%s\n", r + 1, repeat, replay ? (r == 0 ? " (recording)" : " (REPLAY: CPU expert time ~0)") : "");
         print_gen_stats(g, s, &tl);
@@ -2392,6 +2771,7 @@ struct EngineGenerator : Generator {
     const Tekken& tok;
     std::string id;
     std::vector<int> held;        // exactly the ids the engine has consumed since its last reset
+    std::vector<f32> held_h_last; // h_{held.size()-1} for MTP continuation across turns/prefix reuse
     std::vector<ChatMessage> last_msgs;
     std::string last_effort, last_content, last_reasoning;
     bool last_eos = false;
@@ -2434,7 +2814,7 @@ struct EngineGenerator : Generator {
         last_eos = false;
         if ((int)ids.size() >= ctx)
             return sink.error(400, strf("the prompt has %zu tokens, the context %d", ids.size(), ctx), "context_length_exceeded");
-        if (from == 0) { eng.reset(); held.clear(); }
+        if (from == 0) { eng.reset(); if (s.mtp) s.mtp->reset(); held.clear(); held_h_last.clear(); }
         Usage u;
         u.prompt_tokens = (int)ids.size();
         u.cached_tokens = (int)from;
@@ -2453,6 +2833,11 @@ struct EngineGenerator : Generator {
             if (gs) { cd = eng.step_cands(tk, delta); logits = nullptr; }
             else { cd = nullptr; logits = eng.step(tk, true); }
         };
+        const bool use_mtp_srv = s.mtp && s.mtp_h_cur;
+        const int dim = eng.cfg().dim;
+        const int pos_start = eng.pos();
+        if (use_mtp_srv && pos_start > 0 && (int)held_h_last.size() == dim)
+            s.mtp->step(ids[from], held_h_last.data(), pos_start - 1, false);
         Timer t_pf;
         // the new part of the prompt but its last token through the layer-major pass when the policy says so; the
         // client vanishing (or the server stopping) during the pass is checked before every block of it: the sequence is
@@ -2463,11 +2848,15 @@ struct EngineGenerator : Generator {
             const int n_pass = (int)(ids.size() - from) - 1;
             if (g_ing.pass_for(n_pass)) {
                 IngestOptions io = g_ing.io;
+                std::vector<f32> h_ing;
+                if (use_mtp_srv) io.h_out = &h_ing;
                 io.cancel = [&sink] { return sink.cancelled(); };
                 IngestStats ist;
                 const int got = eng.ingest(ids.data() + from, n_pass, io, &ist);
                 if (got < 0) {
                     held.clear();
+                    held_h_last.clear();
+                    if (s.mtp) s.mtp->reset();
                     if (s.eng->options().verbose)
                         fprintf(stderr, "serve: %s cancelled during the ingestion pass (%d new tokens, %.2f s; the engine was free %.0f ms after the cancel)\n",
                                 r.id.c_str(), n_pass, ist.sec, ist.sec_cancel * 1e3);
@@ -2475,6 +2864,10 @@ struct EngineGenerator : Generator {
                 }
                 if (s.eng->options().verbose) fprintf(stderr, "serve: %s: %s\n", r.id.c_str(), ingest_line(ist).c_str());
                 if (got == n_pass) {
+                    if (use_mtp_srv) {
+                        for (int q = 0; q < n_pass; q++)
+                            s.mtp->step(ids[from + (size_t)q + 1], h_ing.data() + (size_t)q * (size_t)dim, pos_start + q, false);
+                    }
                     held.insert(held.end(), ids.begin() + (long long)from, ids.begin() + (long long)from + n_pass);
                     from += (size_t)n_pass;
                     ing_how = "layer-major pass";
@@ -2486,13 +2879,21 @@ struct EngineGenerator : Generator {
                 }
             }
         }
+        const size_t pf_first = from;
         for (size_t i = from; i < ids.size(); i++) {
             if (sink.cancelled()) {             // every token (an atomic read), not every 16: ~0.4 s at 40 tokens/s
+                if (use_mtp_srv && eng.pos() > 0) {
+                    held_h_last.resize((size_t)dim);
+                    gpu::download(held_h_last.data(), s.mtp_h_cur, (size_t)dim * sizeof(f32));
+                }
                 if (s.eng->options().verbose) fprintf(stderr, "serve: %s cancelled during the prompt (%zu of %zu new tokens fed)\n", r.id.c_str(), i - from, ids.size() - from);
                 return;                                            // held stays equal to what was fed
             }
+            if (use_mtp_srv && i > pf_first)
+                s.mtp->step_dev(ids[i], s.mtp_h_cur, eng.pos() - 1, false);
             if (i + 1 == ids.size()) step_logits(ids[i]);
             else eng.step(ids[i], false);
+            if (use_mtp_srv) gpu::copy(s.mtp_h_cur, eng.hidden_dev(0), (size_t)dim * sizeof(f32));
             held.push_back(ids[i]);
         }
         const double s_pf = t_pf.sec();
@@ -2513,23 +2914,124 @@ struct EngineGenerator : Generator {
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st0);
         Timer t_gen;
         bool cancelled = false;
-        for (int k = 0; k < r.max_tokens; k++) {
-            if (sink.cancelled()) { cancelled = true; break; }
-            int t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
-            if (t < 0) {
-                if (!logits) logits = eng.fetch_logits();
-                t = smp.sample(logits, eng.cfg().vocab);
-            }
+        auto emit_tok = [&](int t) -> bool {
             u.completion_tokens++;
             if (live) { live->tokens++; live->publish(s); }
             const bool was_r = p.state == OutputParser::REASONING;
             const bool more = p.feed(t, &d);
             if (was_r || p.state == OutputParser::REASONING) u.reasoning_tokens++;
             emit();
-            if (!more) { why = FinishReason::Stop; break; }          // EOS: not fed (the next prompt contains it)
-            if (k + 1 == r.max_tokens || eng.pos() >= ctx) break;     // the last token is not fed either
-            step_logits(t);
-            held.push_back(t);
+            return more;
+        };
+        if (use_mtp_srv) {
+            MtpHead* mtp = s.mtp.get();
+            if (sink.cancelled()) cancelled = true;
+            else {
+                int t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+                if (t < 0) { if (!logits) logits = eng.fetch_logits(); t = smp.sample(logits, eng.cfg().vocab); }
+                if (!emit_tok(t)) why = FinishReason::Stop;
+                int cur = t;
+                while (why != FinishReason::Stop && u.completion_tokens < r.max_tokens && eng.pos() < ctx) {
+                    if (sink.cancelled()) { cancelled = true; break; }
+                    const int P = eng.pos() - 1;
+                    const int max_room = std::min({s.draft_k, r.max_tokens - u.completion_tokens - 1, ctx - eng.pos() - 1});
+                    if (max_room <= 0) {
+                        mtp->step_dev(cur, s.mtp_h_cur, P, false);
+                        step_logits(cur);
+                        gpu::copy(s.mtp_h_cur, eng.hidden_dev(0), (size_t)dim * sizeof(f32));
+                        held.push_back(cur);
+                        t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+                        if (t < 0) { if (!logits) logits = eng.fetch_logits(); t = smp.sample(logits, eng.cfg().vocab); }
+                        if (!emit_tok(t)) { why = FinishReason::Stop; break; }
+                        cur = t;
+                        continue;
+                    }
+                    mtp->step_dev(cur, s.mtp_h_cur, P, true);
+                    int dr[3] = {0, 0, 0};
+                    int k_used = 0;
+                    dr[0] = mtp->argmax();
+                    if (!(s.mtp_conf_thr > 0.0f && mtp->max_prob() < s.mtp_conf_thr)) {
+                        k_used = 1;
+                        for (int j = 1; j < max_room; j++) {
+                            mtp->step_dev(dr[j - 1], mtp->hidden_dev(), P + j, true);
+                            const int dj = mtp->argmax();
+                            if (s.mtp_conf_thr > 0.0f && mtp->max_prob() < s.mtp_conf_thr) break;
+                            dr[j] = dj;
+                            k_used++;
+                        }
+                    }
+                    if (k_used == 0) {
+                        step_logits(cur);
+                        gpu::copy(s.mtp_h_cur, eng.hidden_dev(0), (size_t)dim * sizeof(f32));
+                        held.push_back(cur);
+                        t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+                        if (t < 0) { if (!logits) logits = eng.fetch_logits(); t = smp.sample(logits, eng.cfg().vocab); }
+                        if (!emit_tok(t)) { why = FinishReason::Stop; break; }
+                        cur = t;
+                        continue;
+                    }
+                    const int B = k_used + 1;
+                    int vtok[4] = {cur, dr[0], dr[1], dr[2]};
+                    LogitCands cands[4];
+                    const f32* lrows[4] = {};
+                    eng.step_batch(vtok, B, true, gs, delta, gs ? cands : nullptr, lrows);
+                    auto sample_row = [&](int rr) -> int {
+                        int y = (gs && cands[rr].n > 0) ? smp.sample_cands(cands[rr].id, cands[rr].val, cands[rr].n, cands[rr].max) : -1;
+                        if (y < 0) {
+                            const f32* row = lrows[rr] ? lrows[rr] : eng.fetch_logits_row(rr);
+                            y = smp.sample(row, eng.cfg().vocab);
+                        }
+                        return y;
+                    };
+                    int a = 0, nxt = -1;
+                    bool eos_in_draft = false;
+                    for (int j = 0; j < k_used; j++) {
+                        const int y = sample_row(j);
+                        if (y == dr[j]) {
+                            a++;
+                            if (y == tok.eos) { eos_in_draft = true; break; }
+                        } else { nxt = y; break; }
+                    }
+                    if (!eos_in_draft && a == k_used) nxt = sample_row(k_used);
+                    if (eos_in_draft) {
+                        eng.rollback(P + 1 + a);
+                        held.push_back(cur);
+                        for (int j = 0; j < a - 1; j++) held.push_back(dr[j]);
+                        gpu::copy(s.mtp_h_cur, eng.hidden_dev(a - 1), (size_t)dim * sizeof(f32));
+                        mtp->truncate(P + 1);
+                        for (int j = 0; j < a - 1; j++) mtp->step_dev(dr[j], eng.hidden_dev(j), P + 1 + j, false);
+                        for (int j = 0; j < a; j++) emit_tok(dr[j]);
+                        why = FinishReason::Stop;
+                        break;
+                    }
+                    if (a < k_used) eng.rollback(P + 2 + a);
+                    held.push_back(cur);
+                    for (int j = 0; j < a; j++) held.push_back(dr[j]);
+                    gpu::copy(s.mtp_h_cur, eng.hidden_dev(a), (size_t)dim * sizeof(f32));
+                    mtp->truncate(P + 1);
+                    for (int j = 0; j < a; j++) mtp->step_dev(dr[j], eng.hidden_dev(j), P + 1 + j, false);
+                    for (int j = 0; j < a; j++) emit_tok(dr[j]);
+                    if (!emit_tok(nxt)) { why = FinishReason::Stop; break; }
+                    cur = nxt;
+                }
+            }
+            if (eng.pos() > 0) {
+                held_h_last.resize((size_t)dim);
+                gpu::download(held_h_last.data(), s.mtp_h_cur, (size_t)dim * sizeof(f32));
+            }
+        } else {
+            for (int k = 0; k < r.max_tokens; k++) {
+                if (sink.cancelled()) { cancelled = true; break; }
+                int t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+                if (t < 0) {
+                    if (!logits) logits = eng.fetch_logits();
+                    t = smp.sample(logits, eng.cfg().vocab);
+                }
+                if (!emit_tok(t)) { why = FinishReason::Stop; break; }          // EOS: not fed (the next prompt contains it)
+                if (k + 1 == r.max_tokens || eng.pos() >= ctx) break;     // the last token is not fed either
+                step_logits(t);
+                held.push_back(t);
+            }
         }
         const double s_gen = t_gen.sec();
         u64 st1[5] = {};

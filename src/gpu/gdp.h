@@ -75,6 +75,9 @@ void gdp_step_strided(GdpCore*, dptr qkvg, int qstr, dptr db, int dstr, dptr y, 
 void gdp_enable_rollback(GdpCore*);
 bool gdp_rollback_enabled(const GdpCore*);
 void gdp_step_verify(GdpCore*, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B);
+void gdp_step_verify_strided_dyn(GdpCore*, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B, dptr ring_idx_dev);
+void gdp_ring_state(const GdpCore*, int* cur_s, int* h_head);
+void gdp_advance_ring(GdpCore*, int B);
 void gdp_rollback(GdpCore*, int drop);
 void gdp_reset(GdpCore*);                                     // zero state and history (asynchronous)
 void gdp_destroy(GdpCore*);
