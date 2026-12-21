@@ -57,6 +57,17 @@ again to complete it. The engine checks only a few records when it opens the fil
 `verify --checksums`, or run the engine with `--expfile-verify` (each record checked as it is read; a bad record is
 re-read from the checkpoint and the file is dropped).
 
+**"compact file ... not used: ...; the RAM arena holds raw records", or "compact records: not used (...)".**
+The second expert file (`data\experts2.ncx`) is missing, incomplete, damaged, or was built from another first file
+or checkpoint; or the engine does not meet its conditions (the AVX-512 CPU kernel, at least 3 CPU expert threads,
+`--rank-sum on`). The engine runs with full records in the RAM arena, as 1.0.1 did: same results, fewer experts in
+RAM, a little slower. On a processor without AVX-512 this is expected and the second file is of no use (the
+installer does not build it there). Check the file with `build\xf_expfile2.exe info` and `verify`; if a build was
+interrupted, run `build\xf_expfile2.exe build` again until it exits with code 0 (code 3 means "not finished";
+[INSTALL.md, step 5](INSTALL.md#step-5-build-the-expert-files-recommended)). A warning that the compact file is "no longer used after a failed read" means a
+read failed while the engine ran: that run goes on, slower, with identical results and a `degraded` report; verify or
+rebuild the file before the next run, or start with `--expfile2 off`.
+
 ## While it runs
 
 **The PC feels sluggish.**
@@ -85,18 +96,22 @@ The file is probably UTF-16 (what `>` writes in Windows PowerShell 5.1). Save it
 **The first tokens are slow.**
 Expected in four cases: the very first conversations (no usage file yet); the start of any conversation on a new
 topic (more misses until the placement follows it); a long prompt (ingestion time, then a few slower tokens while
-the expert slab fills again); and the first start of `nc.exe` from a folder it has never been started from. The
-kernel compiler's cache depends on that folder, so such a start compiles the GPU kernels again: about 1 s more at
-start-up and 6 to 7 s more on the first long prompt of that process (4,113 tokens: about 13.5 s instead of 6.9 s to
-the first token). Later prompts of the same process and later starts from the same folder are not affected.
-`start.bat` and `start.ps1` start the engine from the installation folder, so they pay it once after installation;
-if you start `nc.exe` by hand or from a script and every first long prompt is slow, start it from the same folder
-every time. Figures: [PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion).
+the expert slab fills again); and the first start after installation, or after an update of the engine or of the
+NVIDIA driver. That start compiles the GPU kernels: about 3 s more at start-up and about 8.6 s more on the first
+long prompt (measured at `--ram-gb 17`). The engine keeps them in `kernel-cache\` next to
+`nc.exe`, so later starts, from any folder, are not affected (1.0.1 compiled them again at every first start from a
+new folder). If every start is slow again: check that the folder of `nc.exe` can be written (otherwise the engine
+uses `ChonkStream\kernel-cache` in the local application-data folder of the Windows account), that no `CUDA_CACHE_DISABLE` is set in the environment, and that
+the load log's `kernel cache:` line names the folder you expect. Figures:
+[PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion); how it works:
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache).
 
 **A long prompt is very slow (minutes instead of seconds), and a line `warning: N prompt tokens fed token by token
 (much slower): too little RAM for the ingestion pass (...)` appears.**
-The fast layer-major pass was refused because too little RAM was available: it plans 0.7 to 0.9 GB of host memory and
-runs only when at least `--ingest-keep-gb` (1.5 GB by default) stays available after that. The prompt was then fed
+The fast layer-major pass was refused because too little RAM was available: it plans 0.7 to 0.9 GB of host memory
+with its default reader, and runs only when at least `--ingest-keep-gb` (1.5 GB by default) stays available after
+that. 1.1.0 first tries three smaller readers (down to about 0.16 GB at 4K, `--ingest-budget graded`), so this line
+means that even the smallest did not fit. The prompt was then fed
 token by token, about ten times slower (a 64K prompt: about 17 minutes instead of 52 s). Give the engine a smaller
 `--ram-gb` (or leave `--ram-gb` out: the default arena leaves enough), close programs opened since the engine
 started, or, on a machine with nothing else running, lower the margin with `--ingest-keep-gb 1` (at least 0.5). The
@@ -139,7 +154,9 @@ every turn ingests the whole conversation again ([USAGE.md](USAGE.md#behaviour-t
 
 **Where are my files?**
 `usage.bin` next to `nc.exe` (per-expert statistics, no text; do not publish it); session files where you saved
-them; the expert file in `data\` or where you put it; nothing is written into the model folder.
+them; the expert files in `data\` or where you put them; the compiled GPU kernels in `kernel-cache\` next to
+`nc.exe` (a few MB per engine and driver version, at most 512 MB; safe to delete, they are compiled again at the next
+start); nothing is written into the model folder.
 
 **Why must the toolchain path be short?**
 Windows' 260-character path limit breaks pip and deep toolchain trees. `C:\nc-tc` works.
@@ -155,7 +172,7 @@ to run on other configurations, but no speed can be promised.
 | **Less RAM (16 GB)** | A small arena and many misses. On the 32 GB machine a 6 GiB arena gave 30.92 tokens/s (prompt `code`, against 58.18 at 17 GiB); less RAM than that has not been tried. Close everything else and keep the expert file |
 | **A 24 GB or larger card** | More expert slots; less waiting for the CPU and the SSD. Not tried. A card that does not drive a screen could also use a smaller `--vram-reserve-mb` |
 | **A 12 GB card** | The dense weights need the same 6.1 GB whatever the card, so far fewer expert slots would remain, and more work would fall on the CPU and the SSD. Not tried. Below 12 GB the model is not expected to fit with a useful slab |
-| **A processor without AVX-512 (x86-64-v3: AVX2, FMA, BMI2)** | Supported by the default `x86-64-v3` build through the AVX2 fallback kernel (chosen automatically at start-up via CPUID and XCR0; bit-identical to the canonical arithmetic and to the AVX-512 kernel). **Not tried on such a processor.** Measured on the development machine (Ryzen 7 9800X3D) with the fallback forced (`NC_CPU_KERNEL=avx2`): the kernel alone, on records that left the caches, takes 183 to 190 µs per expert on one thread against 95 to 111 with AVX-512 (about 1.9 times slower; `tools\bench_kernel.cpp` on synthetic records and the same measurement on real ones) and is 5 to 27 % slower on 7 threads, where memory bandwidth limits both kernels; generation over the four reference conversations gave 64.62 against 64.67 tokens/s at a 17 GiB arena (12 paired runs) and 72.55 against 72.86 at 21 GiB with `--vram-reserve-mb 256` (8 paired runs), with 2 to 3.5 % more time in the CPU experts, and a 4,113-token prompt reached its first token in 7.0 s with either kernel. A processor with fewer cores or slower memory may lose more. Processors older than x86-64-v3 (lacking AVX2, FMA or BMI2) are not supported and `nc.exe` says so in one line at start-up |
+| **A processor without AVX-512 (x86-64-v3: AVX2, FMA, BMI2)** | Supported by the default `x86-64-v3` build through the AVX2 fallback kernel (chosen automatically at start-up via CPUID and XCR0; bit-identical to the canonical arithmetic and to the AVX-512 kernel). **Not tried on such a processor.** Measured on the development machine (Ryzen 7 9800X3D) with the fallback forced (`NC_CPU_KERNEL=avx2`): the kernel alone, on records that left the caches, takes 183 to 190 µs per expert on one thread against 95 to 111 with AVX-512 (about 1.9 times slower; `tools\bench_kernel.cpp` on synthetic records and the same measurement on real ones) and is 5 to 27 % slower on 7 threads, where memory bandwidth limits both kernels; with the 1.0.1 engine, generation over the four reference conversations gave 64.62 against 64.67 tokens/s at a 17 GiB arena (12 paired runs) and 72.55 against 72.86 at 21 GiB with `--vram-reserve-mb 256` (8 paired runs), with 2 to 3.5 % more time in the CPU experts, and a 4,113-token prompt reached its first token in 7.0 s with either kernel. A processor with fewer cores or slower memory may lose more. The compact records of the second expert file are used only with the AVX-512 kernel: with the AVX2 fallback the RAM arena holds full records, so fewer experts fit in it. Processors older than x86-64-v3 (lacking AVX2, FMA or BMI2) are not supported and `nc.exe` says so in one line at start-up |
 | **Another AVX-512 processor** (other Zen generations, some Intel) | The default `x86-64-v3` build detects AVX-512 F/BW/VL/VBMI/VNNI at start-up and uses the AVX-512 kernel automatically. You can also build with `$env:NC_MARCH = 'native'` (or `'znver5'` for the Zen 5 benchmark reference). Expect different speeds: the CPU evaluates the RAM experts |
 | **Fewer cores** | Tested by restricting the process to 1 to 4 logical CPUs and to masks without CPU 0: the engine runs correctly and places its threads inside the mask; speed depends on the expert threads. Leave `--threads` at its default |
 | **A hybrid processor, two core complexes, more than 64 logical CPUs** | Untested. The engine thread goes to the last usable core, which may be an efficiency core or on the other core complex; try `--thread-placement off` and compare |

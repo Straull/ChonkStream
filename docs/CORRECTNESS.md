@@ -24,7 +24,15 @@ vendor's implementation.
   are rounded to FP8 E4M3 with their power-of-two scales at load, as in the vendor's reference; MXFP4 experts are
   decoded from their 4-bit codes and 8-bit scales exactly. 12-bit packing is reversible: every packed weight is
   verified identical, after the upload, to the weight it encodes. The expert file is verified identical to the
-  checkpoint, byte for byte.
+  checkpoint, byte for byte. The second expert file (1.1.0) drops only hidden units whose second-matrix codes are all
+  zero and stores the scale bytes as palettes; it is verified record by record against the first file, by bytes where
+  no unit is dropped and by the outputs of the canonical arithmetic otherwise
+  ([why that is exact](HOW-IT-WORKS.md#compact-expert-records)).
+- **What 1.1.0 changes.** Nothing in the arithmetic. Compact records, the two-pass output head, the single-launch
+  feed-forward layers, the doorbell, the kernel cache and the graded ingestion reader each give bit-identical
+  results, shown by the release tests and by the teacher-forced logits check: 1.1.0 at its defaults gives logits
+  byte-identical to those of 1.0.1, with 12-bit packing off and on and through the ingestion pass. Every figure of
+  this document was measured with 1.0.1 or earlier and holds for 1.1.0.
 - **Arithmetic.** Activations are computed in fp32 where the vendor's implementation rounds intermediates to BF16
   (it also quantises activations to FP8 dynamically); this engine does neither, apart from a 22 to 23-bit fixed-point
   rounding of the expert input in the
@@ -127,21 +135,27 @@ count of failed checks that must be 0, or `RESULT: PASS`) and exit code 0. Run G
 & tests\make_inputs.ps1   # writes the generated inputs (tiny checkpoints, reference dumps) into build\, a few seconds
 ```
 
-`build.ps1 check` runs its eleven tests one after the other: 6 to 11 minutes on the development machine (two runs;
-`t_attnb` alone 1.3 to 3.5 minutes). Run the other tests from `build\` (or with the paths shown), one GPU test at a time.
-On the release sources every test of the table passed, except those listed as not run under the table.
+`build.ps1 check` runs its fifteen tests one after the other (1.1.0 added `t_avx2`, `t_compact --no-real`, `t_ffn1`
+and `t_head2`): about 18 minutes in one run on the development machine while other work used it (1.0.1's eleven
+tests: 6 to 11 minutes in two runs; `t_attnb` alone 1.3 to 3.5 minutes). Run the other tests from `build\` (or with
+the paths shown), one GPU test at a time. The tests that need the expert files find them through `NC_ROOT`
+(`data\experts.ncx`, `data\experts2.ncx`, opened read-only). On the release sources every test of the table passed,
+except those listed as not run under the table.
 
 | Group | Tests |
 |---|---|
-| Need nothing but the toolchain (run by `build.ps1 check`) | `t_tok` (tokenizer and chat template), `t_npzw` (then `tests\t_npzw.py` reads its files with numpy), `t_server` (HTTP server and API against a mock generator), `t_load --no-real`, and on the GPU `t_base`, `t_stream`, `t_attnb`, `t_attn`, `t_gdp`, `t_gemm`, `t_engine` (the whole engine on tiny synthetic checkpoints against the numpy reference; uses the toolchain's Python) |
-| Need nothing either (not in `check`) | `t_placement` (thread placement under 11 process affinity masks; CPU only), `t_cpucheck` (the start-up processor check runs before any other code: run it plain, with `$env:NC_CPUCHECK_TEST = 'report'`, and with `'lack:avx2'`, which must print one `fatal:` line and exit 1; `'lack:avx512vbmi'` does the same in a build made with `NC_MARCH = 'znver5'` and changes nothing in the default build), `t_avx2` (the AVX2 fallback kernels against the scalar reference and the AVX-512 kernels, bit for bit; CPU only), and on the GPU `t_session`; `t_canon`, `t_cpuexp`, `t_gexpert`, `t_pexp` with `--no-real` |
-| Use the real model (`NC_CKPT`) | `t_load` (all parts), `t_canon` (canonical expert arithmetic: CPU = GPU = scalar reference), `t_cpuexp`, `t_gexpert --no-bench`, `t_pexp`, `t_linear --no-bench`, `t_tier --no-perf` (tier manager); `t_fp8val` is a tool for the FP8 attention cache, checked with `tools\fp8val.py` |
-| Need the real model and the expert file | `t_expfile [FILE]`, `t_xfadv <scratch folder> [--xf FILE]`; `t_s2read <model folder> <FILE>` is a read-speed measurement, not a pass/fail test |
-| Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
+| Need nothing but the toolchain (run by `build.ps1 check`) | `t_tok` (tokenizer and chat template), `t_npzw` (then `tests\t_npzw.py` reads its files with numpy), `t_server` (HTTP server and API against a mock generator), `t_load --no-real`, `t_avx2` (the AVX2 fallback kernels against the scalar reference and the AVX-512 kernels, bit for bit, including the start / join of the CPU experts; CPU only), `t_compact --no-real` (compact records on synthetic records: encoder, expander, validator, scalar evaluator and kernel against the full record and the canonical arithmetic, with negative controls; CPU only; without AVX-512 the kernel checks are skipped with a message), and on the GPU `t_base`, `t_stream`, `t_attnb`, `t_attn`, `t_gdp`, `t_gemm`, `t_ffn1` (the single-launch feed-forward layer against the two-launch one, bit for bit, synthetic shapes), `t_head2` (the two-pass output head against the full pass and the full-row candidate rule, synthetic), `t_engine` (the whole engine on tiny synthetic checkpoints against the numpy reference; uses the toolchain's Python) |
+| Need nothing either (not in `check`) | `t_placement` (thread placement under 11 process affinity masks; CPU only), `t_cpucheck` (the start-up processor check runs before any other code: run it plain, with `$env:NC_CPUCHECK_TEST = 'report'`, and with `'lack:avx2'`, which must print one `fatal:` line and exit 1; `'lack:avx512vbmi'` does the same in a build made with `NC_MARCH = 'znver5'` and changes nothing in the default build), and on the GPU `t_session`, `t_belladv` (the doorbell: the gate kernel alone, other block layouts, late and never-released gates, against the doorbell off bit for bit; tiny checkpoints it writes itself, needs `NC_PY`), `t_earlyadv` (the early start of the CPU experts and the start / join protocol, same kind of references), `t_ffn1adv` and `t_h2adv` without arguments (synthetic parts); `t_canon`, `t_cpuexp`, `t_gexpert`, `t_pexp` with `--no-real` |
+| Use the real model (`NC_CKPT`) | `t_load` (all parts), `t_canon` (canonical expert arithmetic: CPU = GPU = scalar reference), `t_cpuexp`, `t_gexpert --no-bench`, `t_pexp`, `t_linear --no-bench`, `t_tier --no-perf` (tier manager), `t_ffn1 --real <model folder>` and `t_ffn1adv --real <model folder>` (every dense feed-forward layer and shared expert of the checkpoint), `t_head2 --real <model folder> <dump.npz>` and `t_h2adv --real <model folder>` (the checkpoint's output head); `t_fp8val` is a tool for the FP8 attention cache, checked with `tools\fp8val.py` |
+| Need the real model and the expert files | `t_expfile [FILE]`, `t_xfadv <scratch folder> [--xf FILE]`, `t_compact` (also real records of the first file), `t_cxadv` (compact records as the RAM arena uses them, each record between inaccessible pages; CPU only), `t_cxtier <scratch folder>` (the tier manager with a compact arena: every read path and the fallbacks after injected failures), `t_tsnap` and `t_abadv` (the tier state snapshot behind `nc abbench`, for the compact arena, the full arena and the checkpoint); `t_s2read <model folder> <FILE>` is a read-speed measurement, not a pass/fail test |
+| Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_ingadv` (the heat weighting after the pass against a closed form, and the graded reader), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
 
 Not run on the release sources: `t_fp8val` (a tool, not a pass/fail test), `t_attn` and `t_gdp` with `--real`,
 part B of `t_kvadv` (it needs the long dump of `make_inputs.ps1 -Long`) and the benchmark modes of the tests.
 `t_gsamp` passed on a dump of the real model's logits that the repository does not ship.
+`t_cxadv`, `t_earlyadv`, `t_ingadv`, `t_h2adv` and the synthetic part of `t_ffn1adv` passed on the 1.1.0 sources.
+Not run on them yet: the `--real` parts of `t_ffn1adv`, `t_ffn1` and `t_head2`, `t_gexpert`, `t_pexp`, `t_kvadv`, `t_mtp`, `t_session`, `t_placement` (the ones that
+existed in 1.0.1 passed on the 1.0.1 sources).
 
 ## What has been verified, and what has not
 

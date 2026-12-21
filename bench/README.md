@@ -52,9 +52,10 @@ during each run.
 - Windows 11 (Windows 10 was not tried) with Windows PowerShell 5.1 (built in) or PowerShell 7.
 - `nc.exe` built from this repository (main README, "Quick start") with the NVRTC DLLs next to it (the `dist\`
   folder has them; otherwise set `NC_NVRTC` as for any use of the engine), and the model folder (`params.json`,
-  `tekken.json` and the `*.safetensors` shards). The derived expert file `data\experts.ncx` (see [docs/INSTALL.md](../docs/INSTALL.md#step-5-build-the-expert-file-recommended), step 5) is
-  optional; the engine uses it when it finds it, and runs are faster with it. The summary records whether it was
-  in use.
+  `tekken.json` and the `*.safetensors` shards). The derived expert file `data\experts.ncx` (see [docs/INSTALL.md](../docs/INSTALL.md#step-5-build-the-expert-files-recommended), step 5) is
+  optional; the engine uses it when it finds it, and runs are faster with it. So is the second expert file
+  `data\experts2.ncx` of 1.1.0 (compact records in the RAM arena, built from the first, same step of the installation
+  guide; used only with the AVX-512 CPU kernel). The summary records whether each was in use.
 - Python 3.8 or later on the PATH (`python` or `py`), standard library only. Without it the context and shapes
   scenarios and the conversation prompt are skipped, and you run `summarize.py` yourself.
 - Free memory: the RAM arena of the runs plus `-RamMarginGb` (4.5 GB by default: 17 + 4.5 = 21.5 GB with the default
@@ -127,6 +128,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Engine 
 | `-Engine` | `dist\nc.exe`, else `build\nc.exe`, else `nc.exe` on the PATH | the binary to measure |
 | `-Checkpoint` | `%NC_CKPT%` | model folder |
 | `-ExpertFile` | `auto` | `auto` = the engine's own rule (`NC_EXPFILE`, else `data\experts.ncx`); `off` = read the shards; or a path |
+| `-ExpertFile2` | `auto` | `auto\|off\|PATH`, the second expert file (engines from 1.1.0): `auto` = the engine's own rule (`NC_EXPFILE2`, else `data\experts2.ncx`; when `-ExpertFile` is a path the script passes `--expfile2 auto`, because the engine turns the second file off when `--expfile` is not `auto`); `off` = full records in the RAM arena; or a path, refused with `-ExpertFile off`, with a file that does not exist or with an engine without `--expfile2`. `auto` and `off` are ignored by an engine without `--expfile2`. Recorded in `env.json` as `expert_file2_option` |
 | `-Profile` | `quick` | `quick`, `standard` or `full` |
 | `-Repeats` | from the profile | runs per configuration |
 | `-Scenarios` | from the profile | any of `gen,memory,context,shapes,heldout,domain,coldwarm,determinism,session` |
@@ -302,13 +304,15 @@ Other things that change the numbers without being visible in a report:
 - **Laptop power settings and thermal limits.** Use the mains and a performance power plan; the plan's name is
   recorded in `env.json`.
 - **The file cache and a reboot.** See section 6: only the model load time is affected.
-- **The first run of a results folder.** The engine compiles its GPU kernels at run time, and the compiler's cache
-  depends on the folder the engine is started from. The script starts every engine from the results folder's
-  `work/`, so in a new results folder the first run compiles the kernels again: about 1 s more in its model load (the
-  warm-up token) and 6 to 7 s more in its first long prompt (4,113 tokens: about 13.5 s instead of 6.9 s to the first
-  token). Later runs of the same folder do not pay it, and generation speed is not affected. The 1K to 64K ingestion
-  figures at 21 and 17 GiB in `docs/PERFORMANCE.md` are later runs of their suites, or runs made after an unrecorded
-  run from the same folder. Do not compare the time to first token of a suite's first run with that of a later run.
+- **The kernel compile.** The engine compiles its GPU kernels at run time. From 1.1.0 it keeps them in
+  `kernel-cache\` next to `nc.exe`, so only the first run after installing or updating the engine (or the NVIDIA
+  driver) compiles them, whatever results folder it runs in: run the engine once before measuring. With 1.0.1 the
+  compiler's cache depended on the folder the engine was started from, and the script starts every engine from the
+  results folder's `work/`, so the first run of every new results folder compiled the kernels again: about 1 s more in
+  its model load (the warm-up token) and 6 to 7 s more in its first long prompt (4,113 tokens: about 13.5 s instead
+  of 6.9 s to the first token). The 1.0.1 ingestion figures at 21 and 17 GiB in `docs/PERFORMANCE.md` are later runs
+  of their suites, or runs made after an unrecorded run from the same folder. Do not compare the time to first token
+  of a compiling run with that of a later run.
 - **The usage file.** Runs that start without usage statistics are slower at first. Compare numbers only between
   runs with the same `usage_start` (written in the summary) and the same start.
 - **A different engine build or prompt.** The summary records the SHA-256 of the engine binary, of each prompt
@@ -345,7 +349,7 @@ records their count and SHA-256.
 | Path | Content | Share it? |
 |---|---|---|
 | `summary.md`, `summary.json` | the tables, the machine description, the flagged runs | yes |
-| `env.json` | hardware by model (GPU, VRAM, driver, CPU, cores, RAM size and speed, OS build, power plan, disk model and bus), engine hash, settings (including `ram_gb`, `ram_margin_gb` and the extra engine options `engine_args`) | yes |
+| `env.json` | hardware by model (GPU, VRAM, driver, CPU, cores, RAM size and speed, OS build, power plan, disk model and bus), engine hash, settings (including `ram_gb`, `ram_margin_gb`, the extra engine options `engine_args` and the second expert file's `expert_file2_option`), the disk of each expert file (`disk_expert_file2` for the second) and the engine options found in its help (`engine.features`, `expfile2` among them) | yes |
 | `plan.json`, `longctx.json`, `conversations.json`, `coldwarm.json` | the planned runs; the long prompts' hashes and sizes; the conversation's ids hash; the teaching runs and the warm file's hash | yes |
 | `runs/*.run.json`, `runs/*.meta.json` | the engine's report of every run (including the generated token ids) and the suite's metadata (including the resources) | yes |
 | `logs/*.txt` | the engine's console output of every run (including the generated text of the benchmark prompts) | if useful |

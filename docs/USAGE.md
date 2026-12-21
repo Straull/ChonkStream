@@ -27,8 +27,10 @@ Paths are examples: `C:\nc` for the code, `D:\models\nano` for the weights.
 - **`start.bat`** (which runs `start.ps1` with the execution policy bypassed for that call) remembers the model
   folder, builds the engine if needed (`build.ps1 nc`, then `tools\make_dist.ps1` into `dist\`), runs the doctor's
   quick checks, starts `nc serve --page web\chat.html` (the engine serves the chat page itself), opens the page, and
-  passes a few options through (`-RamGB`, `-ExpertFile`, `-Port`, `-Console`, `-UsageFile`, and any other engine
-  option with `-EngineArgs '...'`).
+  passes a few options through (`-RamGB`, `-ExpertFile`, `-ExpertFile2`, `-Port`, `-Console`, `-UsageFile`, and any
+  other engine option with `-EngineArgs '...'`). When it passes the first expert file by its path, it also passes
+  `--expfile2 auto` (the engine would otherwise turn the second file off), and a second file outside its default
+  place through `NC_EXPFILE2`, set for the engine only; an `--expfile` or `--expfile2` in `-EngineArgs` wins.
   `.\start.bat -PrintOnly` prints the exact `nc.exe` command lines it would run; `.\start.bat -SelfTest` starts the
   engine, sends one short request and one cancelled request, and stops. Its options are listed in
   [INSTALL.md, Daily use](INSTALL.md#daily-use).
@@ -37,7 +39,7 @@ Paths are examples: `C:\nc` for the code, `D:\models\nano` for the weights.
 
 ![The chat page after an answer: the statistics strip at the top shows 71.6 tokens/s for the answer, 616 tokens, first token after 0.6 s, 99.0 % of the experts served from memory, 2.9 SSD reads per token, 2,528 experts in VRAM and 6,649 in RAM; below it the question and the answer, with the folded thinking](img/chat.png)
 
-The chat page after an answer, on the development machine at the default settings. The strip shows the engine's
+The chat page after an answer, on the development machine at the default settings (version 1.0.1). The strip shows the engine's
 [live statistics](#live-statistics); the thinking is folded above the answer.
 
 Building by hand ([INSTALL.md, step 4](INSTALL.md#step-4-build-the-engine) has the commands): `& .\build.ps1 nc`
@@ -60,6 +62,7 @@ nc <command> [options]
 | `nc run` | one answer to `--prompt` or `--prompt-file`; without a prompt, the interactive chat |
 | `nc serve` | local HTTP server with an OpenAI-style chat API and a chat page |
 | `nc bench` | fixed prompt, greedy decoding, timing statistics only |
+| `nc abbench` | paired timing of several option sets on one loaded engine ([Other commands](#other-commands)) |
 | `nc check` | validation against a dump of the numpy reference model ([CORRECTNESS.md](CORRECTNESS.md)) |
 | `nc tokens` | prints the token ids of a formatted prompt |
 | `nc logits` | teacher-forced logits of a token sequence, as a raw float32 file |
@@ -134,17 +137,42 @@ Windows PowerShell 5.1: they write UTF-16, which the engine reads as garbage wit
 | `--usage FILE` | `usage.bin` next to `nc.exe` | usage statistics, read at start-up and written back |
 | `--threads N` | usable physical cores minus one (7 on an 8-core CPU) | CPU expert threads, the engine thread included. More threads than usable logical CPUs are accepted without a warning and are much slower |
 | `--thread-placement on\|off` | `on` | `on`: cores taken from the process affinity mask, the first left to the system, the engine thread on the last, the other threads between. `off`: the earlier fixed placement (engine thread on logical CPU 0) |
-| `--expfile auto\|off\|PATH` | `auto` | where misses are read from: `auto` = `%NC_EXPFILE%` if set, else `data\experts.ncx` in the parent folder of `nc.exe`'s folder, else in `nc.exe`'s folder |
+| `--expfile auto\|v1\|off\|PATH` | `auto` | where misses are read from: `auto` = `%NC_EXPFILE%` if set, else `data\experts.ncx` in the parent folder of `nc.exe`'s folder, else in `nc.exe`'s folder; `v1` = the same file without compact records (the 1.0.1 arena exactly); `off` = the checkpoint only |
+| `--expfile2 auto\|off\|PATH` | `auto` with `--expfile auto`, else `off` | the second expert file, whose [compact records](HOW-IT-WORKS.md#compact-expert-records) fill the RAM arena: `auto` = `%NC_EXPFILE2%` if set (a path, or `off`), else `data\experts2.ncx` found like the first file. Used with the AVX-512 CPU kernel, at least 3 CPU expert threads and `--rank-sum on`; otherwise, or when the file is refused, one line says why and the arena holds full records |
+| `--kernel-cache auto\|driver\|DIR` | `auto` (or `%NC_KERNEL_CACHE%`) | where the compiled GPU kernels are kept: `auto` = `kernel-cache\` next to `nc.exe`, else `ChonkStream\kernel-cache` in the local application-data folder of the Windows account; `driver` = the NVIDIA driver's folder shared by every CUDA program. A `CUDA_CACHE_PATH` set in the environment is left as it is ([why](HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache)) |
 | `--save-session FILE`, `--load-session FILE` | none | see [Sessions](#sessions) |
 | `--json FILE` | none | write a machine-readable report of the run (one-shot runs) |
 | `--quiet` | off | no load log |
 
 `nc help` lists everything else, including measurement switches.
 
+### Switches of the token path (new in 1.1.0)
+
+Each of these changes how the work is scheduled or stored, never a result: with any of them on or off, the
+generated tokens and the logits are the same. The defaults are the fastest measured setting; the switches exist to
+compare and to fall back.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--bell on\|off` | `on` | [doorbell with queue-ahead](HOW-IT-WORKS.md#the-doorbell-with-queue-ahead): the GPU work after a layer's CPU experts is queued before they finish, behind a gate the host opens with one store. `off`: 1.0.1's order |
+| `--bell-limit-us N` | 4000 | longest wait of one gate, in microseconds of GPU time; then the kernels behind it do nothing and are queued again |
+| `--bell-sleep-ns N` | 0 | GPU sleep between two polls of the doorbell |
+| `--bell-submit one\|two` | `one` | the GPU experts and the gated kernels in one submission, or two |
+| `--bell-blocks all\|nomiss\|miss` | `all` | measurement: which layers with CPU work take the doorbell, by SSD reads |
+| `--early-cpu on\|off` | `on` | start the CPU experts right after the routing, before the GPU experts are queued (identical results). `off`: they start after the GPU experts are queued, as in 1.0.1 |
+| `--early-flush on\|off` | `off` | submit a layer's routed sum and the kernels after it as soon as the CPU rows are written (the doorbell supersedes it) |
+| `--gap-probe on\|off` | `off` | measurement: GPU idle time around the kernels after the CPU experts, printed with the time breakdown |
+| `--ffn1 on\|off` | `on` | [dense feed-forward layers and shared experts in one launch](HOW-IT-WORKS.md#dense-feed-forward-layers-in-one-launch), their second matrix stored by columns. `off`: two launches |
+| `--head2 on\|off` | `on` (with `--pack12 on`) | [two-pass output head](HOW-IT-WORKS.md#the-two-pass-output-head). `off`: one full pass |
+| `--head2-verify` | off | run the full pass after every two-pass step and stop unless both agree (slower; a check) |
+| `--expfile2-verify` | off | check the checksum of every compact record read (a diagnostic) |
+| `--expfile2-spot N` | 6 | compact records checked at start-up, besides the first and the last |
+
 ## Choosing how much RAM the experts get
 
 By default the engine pins **the RAM available at start-up minus 3 GiB** (on a quiet 32 GB machine, about 21 GiB:
-21.06 to 21.52 GiB in the 1.0.1 benchmark, with 24.34 to 24.86 GiB free). More arena means fewer misses and faster
+20.55 to 21.10 GiB in the 1.1.0 benchmark, with 23.80 to 24.29 GiB free; 1.0.1: 21.06 to 21.52 GiB with 24.34 to
+24.86 GiB free). More arena means fewer misses and faster
 generation; the price is that the rest of the system runs with about 3 GB of free RAM while the engine runs (2.8 to
 3.0 GB measured during generation with version 1.0, against about 6 GB with a 17 GiB arena). Measured speeds per arena
 size: [PERFORMANCE.md](PERFORMANCE.md#ram-given-to-the-experts).
@@ -169,19 +197,22 @@ dist\nc.exe run --ram-gb 21 --vram-reserve-mb 256                 # or serve, wi
 .\start.bat -RamGB 21 -EngineArgs '--vram-reserve-mb 256'           # the same through start.bat
 ```
 
-It gave 72.46 tokens/s against 71.39 at default settings (four prompts x 3 runs, learnt statistics, 23.3 to 24.5 GiB
-free at the start: [PERFORMANCE.md](PERFORMANCE.md#generation)). On such an empty machine the default arena is
-already about 21 GiB, so most of the gain comes from the smaller VRAM reserve: 2,784 experts in VRAM instead of 2,528.
+It gave 80.65 tokens/s against 78.50 at default settings (four prompts x 3 runs, learnt statistics:
+[PERFORMANCE.md](PERFORMANCE.md#generation); 1.0.1: 72.46 against 71.39). On such an empty machine the default
+arena is already about 21 GiB, so most of the gain comes from the smaller VRAM reserve: 2,784 experts in VRAM
+instead of 2,528.
 `-EngineArgs` passes any engine options to `start.ps1`'s engine command, split at spaces (no quoted paths).
 
 - **`--ram-gb 21`** fixes the arena instead of letting the engine take the available RAM minus 3 GiB. Close everything
-  first: the measurements started with 23.3 to 24.5 GiB available. With less, the engine reduces the arena or stops
-  with the largest `--ram-gb` that would work; use the default instead.
-- **Above 21 GiB** generation gains a little more (73.58 tokens/s at 22 GiB; 69.81 against 67.42 at 21 GiB for the
-  `code` prompt at 22.5 GiB), but long prompts can no longer count on the ingestion pass: at 22 GiB a 4,113-token
-  prompt still went through it with 1.94 GB of RAM left at the lowest; with a little less free RAM, or a longer
-  prompt, the pass is refused and the prompt is fed token by token, about ten times slower
-  ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#while-it-runs)). Longer prompts at 22 GiB were not tried.
+  first: the 1.0.1 measurements started with 23.3 to 24.5 GiB available. With less, the engine reduces the arena or
+  stops with the largest `--ram-gb` that would work; use the default instead.
+- **Above 21 GiB** generation gained a little more with 1.0.1 (prompt `code`: 68.99 tokens/s at 22 GiB against
+  67.42 at 21 GiB, and 69.81 at 22.5 GiB; 1.1.0 gave 75.43 at 21 GiB and was not measured above), but long prompts
+  can no longer count on the full-size reader of the ingestion pass. With 1.0.1 at 22 GiB a 4,113-token prompt still went through
+  the pass with 1.94 GB of RAM left at the lowest; with a little less free RAM, or a longer prompt, 1.1.0 falls back
+  to a [smaller reader](HOW-IT-WORKS.md#the-graded-ingestion-reader), and when even the smallest does not fit the
+  prompt is fed token by token, about ten times slower ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#while-it-runs)).
+  Longer prompts at 22 GiB were not tried.
 - **`--vram-reserve-mb 256`** leaves 256 MB of VRAM to the rest of the system instead of 1 GB. The graphics card also
   drives the display: lower the reserve only when the engine is the only program using the GPU (no game, video
   editing or playback, other AI tools; browsers use VRAM too) and the display stays stable. On the test machine,
@@ -216,7 +247,12 @@ default `--ingest auto`, a prompt whose part before its last token has at least 
 | `--ingest-sets 1\|2` | 1 | sets of expert slots of the pass |
 | `--ingest-source tiers\|vram\|ssd` | `tiers` | where the pass takes the experts: the VRAM slab in place, the RAM arena (converted) and the SSD; `vram`: slab and SSD; `ssd`: every expert from the SSD |
 | `--ingest-threads N` | 4 | RAM records converted in parallel |
-| `--ingest-keep-gb X` | 1.5 | GB of RAM that must stay available while the pass runs, after the host memory it plans (0.7 to 0.9 GB); at least 0.5. With less, the prompt is fed token by token and a warning says so |
+| `--ingest-keep-gb X` | 1.5 | GB of RAM that must stay available while the pass runs, after the host memory it plans (0.7 to 0.9 GB with the default reader); at least 0.5. With less, smaller readers are tried (below); when none fits, the prompt is fed token by token and a warning says so |
+| `--ingest-budget graded\|fixed` | `graded` | `graded`: when the default SSD reader of the pass (8 reads in flight x 24 buffers x 8 records) does not leave `--ingest-keep-gb` available, the readers 8 x 16 x 8, 8 x 12 x 4 and 4 x 8 x 2 are tried before the prompt is fed token by token ([details](HOW-IT-WORKS.md#the-graded-ingestion-reader)); `fixed`: the default reader or none, as in 1.0.1 |
+| `--ingest-io I,B,R` | none | fixes the pass's SSD reader (reads in flight, buffers, records per buffer); never changed by `graded` |
+| `--ingest-heat legacy\|exact\|mix` | `legacy` | how the prompt's routing counts in the expert placement used after the pass: `legacy` as in 1.0.1; `exact` the decay that token steps would give; `mix` = `exact` blended with the prompt's flat counts. The generated tokens do not depend on it |
+| `--ingest-heat-alpha X` | 0.75 | the blend of `mix`, in [0, 1]; refused with the other modes |
+| `--heat-snapshot FILE` | none | diagnostic: writes the placement and heat before the slab refill of every pass (overwritten each time) |
 | `--kv fp32\|fp8` | `fp8` | format of the attention caches |
 | `--no-grow` | off | allocate the caches of `--ctx` tokens up front |
 
@@ -229,19 +265,20 @@ on the release engine a 1,020-token prompt reaches its first token 3.0 times soo
   above `--ingest-keep-gb` (1.5 GB). With the default arena (available RAM minus 3 GB) this holds on a quiet machine
   (measured on the 32 GB machine with 1.0.1: 2.92 to 2.95 GB available before the pass, at least 2.18 GB during it,
   for 4K to 64K prompts).
-  When it does not (a larger `--ram-gb`, or programs opened after the engine started), the prompt is fed token by
+  When it does not (a larger `--ram-gb`, or programs opened after the engine started), the engine tries the smaller
+  readers of `--ingest-budget graded`; the run report's `ingest.io_level` and `ingest.io_inflight`,
+  `ingest.io_buffers`, `ingest.io_records` say which one ran. When none fits, the prompt is fed token by
   token, about ten times slower for long prompts (a 64K prompt: about 17 minutes instead of 52 s), and the engine
   prints one line starting with `warning:` that names the remedy: a smaller `--ram-gb`, closing programs, or a lower
   `--ingest-keep-gb`. The run report's `ingest.result` is then `not_run`, and the server's `usage.engine.ingest` too.
 - **Cancelling.** The pass checks for cancellation before every block. In the server, a client that disconnects
   during the ingestion cancels it; the conversation state is then reset, so the next request ingests its whole
   prompt again. From the command line, Ctrl+C stops the process.
-- **First start from a new folder.** The GPU kernels are compiled at run time, and the compiler's cache depends on
-  the folder `nc.exe` is started from. The first process started from a new folder compiles them again: about 1 s
-  more at start-up and 6 to 7 s more on its first long prompt (4K: about 13.5 s instead of 6.9 s to the first
-  token). Later prompts of that process and later starts from the same folder are not affected, so start `nc.exe`
-  from the same folder every time (`start.bat` and `start.ps1` start it from the installation folder; with
-  `-Console`, from the folder they are run from).
+- **First start after installation.** The GPU kernels are compiled at run time and kept in `kernel-cache\` next to
+  `nc.exe` (`--kernel-cache`). The first start after installation, or after an update of the engine or of the NVIDIA
+  driver, compiles them: about 3 s more at start-up and about 8.6 s more on its first long prompt (measured at
+  `--ram-gb 17`). Later starts are not affected, whatever folder `nc.exe` is started from (in 1.0.1 every
+  start from a new folder paid it again; [details](HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache)).
 - **Right after a long prompt** the first generated tokens are slower: the pass borrowed the expert slab's VRAM and
   the slab fills again as generation goes on ([PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion)).
 
@@ -295,13 +332,15 @@ the generated tokens can differ from those of the token path, both being equally
 - tokens per second of prefill and generation (`gen_tps`, [defined here](PERFORMANCE.md#what-the-figures-measure)),
   time to first token, prompt and generated token counts, reasoning tokens, stop reason;
 - time per phase of a token, and tier statistics (misses, reads, promotions) per window;
-- `config` (the options as given) and `effective` (what the machine gave: arena size, VRAM slots, threads);
+- `config` (the options as given) and `effective` (what the machine gave: arena size, VRAM slots, threads, the expert
+  files in use, `compact_arena`, `expfile2_in_use`, the kernel cache folder `kernel_cache_dir`); the two-pass head's
+  state is under `head2`;
 - `ingest`: how the prompt was ingested (`result`: `pass`, `token_steps` for a prompt below the threshold, `not_run`
   when the pass was refused, with the reason in `note`, or `cancelled`), its time and rate, and the smallest RAM
   available during the pass (`ram_avail_min_gb`);
 - `status`: `ok`, or `degraded` with a reason when something made the run slower than its configuration normally is
   (usage file present but ignored, arena not pinned, fewer VRAM slots than asked, expert file present but not in
-  use).
+  use, compact file present but not in use).
 
 ## Other commands
 
@@ -313,6 +352,16 @@ the generated tokens can differ from those of the token path, both being equally
 - `nc score --ids-file FILE --out S.npz --kv fp32|fp8 --iq fp32|fp8 [--full-pos FILE] [--topk K]`: teacher-forced
   scoring (summaries, top-K ids and logits per row, full rows at chosen positions).
 - `nc usage --rlogs FILE[,FILE...] --usage OUT`: adds routing recorded with `nc run --route-log FILE` to a usage file.
+- `nc abbench --configs "A: OPTIONS; B: OPTIONS" --convs "NAME|PROMPT_FILE|SEED|EFFORT[;...]" [--order ABBA]
+  [--rounds R] [--max-tokens N]` (new in 1.1.0): paired timing of option sets on one loaded engine. The model loads
+  once; the state of the tiers (placement, slot contents, usage statistics) is saved after a warm-up and restored
+  before every run, so each run replays the same conversation from the same state. It prints, per run, tokens/s, ms
+  per generated token, SSD misses, the hash of the generated ids and the CPU time of other processes (runs above
+  `--max-foreign` seconds, default 3, are marked disturbed and left out), then medians and the paired difference to
+  configuration A. A configuration may only set options that can change on a loaded engine (the switches of the
+  token path above, `--lookahead`, `--rebalance` and the like, `--threads`); the arena, the expert files, `--pack12`,
+  `--kv` and `--rank-sum` are fixed for the process: compare those with one process per run. `abbench` never writes
+  the usage file. `nc help` lists every option.
 
 ## The local server
 

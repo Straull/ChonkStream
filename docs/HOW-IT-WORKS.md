@@ -1,8 +1,14 @@
 # How ChonkStream works
 
 How a 63 GB mixture-of-experts model runs on a 16 GB GPU and 32 GB of RAM: the tiers, what a miss costs, the
-expert file, 12-bit packing, the path of one token, the attention cache and prompt ingestion. Measured speeds are in
-[PERFORMANCE.md](PERFORMANCE.md); the options named here are in [USAGE.md](USAGE.md).
+expert files, 12-bit packing, the path of one token, the attention cache, prompt ingestion and the compiled kernels.
+Measured speeds are in [PERFORMANCE.md](PERFORMANCE.md); the options named here are in [USAGE.md](USAGE.md).
+
+Version 1.1.0 adds six mechanisms, each described below: [compact expert records](#compact-expert-records) in the
+RAM arena, the [two-pass output head](#the-two-pass-output-head), [dense feed-forward layers in one
+launch](#dense-feed-forward-layers-in-one-launch), the [doorbell with queue-ahead](#the-doorbell-with-queue-ahead),
+the engine's own [kernel cache](#compiled-kernels-and-the-kernel-cache) and the [graded ingestion
+reader](#the-graded-ingestion-reader). None of them changes a generated token or a logit.
 
 This is an overview. The full contract between modules is [DESIGN.md](DESIGN.md), the model's mathematics is
 [SPEC.md](SPEC.md) and [spec/](spec/), the expert file format is [EXPFILE.md](EXPFILE.md), and the ingestion pass is
@@ -15,11 +21,17 @@ This is an overview. The full contract between modules is [DESIGN.md](DESIGN.md)
 - [Why 63 GB fits](#why-63-gb-fits)
 - [What a miss costs](#what-a-miss-costs)
 - [The expert file](#the-expert-file)
+- [Compact expert records](#compact-expert-records)
 - [Lossless 12-bit packing](#lossless-12-bit-packing)
 - [One token, step by step](#one-token-step-by-step)
 - [Results that do not depend on where an expert is](#results-that-do-not-depend-on-where-an-expert-is)
+- [The doorbell with queue-ahead](#the-doorbell-with-queue-ahead)
+- [Dense feed-forward layers in one launch](#dense-feed-forward-layers-in-one-launch)
+- [The two-pass output head](#the-two-pass-output-head)
 - [The key/value cache](#the-keyvalue-cache)
 - [Prompt ingestion](#prompt-ingestion)
+- [The graded ingestion reader](#the-graded-ingestion-reader)
+- [Compiled kernels and the kernel cache](#compiled-kernels-and-the-kernel-cache)
 - [Start-up checks and live statistics](#start-up-checks-and-live-statistics)
 - [Where the code is](#where-the-code-is)
 - [Repository layout](#repository-layout)
@@ -36,6 +48,9 @@ This is an overview. The full contract between modules is [DESIGN.md](DESIGN.md)
 | Miss | an expert that a token needs and that is in neither VRAM nor RAM; the token waits while it is read from the SSD |
 | Usage file | `usage.bin`: which experts your conversations used. Read at start-up to decide placement, updated as the engine runs. No text |
 | Expert file | `data\experts.ncx`, 49.6 GB, built once from the checkpoint: every expert in the CPU kernel's layout, so a miss is one read with no conversion |
+| Compact record | an expert record without its all-zero hidden units and with its scale bytes stored as small palettes; same results, fewer bytes |
+| Second expert file | `data\experts2.ncx`, about 46.5 GB, built once from the first: every expert as a compact record. It feeds the RAM arena |
+| Kernel cache | `kernel-cache\` next to `nc.exe`: the machine code of the engine's GPU kernels, kept by the NVIDIA driver |
 | Layer-major pass | the ingestion path for long prompts: the whole prompt goes through one layer at a time |
 
 ## The model in numbers
@@ -68,19 +83,28 @@ usage file decides which ones are worth memory.
   card 2,528 slots, 8.45 GB, when 1 GB is left to the desktop, the default; 2,784 slots, 9.3 GB, with
   `--vram-reserve-mb 256`), and the attention caches, which grow with the context.
 - **CPU and RAM:** routing, sampler, tokenizer and scheduler; the arena (by default the available RAM minus 3 GB)
-  with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores; the embedding table. With the
-  default arena on the 32 GB test machine (21.1 to 21.5 GiB in the measured runs), 6,765 to 6,915 experts are in
-  RAM.
-- **NVMe SSD:** `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one 3.3 MB read.
+  with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores;
+  the embedding table. 1.1.0 holds [compact records](#compact-expert-records) there, so more experts fit in the same
+  arena: with the default arena on the 32 GB test machine (20.5 to 21.1 GiB in the 1.1.0 runs), 6,888 to 7,072
+  experts are in RAM (1.0.1: 6,765 to 6,915 in 21.1 to 21.5 GiB), and 7,039 at 21 GiB against 6,746.
+- **NVMe SSD:** `experts2.ncx` and `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one
+  read of 3.3 MB or less.
 
-With a 21 GiB arena and a 256 MB VRAM reserve, 2,784 experts live in VRAM and 6,746 in RAM: 66.48 % of the experts,
-but the ones that carry most of the traffic. In the benchmark's generation runs at that setting a generated token had
-3.66 misses on average among its 280 routed experts: 98.69 % of the expert lookups were served without a demand read
-from the SSD (67.96 % from VRAM, 30.69 % from RAM, 0.04 % by a lookahead read already under way; at default settings
-98.66 %, and 98.03 % with a 17 GiB arena; conditions in [PERFORMANCE.md](PERFORMANCE.md#how-often-the-ssd-is-needed)). Holding every expert that is not in
-VRAM would take an arena of about 40 GB.
+With a 21 GiB arena and a 256 MB VRAM reserve, 2,784 experts live in VRAM and
+7,039 in RAM: 68.52 % of the experts, but the ones that carry most of the
+traffic. In the benchmark's generation runs at that setting a generated token had 3.48 misses on
+average among its 280 routed experts: 98.76 % of the expert lookups were served without a demand read
+from the SSD (67.96 % from VRAM, 30.78 % from RAM, 0.02 % by a
+lookahead read already under way; at default settings 98.72 % and 3.60 misses per token; conditions in
+[PERFORMANCE.md](PERFORMANCE.md#how-often-the-ssd-is-needed)). Version 1.0.1 at the same setting: 2,784 and 6,746
+experts, 66.48 %, 3.66 misses per token, 98.69 % of the lookups without a demand read. Holding every expert that is
+not in VRAM would take an arena of about 40 GB.
 
 ## What a miss costs
+
+The figures of this section were measured with version 1.0.1, whose RAM arena held full-size records. In 1.1.0 a miss
+reads a [compact record](#compact-expert-records), a few per cent shorter; the cost model below is otherwise
+unchanged.
 
 A miss stops the layer that needs the expert until the record arrives. With the expert file, a miss is one
 unbuffered read of 816 disk sectors straight into a RAM slot, with no conversion: 0.76 ms for a miss alone, about
@@ -113,6 +137,50 @@ the slab. Results are bit-identical with and without the file.
   identity of the shard sizes, the tensor layout and three of the experts: model files that share these have the
   same identity, so the check does not tell them apart. The file is derived from the weights: never share it.
 
+## Compact expert records
+
+An expert record of the first file holds, for each of the expert's 4,096 hidden units, one row of the first matrix
+(W1, 768 latent inputs) and one column of the second (W2, 768 latent outputs), as MXFP4 codes with one scale byte
+per block of 32 values. Two things in it can be stored in fewer bytes without changing any result:
+
+- **Dead hidden units.** Some units have a W2 column whose codes are all zero (+0 or -0). Whatever the unit's
+  activation, its contribution to every output is a zero. A compact record drops the unit's W1 row and W2 column and
+  keeps a bit mask of the live units.
+- **Scale bytes.** Within a group of 16 rows of W1, or a block of W2, the scale bytes take only a few distinct
+  values. A compact record stores each group's distinct values once (a palette) and, per scale, an index of 0 to 4
+  bits; a group with more than 16 distinct values stays raw.
+
+**Why the result is exact.** The engine's [canonical arithmetic](#results-that-do-not-depend-on-where-an-expert-is)
+fixes every operation and its order. The live units' codes and scale bytes are kept byte for byte, and they are
+summed in the same order as before. For a dead unit, the activation is finite and at least +0 for every input (a NaN
+or a negative input gives +0), so its product with a zero code is a zero (+0 or -0), never a NaN. Every sum it would
+have entered starts at +0 and, under round-to-nearest, can never become -0; adding a signed zero to such a sum
+changes no bit. A block of outputs reached only through dead units gives at most a different sign of zero in one
+partial sum, and the final sum, which also starts at +0, absorbs it. So the compact record gives the bits of the
+full record for every input, NaN and infinities included. The builder checks the conditions this needs on every
+record: every dropped column holds only zero codes, every kept byte is identical, no scale byte is 255.
+
+**Where compact records are used.** In the RAM arena only. The CPU kernel evaluates a compact record directly; the
+VRAM slab keeps full records, so a promotion from RAM to VRAM first expands the record (the dropped units come back
+as zero rows, which gives the same results). The arena keeps one slot size, the largest compact record rounded up
+to a 4,096-byte sector, so placement and eviction work as before, and more experts fit in the same arena
+(7,039 at 21 GiB against 6,746 in 1.0.1). A miss reads only the record's own length. The second
+file, `data\experts2.ncx` (about 46.5 GB, built from `data\experts.ncx` by `xf_expfile2.exe`), holds every expert in
+this form; its format is in [EXPFILE.md](EXPFILE.md#9-the-second-file-dataexperts2ncx-compact-records).
+
+**Checks and fallbacks.** A compact record contains offsets, so a damaged one could make the kernel read outside its
+slot: every compact record read is checked for structure (its offsets stay inside it, its header agrees with the
+file's table) before use, which takes a few microseconds. `--expfile2-verify` also checks each record's checksum. A
+file that does not match the checkpoint or the first file, or is incomplete or damaged, is refused at start-up in
+one line and the arena holds full records, as in 1.0.1. A read that fails while the engine runs is served again from
+the first file (else from the checkpoint) and encoded into its slot, and the second file is dropped for the rest of
+the run. Reads for the VRAM slab come from the first file when it is in use.
+
+**When it applies.** With `--expfile2 auto` (the default when `--expfile` is `auto`), the engine uses the file when
+it finds it, when the CPU kernel is the AVX-512 one, when it runs at least 3 CPU expert threads (on one thread the
+compact kernel is slower than the full-record kernel) and with `--rank-sum on` (the default); otherwise one line
+says why and the arena holds full records. `--expfile v1` gives the engine without compact records, exactly.
+
 ## Lossless 12-bit packing
 
 The 121 large BF16 matrices of the dense weights are stored in VRAM as 12-bit codes plus a table of exceptions
@@ -134,12 +202,15 @@ For each of the 28 mixture-of-experts layers:
 3. While the CPU evaluates its experts, the GPU runs the layer's attention or linear-attention mixer and its shared
    expert, which do not depend on the routing.
 4. The CPU writes its results into host-mapped memory; one kernel adds every expert's contribution in the router's
-   order, normalises, and continues with the next layer.
+   order, normalises, and continues with the next layer. Since 1.1.0 the GPU work that follows is already queued,
+   waiting behind a gate that the host opens with one store ([the doorbell](#the-doorbell-with-queue-ahead)).
 
 Everything is queued on one GPU stream; correctness rests on that order. A layer costs roughly the longer of the
-GPU's mixer work and the CPU's expert work. After the last layer the output head produces the logits, the candidates
-for sampling are selected on the GPU, and only those are copied back. Between tokens, the hottest RAM experts are
-promoted to VRAM asynchronously (2 per token, 4 when many experts come from the SSD).
+GPU's mixer work and the CPU's expert work. The dense feed-forward layers and the shared experts each run as
+[one kernel launch](#dense-feed-forward-layers-in-one-launch). After the last layer the output head produces the
+logits ([in two passes](#the-two-pass-output-head) since 1.1.0), the candidates for sampling are selected on the
+GPU, and only those are copied back. Between tokens, the hottest RAM experts are promoted to VRAM asynchronously
+(2 per token, 4 when many experts come from the SSD).
 
 **Thread placement** (`--thread-placement on`, the default). The engine takes the cores the process is allowed to
 use (its affinity mask), leaves the first one to the system and the GPU driver, runs the engine thread on the last
@@ -158,6 +229,79 @@ bit the same on the CPU kernel, on the GPU kernel and in a scalar reference (the
 weighted sum of the 10 experts is formed once, in the router's order. The output therefore depends only on the
 prompt, the options and the seed, never on the memory configuration or on the order in which reads complete. This
 costs about 0.2 ms per token and is on by default (`--rank-sum on`).
+
+## The doorbell with queue-ahead
+
+In a mixture-of-experts layer with experts on the CPU, the GPU work after the routed sum (the sum itself, the
+projection back to the residual stream, every layer without experts up to the next mixture-of-experts layer, that
+layer's router, mixer and shared expert) needs the CPU's rows. In 1.0.1 the host submitted that work only once the
+CPU experts had finished, and the GPU sat idle while the submission travelled to it.
+
+With `--bell on` (the default) the host queues that whole sequence in one submission **before** the CPU rows exist,
+behind a small gate kernel. The gate polls a word in host-mapped memory, the doorbell. When the CPU experts are done,
+the host writes their rows, issues a memory fence and stores the gate's number into the doorbell; the gate sees it
+and the queued kernels run at once. The kernels, their arguments and their order are exactly those of the path
+without the doorbell, so the results are identical.
+
+What waits for what: the gate waits for the doorbell; the host, at the next mixture-of-experts layer, waits either
+for that layer's router readback or for the gate's "given up" word. The gate waits at most `--bell-limit-us` of GPU
+time (4,000 µs by default). If the doorbell has not rung by then (the CPU side was descheduled, an SSD read was very
+slow), the gate gives up: it clears a run-if word and writes "given up" into its host-mapped result. Every kernel
+queued behind it that changes state kept between kernels (the residual streams, the linear-attention state, the
+readback) tests the run-if word and does nothing; the other kernels behind it only write scratch buffers that are
+written again before they are read. The host sees "given up" and queues the same sequence again without a gate. So
+a late CPU never makes the GPU compute with missing rows, and a gate never holds the GPU longer than the limit. No
+gate is left armed when a token step returns.
+
+The doorbell is used for token steps (`run`, `bench`, `serve`, chat, and prompts fed token by token). The layer-major
+ingestion pass and the last mixture-of-experts layer of a step use the previous path. `--bell off` restores 1.0.1's
+order. The CPU experts also start earlier: right after the routing, before the GPU experts are queued
+(`--early-cpu`, default on; identical results, included in the 1.1.0 figures; `--early-cpu off` starts them after the GPU experts are
+queued, as in 1.0.1).
+
+## Dense feed-forward layers in one launch
+
+Four blocks of the model have a dense feed-forward layer (12,288 hidden units), and the 28 mixture-of-experts blocks
+each have a shared expert (4,096 hidden units); their weights are FP8. In 1.0.1 each ran as two kernel launches: the
+first matrix with the activation, then the second matrix. With `--ffn1 on` (the default) each runs as one launch.
+
+The activation gives exactly +0 for every non-positive input, and a large share of the hidden units are +0 on any
+token. The second matrix is therefore stored by columns (the same bytes, no second copy), and the kernel reads only
+the columns of hidden units that are not +0. A skipped term would have been `fma(w, +0, p)`, which equals `p` except
+that it can turn a -0 running sum into +0; every output is formed as +0 plus its terms, so that sign never reaches
+it. The activation never returns -0, NaN or infinity, and the FP8 weights are finite (checked at upload), so the
+results are bit for bit those of the two launches. The layer-major ingestion pass needs the second matrix by rows:
+it makes row copies, one block at a time. `--ffn1 off` restores the two launches.
+
+## The two-pass output head
+
+The output head (262,144 rows of 3,072 weights) is the largest matrix-vector product of a token and always on its
+critical path. The sampler never needs all of its rows: with greedy decoding it needs the largest logit, and with
+the default sampling only the rows that can pass the `--min-p` cut, which depends on the largest logit alone.
+
+With `--head2 on` (the default, with `--pack12 on`) the packed head is stored as two complementary planes, with no
+extra VRAM: plane H holds the sign, the three high mantissa bits and the exponent of each weight (a block exponent
+per 32 weights and a 4-bit offset per weight; 3,168 bytes per row), plane L the four low mantissa bits (1,536 bytes
+per row). Together they are exactly the 12-bit packed row; the packing's few exception weights are used exactly in
+both passes.
+
+1. **Coarse pass.** Every row is computed from plane H alone, with each weight's four missing bits replaced by the
+   middle of their range. For each row the pass also computes a bound on the difference between this coarse value
+   and the logit the full pass would compute: the quantisation error of every weight, plus a rounding-error bound
+   for every addition of both passes (the standard bound for floating-point sums in any order). The bound is rounded
+   upward, so the coarse value plus the bound is never below the full logit. It is a proof, not an estimate.
+2. **Selection.** The row with the highest upper bound is computed exactly; its logit is a lower bound of the
+   largest logit. Every row whose upper bound reaches the sampler's cut computed from it (with a margin far larger
+   than any rounding of that comparison) is selected. No row the sampler can keep is left out.
+3. **Exact pass.** The selected rows are computed exactly, with the arithmetic of the full pass, from both planes.
+   The candidates, their logits and the largest logit are the ones the full pass gives, so the sampled token is the
+   same.
+
+The engine falls back to the full pass when the proof does not apply: an input that is not finite, a bound too
+large, more than 65,536 selected rows, or `--min-p 0` with a temperature above 0 (the softmax then needs every
+logit). Commands that need whole rows (`nc check`, `nc logits`, `nc score`) always run the full pass.
+`--head2-verify` runs the full pass after every two-pass step and stops the program unless both give the same
+candidates, values and token. `--head2 off` restores the single pass.
 
 ## The key/value cache
 
@@ -180,8 +324,9 @@ equal segments.
   experts are moved out of the way (0.03 s from a fresh start, 0.65 to 0.86 s when the slab holds placed experts),
   and the slab fills again during generation. This is why the first tokens after a long prompt are slower. On the
   host the pass plans 0.7 to 0.9 GB (pinned read buffers and routing tables) and runs only when at least
-  `--ingest-keep-gb` (1.5 GB) of RAM stays available after that; otherwise the prompt goes through token steps and a
-  warning names the remedy.
+  `--ingest-keep-gb` (1.5 GB) of RAM stays available after that. When it does not, 1.1.0 first tries smaller SSD
+  readers ([below](#the-graded-ingestion-reader)); only when none fits does the prompt go through token steps, with
+  a warning that names the remedy.
 - **Where the experts come from** (`--ingest-source tiers`, the default): the VRAM slab in place, the RAM arena
   (converted for the GPU by 4 host threads) and the SSD for the rest. From a few thousand tokens on, a segment uses
   nearly all of the experts: from a fresh start, a 4,113-token prompt takes about 4,960 experts from RAM, reads
@@ -195,12 +340,47 @@ equal segments.
 - **Cancelling.** The pass checks for cancellation before every block. The server cancels it when the client
   disconnects; the sequence is then reset (its state would be incomplete), so the next request starts from an empty
   conversation and ingests its whole prompt.
-- **First use.** The GPU kernels are compiled by NVRTC to PTX when they are first needed (during loading, in the
-  warm-up token and in the first pass); the NVIDIA driver translates the PTX to machine code and keeps the result in
-  its cache. NVRTC keeps its own cache in the same folder, and its entries depend on the working directory of the
-  process, so the first process started from a new folder compiles every kernel again: about 8.6 s of CPU time on
-  the engine thread, about 1 s at start-up and 6 to 7 s in the first long prompt. Later prompts of that process and
-  later starts from the same folder find the kernels in the cache.
+- **Placement after the pass.** The routing of the prompt counts in the heat that places the experts for the
+  generation that follows. `--ingest-heat legacy` (the default) counts it as 1.0.1 did; `exact` gives each prompt
+  token the decay that token steps would have given it, and `mix` blends `exact` with the prompt's flat counts
+  (`--ingest-heat-alpha`, default 0.75). The generated tokens do not depend on this choice, only the speed.
+- **First use.** The GPU kernels are compiled when they are first needed; see
+  [Compiled kernels and the kernel cache](#compiled-kernels-and-the-kernel-cache).
+
+## The graded ingestion reader
+
+The pass reads the experts it needs from the SSD through a pinned reader: by default 8 reads in flight, 24 buffers
+of 8 records. That reader is most of the host memory the pass plans (about 0.75 GB at 4K). In 1.0.1, when the RAM
+available minus the plan was below `--ingest-keep-gb`, the pass was refused and the prompt was fed token by token,
+about ten times slower.
+
+With `--ingest-budget graded` (the default) the engine plans three smaller readers in turn before it gives up:
+8 x 16 x 8, 8 x 12 x 4 and 4 x 8 x 2 (about 0.54, 0.27 and 0.16 GB at 4K). Planning reads and allocates nothing;
+the first plan that leaves `--ingest-keep-gb` available runs. A smaller reader keeps fewer reads in flight, so the
+pass may wait longer for the SSD, but it computes exactly the same thing: the reader holds full records, whatever
+the arena's layout, and only the order in which reads complete changes, which the pass's results do not depend on.
+On a quiet 32 GB machine at the default arena the default reader fits, so the smaller ones are reached only when
+other programs take RAM. `--ingest-budget fixed` restores 1.0.1's rule; `--ingest-io` fixes one reader.
+
+## Compiled kernels and the kernel cache
+
+The engine's GPU kernels are compiled at run time for the card it finds. NVIDIA's run-time compiler (NVRTC, the two
+DLLs next to `nc.exe`) turns each kernel's source into PTX, and the NVIDIA driver turns the PTX into machine code
+when the kernel is loaded. Both steps keep their result in a cache folder; when the result is found there, loading
+takes a fraction of the time.
+
+By default the driver keeps that cache in one folder of the Windows account, shared by every CUDA program, where
+other programs' entries can evict the engine's. In 1.1.0 the engine keeps its own: before the driver is loaded it
+points the cache at `kernel-cache\` next to `nc.exe` (or `ChonkStream\kernel-cache` in the local application-data folder of the Windows account when that folder
+cannot be written), limited to 512 MB. A `CUDA_CACHE_PATH` already set in the environment is left as it is, and
+`--kernel-cache driver` (or `NC_KERNEL_CACHE=driver`) keeps the driver's shared folder. The machine code is the same
+wherever it is kept, so results do not change.
+
+In 1.0.1 the compiler's cache entries also depended on the folder `nc.exe` was started from, so every start from a
+new folder compiled all the kernels again. In 1.1.0 they no longer do: the kernels are compiled once, at the first
+start after installation, and again only after an update of the engine or of the NVIDIA driver. That first start
+costs about 3 s more at start-up and about 8.6 s more on the first long prompt (4,113 tokens; measured at
+`--ram-gb 17`); later starts, from any folder, do not pay it.
 
 ## Start-up checks and live statistics
 
@@ -226,9 +406,9 @@ src\common\       shared base definitions, the start-up processor check
 src\load\         checkpoint reader (safetensors), configuration, dense weights
 src\tok\          tokenizer (tekken.json) and chat template
 src\gpu\          CUDA driver API, NVRTC kernels: linear layers, 12-bit packing, mixers, attention, experts
-src\cpu\          expert kernel (AVX-512 and AVX2 fallback), canonical expert arithmetic
+src\cpu\          expert kernel (AVX-512 and AVX2 fallback), compact records, canonical expert arithmetic
 src\tier\         the three tiers: VRAM slab, RAM arena, SSD reads, placement, promotions
-src\expfile\      reader of the expert file
+src\expfile\      readers of the two expert files
 src\model\        engine, sampler, sessions, validation against the reference
 src\prefill\      the layer-major ingestion pass
 src\server\       HTTP server and OpenAI-style API
@@ -250,7 +430,8 @@ web\                  chat page (chat.html, served by the engine with --page) an
 tests\                one self-checking program per module, the input recipes (make_inputs.ps1) and the relay tests (Python)
 ref\                  numpy reference model (ncref.py), tiny synthetic checkpoints (make_tiny.py)
 docs\                 these documents, img\, and the design documents (SPEC, DESIGN, EXPFILE, ...)
-tools\                toolchain set-up, distribution folder, expert-file tool, demo recorder (demo\), helpers
+tools\                toolchain set-up, distribution folder, expert-file tools (expfile\, expfile2\), demo
+                      recorder (demo\), helpers
 probe\                hardware probe
 bench\                benchmark suite (run_bench.ps1, summarize.py, prompts\), charts (plot.py), diagrams
                       (make_architecture.py) and fidelity\
@@ -258,5 +439,5 @@ assets\               params.nano.json, a stand-in configuration for tests
 LICENSE, NOTICE       MIT licence; third-party notices
 ```
 
-Created locally, never committed: `build\`, `dist\`, `data\` (expert file), `logs\`, `bench\results\`,
-`bench\fidelity\results\`, `usage.bin`, `start.settings.json`, session files.
+Created locally, never committed: `build\`, `dist\`, `data\` (expert files), `logs\`, `bench\results\`,
+`bench\fidelity\results\`, `usage.bin`, `kernel-cache\` (next to `nc.exe`), `start.settings.json`, session files.

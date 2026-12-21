@@ -13,6 +13,10 @@ Estimated before the file existed: 0.16-0.22 ms saved per MoE block that waits f
 Files: `src/expfile/expfile.{h,cpp}` (format constants + reader + `write_full`), `tools/expfile/` (the tool
 `xf_expfile.exe` and a build script for it and its test), `tests/t_expfile.cpp`, this document; the file itself is `data/experts.ncx`.
 
+**Version 1.1.0** adds a second derived file, `data/experts2.ncx`, built from this one: every expert as a smaller
+compact record, read by the engine for its RAM arena. It is described in
+[section 9](#9-the-second-file-dataexperts2ncx-compact-records); this file stays as it is and is still needed.
+
 ## 1. What is in the file
 
 * Every routed expert of the checkpoint: the 28 trunk MoE ordinals AND the MTP head's block (ordinal 28,
@@ -261,3 +265,135 @@ correction is what both rely on.
 **Writer for tests** (`expfile::write_full`): a FULL file for any checkpoint with the caller's converter (one expert at a
 time, unbuffered write-through, head written last); `t_tier` writes one for the tiny checkpoint into a scratch folder under `build\` (64 records,
 9 ms) and deletes it at the end.
+
+## 9. The second file `data/experts2.ncx`: compact records
+
+New in 1.1.0. A second derived file next to the first, built FROM the first (which is only read, never rewritten,
+renamed or opened for writing): every routed expert once as a COMPACT record, smaller by exactly two
+transformations whose exactness is shown in 9.2. The engine reads it for its RAM arena; the VRAM slab and its fills
+keep the full records of the first file. Why and how the engine uses it: [HOW-IT-WORKS.md, Compact expert
+records](HOW-IT-WORKS.md#compact-expert-records). Files: `src/cpu/compact.{h,cpp}` (record layout, encoder, expander,
+validator, scalar canonical evaluator, thread pool), `src/cpu/compact_avx512.{h,cpp}` (the compact-record kernel,
+compiled for AVX-512 only: with the AVX2 kernel the engine does not use compact records), `src/expfile/expfile2.{h,cpp}`
+(file format and reader), `tools/expfile2/` (the tool `xf_expfile2.exe`), `tests/t_compact.cpp`, `tests/t_cxadv.cpp`,
+`tests/t_cxtier.cpp`.
+
+### 9.1 The compact record (layout version 1, `cx::LAYOUT_VERSION`)
+
+Full description in `src/cpu/compact.h`. In short, for a full record of the first file:
+
+| Part | Content | Bytes |
+|---|---|---|
+| header | magic `CXR1`, layout version, total bytes, live / dead units, section offsets, unit counts | 64 |
+| live mask | bit k of word u = hidden unit 64u + k is live; word u = canonical task u | 512 |
+| prefix | u16 live units before each task (65 entries) | 192 |
+| scale offsets | u32 start of each task's scale units (65 entries) | 320 |
+| W1 codes | per task, the live rows only, in groups of 16 packed rows in the full record's tile format (full groups in interleaved pairs, then an unpaired full group, then the short group of n mod 16 rows) | 384 x live |
+| W2 codes | per task, the live columns only, full record's column format, ascending | 384 x live |
+| scales | per task: one W1 unit per group (16 rows x 24 input blocks), one W2 unit per block with a live column (768 outputs). Unit = width w (0, 1, 2, 3, 4 or raw), a palette of the unit's distinct scale bytes, w-bit indices | full record: 196,608 |
+| padding | 16 zero bytes, then to a multiple of 64 | |
+
+A unit is DEAD when every code of its W2 column is +0 or -0 (`code & 7 == 0` on every nibble; both signs occur).
+Nothing else is ever dropped.
+
+### 9.2 Exactness (why the compact record gives the same bits as the full one, for EVERY input)
+
+The reference is the canonical arithmetic of `src/cpu/canon.h` (`canon::eval_canonical`), which the CPU kernels and
+the GPU kernel reproduce bit for bit. Let x be any fp32 vector (NaN, +-inf, denormals, +-0 included).
+
+1. *Input quantisation* depends only on x: identical.
+2. *Live units.* Their W1 codes and scale bytes are stored unchanged, and h_j is an independent chain over the 24
+   input blocks in the same order: identical h_j. Which lane or group computes h_j does not matter.
+3. *Dead units contribute exact signed zeros.* h_j = act(z_j) is finite and >= +0 for every z_j (NaN and negative z
+   give 0, +inf gives a finite clamp), and the dead column's codes are +-0, so every product T(code) h_j is +0 or -0
+   exactly.
+4. *Removing those products leaves every block sum unchanged.* A block sum starts at +0 and is only updated by
+   additions; under round-to-nearest an addition yields -0 only when both operands are -0, so the sum is never -0,
+   and sum + (+-0) = sum bit for bit (NaN and infinities included: they come from live units).
+5. *A block active only through dead units* (full record: some dead h_j != 0; compact: no live h_j != 0, so the
+   block is skipped). The full record computes P' = fma(+0, S2, P) with S2 a finite positive power of two (no scale
+   byte 255): P' = P, except P = -0 gives +0. The task partial may therefore differ only by the sign of a zero.
+6. *The final sum absorbs it.* y = +0 + P_0 + P_1 + ... in task order: y is never -0 (point 4), so
+   y + (-0) = y + (+0) = y.
+7. *Scales.* A compact scale unit decodes to the original bytes (checked by expansion for every record), and the
+   byte -> fp32 conversion is the same function.
+8. *Order of the reductions.* The tasks (units 64u .. 64u+63), the MXFP4 groups of W1 and W2, and the ascending unit
+   order inside each W2 block are those of the full record.
+
+Conditions the proof needs, all checked per record by the builder and the verifier: every dropped column has only
+zero codes; every live byte is identical; no scale byte 255. Not used anywhere: flush-to-zero, contraction of
+separate multiply-adds. Consequence: the original bytes of a dead unit (its W1 row and the signs of its zero codes)
+are NOT recoverable; for records with dead units the byte-identity checks are replaced by the output-identity checks
+of 9.5. A promotion to the VRAM expands the record (`cx::expand`): the dead units come back as zero W1 rows and +0
+W2 codes, which give the same results by the same argument, in the canonical arithmetic and in the batched products
+of the ingestion pass.
+
+### 9.3 File layout (format version 2)
+
+Little-endian, every region on a 4,096-byte boundary, opened only unbuffered (as version 1).
+
+| Offset | Size | Content |
+|---|---|---|
+| 0 | 4,096 | header (`expfile2::Header`) |
+| 4,096 | 48 x n_records | record table (`expfile2::Entry`) |
+| data_offset = round_up(4,096 + 48 n, 1 MiB) = 1,048,576 | variable | records in global-id order, record g at `entry[g].offset`, each read as round_up(length, 4,096) bytes; offsets contiguous |
+
+Header: magic `NCEXPRC2`, format_version 2, endian mark, header size, kind FULL / PARTIAL, state BUIL / COMP (COMP
+written last), layout_version (`cx::LAYOUT_VERSION`), layout_probe (XXH64 of the encoder's output for two fixed
+synthetic records), the checkpoint identity of the first file (section 4), n_ord 29 / n_trunk_ord 28, n_experts,
+latent, hidden, hash algorithm (XXH64), raw_record_bytes 3,342,336, n_records 14,848, table offset and entry size,
+size classes (advisory: up to 8 slot sizes and their counts), data_offset, file_bytes, table_hash, complete_time,
+n_scale255 (must be 0), the hashes of the first file's header and table the records were encoded from,
+total_record_bytes, tool id, header_hash (XXH64 of bytes 0 .. 4087).
+Entry (48 bytes): offset (u64), length (u32, multiple of 64), g (u32, == index in a FULL file), XXH64 of the record
+(u64), n_live (u32), size_class (u16), record kind (u16, 1 = compact), state (DONE), reserved, check (XXH64 of the
+first 40 bytes).
+
+Reader `expfile2::File::open` checks, in order: header readable, magic, byte order, format version, header size,
+header hash, kind FULL, layout version, encoder probe, identity, geometry, state COMPLETE, file size, n_scale255 == 0,
+class table, table hash, every entry (DONE, check, g == index, kind, offsets contiguous, length a multiple of 64
+within the largest possible record), the totals. It does not read the records; `spot_check(n)` reads the first, the
+last and n random records and checks their XXH64 and structure (`cx::validate`); `check(g, record)` does the same for
+one record and requires the record's own header to agree with its table entry (length, live units).
+
+### 9.4 Tool `xf_expfile2.exe` (`& .\build.ps1 xf_expfile2`)
+
+The tool reads the model folder from `NC_CKPT` (`build`, `verify`, `open` and `bench` check the first file against
+the checkpoint; `selftest` needs neither the model nor the files). Its default paths are `data\experts.ncx` for the
+first file (`--src F` for another place) and `data\experts2.ncx` for the second (`--out F` for `build`, `--file F`
+for the other commands), under the folder named by `NC_ROOT`, else the current folder. Exit codes: 0 ok, 1 error, 3
+not finished (`build` reached its time budget: run it again), 4 a difference was found or the file was refused.
+
+| Command | What it does |
+|---|---|
+| `build [--out F] [--src F] [--budget-s S] [--classes K]` | Opens the first file with all its reader's checks and a spot check; creates the output (after checking free space >= the reservation + 60 GB; reservation = 1 MiB + 14,848 x the largest possible record, 49.7 GB) or resumes it (same encoder probe, identity, source hashes and reservation required); reads each source record unbuffered, checks its XXH64 against the first file's table, encodes, hashes, writes write-through, marks the entry DONE only after the write completed; stops after S seconds (default 170; exit 3: run again). At the end: K size classes (default 4, at most 8), exact file size, table, flush, header COMPLETE last. Test-only flag: `--subset N` (the first N records, in a PARTIAL file). |
+| `verify [--file F] [--src F] [--from G] [--to G] [--inputs K] [--threads T] [--real FILE]` | For EVERY record of the range: the first file's checksum; this file's checksum and structure; the expansion compared with the full record (a record without dead units must expand to all 3,342,336 bytes; otherwise every live byte identical and every dropped column only zero codes); the canonical arithmetic of both forms on six inputs (special values included), bit for bit; the two fast CPU kernels on both forms, on K inputs (default 8), bit for bit. Without AVX-512, or with `NC_CPU_KERNEL=avx2`, only that kernel comparison is skipped: one line says so and every other check runs (the compact-record kernel exists for AVX-512 only). `--real FILE` (optional) adds real expert inputs to the synthetic ones (file format in the header of `tools/expfile2/xf_expfile2.cpp`). `--threads` (default 6) runs the canonical checks in parallel. Ends with `VERIFY OK`, or `VERIFY FAILED` and exit 4. |
+| `open [--file F] [--spot N] [--seed S]` | The reader's checks and a spot check of N random records (default 6) besides the first and the last: `OPEN OK`, or `REFUSED: reason` and exit 4. |
+| `info [--file F]` | Header, identity, sizes and size classes. |
+| `selftest` | Encoder probe stable; size-class computation against brute force. Needs no AVX-512. |
+| `bench --real FILE [--src F] ...` | Times the compact-record kernel against the full-record kernel on real inputs (`--real` required). Needs AVX-512; refuses to run without it. |
+| `sizes --out F [--file F]` | Writes the length, live-unit count and size class of every record (u32 each), for analysis. |
+| `poke --file F --offset O [--xor X]` | Tests only: flips bits of one byte of a file under `build\`, to check that the reader refuses damaged files. |
+
+### 9.5 What is guaranteed, and what is not
+
+- **Identity of the results.** `verify` checks every record against the first file, by bytes where no unit is dead
+  and by outputs otherwise. `tests/t_compact` and `tests/t_cxtier` prove the encoder, the kernel and every read path
+  of the arena (start-up fill, misses, speculative reads, promotions, fallbacks after injected failures) bit-identical
+  to the full-record arena.
+- **At open** the engine checks the header, the table, the identity of the checkpoint and of the first file's
+  encoding, completeness and size, and spot-checks 8 records (`--expfile2-spot N`, default 6 + the first and the
+  last). Any refusal: one line (`compact file X not used: <reason>; the RAM arena holds raw records`) and the arena
+  holds full records, exactly as without the file.
+- **On every read** the I/O thread checks the record's structure and its header against its table entry (a few
+  microseconds): a compact record holds offsets, and a damaged one must never make the kernel read outside its slot.
+  `--expfile2-verify` also checks each record's XXH64.
+- **NOT guaranteed by default:** a record whose code or scale bytes were changed on the disk after the build in a way
+  that keeps its structure valid is used as it is, exactly as a damaged record of the first file or of the
+  checkpoint. After any copy or move of the file, run `xf_expfile2.exe verify`.
+- **A read that fails at run time** (error, short read, structural check, checksum with verify) is served again from
+  the first file (else from the checkpoint) and encoded into its slot; the file is dropped for the rest of the run
+  (one warning line) and the run report says `degraded`. The arena stays compact, so every later miss pays an
+  encoding on an I/O thread: rebuild or verify the file, or run with `--expfile2 off`.
+- The file is valid only together with the first file and the checkpoint it was built from, and it is derived from
+  the weights: never share it. The file is Nano-only (the compact layout uses Nano's dimensions).
