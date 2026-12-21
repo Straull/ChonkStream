@@ -24,9 +24,19 @@ With a temperature above 0 the answer ends with a few words drawn from the seed,
 "continue": true resumes the canned answer after the partial one (usage.engine.continue "state" when the previous
 request ended with "length", else "rendered"); max_reasoning_tokens cuts the reasoning and sets reasoning_truncated.
 --prompt-cache announces features.prompt_cache. GET /mock/last returns the body of the last chat request.
+
+Stage 4 (tools, library, engine status, PDF):
+  with "tools" in the request, "!tool" -> a call to fs_read (runs at once), "!web" -> web_fetch (needs approval),
+  "!write" -> fs_write (needs approval, no "always"); a request that ends with tool messages answers from them.
+  logprobs / top_logprobs give made-up probabilities. /api/tools*, /api/mcp/servers, /api/sessions (in memory,
+  the "session" chat field is checked as a prefix), /api/pdf/render (grey PNG pages), /api/admin/vram and the
+  /health gpu, vram, power and config objects are simulated. --no-tools, --no-pdf and --no-game hide them.
 """
 import argparse
 import base64
+import math
+import struct
+import zlib
 import hashlib
 import json
 import os
@@ -48,7 +58,30 @@ STATE = {
     "lookups": 0,
     "last_finish": "", "last_seed": None, "last_body": None,
     "projects": {}, "conversations": {}, "files": {}, "prompts": {}, "presets": {},
+    "sessions": {}, "last_msgs": None, "approvals": {}, "audit": [], "vram_mode": "normal", "vram_gb": 2,
+    "tool_settings": {"version": 1, "enabled": True, "folders": [{"name": "notes", "path": "D:/notes", "write": False}],
+                      "web": {"fetch": True, "allowed_hosts": [], "search": {"provider": "none", "url": "", "tool": ""}},
+                      "exec": {"powershell": False, "python": False, "timeout_s": 30, "memory_mb": 1024},
+                      "mcp_trusted": [], "audit_content": True},
 }
+TOOLS = [
+    {"type": "function", "function": {"name": "calculator", "description": "Evaluate an arithmetic expression.",
+                                      "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}},
+    {"type": "function", "function": {"name": "fs_read", "description": "Read a text file from an allowed folder.",
+                                      "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "fs_write", "description": "Write a text file in a writable folder.",
+                                      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "mcp__files__list", "description": "List files (MCP server 'files').",
+                                      "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "web_fetch", "description": "Fetch a web page as text.",
+                                      "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+]
+TOOL_META = {"calculator": {"risk": "none", "asks": "never", "source": "builtin"},
+             "fs_read": {"risk": "read", "asks": "never", "source": "builtin"},
+             "fs_write": {"risk": "write", "asks": "always", "source": "builtin"},
+             "mcp__files__list": {"risk": "mcp", "asks": "always", "source": "mcp:files"},
+             "web_fetch": {"risk": "network", "asks": "unless the host is allowed", "source": "builtin"}}
+ALTS = ["the", "a", "this", "engine", "model", "answer", "token", ",", ".", " and"]
 PHASES = ["starting", "checkpoint", "experts", "tiers", "kernels", "warmup"]
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; "
        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -260,6 +293,33 @@ def pieces(s):
     return PIECE.findall(s)
 
 
+def png(w, h, gray):
+    """A grey PNG with a darker band (standard library only)."""
+    rows = []
+    for y in range(h):
+        g = gray if (y // 20) % 6 else max(0, gray - 90)
+        rows.append(b"\x00" + bytes([g, g, g]) * w)
+    raw = zlib.compress(b"".join(rows), 6)
+
+    def ck(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return b"\x89PNG\r\n\x1a\n" + ck(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ck(b"IDAT", raw) + ck(b"IEND", b"")
+
+
+def fake_lp(p, i):
+    """A made-up logprob entry: mostly sure, sometimes not."""
+    h = int(hashlib.blake2b((p + str(i)).encode("utf-8"), digest_size=2).hexdigest(), 16)
+    prob = 0.97 if h % 5 else [0.75, 0.45, 0.2, 0.06][h % 4]
+    alts = [a for a in ALTS if a != p][:4]
+    rest = (1 - prob)
+    top = [{"token": p, "logprob": math.log(prob), "bytes": list(p.encode("utf-8"))}]
+    for k, a in enumerate(alts):
+        q = rest * (0.5 ** (k + 1))
+        top.append({"token": a, "logprob": math.log(max(q, 1e-6)), "bytes": list(a.encode("utf-8"))})
+    top.sort(key=lambda x: -x["logprob"])
+    return {"token": p, "logprob": math.log(prob), "bytes": list(p.encode("utf-8")), "top_logprobs": top}
+
+
 # ---------------------------------------------------------------- HTTP
 class H(BaseHTTPRequestHandler):
     server_version = "nc-mock/1.2"
@@ -391,8 +451,18 @@ class H(BaseHTTPRequestHandler):
             h["version"]["kernel_hash"] = "pending"
             h["version"]["checkpoint_id"] = "pending"
             return self.send(200, h)
-        h["features"] = {"tokenize": True, "sessions": True, "prompt_cache": bool(ARGS.prompt_cache), "tools": False, "mcp": False,
-                         "retrieval": False, "game_mode": False}
+        h["features"] = {"tokenize": True, "sessions": True, "prompt_cache": bool(ARGS.prompt_cache), "tools": not ARGS.no_tools,
+                         "mcp": not ARGS.no_tools, "retrieval": False, "game_mode": not ARGS.no_game}
+        h["queued"] = 0
+        h["config"] = {"file": "nc.toml", "profile": "daily"}
+        h["gpu"] = {"name": "NVIDIA GeForce RTX 5070 Ti", "temperature_c": 55 + (12 if STATE["busy"] else 0) + random.randint(0, 3),
+                    "power_w": round(180.0 + random.random() * 20 if STATE["busy"] else 32.0 + random.random() * 4, 1), "power_limit_w": 300,
+                    "fan_pct": 42 if STATE["busy"] else 0, "clock_mhz": 2610 if STATE["busy"] else 210, "throttle": [],
+                    "util_pct": 97 if STATE["busy"] else 2}
+        slab = {"normal": 11_500_000_000, "reduced": int(STATE["vram_gb"] * 1e9) - 3_000_000_000, "freed": 0}[STATE["vram_mode"]]
+        if not ARGS.no_game:
+            h["vram"] = {"mode": STATE["vram_mode"], "state": "steady", "slab_bytes": max(0, slab), "target_bytes": max(0, slab), "auto": False}
+        h["power"] = {"keep_awake": STATE["busy"] is not None, "last_suspend": int(T_START) - 7200, "last_resume": int(T_START) - 7000}
         with LOCK:
             lk = STATE["lookups"]
             tg = STATE["tokens_generated"]
@@ -444,12 +514,24 @@ class H(BaseHTTPRequestHandler):
         if "!error" in last_user:
             return self.err(400, "mock error: the prompt is longer than the context (!error)", "context_length_exceeded",
                             param="messages")
+        if b.get("session"):
+            sc = STATE["sessions"].get(b["session"])
+            if not sc:
+                return self.err(404, "no snapshot named " + b["session"], "not_found")
+            sids, _ = render(sc["messages"], sc["effort"])
+            rids, _ = render(msgs, b.get("reasoning_effort", "high"), bool(b.get("continue")))
+            if rids[:len(sids)] != sids:
+                return self.err(409, "the snapshot's tokens are not a prefix of the request", "session_mismatch", param="session")
+            with LOCK:
+                if common_prefix(STATE["held"], sids) < len(sids):
+                    STATE["held"] = list(sids)
         with LOCK:
             if STATE["busy"]:
                 return self.err(503, "the server is busy", "server_busy", headers={"Retry-After": "1"})
             cid = "chatcmpl-" + "".join(random.choice("0123456789abcdef") for _ in range(24))
             ids, _ = render(msgs, b.get("reasoning_effort", "high"), bool(b.get("continue")))
             cached = common_prefix(ids, STATE["held"])
+            STATE["last_msgs"] = msgs
             STATE["busy"] = {"id": cid, "kind": "chat", "state": "ingesting", "position": 0, "created": int(time.time()),
                              "prompt_tokens": len(ids), "cached_tokens": cached, "ingested_tokens": 0,
                              "generated_tokens": 0, "reasoning_tokens": 0}
@@ -477,6 +559,21 @@ class H(BaseHTTPRequestHandler):
             seed = random.randrange(0, 2 ** 53)
         temp = b.get("temperature", 0.7)
         reasoning, content = answer_for(last_user, seed, temp)
+        plan = []           # tool calls to emit
+        msgs = b["messages"]
+        if msgs[-1].get("role") == "tool":
+            res = [part_text(m.get("content"))[0] for m in msgs if m.get("role") == "tool"][-3:]
+            reasoning = "The tool answered; I summarise it."
+            content = "The tool returned:\n\n" + "\n".join("> " + r[:200].replace("\n", " ") for r in res)
+        elif b.get("tools") and msgs[-1].get("role") == "user":
+            if "!tool" in last_user:
+                plan.append(("fs_read", json.dumps({"path": "notes/todo.md"})))
+            if "!web" in last_user:
+                plan.append(("web_fetch", json.dumps({"url": "https://example.org/page"})))
+            if "!write" in last_user:
+                plan.append(("fs_write", json.dumps({"path": "notes/out.md", "content": "hello"})))
+            if plan:
+                reasoning, content = "I need a tool for this.", ""
         if "!length" in last_user:
             max_tokens = min(max_tokens, 30)
         effort = b.get("reasoning_effort", "high")
@@ -564,7 +661,14 @@ class H(BaseHTTPRequestHandler):
             else:
                 out_c += p
                 if stream:
-                    w(chunk({"content": p}))
+                    if b.get("logprobs"):
+                        e = fake_lp(p, k)
+                        e["top_logprobs"] = e["top_logprobs"][:int(b.get("top_logprobs") or 0)]
+                        line = json.loads(chunk({"content": p})[6:])
+                        line["choices"][0]["logprobs"] = {"content": [e]}
+                        w("data: " + json.dumps(line) + "\n\n")
+                    else:
+                        w(chunk({"content": p}))
             if stream and "!errmid" in last_user and k == len(seq) // 2:
                 w("data: " + json.dumps({"error": {"message": "mock error in the middle of the answer (!errmid)",
                                                    "type": "server_error", "param": None, "code": None}}) + "\n\n")
@@ -572,8 +676,19 @@ class H(BaseHTTPRequestHandler):
                 return
             if stream and "!cut" in last_user and k == len(seq) // 2:
                 return     # the connection closes: no finish_reason, no [DONE]
+        calls = []
+        for ci, (name, args) in enumerate(plan):
+            call_id = "call_" + "".join(random.choice("0123456789abcdef") for _ in range(24))
+            calls.append({"id": call_id, "type": "function", "function": {"name": name, "arguments": args}})
+            if stream:
+                w(chunk({"tool_calls": [{"index": ci, "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}}]}))
+                for piece in [args[i:i + 8] for i in range(0, len(args), 8)]:
+                    time.sleep(1.0 / ARGS.tps)
+                    w(chunk({"tool_calls": [{"index": ci, "function": {"arguments": piece}}]}))
+        if calls and finish == "stop":
+            finish = "tool_calls"
         gen_ms = (time.time() - t1) * 1000
-        n = len(seq)
+        n = len(seq) + sum(1 + len(c["function"]["arguments"]) // 8 for c in calls)
         with LOCK:
             STATE["last_finish"] = finish
             STATE["last_seed"] = seed
@@ -619,9 +734,47 @@ class H(BaseHTTPRequestHandler):
         coll = parts[0] if parts else ""
         oid = parts[1] if len(parts) > 1 else None
         if coll == "sessions":
-            if method == "GET" and not oid:
-                return self.send(200, {"object": "list", "data": [], "quota_bytes": 64 << 30, "used_bytes": 0})
-            return self.err(409, "no state to save (mock)", "no_state")
+            return self.sessions(method, parts, body)
+        if coll == "tools":
+            return self.tools(method, parts, body, query)
+        if coll == "mcp":
+            if ARGS.no_tools:
+                return self.err(404, "unknown route " + path, "not_found")
+            return self.send(200, {"data": [{"name": "files", "transport": "stdio", "state": "ready", "error": None, "tools": ["list", "read"]},
+                                            {"name": "search", "transport": "http", "state": "failed", "error": "connection refused (mock)", "tools": []}]})
+        if coll == "pdf" and oid == "render" and method == "POST":
+            if ARGS.no_pdf:
+                return self.err(501, "PDF rendering is not in this build (mock)", "not_implemented")
+            f = STATE["files"].get(body.get("file_id") or "")
+            if not f:
+                return self.err(404, "file not found", "not_found")
+            spec = str(body.get("pages") or "1-5")
+            pages = []
+            for part in spec.split(","):
+                part = part.strip()
+                if "-" in part:
+                    a, z = part.split("-", 1)
+                    pages += list(range(int(a or 1), int(z or 7) + 1))
+                elif part:
+                    pages.append(int(part))
+            pages = [x for x in pages if 1 <= x <= 7][:20]
+            dpi = int(body.get("dpi") or 144)
+            w, h = int(8.27 * dpi / 2), int(11.69 * dpi / 2)
+            out = [{"page": pg, "mime_type": "image/png", "data": base64.b64encode(png(w, h, 200 + pg * 7)).decode("ascii"),
+                    "width": w, "height": h} for pg in pages]
+            return self.send(200, {"pages": out, "page_count": 7})
+        if coll == "admin" and oid == "vram" and method == "POST":
+            if ARGS.no_game:
+                return self.err(501, "game mode is not in this build (mock)", "not_implemented")
+            mode = body.get("mode")
+            if mode not in ("normal", "reduced", "freed"):
+                return self.err(400, "mode must be normal, reduced or freed", param="mode")
+            STATE["vram_mode"] = mode
+            if mode == "reduced":
+                STATE["vram_gb"] = float(body.get("vram_gb") or 2)
+            time.sleep(0.4)
+            slab = {"normal": 11_500_000_000, "reduced": max(0, int(STATE["vram_gb"] * 1e9) - 3_000_000_000), "freed": 0}[mode]
+            return self.send(200, {"vram": {"mode": mode, "state": "steady", "slab_bytes": slab, "target_bytes": slab, "auto": False}})
         if coll == "prompt-cache":
             if method == "DELETE":
                 return self.send(200, {"deleted": 0})
@@ -692,6 +845,134 @@ class H(BaseHTTPRequestHandler):
                             nf += 1
             return self.send(200, {"deleted": True, "files_deleted": nf})
         return self.err(405, "method not allowed")
+
+    # -- /api/sessions (in memory)
+    def sessions(self, method, parts, body):
+        ss = STATE["sessions"]
+        name = parts[1] if len(parts) > 1 else None
+        side = lambda s: {k: v for k, v in s.items() if k != "messages"}
+        if not name:
+            if method == "GET":
+                data = [dict(side(s), compatible=True) for s in ss.values()]
+                return self.send(200, {"object": "list", "data": data, "quota_bytes": 64 << 30,
+                                       "used_bytes": sum(s["bytes"] for s in ss.values())})
+            if method != "POST":
+                return self.err(405, "method not allowed")
+            nm = body.get("name") or ""
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", nm):
+                return self.err(400, "invalid snapshot name", param="name")
+            if nm in ss and not body.get("overwrite"):
+                return self.err(409, "a snapshot named " + nm + " exists", "name_taken", param="name")
+            effort = body.get("reasoning_effort", "high")
+            if body.get("messages"):
+                msgs = body["messages"]
+                ids, _ = render(msgs, effort)
+                time.sleep(min(6.0, len(ids) / 3000.0))
+            else:
+                if not STATE["last_msgs"] or not STATE["held"]:
+                    return self.err(409, "the engine holds no conversation", "no_state")
+                msgs, ids = STATE["last_msgs"], list(STATE["held"])
+            with LOCK:
+                STATE["held"] = list(ids)
+            ss[nm] = {"name": nm, "title": body.get("title") or nm, "created": int(time.time()), "tokens": len(ids),
+                      "bytes": 32_000_000 + 5184 * len(ids), "effort": effort, "tools_hash": "0" * 16, "ids_hash": fnv(ids),
+                      "build": dict(VERSION), "messages": msgs, "last": {"content": "", "reasoning": "", "tool_calls": [], "eos": True}}
+            return self.send(201, side(ss[nm]))
+        s = ss.get(name)
+        if not s:
+            return self.err(404, "no snapshot named " + name, "not_found")
+        if len(parts) > 2 and parts[2] == "load" and method == "POST":
+            ids, _ = render(s["messages"], s["effort"])
+            with LOCK:
+                STATE["held"] = ids
+            return self.send(200, {"name": name, "tokens": len(ids), "load_ms": 850})
+        if method == "GET":
+            return self.send(200, s)
+        if method == "DELETE":
+            del ss[name]
+            return self.send(200, {"deleted": True, "name": name})
+        return self.err(405, "method not allowed")
+
+    # -- /api/tools (B3, B4)
+    def tools(self, method, parts, body, query):
+        if ARGS.no_tools:
+            return self.err(404, "unknown route /api/tools", "not_found")
+        sub = parts[1] if len(parts) > 1 else ""
+        st = STATE["tool_settings"]
+        if not sub and method == "GET":
+            return self.send(200, {"tools": TOOLS if st.get("enabled", True) else [], "meta": TOOL_META})
+        if sub == "settings":
+            if method == "PUT":
+                STATE["tool_settings"] = body
+            return self.send(200, STATE["tool_settings"])
+        if sub == "audit":
+            lim = int((query.get("limit") or ["100"])[0])
+            return self.send(200, {"data": list(reversed(STATE["audit"]))[:lim]})
+        if sub == "approvals" and len(parts) == 2:
+            return self.send(200, {"data": list(STATE["approvals"].values())})
+
+        def run(name, args):
+            try:
+                a = json.loads(args or "{}")
+            except Exception:
+                return {"status": "done", "is_error": True, "content": "the arguments are not valid JSON"}
+            if name == "fs_read":
+                return {"status": "done", "is_error": False, "duration_ms": 3,
+                        "content": "# todo (" + a.get("path", "") + ")\n- buy milk\n- check the expert cache\n"}
+            if name == "web_fetch":
+                return {"status": "done", "is_error": False, "duration_ms": 812,
+                        "content": "Title: Example Domain\nURL: " + a.get("url", "") + "\n\nThis domain is for use in examples."}
+            if name == "fs_write":
+                return {"status": "done", "is_error": False, "duration_ms": 2, "content": "wrote %d bytes" % len(a.get("content", ""))}
+            if name == "calculator":
+                return {"status": "done", "is_error": False, "duration_ms": 0, "content": "42"}
+            return {"status": "done", "is_error": True, "content": "unknown tool " + name}
+
+        def audit(call, decision, res):
+            STATE["audit"].append({"ts": time.time(), "call_id": call["call_id"], "conversation_id": call.get("conversation_id", ""),
+                                   "tool": call["name"], "risk": TOOL_META.get(call["name"], {}).get("risk", ""), "decision": decision,
+                                   "arguments": call.get("arguments", "")[:2048], "args_hash": "0" * 16,
+                                   "result_bytes": len(res.get("content", "")), "is_error": res.get("is_error", False),
+                                   "duration_ms": res.get("duration_ms", 0)})
+        if sub == "call" and method == "POST":
+            name = body.get("name", "")
+            asks = name in ("fs_write", "mcp__files__list") or (name == "web_fetch" and "example.org" not in st["web"].get("allowed_hosts", []))
+            if asks and name not in st.get("mcp_trusted", []):
+                aid = "apr_" + "".join(random.choice("0123456789abcdef") for _ in range(24))
+                try:
+                    url = json.loads(body.get("arguments") or "{}").get("url", "")
+                except Exception:
+                    url = ""
+                summ = {"web_fetch": "Fetch " + url + " (network)", "fs_write": "Write notes/out.md in the folder notes (write)",
+                        "mcp__files__list": "MCP server files, tool list, arguments {}"}.get(name, name)
+                STATE["approvals"][aid] = {"approval_id": aid, "call": body, "created": time.time(), "summary": summ}
+                return self.send(200, {"status": "needs_approval", "approval_id": aid, "summary": summ,
+                                       "risk": TOOL_META.get(name, {}).get("risk", ""), "host": "example.org" if name == "web_fetch" else None,
+                                       "can_always": name in ("web_fetch", "mcp__files__list"), "expires_in": 300})
+            res = run(name, body.get("arguments"))
+            audit(body, "policy", res)
+            return self.send(200, res)
+        if sub == "approvals" and len(parts) == 3 and method == "POST":
+            ap = STATE["approvals"].pop(parts[2], None)
+            if not ap:
+                return self.err(404, "no such approval", "approval_not_found")
+            d = body.get("decision")
+            call = ap["call"]
+            if d == "allow_always":
+                if call["name"] in ("fs_write",):
+                    return self.err(400, "write tools cannot be always allowed")
+                if call["name"] == "web_fetch":
+                    st["web"].setdefault("allowed_hosts", []).append("example.org")
+                else:
+                    st.setdefault("mcp_trusted", []).append(call["name"])
+            if d == "deny":
+                res = {"status": "denied", "content": "The user denied this tool call.", "is_error": True}
+                audit(call, "user_deny", res)
+                return self.send(200, res)
+            res = run(call["name"], call.get("arguments"))
+            audit(call, "user_" + d, res)
+            return self.send(200, res)
+        return self.err(404, "unknown route /api/tools/" + sub, "not_found")
 
     def file_used(self, fid):
         for c in STATE["conversations"].values():
@@ -791,6 +1072,9 @@ def main():
     ap.add_argument("--no-workspace", action="store_true")
     ap.add_argument("--key", default="")
     ap.add_argument("--prompt-cache", action="store_true", help="announce features.prompt_cache")
+    ap.add_argument("--no-tools", action="store_true", help="no /api/tools or /api/mcp (features.tools false)")
+    ap.add_argument("--no-pdf", action="store_true", help="/api/pdf/render answers 501")
+    ap.add_argument("--no-game", action="store_true", help="no game mode (features.game_mode false, /api/admin/vram 501)")
     ap.add_argument("--verbose", action="store_true")
     ARGS = ap.parse_args()
     srv = ThreadingHTTPServer(("127.0.0.1", ARGS.port), H)

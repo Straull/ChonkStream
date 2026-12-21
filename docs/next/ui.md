@@ -189,3 +189,104 @@ Decisions: TeX and diagrams are shown as code because no library may be download
 MathML" is left for later. The French translation works on the rendered page (an observer) rather than on every
 string in the code, so the English page is unchanged and runs no translation code. Switching the language reloads
 the page.
+
+## Stage 4: folders, library, uncertainty, tools, compaction, engine status, vision
+
+None of these changes a default request: tools and token probabilities are off until you turn them on, and the
+other features are separate actions.
+
+- **Folder and codebase loader** (the folder button next to attach, `/folder`, or drop a folder anywhere on the
+  page). Choose a folder or files, or drop them in the dialog. Filters, each with a box:
+  - `.gitignore` rules: every `.gitignore` of the folder, with negation, folder-only and anchored patterns, `*`,
+    `**`, `?` and `[...]`. The page has its own matcher.
+  - Build and dependency folders are skipped (`node_modules`, `build`, `dist`, `target`, `.venv`, `__pycache__`
+    and others); `.git` is always skipped.
+  - Binary files are skipped by extension and by a NUL byte in the first 8 KB. Files that are not valid UTF-8 are
+    skipped too.
+  - Secret-looking names are skipped: `.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `secrets*`,
+    `*.kdbx`, `.npmrc`, `.netrc`, `*.tfstate` and similar.
+  - Files over a size limit (1 MB by default) are skipped, and at most 32 MB is read in all.
+
+  The skipped list says why each file was left out. The tree shows each file's token count, counted by
+  `/v1/tokenize` with `texts` in batches (an estimate marked "≈" without the route), and each folder's selected
+  and total tokens. Folder boxes select everything below them. **Fill to budget** ticks files until the budget is
+  used: documentation first (README, `.md`, `.txt`), then the files nearest the top, smallest first. The default
+  budget is the context left after the conversation, Max tokens and 1024 spare tokens. The summary line gives the
+  ingestion time from the rates measured on earlier answers.
+
+  The selection becomes one preamble of `<file path="...">` blocks. **Attach to the message** uploads it as one
+  text file, which is sent as is, without a `<file name>` wrapper. **Save to the library** reads it once into a
+  snapshot.
+- **Library** (sidebar button, `/library`; shown when `/health` announces `features.sessions`). It lists the
+  snapshots from `GET /api/sessions` with their tokens, size on disk, effort, date and quota use. An incompatible
+  snapshot is marked and cannot be used. Actions:
+  - **New chat on it** starts a conversation whose `session` field is the snapshot's name. Its requests begin with
+    the snapshot's own messages (read from the sidecar) and carry `"session"` and the snapshot's effort, so the
+    document is not read again.
+  - **Load now** warms the engine with the snapshot. **Delete** removes it.
+  - **Add a folder or files** saves documents through `POST /api/sessions` with `messages: [{role: "system",
+    content: preamble}]`.
+  - **Save this conversation's engine state** saves what the engine holds after the last answer of this chat.
+
+  A library conversation shows a card at the top. It ignores the conversation's system prompt and project files
+  and never sends tools, because they would change the prefix.
+- **Uncertainty view** (Settings, off by default). Requests then carry `logprobs: true, top_logprobs: 5`. The
+  server keeps the tokens unchanged; it only takes the slower full-row path. Each answer keeps its content-channel
+  probabilities (`logprobs` on the node) and gets an **Uncertainty** button. That view colours every token by
+  probability (90% and above, 60-90, 30-60, 10-30, under 10%) and lists the alternatives on hover. Keyboard: focus
+  the text, use Left and Right to move between tokens, Enter opens the list, and Up and Down move in it. Picking
+  an alternative makes a new version of the answer: the text up to that token plus the alternative, continued with
+  `continue: true`. This uses the rendered path, so it is not identical to an uncut answer, and the answer says so.
+- **Tools** (header button and `/tools`; shown when `/health` announces `features.tools` or `features.mcp`).
+  - **Let the model use tools in this page** is off by default. When it is on, every request carries the tool list
+    from `GET /api/tools`, exactly as returned. When an answer ends with `finish_reason: "tool_calls"`, the page
+    runs each call through `/api/tools/call` and stores one `tool` node per result. It then asks for the next
+    answer, for at most 8 rounds in a row.
+  - Calls that need approval open a dialog with the server's summary (full URL, path, script or MCP call, shown as
+    plain text), the risk, the raw arguments and the time left. The choices are **Deny** (the default focus, and
+    Esc), **Allow once**, and **Always allow** when the server offers it.
+  - Stop ends the loop. A conversation that ends with a tool result shows **Generate answer**.
+  - The settings dialog edits `tools.json` through `/api/tools/settings`: folders (name, path, writable), web
+    fetch and allowed hosts, the search provider (SearXNG address or MCP tool), PowerShell and Python with their
+    limits (the dialog warns that they have no network isolation), trusted MCP tools, and arguments in the audit
+    log. It also lists the offered tools with their risk, the MCP servers from `/api/mcp/servers` with their state
+    and error (configured in `mcp.json` only), and the last 100 audit entries.
+- **Compact** (the button under the message box, or `/compact`). Both actions make a new conversation and say so
+  first.
+  - **Drop old reasoning** copies the active path without the reasoning of all but the last two answers.
+  - **Summarise older turns** asks for the contract's summary (effort low, 2048 tokens), streams it into an
+    editable box, then starts a conversation whose system prompt is the old one plus `Summary of the earlier
+    conversation:` and the summary. In a library conversation, the summary becomes the first message instead.
+- **Check** (on each answer) sends the path up to that answer plus the contract's review message as a separate
+  request. The result is a "Self-check" card under the answer (kept as `review` on the node, with Dismiss); it is
+  never a message of the conversation.
+- **Engine status** (the header button shows the temperature, or the memory mode when it is not normal; `/engine`).
+  It shows the build fingerprint, version, nc.toml profile and context, then the GPU name, temperature, power and
+  limit, fan, clock, use and throttling, the memory mode and slab size, keep-awake and the last sleep and wake. It
+  also shows the requests from `/v1/requests`, refreshed every second, each with a Cancel button.
+  **Game mode** (normal, reduced to N GB, freed) calls `POST /api/admin/vram`; it is shown only with
+  `features.game_mode`. The statistics strip gains GPU (temperature and power) and Queue items. The setting is now
+  called "Statistics strip".
+- **Vision.** Pasting one image opens a crop dialog. Drag to select a region, or use the arrow keys (Shift resizes)
+  or the x, y, width and height fields; the dialog shows the region's image tokens. Pending images show their
+  size and their image tokens (rows x (columns + 1) of 28-pixel cells, after fitting in 1540 px). Each has a size
+  menu (1540, 1024, 768 or 512 px on the longest side: shrunk in the page and uploaded again) and **Crop**. A PDF
+  is uploaded, then a dialog asks for pages (for example `1-5, 8`) and the resolution, and calls
+  `/api/pdf/render`. The pages are attached as images, and the PDF itself is deleted from the store. Without the
+  route the dialog says the server cannot render PDFs.
+
+Decisions (stage 4):
+- `image_url.detail` is not sent; the size menu does the same job with a visible token count.
+- Library conversations never send tools; snapshot messages are taken from `GET /api/sessions/{name}` and cached in
+  the page; `settings.session_title` keeps the title.
+- Tool nodes are `{role:"tool", tool_call_id, name, content, is_error, decision, duration_ms}`; an assistant node with
+  calls keeps `tool_calls` and is sent with `content: null` when it has no text. Compare answers do not run tools.
+- Reasoning-channel probabilities are not stored, to keep conversations small.
+- The folder preamble is the file blocks only, sorted by path, with no header sentence.
+- Pending approvals of an earlier page (`GET /api/tools/approvals`) are not shown after a reload: the tool loop lives
+  in the page and ends with it; they expire after 5 minutes.
+
+Mock: with `tools` in the request, `!tool` (fs_read, runs at once), `!web` (web_fetch, asks) and `!write`
+(fs_write, asks, no "always"); answers from tool messages; made-up logprobs; in-memory `/api/sessions` with the
+`session` prefix check; `/api/pdf/render` (grey PNG pages of a 7-page document); `/api/admin/vram`; `/health` gpu,
+vram, power and config. `--no-tools`, `--no-pdf` and `--no-game` hide them.

@@ -1222,6 +1222,85 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
 .sb-search { display: flex; gap: 4px; align-items: center; }
 .sb-search input { flex: 1; min-width: 0; }
 #btn-search-all { padding: 3px 7px; font-size: 11.5px; white-space: nowrap; }
+/* Stage 4: folder loader, library, tools, uncertainty, compaction, engine status, crop */
+.fl-top { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
+#fl-drop { flex: 1; min-width: 180px; border: 2px dashed var(--bd2); border-radius: 9px; display: flex; align-items: center; justify-content: center;
+  color: var(--mut); font-size: 12.5px; padding: 8px; cursor: pointer; }
+#fl-drop.over, #fl-drop:focus-visible { border-color: var(--acc); color: var(--fg); background: var(--acc-soft); }
+.fl-opts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12.5px; }
+.fl-opts label { display: inline-flex; gap: 5px; align-items: center; }
+.fl-budget-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+.fl-budget-row input { width: 130px; }
+.fl-sum { font-size: 12.5px; padding: 6px 9px; border-radius: 7px; background: var(--soft); }
+.fl-sum.over { color: var(--err); }
+.fl-tree { max-height: 42vh; overflow: auto; border: 1px solid var(--bd); border-radius: 8px; padding: 6px 8px; font-size: 12.5px; }
+.fl-tree:empty { display: none; }
+.fl-ul { list-style: none; margin: 0; padding-left: 14px; }
+.fl-tree > .fl-ul { padding-left: 0; }
+.fl-ul summary, .fl-file { display: flex; align-items: center; gap: 6px; padding: 1px 0; cursor: pointer; }
+.fl-ul summary { list-style-position: inside; }
+.fl-name { flex: 1; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+.fl-tok { color: var(--mut); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fl-skip { font-size: 12px; color: var(--mut); max-height: 160px; overflow: auto; margin: 4px 0; font-family: var(--mono); }
+.sh-row { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--bd); flex-wrap: wrap; }
+.sh-info { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 2px; }
+.pin-card { margin: 0 auto 12px; max-width: var(--msgw, 820px); padding: 9px 12px; border: 1px solid var(--acc); border-radius: 9px;
+  background: var(--acc-soft); display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.apr-summary { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12.5px; background: var(--code-bg);
+  border: 1px solid var(--bd); border-radius: 8px; padding: 9px 11px; margin: 0; max-height: 40vh; overflow: auto; }
+.tool-calls { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.tool-call { border: 1px solid var(--bd); border-radius: 8px; padding: 6px 9px; background: var(--soft); font-size: 12.5px; }
+.tool-args, .tool-out { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; margin: 4px 0 0;
+  max-height: 300px; overflow: auto; }
+.msg-wrap.tool .bubble { background: var(--soft); border: 1px dashed var(--bd2); font-size: 12.5px; padding: 7px 11px; }
+.msg-wrap.tool .bubble.bad { border-color: var(--err); }
+.tl-h { margin: 6px 0 0; font-size: 13.5px; }
+h5.tl-h { font-size: 12.5px; color: var(--mut); }
+.tl-folder { display: grid; grid-template-columns: 1fr 2fr auto auto; gap: 6px; align-items: center; margin: 3px 0; }
+.tl-w { font-size: 12px; white-space: nowrap; display: inline-flex; gap: 4px; align-items: center; }
+.tl-table { border-collapse: collapse; font-size: 12px; width: 100%; }
+.tl-table td { border-bottom: 1px solid var(--bd); padding: 3px 6px; vertical-align: top; overflow-wrap: anywhere; }
+.tl-mcp-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; font-size: 12.5px; }
+.pill.mcp-ready { color: var(--ok); border-color: var(--ok); }
+.pill.mcp-failed { color: var(--err); border-color: var(--err); }
+.unc-wrap { display: flex; flex-direction: column; gap: 6px; }
+.unc-legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px; color: var(--mut); }
+.unc { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 14px; border-radius: 6px; }
+.unc:focus-visible { outline: 2px solid var(--acc); outline-offset: 3px; }
+.tk { border-radius: 3px; }
+.tk.u1 { background: rgba(234, 179, 8, 0.22); }
+.tk.u2 { background: rgba(249, 115, 22, 0.32); }
+.tk.u3 { background: rgba(239, 68, 68, 0.38); }
+.tk.u4 { background: rgba(220, 38, 38, 0.6); }
+.unc .tk:hover, .unc .tk.cur { outline: 2px solid var(--acc); }
+:root[data-theme="contrast"] .tk.u1 { background: #4d4100; } :root[data-theme="contrast"] .tk.u2 { background: #6b3300; }
+:root[data-theme="contrast"] .tk.u3 { background: #7a0000; } :root[data-theme="contrast"] .tk.u4 { background: #b00000; }
+#unc-pop { position: fixed; z-index: 95; width: 290px; max-width: calc(100vw - 8px); background: var(--panel); border: 1px solid var(--bd2);
+  border-radius: 10px; box-shadow: var(--shadow); padding: 8px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+#unc-pop[hidden] { display: none; }
+#unc-pop button { text-align: left; font-family: var(--mono); font-size: 12px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.unc-h { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.review-card { margin-top: 6px; border: 1px solid var(--warn); border-left-width: 4px; border-radius: 9px; padding: 8px 12px; background: var(--panel); font-size: 13.5px; }
+.rv-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.rv-head .spacer { flex: 1; }
+.rv-head button { padding: 2px 8px; font-size: 11.5px; }
+.cp-opt { display: flex; gap: 12px; align-items: center; justify-content: space-between; border: 1px solid var(--bd); border-radius: 9px; padding: 9px 12px; }
+#cp-text { width: 100%; font-size: 13px; }
+#btn-engine.warn { color: var(--warn); border-color: var(--warn); }
+#eng-mini { color: var(--mut); font-weight: 400; }
+.eng-modes { display: flex; flex-direction: column; gap: 5px; font-size: 13px; margin: 6px 0; }
+.eng-modes input[type="number"] { width: 70px; }
+.eng-q { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; padding: 5px 0; border-bottom: 1px solid var(--bd); }
+.eng-q .spacer { flex: 1; }
+#cr-canvas { max-width: 100%; align-self: center; border: 1px solid var(--bd); cursor: crosshair; touch-action: none; }
+#cr-canvas:focus-visible { outline: 3px solid var(--acc); }
+.cr-fields { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+.cr-fields input { width: 80px; }
+.att-ctl { display: inline-flex; gap: 4px; align-items: center; margin-top: 2px; }
+.att-ctl select, .att-ctl button { font-size: 11px; padding: 1px 4px; }
+.pill.bundle { font-size: 10.5px; }
+.sb-new #btn-library { margin-top: 6px; }
+.tel-item[hidden], .sb-new button[hidden], .h-controls button[hidden] .field[hidden], .field-row[hidden], .modal-body div[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -1237,6 +1316,7 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
 
     <div class="sb-new">
       <button class="btn" id="btn-new-chat">+ New chat</button>
+      <button class="btn" id="btn-library" hidden title="Documents read once and kept on disk; start a chat on one">Library</button>
     </div>
 
     <div class="sb-sec-head">
@@ -1283,6 +1363,8 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
           <option value="max">Effort: max</option>
         </select>
         <button class="btn" id="btn-rpane" aria-pressed="false" aria-controls="rpane" title="Show the reasoning in a side pane, live while the model thinks">Reasoning</button>
+        <button class="btn" id="btn-tools" hidden aria-pressed="false" title="Tools, web access and MCP: settings and approvals">Tools</button>
+        <button class="btn" id="btn-engine" title="Engine status: build, GPU temperature and power, game mode, queue">Engine <span id="eng-mini"></span></button>
         <button class="icon" id="btn-keys" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
         <button class="icon" id="btn-settings" title="Settings" aria-label="Settings">&#9881;</button>
       </div>
@@ -1297,6 +1379,8 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
         <span class="tel-val" id="t-tiers">-</span>
       </div>
       <div class="tel-item">Speed <span class="tel-val" id="t-tps">-</span></div>
+      <div class="tel-item" id="t-gpu-item" hidden>GPU <span class="tel-val" id="t-gpu"></span></div>
+      <div class="tel-item" id="t-q-item" hidden>Queue <span class="tel-val" id="t-q"></span></div>
       <canvas id="spark" width="128" height="36" title="Recent generation speed"></canvas>
     </div>
 
@@ -1329,6 +1413,7 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
         <div class="comp-row">
           <input type="file" id="file-picker" multiple style="display:none;">
           <button class="icon" id="btn-attach" title="Attach files or images (or drag & drop / paste)" aria-label="Attach files">&#128206;</button>
+          <button class="icon" id="btn-folder" title="Load a folder or files with a token budget (/folder)" aria-label="Load a folder or files">&#128193;</button>
           <button class="icon" id="btn-compare" title="Compare two answers: two seeds or two settings, side by side" aria-label="Compare two answers">&#8644;</button>
           <button class="icon" id="btn-prompts" title="Prompt library (/prompts)" aria-label="Prompt library">/</button>
           <textarea id="input" rows="1" placeholder="Message ChonkStream... (drop files or paste images)" role="combobox" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false" aria-label="Message"></textarea>
@@ -1339,6 +1424,7 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
       <div class="comp-hint">
         <span id="comp-status">Enter to send · Shift+Enter for a new line · Esc stops</span>
         <span style="flex:1"></span>
+        <button class="btn" id="btn-compact" type="button" title="Compact this conversation: drop old reasoning or summarise older turns, into a new conversation">Compact</button>
         <button class="btn" id="btn-freeze" type="button" aria-pressed="false" title="Keep the view still while the answer is written (F8)">Freeze scroll</button>
         <span id="cost-preview"></span>
         <button id="ctx-meter" type="button" aria-expanded="false" aria-controls="ctx-pop" title="Context used by this conversation and your draft">
@@ -1486,7 +1572,12 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
       </select>
     </div>
     <div class="check-row">
-      <span>Engine statistics (shown here only, nothing is sent)</span>
+      <label for="s-unc">Uncertainty view: ask for token probabilities (logprobs, top 5)</label>
+      <input type="checkbox" id="s-unc">
+    </div>
+    <span class="hint-txt">Answers then show an Uncertainty button: tokens coloured by probability, alternatives on hover. The tokens are the same; the engine is a little slower.</span>
+    <div class="check-row">
+      <span>Statistics strip (shown here only, nothing is sent)</span>
       <input type="checkbox" id="s-tel" checked>
     </div>
     <div class="field">
@@ -1714,6 +1805,257 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
 <div id="lightbox" title="Click to close">
   <img id="lb-img" alt="Preview">
 </div>
+
+<!-- Stage 4: folder loader -->
+<div class="modal" id="fl-modal" role="dialog" aria-modal="true" aria-labelledby="fl-title">
+  <div class="modal-card" style="width:760px;">
+    <div class="modal-head">
+      <span id="fl-title">Load a folder or files</span>
+      <button class="icon" id="fl-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="fl-top">
+        <button class="btn" id="fl-pick-dir">Choose a folder...</button>
+        <button class="btn" id="fl-pick-files">Choose files...</button>
+        <input type="file" id="fl-dir-input" webkitdirectory multiple style="display:none;">
+        <input type="file" id="fl-files-input" multiple style="display:none;">
+        <div id="fl-drop">or drop a folder here</div>
+      </div>
+      <div class="fl-opts">
+        <label><input type="checkbox" id="fl-gi" checked> .gitignore rules</label>
+        <label><input type="checkbox" id="fl-deps" checked> skip build and dependency folders</label>
+        <label><input type="checkbox" id="fl-bin" checked> skip binary files</label>
+        <label><input type="checkbox" id="fl-sec" checked> skip secret-looking files (.env, keys, credentials)</label>
+        <label>files up to <select id="fl-max"><option value="262144">256 KB</option><option value="1048576" selected>1 MB</option><option value="4194304">4 MB</option></select></label>
+      </div>
+      <div class="fl-budget-row">
+        <label for="fl-budget">Token budget</label>
+        <input id="fl-budget" type="number" min="0" step="1024">
+        <button class="btn" id="fl-fill" title="Tick files until the budget is used: documentation first, then the files nearest the top, smallest first">Fill to budget</button>
+        <button class="btn" id="fl-all">All</button>
+        <button class="btn" id="fl-none">None</button>
+      </div>
+      <div id="fl-sum" class="fl-sum" role="status"></div>
+      <div id="fl-tree" class="fl-tree" aria-label="Files"></div>
+      <details id="fl-skipped" hidden><summary id="fl-skip-sum"></summary><ul id="fl-skip-list" class="fl-skip"></ul></details>
+      <div class="field-row" id="fl-lib-row" hidden>
+        <div class="field"><label for="fl-libtitle">Library title</label><input id="fl-libtitle" placeholder="the folder name"></div>
+        <div class="field"><label for="fl-libname">Library name (letters, digits, . _ -)</label><input id="fl-libname" placeholder="made from the title"></div>
+      </div>
+      <span class="hint-txt" id="fl-status" role="status"></span>
+    </div>
+    <div class="modal-foot">
+      <span class="hint-txt">The files become one block of &lt;file path="..."&gt; sections.</span>
+      <div class="spacer"></div>
+      <button class="btn" id="fl-libsave" title="Read the files once into a snapshot on disk; new chats can start from it without reading them again">Save to the library</button>
+      <button class="primary" id="fl-attach" title="Attach the files to the next message">Attach to the message</button>
+    </div>
+  </div>
+</div>
+
+<!-- Stage 4: library shelf -->
+<div class="modal" id="shelf-modal" role="dialog" aria-modal="true" aria-labelledby="sh-title-h">
+  <div class="modal-card" style="width:680px;">
+    <div class="modal-head">
+      <span id="sh-title-h">Library</span>
+      <button class="icon" id="sh-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <span class="hint-txt">Documents the engine read once and kept as snapshots on disk. A new chat on a document starts from the saved state, so the document is not read again.</span>
+      <span class="hint-txt" id="sh-quota"></span>
+      <div id="sh-list"></div>
+      <div class="sh-add-row">
+        <button class="btn" id="sh-add">Add a folder or files...</button>
+      </div>
+      <div class="field-row">
+        <div class="field"><label for="sh-title">Title</label><input id="sh-title"></div>
+        <div class="field"><label for="sh-name">Name (letters, digits, . _ -)</label><input id="sh-name" placeholder="made from the title"></div>
+      </div>
+      <div><button class="btn" id="sh-save-conv" title="Save what the engine holds now: the conversation of the last answer in this chat">Save this conversation's engine state</button></div>
+      <span class="hint-txt" id="sh-status" role="status"></span>
+    </div>
+    <div class="modal-foot"><div class="spacer"></div><button class="btn" id="sh-done">Close</button></div>
+  </div>
+</div>
+
+<!-- Stage 4: tool approval -->
+<div class="modal" id="apr-modal" role="alertdialog" aria-modal="true" aria-labelledby="apr-h" aria-describedby="apr-summary">
+  <div class="modal-card" style="width:600px;">
+    <div class="modal-head"><span id="apr-h">The model wants to use a tool</span></div>
+    <div class="modal-body">
+      <dl class="kv"><dt>Tool</dt><dd id="apr-tool"></dd><dt>Risk</dt><dd id="apr-risk"></dd></dl>
+      <pre class="apr-summary no-i18n" id="apr-summary"></pre>
+      <details><summary>Arguments as the model wrote them</summary><pre class="tool-args no-i18n" id="apr-args"></pre></details>
+      <span class="hint-txt" id="apr-exp"></span>
+    </div>
+    <div class="modal-foot">
+      <button class="btn danger" id="apr-deny">Deny</button>
+      <div class="spacer"></div>
+      <button class="btn" id="apr-always">Always allow</button>
+      <button class="primary" id="apr-once">Allow once</button>
+    </div>
+  </div>
+</div>
+
+<!-- Stage 4: tools, web access and MCP settings -->
+<div class="modal" id="tools-modal" role="dialog" aria-modal="true" aria-labelledby="tl-title">
+  <div class="modal-card" style="width:760px;">
+    <div class="modal-head">
+      <span id="tl-title">Tools, web access and MCP</span>
+      <button class="icon" id="tl-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="check-row"><label for="tl-on">Let the model use tools in this page</label><input type="checkbox" id="tl-on"></div>
+      <span class="hint-txt">When on, each request carries the server's tool list (this changes the prompt, so answers differ from a chat without tools), and the page runs the calls the model makes. Anything that writes, runs a program or goes on the network asks you first. Library conversations never use tools.</span>
+      <div id="tl-unavail" class="msg-note" hidden></div>
+      <div id="tl-server">
+        <h4 class="tl-h">Server settings (tools.json)</h4>
+        <div class="check-row"><label for="tl-enabled">Tools enabled on the server</label><input type="checkbox" id="tl-enabled"></div>
+        <h5 class="tl-h">Folders the tools may use</h5>
+        <span class="hint-txt">The model sees only the name; paths outside a folder are refused. Writes always ask.</span>
+        <div id="tl-folders"></div>
+        <div><button class="btn" id="tl-add-folder">Add a folder</button></div>
+        <h5 class="tl-h">Web access</h5>
+        <div class="check-row"><label for="tl-fetch">Let the model fetch web pages (web_fetch)</label><input type="checkbox" id="tl-fetch"></div>
+        <div class="field"><label for="tl-hosts">Hosts allowed without asking (one per line)</label><textarea id="tl-hosts" rows="3"></textarea></div>
+        <div class="field-row">
+          <div class="field"><label for="tl-sprov">Web search provider</label>
+            <select id="tl-sprov"><option value="none">None</option><option value="searxng">SearXNG</option><option value="mcp">An MCP tool</option></select></div>
+          <div class="field" id="tl-surl-f"><label for="tl-surl">SearXNG address</label><input id="tl-surl" placeholder="http://127.0.0.1:8888"></div>
+          <div class="field" id="tl-stool-f"><label for="tl-stool">MCP tool (server/tool)</label><input id="tl-stool" placeholder="search/web_search"></div>
+        </div>
+        <h5 class="tl-h">Running programs</h5>
+        <div class="msg-note bad">Programs run with a time and memory limit but WITHOUT network isolation: a script can reach the network. Every run asks you first.</div>
+        <div class="check-row"><label for="tl-ps">PowerShell scripts (run_powershell)</label><input type="checkbox" id="tl-ps"></div>
+        <div class="check-row"><label for="tl-py">Python code (run_python, if python.exe is on PATH)</label><input type="checkbox" id="tl-py"></div>
+        <div class="field-row">
+          <div class="field"><label for="tl-tmo">Time limit (s)</label><input id="tl-tmo" type="number" min="1" step="1"></div>
+          <div class="field"><label for="tl-mem">Memory limit (MB)</label><input id="tl-mem" type="number" min="64" step="64"></div>
+        </div>
+        <h5 class="tl-h">MCP and audit</h5>
+        <div class="field"><label for="tl-trusted">MCP tools that never ask (one name per line, e.g. mcp__files__read)</label><textarea id="tl-trusted" rows="2"></textarea></div>
+        <div class="check-row"><label for="tl-auditc">Keep the arguments in the audit log (the log itself is always on)</label><input type="checkbox" id="tl-auditc"></div>
+      </div>
+      <h4 class="tl-h">Tools offered to the model</h4>
+      <div id="tl-list"></div>
+      <h4 class="tl-h">MCP servers</h4>
+      <span class="hint-txt">Servers are configured by hand in mcp.json in the data folder and start only with nc serve --mcp on. The page cannot add or start them.</span>
+      <div id="tl-mcp"></div>
+      <h4 class="tl-h">Audit log</h4>
+      <div><button class="btn" id="tl-audit-btn">Show the last 100 calls</button></div>
+      <div id="tl-audit"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="hint-txt" id="tl-status" role="status"></span>
+      <div class="spacer"></div>
+      <button class="btn" id="tl-cancel">Close</button>
+      <button class="primary" id="tl-save">Save server settings</button>
+    </div>
+  </div>
+</div>
+
+<!-- Stage 4: compaction -->
+<div class="modal" id="cmpct-modal" role="dialog" aria-modal="true" aria-labelledby="cp-title">
+  <div class="modal-card" style="width:620px;">
+    <div class="modal-head">
+      <span id="cp-title">Compact this conversation</span>
+      <button class="icon" id="cp-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <span class="hint-txt" id="cp-intro"></span>
+      <div class="cp-opt">
+        <div><b>Drop old reasoning</b><br><span class="hint-txt">A copy without the reasoning of every answer except the last two.</span></div>
+        <button class="btn" id="cp-drop">Make the copy</button>
+      </div>
+      <div class="cp-opt">
+        <div><b>Summarise older turns</b><br><span class="hint-txt">The model writes a summary (low effort, at most 2048 tokens). You edit it; the new conversation starts with it in its system prompt.</span></div>
+        <button class="btn" id="cp-sum">Write the summary</button>
+      </div>
+      <textarea id="cp-text" rows="12" hidden aria-label="Summary"></textarea>
+      <span class="hint-txt" id="cp-status" role="status"></span>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn" id="cp-cancel">Close</button>
+      <button class="primary" id="cp-start" hidden>Start the new conversation</button>
+    </div>
+  </div>
+</div>
+
+<!-- Stage 4: engine status -->
+<div class="modal" id="eng-modal" role="dialog" aria-modal="true" aria-labelledby="eng-title">
+  <div class="modal-card" style="width:620px;">
+    <div class="modal-head">
+      <span id="eng-title">Engine status</span>
+      <button class="icon" id="eng-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <dl class="kv no-i18n" id="eng-kv"></dl>
+      <div id="eng-game" hidden>
+        <h4 class="tl-h">Game mode</h4>
+        <span class="hint-txt">Frees graphics memory for a game or another program; the engine keeps answering, more slowly. The tokens are the same in every mode.</span>
+        <div class="eng-modes" role="radiogroup" aria-label="Memory mode">
+          <label><input type="radio" name="eng-mode" value="normal"> Normal</label>
+          <label><input type="radio" name="eng-mode" value="reduced"> Reduced to <input id="eng-gb" type="number" min="0.5" step="0.5" value="2" aria-label="Graphics memory in GB"> GB</label>
+          <label><input type="radio" name="eng-mode" value="freed"> Freed (no experts in graphics memory)</label>
+        </div>
+        <div><button class="primary" id="eng-apply">Apply</button> <span class="hint-txt" id="eng-game-status" role="status"></span></div>
+      </div>
+      <span class="hint-txt" id="eng-nogame">Game mode is not available in this build.</span>
+      <h4 class="tl-h">Requests</h4>
+      <div id="eng-queue"></div>
+    </div>
+    <div class="modal-foot"><div class="spacer"></div><button class="btn" id="eng-done">Close</button></div>
+  </div>
+</div>
+
+<!-- Stage 4: crop an image -->
+<div class="modal" id="crop-modal" role="dialog" aria-modal="true" aria-labelledby="cr-title">
+  <div class="modal-card" style="width:700px;">
+    <div class="modal-head">
+      <span id="cr-title">Keep a region of the image</span>
+      <button class="icon" id="cr-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <canvas id="cr-canvas" tabindex="0" aria-label="Image. Drag to select a region; arrow keys move it, Shift and arrows resize it."></canvas>
+      <div class="cr-fields">
+        <label>x <input id="cr-x" type="number" min="0"></label>
+        <label>y <input id="cr-y" type="number" min="0"></label>
+        <label>width <input id="cr-w" type="number" min="8"></label>
+        <label>height <input id="cr-h" type="number" min="8"></label>
+      </div>
+      <span class="hint-txt" id="cr-info" role="status"></span>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="cr-whole">Whole image</button>
+      <div class="spacer"></div>
+      <button class="btn" id="cr-cancel">Do not attach</button>
+      <button class="primary" id="cr-use">Attach the selection</button>
+    </div>
+  </div>
+</div>
+
+<!-- Stage 4: PDF pages -->
+<div class="modal" id="pdf-modal" role="dialog" aria-modal="true" aria-labelledby="pdf-title">
+  <div class="modal-card" style="width:480px;">
+    <div class="modal-head">
+      <span id="pdf-title">PDF pages as images</span>
+      <button class="icon" id="pdf-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <b id="pdf-name" class="no-i18n"></b>
+      <div class="field-row">
+        <div class="field"><label for="pdf-pages">Pages</label><input id="pdf-pages" value="1-5" placeholder="1-5, 8"></div>
+        <div class="field"><label for="pdf-dpi">Resolution</label>
+          <select id="pdf-dpi"><option value="96">96 dpi</option><option value="144" selected>144 dpi</option><option value="200">200 dpi</option></select></div>
+      </div>
+      <span class="hint-txt" id="pdf-status" role="status"></span>
+    </div>
+    <div class="modal-foot"><div class="spacer"></div><button class="btn" id="pdf-cancel">Cancel</button><button class="primary" id="pdf-render">Attach the pages</button></div>
+  </div>
+</div>
+
+<div id="unc-pop" class="no-i18n" role="dialog" aria-label="Alternatives for this token" hidden></div>
 
 <script>
 "use strict";
@@ -2133,12 +2475,13 @@ function storeDeleteFile(id) {
 }
 
 // Images larger than the encoder's input are shrunk here once, so they are uploaded, stored and re-sent small.
-async function shrinkImage(file) {
+async function shrinkImage(file, maxSide) {
+  const MAXS = maxSide || IMG_MAX_SIDE;
   let bmp;
   try { bmp = await createImageBitmap(file); } catch (_) { return { blob: file, mime: file.type }; }
   const w = bmp.width, h = bmp.height, m = Math.max(w, h);
-  if (m <= IMG_MAX_SIDE) { if (bmp.close) bmp.close(); return { blob: file, mime: file.type, w, h }; }
-  const k = IMG_MAX_SIDE / m, nw = Math.max(1, Math.round(w * k)), nh = Math.max(1, Math.round(h * k));
+  if (m <= MAXS) { if (bmp.close) bmp.close(); return { blob: file, mime: file.type, w, h }; }
+  const k = MAXS / m, nw = Math.max(1, Math.round(w * k)), nh = Math.max(1, Math.round(h * k));
   const cv = document.createElement("canvas");
   cv.width = nw; cv.height = nh;
   const cx = cv.getContext("2d");
@@ -2151,9 +2494,9 @@ async function shrinkImage(file) {
   return { blob, mime, w: nw, h: nh, from: w + "x" + h };
 }
 
-async function storeUploadBrowserFile(file) {
+async function storeUploadBrowserFile(file, maxSide) {
   if (isImageFile(file)) {
-    const img = await shrinkImage(file);
+    const img = await shrinkImage(file, maxSide);
     const dataUrl = await blobToDataUrl(img.blob);
     const b64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
     let name = file.name || "image.png";
@@ -2165,6 +2508,7 @@ async function storeUploadBrowserFile(file) {
       meta = { id: uid("file"), name, mime_type: img.mime, size: img.blob.size, is_image: true, is_text: false, created_at: Date.now() };
     }
     if (img.from) meta.resized_from = img.from;
+    if (img.w && img.h) { meta.w = img.w; meta.h = img.h; }
     state.filesMeta.set(meta.id, meta);
     state.fileDataUrlCache.set(meta.id, dataUrl);
     return meta;
@@ -2944,6 +3288,7 @@ function editBox(msg) {
 // opts: {isLast, inCompare}
 function buildMessageEl(msg, opts) {
   opts = opts || {};
+  if (msg.role === "tool") return toolNodeEl(msg);
   const c = state.activeConv;
   const wrap = el("div", "msg-wrap " + msg.role);
   wrap.dataset.node = msg.id;
@@ -2976,10 +3321,13 @@ function buildMessageEl(msg, opts) {
   det.appendChild(rbody);
   if (!msg.reasoning) det.style.display = "none";
   const raw = state.rawNodes.has(msg.id);
+  const unc = state.uncNodes.has(msg.id) && msg.logprobs && msg.logprobs.length;
   const body = el("div", "md");
-  if (raw) body.appendChild(el("pre", "raw-src", msg.content || ""));
+  if (unc) body.appendChild(uncView(msg));
+  else if (raw) body.appendChild(el("pre", "raw-src", msg.content || ""));
   else renderMarkdown(body, msg.content || "");
   bub.appendChild(det); bub.appendChild(body);
+  if (msg.tool_calls && msg.tool_calls.length) bub.appendChild(toolCallsEl(msg.tool_calls));
   if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), msg.note));
   foot.appendChild(el("span", "", msg.stats || ""));
   foot.appendChild(el("span", "spacer"));
@@ -3004,6 +3352,22 @@ function buildMessageEl(msg, opts) {
     rw.setAttribute("aria-pressed", raw ? "true" : "false");
     foot.appendChild(rw);
   }
+  if (msg.logprobs && msg.logprobs.length) {
+    const ub = btn("Uncertainty", () => {
+      if (state.uncNodes.has(msg.id)) state.uncNodes.delete(msg.id); else state.uncNodes.add(msg.id);
+      $("unc-pop").hidden = true;
+      renderChat();
+      const again = $("log").querySelector('.msg-wrap[data-node="' + msg.id + '"] .unc-toggle');
+      if (again) again.focus();
+    }, "Colour the tokens of this answer by probability; alternatives on hover", "unc-toggle");
+    ub.setAttribute("aria-pressed", unc ? "true" : "false");
+    foot.appendChild(ub);
+  }
+  if (msg.content && !busy && !opts.inCompare) {
+    const ck = btn("Check", () => checkAnswer(msg), "Ask the model to review this answer for errors (a separate request; shown under the answer)");
+    ck.disabled = !state.ready;
+    foot.appendChild(ck);
+  }
   if (!opts.inCompare) foot.appendChild(btn("Fork", () => forkConversation(msg), "Copy the conversation up to here into a new conversation"));
   foot.appendChild(btn("Delete", () => deleteNode(msg), "Delete this message"));
   if (!busy) {
@@ -3018,6 +3382,7 @@ function buildMessageEl(msg, opts) {
   }
   wrap.appendChild(bub);
   wrap.appendChild(foot);
+  if (msg.review) wrap.appendChild(reviewCard(msg));
   return wrap;
 }
 
@@ -3052,7 +3417,7 @@ function renderChat(opts) {
   const stick = opts.bottom || (!state.scrollFrozen && nearBottom());
   const keep = l.scrollTop;
   const conv = state.activeConv;
-  if (!conv || !conv.messages || !conv.messages.length) { renderEmptyState(); rpRefresh(); return; }
+  if (!conv || !conv.messages || !conv.messages.length) { renderEmptyState(); pinCard(conv); rpRefresh(); return; }
   l.textContent = "";
   const msgs = conv.messages;
   const n = msgs.length;
@@ -3063,7 +3428,7 @@ function renderChat(opts) {
   }
   const last = msgs[n - 1];
   if (state.cmpRunning && last.id === state.cmpRunning.parent) l.appendChild(compareRow(conv, last.id, state.cmpRunning.group, null, false));
-  else if (!state.ctl && last.role === "user") {
+  else if (!state.ctl && (last.role === "user" || last.role === "tool")) {
     const row = el("div", "turn-note");
     const note = state.note && state.note.convId === (conv.id || "") ? state.note : null;
     row.appendChild(el("div", "msg-note" + (note && note.bad ? " bad" : ""), note ? note.text : "This message has no answer yet."));
@@ -3074,6 +3439,7 @@ function renderChat(opts) {
     row.appendChild(g);
     l.appendChild(row);
   }
+  pinCard(conv);
   if (stick) scrollLog(); else l.scrollTop = keep;
   rpRefresh();
 }
@@ -3095,7 +3461,8 @@ function renderPendingAtts() {
     } else chip.appendChild(el("span", "att-icon", fileExt(a.name)));
     const info = el("div", "att-info");
     info.appendChild(el("span", "att-name", a.name));
-    info.appendChild(el("span", "att-sub", fmtBytes(a.size) + (a.resized_from ? " · shrunk from " + a.resized_from : "")));
+    info.appendChild(el("span", "att-sub", fmtBytes(a.size) + (a.resized_from ? " · shrunk from " + a.resized_from : "") + (a.bundle ? " · file blocks" : "")));
+    if (a.is_image) imageChipExtras(a, info);
     chip.appendChild(info);
     const x = btn("\u00D7", () => { state.pendingAtts.splice(idx, 1); storeDeleteFile(a.id); renderPendingAtts(); scheduleCount(); },
       "Remove", "chip-x");
@@ -3115,7 +3482,12 @@ async function attachFiles(fileList) {
   if (!fileList || !fileList.length) return;
   $("comp-status").textContent = "Uploading the attachment...";
   for (const f of Array.from(fileList)) {
-    try { state.pendingAtts.push(await storeUploadBrowserFile(f)); }
+    try {
+      if (isPdf(f)) { await pdfOpen(f); continue; }
+      const meta = await storeUploadBrowserFile(f);
+      if (meta.is_image) { meta._src = f; meta._orig = f; }
+      state.pendingAtts.push(meta);
+    }
     catch (e) { alert("Could not attach " + f.name + ": " + e.message); }
   }
   $("comp-status").textContent = STATUS_IDLE;
@@ -3334,9 +3706,15 @@ function openLightbox(src) {
 // recent images are sent (the server's limit per request); older ones become a short text note.
 async function buildApiMessages(conv) {
   const out = [];
-  const proj = conv.project_id ? findProject(conv.project_id) : null;
+  const proj = conv.project_id && !conv.session ? findProject(conv.project_id) : null;
   const sysParts = [];
   const projImages = [];
+  if (conv.session) {
+    // a library conversation starts with the messages of its snapshot, exactly as they were read
+    let sc = null;
+    try { sc = await sessionSidecar(conv.session); } catch (e) { throw new Error("The library document " + conv.session + " is not available: " + e.message); }
+    for (const m of (sc && sc.messages) || []) out.push(JSON.parse(JSON.stringify(m)));
+  }
   if (proj) {
     if (proj.system_prompt && proj.system_prompt.trim()) sysParts.push(proj.system_prompt.trim());
     for (const fid of (proj.file_ids || [])) {
@@ -3348,7 +3726,7 @@ async function buildApiMessages(conv) {
       }
     }
   }
-  const convSys = (conv.system_prompt || "").trim();
+  const convSys = conv.session ? "" : (conv.system_prompt || "").trim();
   if (convSys) sysParts.push(convSys);
   if (sysParts.length) out.push({ role: "system", content: sysParts.join("\n\n") });
 
@@ -3368,7 +3746,15 @@ async function buildApiMessages(conv) {
     if (m.role === "assistant") {
       const am = { role: "assistant", content: m.content || "" };
       if (m.reasoning) am.reasoning_content = m.reasoning;
+      if (m.tool_calls && m.tool_calls.length) {
+        am.tool_calls = m.tool_calls.filter(Boolean).map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments || "" } }));
+        if (!am.content) am.content = null;
+      }
       out.push(am);
+      continue;
+    }
+    if (m.role === "tool") {
+      out.push({ role: "tool", tool_call_id: m.tool_call_id || "", name: m.name || "", content: m.content || "" });
       continue;
     }
     if (m.role !== "user") continue;
@@ -3384,7 +3770,7 @@ async function buildApiMessages(conv) {
       if (att.is_image) await addImg(att);
       else {
         const txt = await getFileText(att.id);
-        if (txt) textBlocks.push("<file name=\"" + att.name + "\">\n" + txt + "\n</file>");
+        if (txt) textBlocks.push(att.bundle ? txt : "<file name=\"" + att.name + "\">\n" + txt + "\n</file>");
       }
     }
     if (m.content) textBlocks.push(m.content);
@@ -3460,14 +3846,19 @@ async function send() {
   if (!state.vision && state.pendingAtts.some(a => a.is_image)) { $("vision-warn").classList.add("show"); return; }
   if (!state.activeConv) state.activeConv = blankConv();
   const conv = state.activeConv;
-  const atts = state.pendingAtts.map(a => ({ id: a.id, name: a.name, mime_type: a.mime_type, size: a.size, is_image: !!a.is_image, is_text: !!a.is_text }));
+  const atts = state.pendingAtts.map(a => {
+    const o = { id: a.id, name: a.name, mime_type: a.mime_type, size: a.size, is_image: !!a.is_image, is_text: !!a.is_text };
+    if (a.bundle) o.bundle = true;
+    if (a.w && a.h) { o.w = a.w; o.h = a.h; }
+    return o;
+  });
   state.pendingAtts = [];
   renderPendingAtts();
   $("input").value = "";
   autoResize();
   $("branch-warn").hidden = true;
   const un = addNode(conv, { id: uid("n"), role: "user", content: text, attachments: atts, created: Date.now() }, conv.active_leaf);
-  if (conv.messages.length === 1 && conv.nodes.length === 1) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
+  if (conv.messages.length === 1 && conv.nodes.length === 1 && !conv.session) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
   state.note = null;
   renderChat({ bottom: true });
   await persistConv(conv);             // the question is on disk before the request: an error cannot lose it
@@ -3642,7 +4033,8 @@ async function runAssistantTurn(conv, opts) {
   const stopThink = btn("Stop thinking", () => earlyStopThinking(), "End the thinking now and make the model write its answer (changes the output)");
   stopThink.style.display = "none";
   foot.appendChild(stopThink);
-  bub.appendChild(ing); bub.appendChild(det); bub.appendChild(body);
+  const callsBox = el("div");
+  bub.appendChild(ing); bub.appendChild(det); bub.appendChild(body); bub.appendChild(callsBox);
   wrap.appendChild(bub); wrap.appendChild(foot);
   mount.appendChild(wrap);
   scrollLog();
@@ -3658,6 +4050,7 @@ async function runAssistantTurn(conv, opts) {
   const base = cont ? (cont.content || "") : "", rbase = cont ? (cont.reasoning || "") : "";
   let content = "", reasoning = "", usage = null, fin = "", recipe = null, fp = "", sawEnd = false, errMsg = "", aborted = false;
   let nTok = 0, nReason = 0, progress = null, raf = 0, truncated = false, reqId = "";
+  const calls = [], lps = [];
   const t0 = performance.now();
   let tFirst = 0, tThinkEnd = 0;
   const toRead = !cont && state.count.res && !state.count.approx ? Math.max(0, state.count.res.count - Math.max(state.count.res.reusable_tokens || 0, state.count.res.cache_hit_tokens || 0)) : 0;
@@ -3703,6 +4096,7 @@ async function runAssistantTurn(conv, opts) {
       sum.textContent = t(tThinkEnd ? "Thought for " + fmtSec((tThinkEnd - tFirst) / 1000) : "Thinking...");
     }
     if (base || content) renderMarkdown(body, base + content);
+    if (calls.length) { callsBox.textContent = ""; callsBox.appendChild(toolCallsEl(calls)); }
     if (tFirst) {
       const sec = (now - tFirst) / 1000;
       stat.textContent = (content || base ? "Writing" : "Thinking") + " · " + fmtInt(nTok) + " tokens" + (sec > 0.5 ? " · " + (nTok / sec).toFixed(1) + " tokens/s" : "");
@@ -3723,6 +4117,7 @@ async function runAssistantTurn(conv, opts) {
   try {
     const apiMsgs = await buildApiMessages(conv);
     const reqBody = requestBody(apiMsgs, s);
+    await decorateRequest(reqBody, conv, opts);
     if (cont) reqBody.continue = true;
     if (opts.savePrompt && state.features.prompt_cache) reqBody.save_prompt_state = true;
     let resp;
@@ -3765,7 +4160,20 @@ async function runAssistantTurn(conv, opts) {
           if (c.finish_reason) fin = c.finish_reason;
           if (c.recipe) recipe = c.recipe;
           if (c.reasoning_truncated) truncated = true;
+          if (c.logprobs && Array.isArray(c.logprobs.content)) for (const e of c.logprobs.content) lps.push(lpCompact(e));
           const dl = c.delta || {};
+          if (Array.isArray(dl.tool_calls)) {
+            if (!tFirst) tFirst = performance.now();
+            for (const tc of dl.tool_calls) {
+              const i = tc.index || 0;
+              const cur = calls[i] || (calls[i] = { id: "", type: "function", function: { name: "", arguments: "" } });
+              if (tc.id) cur.id = tc.id;
+              if (tc.function && tc.function.name) cur.function.name = tc.function.name;
+              if (tc.function && typeof tc.function.arguments === "string") cur.function.arguments += tc.function.arguments;
+            }
+            nTok++;
+            schedule();
+          }
           const now = performance.now();
           if (dl.reasoning_content) { if (!tFirst) tFirst = now; nTok++; nReason++; reasoning += dl.reasoning_content; schedule(); }
           if (dl.content) {
@@ -3847,11 +4255,14 @@ async function runAssistantTurn(conv, opts) {
       node.think_ms = (node.think_ms || 0) + thinkMs;
       if (truncated && !opts.early) node.reasoning_truncated = true;
       if (opts.early) node.early_stop = true;
+      if (lps.length && (node.logprobs || !base)) node.logprobs = (node.logprobs || []).concat(lps);
     }
     if (note) { node.note = note; if (noteBad) node.noteBad = true; else delete node.noteBad; }
     await persistConv(conv);
-  } else if (content || reasoning) {
+  } else if (content || reasoning || calls.length) {
     node = { id: uid("n"), role: "assistant", content, reasoning, stats: parts.join(" · "), created: Date.now() };
+    if (calls.length) node.tool_calls = calls.filter(Boolean);
+    if (lps.length) node.logprobs = lps;
     if (recipe) node.recipe = recipe;
     if (fp || (recipe && recipe.system_fingerprint)) node.fingerprint = fp || recipe.system_fingerprint;
     if (fin) node.finish = fin;
@@ -3877,6 +4288,9 @@ async function runAssistantTurn(conv, opts) {
   if (early && node) {
     // the stream was cancelled at the user's request: answer now, with a budget of one more thinking token
     return runAssistantTurn(conv, { cont: node, budget: 1, retryBusy: true, early: true, sampler: s });
+  }
+  if (node && !cont && !opts.compare && fin === "tool_calls" && node.tool_calls && node.tool_calls.length && !aborted && !errMsg) {
+    return runToolCalls(conv, node, Object.assign({}, opts, { sampler: s }));
   }
   if (state.activeConv === conv) renderChat();
   announceAnswer(node, errMsg, aborted);
@@ -4007,7 +4421,8 @@ async function updateCount() {
   let apiMsgs;
   try { apiMsgs = await buildApiMessages(tmp); } catch (_) { return; }
   if (!apiMsgs.length) { state.count = { key: "", res: { count: 0, context_length: state.ctx }, approx: false }; renderMeter(state.count); return; }
-  const body = { messages: apiMsgs, reasoning_effort: $("effort").value };
+  const body = await decorateRequest({ messages: apiMsgs, reasoning_effort: $("effort").value }, conv, { noLogprobs: true });
+  delete body.session;
   const key = JSON.stringify(body);
   if (key === state.count.key && state.count.res) { renderMeter(state.count); return; }
   if (state.features.tokenize !== false) {
@@ -4288,6 +4703,7 @@ async function pollHealth() {
     }
     state.prevEngine = { e, t: now };
   }
+  engUpdate(j);
   return j;
 }
 async function healthLoop() {
@@ -4410,6 +4826,36 @@ function autoResize() {
 
 // ------------------------------------------------------------------ Strings dictionaries (English is the page text)
 const I18N = { fr: {
+  // stage 4
+  "Tools": "Outils", "Engine": "Moteur", "Library": "Bibliothèque", "Compact": "Compacter", "Check": "Vérifier", "Uncertainty": "Incertitude",
+  "Load a folder or files": "Charger un dossier ou des fichiers", "Add a folder or files to the library": "Ajouter un dossier ou des fichiers à la bibliothèque",
+  "Choose a folder...": "Choisir un dossier...", "Choose files...": "Choisir des fichiers...", "or drop a folder here": "ou déposez un dossier ici",
+  ".gitignore rules": "règles .gitignore", "skip build and dependency folders": "ignorer les dossiers de compilation et de dépendances",
+  "skip binary files": "ignorer les fichiers binaires", "skip secret-looking files (.env, keys, credentials)": "ignorer les fichiers qui semblent secrets (.env, clés, identifiants)",
+  "files up to": "fichiers jusqu'à", "Token budget": "Budget de jetons", "Fill to budget": "Remplir jusqu'au budget", "All": "Tout", "None": "Aucun",
+  "Library title": "Titre dans la bibliothèque", "Library name (letters, digits, . _ -)": "Nom dans la bibliothèque (lettres, chiffres, . _ -)",
+  "Save to the library": "Enregistrer dans la bibliothèque", "Attach to the message": "Joindre au message",
+  "New chat on it": "Nouvelle discussion dessus", "Load now": "Charger maintenant", "Add a folder or files...": "Ajouter un dossier ou des fichiers...",
+  "Save this conversation's engine state": "Enregistrer l'état moteur de cette discussion", "Title": "Titre", "Close": "Fermer",
+  "The model wants to use a tool": "Le modèle veut utiliser un outil", "Tool": "Outil", "Risk": "Risque", "Deny": "Refuser",
+  "Allow once": "Autoriser une fois", "Always allow": "Toujours autoriser", "Arguments as the model wrote them": "Arguments tels que le modèle les a écrits",
+  "Tools, web access and MCP": "Outils, accès web et MCP", "Let the model use tools in this page": "Laisser le modèle utiliser des outils dans cette page",
+  "Server settings (tools.json)": "Réglages du serveur (tools.json)", "Tools enabled on the server": "Outils activés sur le serveur",
+  "Folders the tools may use": "Dossiers que les outils peuvent utiliser", "Add a folder": "Ajouter un dossier", "Web access": "Accès web",
+  "Running programs": "Exécution de programmes", "MCP and audit": "MCP et journal", "Tools offered to the model": "Outils proposés au modèle",
+  "MCP servers": "Serveurs MCP", "Audit log": "Journal d'audit", "Show the last 100 calls": "Afficher les 100 derniers appels",
+  "Save server settings": "Enregistrer les réglages du serveur", "Compact this conversation": "Compacter cette discussion",
+  "Drop old reasoning": "Retirer l'ancien raisonnement", "Summarise older turns": "Résumer les anciens échanges", "Make the copy": "Faire la copie",
+  "Write the summary": "Écrire le résumé", "Start the new conversation": "Commencer la nouvelle discussion", "Engine status": "État du moteur",
+  "Game mode": "Mode jeu", "Normal": "Normal", "Apply": "Appliquer", "Requests": "Requêtes", "Cancel": "Annuler",
+  "Game mode is not available in this build.": "Le mode jeu n'est pas disponible dans cette version.",
+  "Keep a region of the image": "Garder une zone de l'image", "Whole image": "Image entière", "Do not attach": "Ne pas joindre",
+  "Attach the selection": "Joindre la sélection", "Crop": "Recadrer", "PDF pages as images": "Pages PDF en images", "Pages": "Pages",
+  "Resolution": "Résolution", "Attach the pages": "Joindre les pages", "Self-check": "Auto-vérification", "Dismiss": "Fermer",
+  "Checking this answer...": "Vérification de cette réponse...", "A separate request; not part of the conversation.": "Une requête à part, hors de la discussion.",
+  "Uncertainty view: ask for token probabilities (logprobs, top 5)": "Vue d'incertitude : demander les probabilités des jetons (logprobs, top 5)",
+  "Statistics strip (shown here only, nothing is sent)": "Bandeau de statistiques (affiché ici seulement, rien n'est envoyé)",
+  "No request is running or waiting.": "Aucune requête en cours ou en attente.", "Running": "En cours",
   "+ Add files": "+ Ajouter des fichiers", "+ New": "+ Nouveau", "+ New chat": "+ Nouvelle discussion",
   "API key (if server uses --api-key)": "Clé d'API (si le serveur utilise --api-key)", "Accent color": "Couleur d'accent",
   "All chats": "Toutes les discussions", "Analyze a screenshot or diagram": "Analyser une capture d'écran ou un schéma",
@@ -5017,11 +5463,15 @@ $("input").addEventListener("paste", e => {
   if (!items) return;
   const files = [];
   for (const it of items) if (it.kind === "file") { const f = it.getAsFile(); if (f) files.push(f); }
-  if (files.length) { e.preventDefault(); attachFiles(files); }
+  if (files.length === 1 && isImageFile(files[0])) {
+    e.preventDefault();
+    cropDialog(files[0]).then(out => { if (out) attachFiles([out]); else $("input").focus(); });
+  } else if (files.length) { e.preventDefault(); attachFiles(files); }
 });
 
 window.addEventListener("dragenter", e => {
   if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+  if ($("fl-modal").classList.contains("show")) { e.preventDefault(); return; }
   e.preventDefault();
   state.dragDepth++;
   $("drop-overlay").classList.add("show");
@@ -5034,6 +5484,12 @@ window.addEventListener("drop", e => {
   e.preventDefault();
   state.dragDepth = 0;
   $("drop-overlay").classList.remove("show");
+  const ents = flEntriesOf(e.dataTransfer);
+  if (ents.some(x => x.isDirectory) || $("fl-modal").classList.contains("show")) {
+    if (!$("fl-modal").classList.contains("show")) openFolderLoader("attach");
+    flFromEntries(ents);
+    return;
+  }
   if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files);
 });
 window.addEventListener("resize", setPlaceholder);
@@ -5193,12 +5649,14 @@ $("s-lw").onchange = () => { localStorage.setItem("nc.linewidth", $("s-lw").valu
 $("s-announce").onchange = () => { localStorage.setItem("nc.announce", $("s-announce").value); };
 
 function anyOverlayOpen() {
-  return ["proj-modal", "file-modal", "recipe-modal", "cmp-modal", "lib-modal", "fill-modal", "search-modal", "keys-modal"].some(id => $(id).classList.contains("show")) ||
+  return ["proj-modal", "file-modal", "recipe-modal", "cmp-modal", "lib-modal", "fill-modal", "search-modal", "keys-modal"].concat(STAGE4_MODALS).some(id => $(id).classList.contains("show")) || !$("unc-pop").hidden ||
     $("settings-drawer").classList.contains("show") || $("lightbox").classList.contains("show") || !$("ctx-pop").hidden;
 }
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
+    if (stage4Esc()) { e.preventDefault(); return; }
     if (anyOverlayOpen()) {
+      for (const id of STAGE4_MODALS) closeModal(id);
       closeDrawer();
       closeProjectModal();
       closeModal("file-modal");
@@ -5226,6 +5684,1365 @@ document.addEventListener("keydown", e => {
     openKeys();
   }
 });
+
+// ================================================================== Stage 4: shared helpers
+const TOOL_MAX_ROUNDS = 8;           // tool rounds in a row before the page stops and asks
+const VIS_UNIT = 28;                 // vision: patch 14 x spatial merge 2, one image token per 28 x 28 pixels
+const FL_MAX_TOTAL = 32 << 20;       // the folder loader reads at most 32 MB (the /api/files upload limit)
+const FL_MAX_FILES = 20000;
+const SUMMARY_PROMPT = "Summarise the conversation above for a fresh start: keep facts, decisions, open questions, code and file names. Use at most 800 words.";
+const REVIEW_PROMPT = "Review your previous answer for errors in facts, reasoning, code or arithmetic. List each problem with a fix, or say that you found none.";
+function routeMissing(status) { return status === 404 || status === 405 || status === 501; }
+function extLower(name) { const i = (name || "").lastIndexOf("."); return i > 0 ? name.slice(i + 1).toLowerCase() : ""; }
+function baseName(p) { const i = p.lastIndexOf("/"); return i >= 0 ? p.slice(i + 1) : p; }
+function dirName(p) { const i = p.lastIndexOf("/"); return i >= 0 ? p.slice(0, i) : ""; }
+function openModalEl(id, focusId) { $(id).classList.add("show"); if (focusId) setTimeout(() => { const f = $(focusId); if (f) f.focus(); }, 0); }
+function pct(lp) { const p = 100 * Math.exp(lp); return (p >= 10 ? p.toFixed(0) : p >= 1 ? p.toFixed(1) : p.toFixed(2)) + "%"; }
+// image tokens of the vision layout: the image is fitted in maxSide, rounded up to 28 px, rows x (columns + 1 break)
+function imageTokens(w, h, maxSide) {
+  if (!(w > 0 && h > 0)) return 0;
+  const cap = Math.max(VIS_UNIT, Math.floor(Math.min(maxSide || IMG_MAX_SIDE, IMG_MAX_SIDE) / VIS_UNIT) * VIS_UNIT);
+  let W = w, H = h;
+  if (W > cap || H > cap) { const k = cap / Math.max(W, H); W = W * k; H = H * k; }
+  const r = v => Math.max(VIS_UNIT, Math.min(cap, Math.ceil(v / VIS_UNIT - 1e-9) * VIS_UNIT));
+  const mh = r(H) / VIS_UNIT, mw = r(W) / VIS_UNIT;
+  return mh * (mw + 1);
+}
+
+// Streams one chat request and returns its text (side requests: summary, self-check).
+async function streamChat(body, onUpdate, signal) {
+  const r = await fetch("/v1/chat/completions", { method: "POST", headers: authHeaders(true), signal, body: JSON.stringify(body) });
+  if (!r.ok) throw await errorFrom(r);
+  const rd = r.body.getReader(), dec = new TextDecoder();
+  let buf = "", content = "", reasoning = "", fin = "", ended = false;
+  for (;;) {
+    const { value, done } = await rd.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    let k;
+    while ((k = buf.indexOf("\n\n")) >= 0) {
+      const ev = buf.slice(0, k); buf = buf.slice(k + 2);
+      for (const line of ev.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const d = line.slice(5).trim();
+        if (d === "[DONE]") { ended = true; continue; }
+        let j;
+        try { j = JSON.parse(d); } catch (_) { continue; }
+        if (j.error) throw new Error(j.error.message || "the server reported an error");
+        const c = j.choices && j.choices[0];
+        if (!c) continue;
+        if (c.finish_reason) fin = c.finish_reason;
+        const dl = c.delta || {};
+        if (dl.reasoning_content) reasoning += dl.reasoning_content;
+        if (dl.content) content += dl.content;
+        if (onUpdate && (dl.content || dl.reasoning_content)) onUpdate(content, reasoning);
+      }
+    }
+  }
+  if (!ended && !fin) throw new Error("the connection ended before the answer was complete");
+  return { content, reasoning, finish: fin };
+}
+// A request outside the conversation; Stop and Esc work, Send waits.
+async function sideRequest(body, onUpdate) {
+  if (state.ctl) throw new Error("an answer is running");
+  const ctl = new AbortController();
+  state.ctl = ctl;
+  setGenerating(true);
+  try { return await streamChat(body, onUpdate, ctl.signal); }
+  finally { state.ctl = null; setGenerating(false); }
+}
+
+// Fields the stage-4 features add to a chat request. Nothing is added with the default settings.
+async function decorateRequest(b, conv, opts) {
+  opts = opts || {};
+  if (!opts.noTools && toolsWanted(conv)) {
+    const t = await loadToolDefs();
+    if (t.length) b.tools = t;
+  }
+  if (state.uncOn && !opts.noLogprobs) { b.logprobs = true; b.top_logprobs = 5; }
+  if (conv && conv.session) {
+    b.session = conv.session;
+    const sc = await sessionSidecar(conv.session).catch(() => null);
+    if (sc && sc.effort) b.reasoning_effort = sc.effort;     // the snapshot's header fixes the effort
+  }
+  return b;
+}
+
+// ================================================================== Tools (the loop runs in the page, contract B1)
+function toolsAvailable() { return !!(state.features.tools || state.features.mcp); }
+function toolsWanted(conv) { return !!state.toolsOn && toolsAvailable() && !(conv && conv.session); }
+async function loadToolDefs(force) {
+  if (state.toolDefs && !force) return state.toolDefs;
+  try {
+    const r = await fetch("/api/tools", { headers: authHeaders(false) });
+    if (!r.ok) { if (routeMissing(r.status)) state.toolDefs = []; return state.toolDefs || []; }
+    const j = await r.json();
+    state.toolDefs = Array.isArray(j.tools) ? j.tools : [];    // sent exactly as returned, so the prefix stays the same
+    state.toolMeta = j.meta || {};
+  } catch (_) { return state.toolDefs || []; }
+  return state.toolDefs;
+}
+function decisionLabel(d) {
+  return { allow_once: "allowed once", allow_always: "always allowed", deny: "denied", expired: "expired" }[d] || d;
+}
+function toolCallsEl(calls) {
+  const box = el("div", "tool-calls");
+  for (const c of calls) {
+    if (!c) continue;
+    const row = el("div", "tool-call");
+    row.appendChild(el("b", "", "Tool call: " + ((c.function && c.function.name) || "?")));
+    row.appendChild(el("pre", "tool-args", (c.function && c.function.arguments) || ""));
+    box.appendChild(row);
+  }
+  return box;
+}
+function toolNodeEl(msg) {
+  const wrap = el("div", "msg-wrap tool");
+  wrap.dataset.node = msg.id;
+  const bub = el("div", "bubble tool-res" + (msg.is_error ? " bad" : ""));
+  const det = el("details");
+  det.appendChild(el("summary", "", "Tool result: " + (msg.name || "tool") + " · " + fmtInt((msg.content || "").length) + " characters" +
+    (msg.is_error ? " · error" : "") + (msg.decision ? " · " + decisionLabel(msg.decision) : "")));
+  det.appendChild(el("pre", "tool-out", msg.content || ""));
+  bub.appendChild(det);
+  wrap.appendChild(bub);
+  const foot = el("div", "msg-foot");
+  foot.appendChild(el("span", "", msg.duration_ms ? fmtInt(msg.duration_ms) + " ms" : ""));
+  foot.appendChild(el("span", "spacer"));
+  const cp = btn("Copy", () => copyText(msg.content || "", cp), "Copy the tool result");
+  foot.appendChild(cp);
+  foot.appendChild(btn("Delete", () => deleteNode(msg), "Delete this tool result"));
+  wrap.appendChild(foot);
+  return wrap;
+}
+// The approval dialog. Resolves with allow_once | allow_always | deny | expired, or null when the turn is stopped.
+function askApproval(j, call, signal) {
+  return new Promise(resolve => {
+    $("apr-tool").textContent = (call.function && call.function.name) || "?";
+    $("apr-risk").textContent = j.risk || "";
+    $("apr-summary").textContent = j.summary || "";
+    $("apr-args").textContent = (call.function && call.function.arguments) || "";
+    $("apr-always").hidden = !j.can_always;
+    $("apr-always").textContent = j.host ? "Always allow " + j.host : "Always allow this tool";
+    let left = j.expires_in || 300;
+    const tick = () => { $("apr-exp").textContent = "Without an answer the request expires in " + fmtSec(left) + "."; };
+    tick();
+    const timer = setInterval(() => { left--; tick(); if (left <= 0) done("expired"); }, 1000);
+    const onAbort = () => done(null);
+    function done(d) {
+      clearInterval(timer);
+      $("apr-modal").classList.remove("show");
+      state.aprResolve = null;
+      signal.removeEventListener("abort", onAbort);
+      resolve(d);
+    }
+    signal.addEventListener("abort", onAbort);
+    state.aprResolve = done;
+    openModalEl("apr-modal", "apr-deny");
+    announce("A tool needs your approval: " + (j.summary || ""));
+  });
+}
+async function toolCall(call, conv, ctl) {
+  const post = (path, body) => fetch(path, { method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(body) });
+  const r = await post("/api/tools/call", { call_id: call.id, name: (call.function && call.function.name) || "",
+                                           arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "" });
+  if (!r.ok) throw await errorFrom(r);
+  let j = await r.json();
+  if (j.status === "needs_approval") {
+    const decision = await askApproval(j, call, ctl.signal);
+    if (decision === null) return { aborted: true };
+    if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", decision };
+    const r2 = await post("/api/tools/approvals/" + encodeURIComponent(j.approval_id), { decision });
+    if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", decision: "expired" };
+    if (!r2.ok) throw await errorFrom(r2);
+    j = await r2.json();
+    j.decision = decision;
+  }
+  return j;
+}
+// Runs the calls of an answer, adds one tool node per call, then asks for the next answer.
+async function runToolCalls(conv, anode, opts) {
+  const depth = (opts.toolDepth || 0) + 1;
+  const ctl = new AbortController();
+  state.ctl = ctl;
+  setGenerating(true);
+  let parent = anode.id, stopped = false;
+  for (const call of anode.tool_calls) {
+    if (!call) continue;
+    if (ctl.signal.aborted) { stopped = true; break; }
+    $("comp-status").textContent = "Running the tool " + ((call.function && call.function.name) || "") + "...";
+    let res;
+    try { res = await toolCall(call, conv, ctl); }
+    catch (e) {
+      if (e.name === "AbortError") res = { aborted: true };
+      else res = { status: "done", is_error: true, content: "The tool call failed: " + (e.message || String(e)) };
+    }
+    if (res.aborted) { stopped = true; break; }
+    const tn = addNode(conv, { id: uid("n"), role: "tool", tool_call_id: call.id, name: (call.function && call.function.name) || "",
+                               content: String(res.content === undefined || res.content === null ? "" : res.content),
+                               is_error: !!res.is_error || res.status === "denied", decision: res.decision || (res.status === "denied" ? "deny" : ""),
+                               duration_ms: res.duration_ms || 0, created: Date.now() }, parent);
+    parent = tn.id;
+    if (state.activeConv === conv) renderChat({ bottom: true });
+  }
+  await persistConv(conv);
+  state.ctl = null;
+  setGenerating(false);
+  if (stopped) {
+    state.note = { convId: conv.id || "", text: "Stopped during the tool calls.", bad: false };
+    if (state.activeConv === conv) renderChat();
+    return { node: anode, aborted: true, error: "" };
+  }
+  if (depth >= TOOL_MAX_ROUNDS) {
+    state.note = { convId: conv.id || "", text: "The model called tools " + depth + " times in a row; the page stopped. Generate answer lets it go on.", bad: false };
+    if (state.activeConv === conv) renderChat();
+    return { node: anode, aborted: false, error: "" };
+  }
+  return runAssistantTurn(conv, { sampler: opts.sampler, toolDepth: depth });
+}
+
+// ---- Tools settings (tools.json, MCP servers, audit log)
+async function openTools() {
+  $("tl-on").checked = !!state.toolsOn;
+  $("tl-status").textContent = "";
+  $("tl-audit").textContent = "";
+  openModalEl("tools-modal", "tl-on");
+  const r = await fetch("/api/tools/settings", { headers: authHeaders(false) }).catch(() => null);
+  if (!r || !r.ok) {
+    $("tl-server").hidden = true;
+    $("tl-save").hidden = true;
+    $("tl-unavail").hidden = false;
+    $("tl-unavail").textContent = r && routeMissing(r.status) ? "This server has no tool settings (/api/tools/settings is missing)."
+                                                             : "The tool settings could not be read" + (r ? " (" + r.status + ")." : ".");
+  } else {
+    state.toolSettings = await r.json();
+    $("tl-unavail").hidden = true;
+    $("tl-server").hidden = false;
+    $("tl-save").hidden = false;
+    toolsFill(state.toolSettings);
+  }
+  toolsListRender();
+  mcpRender();
+}
+function toolsFill(s) {
+  const w = s.web || {}, se = w.search || {}, ex = s.exec || {};
+  $("tl-enabled").checked = s.enabled !== false;
+  $("tl-fetch").checked = !!w.fetch;
+  $("tl-hosts").value = (w.allowed_hosts || []).join("\n");
+  $("tl-sprov").value = se.provider || "none";
+  $("tl-surl").value = se.url || "";
+  $("tl-stool").value = se.tool || "";
+  $("tl-ps").checked = !!ex.powershell;
+  $("tl-py").checked = !!ex.python;
+  $("tl-tmo").value = ex.timeout_s || 30;
+  $("tl-mem").value = ex.memory_mb || 1024;
+  $("tl-trusted").value = (s.mcp_trusted || []).join("\n");
+  $("tl-auditc").checked = s.audit_content !== false;
+  const box = $("tl-folders");
+  box.textContent = "";
+  for (const f of (s.folders || [])) toolsFolderRow(f);
+  toolsProvChanged();
+}
+function toolsFolderRow(f) {
+  const row = el("div", "tl-folder");
+  const nm = el("input"); nm.value = f.name || ""; nm.placeholder = "name"; nm.setAttribute("aria-label", "Folder name the model sees");
+  const pt = el("input"); pt.value = f.path || ""; pt.placeholder = "D:/notes"; pt.setAttribute("aria-label", "Folder path on this computer");
+  const lab = el("label", "tl-w");
+  const wr = el("input"); wr.type = "checkbox"; wr.checked = !!f.write;
+  lab.appendChild(wr); lab.appendChild(document.createTextNode(" writable"));
+  const x = btn("\u00D7", () => row.remove(), "Remove this folder", "chip-x");
+  x.setAttribute("aria-label", "Remove this folder");
+  row.appendChild(nm); row.appendChild(pt); row.appendChild(lab); row.appendChild(x);
+  $("tl-folders").appendChild(row);
+  return nm;
+}
+function toolsProvChanged() {
+  const p = $("tl-sprov").value;
+  $("tl-surl-f").hidden = p !== "searxng";
+  $("tl-stool-f").hidden = p !== "mcp";
+}
+function lines(v) { return String(v || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean); }
+async function toolsSave() {
+  const s = JSON.parse(JSON.stringify(state.toolSettings || { version: 1 }));      // unknown fields are kept
+  s.enabled = $("tl-enabled").checked;
+  s.folders = Array.from($("tl-folders").children).map(r => {
+    const ins = r.querySelectorAll("input");
+    return { name: ins[0].value.trim(), path: ins[1].value.trim(), write: ins[2].checked };
+  }).filter(f => f.name || f.path);
+  s.web = Object.assign({}, s.web || {}, { fetch: $("tl-fetch").checked, allowed_hosts: lines($("tl-hosts").value),
+    search: { provider: $("tl-sprov").value, url: $("tl-surl").value.trim(), tool: $("tl-stool").value.trim() } });
+  s.exec = Object.assign({}, s.exec || {}, { powershell: $("tl-ps").checked, python: $("tl-py").checked,
+    timeout_s: Math.max(1, Math.floor(numOrNull($("tl-tmo").value) || 30)), memory_mb: Math.max(64, Math.floor(numOrNull($("tl-mem").value) || 1024)) });
+  s.mcp_trusted = lines($("tl-trusted").value);
+  s.audit_content = $("tl-auditc").checked;
+  $("tl-status").textContent = "Saving...";
+  try {
+    state.toolSettings = await apiReq("PUT", "/api/tools/settings", s);
+    toolsFill(state.toolSettings);
+    $("tl-status").textContent = "Saved.";
+    state.toolDefs = null;
+    toolsListRender();
+  } catch (e) { $("tl-status").textContent = "Not saved: " + e.message; }
+}
+async function toolsListRender() {
+  const box = $("tl-list");
+  box.textContent = "";
+  const defs = await loadToolDefs(true);
+  if (!defs.length) { box.appendChild(el("div", "hint-txt", "No tool is offered (none enabled, or the server has no tools).")); return; }
+  const tb = el("table", "tl-table");
+  for (const d of defs) {
+    const f = d.function || {}, m = (state.toolMeta || {})[f.name] || {};
+    const tr = el("tr");
+    tr.appendChild(el("td", "", f.name || "?"));
+    tr.appendChild(el("td", "", m.risk || ""));
+    tr.appendChild(el("td", "", m.asks ? "asks: " + m.asks : ""));
+    tr.appendChild(el("td", "hint-txt", f.description || ""));
+    tb.appendChild(tr);
+  }
+  box.appendChild(tb);
+}
+async function mcpRender() {
+  const box = $("tl-mcp");
+  box.textContent = "";
+  let j = null;
+  try { const r = await fetch("/api/mcp/servers", { headers: authHeaders(false) }); if (r.ok) j = await r.json(); else if (routeMissing(r.status)) j = { missing: true }; } catch (_) {}
+  if (!j) { box.appendChild(el("div", "hint-txt", "The MCP server list could not be read.")); return; }
+  if (j.missing) { box.appendChild(el("div", "hint-txt", "This server has no MCP client.")); return; }
+  const list = j.data || [];
+  if (!list.length) box.appendChild(el("div", "hint-txt", "No MCP server is configured."));
+  for (const s of list) {
+    const row = el("div", "tl-mcp-row");
+    row.appendChild(el("b", "", s.name));
+    row.appendChild(el("span", "pill mcp-" + (s.state || ""), s.state || "?"));
+    row.appendChild(el("span", "hint-txt", (s.transport || "") + (s.tools && s.tools.length ? " · tools: " + s.tools.join(", ") : "")));
+    if (s.error) row.appendChild(el("span", "msg-note bad", s.error));
+    box.appendChild(row);
+  }
+}
+async function auditRender() {
+  const box = $("tl-audit");
+  box.textContent = "Loading...";
+  try {
+    const j = await apiReq("GET", "/api/tools/audit?limit=100");
+    box.textContent = "";
+    const rows = j.data || [];
+    if (!rows.length) { box.appendChild(el("div", "hint-txt", "No tool call yet.")); return; }
+    const tb = el("table", "tl-table");
+    for (const a of rows) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "", a.ts ? new Date(a.ts * 1000).toLocaleString() : ""));
+      tr.appendChild(el("td", "", a.tool || ""));
+      tr.appendChild(el("td", "", a.decision || ""));
+      tr.appendChild(el("td", "", (a.is_error ? "error · " : "") + fmtBytes(a.result_bytes || 0) + (a.duration_ms ? " · " + a.duration_ms + " ms" : "")));
+      tr.appendChild(el("td", "hint-txt", a.arguments || ""));
+      tb.appendChild(tr);
+    }
+    box.appendChild(tb);
+  } catch (e) { box.textContent = "The audit log could not be read: " + e.message; }
+}
+
+// ================================================================== Library shelf (/api/sessions)
+async function sessionSidecar(name) {
+  if (state.sessCache.has(name)) return state.sessCache.get(name);
+  const j = await apiReq("GET", "/api/sessions/" + encodeURIComponent(name));
+  state.sessCache.set(name, j);
+  return j;
+}
+function sessName(s) { return String(s || "").normalize("NFKD").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "doc"; }
+async function openShelf() {
+  $("sh-status").textContent = "";
+  openModalEl("shelf-modal", "sh-add");
+  const h = state.engineHeld;
+  $("sh-save-conv").disabled = !(h && h.conv === state.activeConv && state.activeConv && state.activeConv.id);
+  if (!$("sh-title").value && state.activeConv) $("sh-title").value = state.activeConv.title || "";
+  await shelfRender();
+}
+async function shelfRender() {
+  const box = $("sh-list");
+  box.textContent = "";
+  let j;
+  try { j = await apiReq("GET", "/api/sessions"); }
+  catch (e) { box.appendChild(el("div", "msg-note bad", "The library could not be read: " + e.message)); return; }
+  $("sh-quota").textContent = "Used " + fmtBytes(j.used_bytes || 0) + (j.quota_bytes ? " of " + fmtBytes(j.quota_bytes) : "") + " on disk.";
+  const list = (j.data || []).slice().sort((a, b) => (b.created || 0) - (a.created || 0));
+  if (!list.length) box.appendChild(el("div", "hint-txt", "The library is empty. Add a folder or files: the engine reads them once and keeps the state."));
+  for (const s of list) {
+    const row = el("div", "sh-row");
+    const info = el("div", "sh-info");
+    info.appendChild(el("b", "", s.title || s.name));
+    info.appendChild(el("span", "hint-txt", s.name + " · " + fmtInt(s.tokens) + " tokens · " + fmtBytes(s.bytes || 0) + " · effort " + (s.effort || "?") +
+      (s.created ? " · " + new Date(s.created * 1000).toLocaleDateString() : "")));
+    if (s.compatible === false) info.appendChild(el("span", "msg-note bad", "Made by another build, checkpoint or KV mode: it cannot be loaded."));
+    row.appendChild(info);
+    const go = btn("New chat on it", () => newChatOnSession(s), "Start a conversation that begins with this document, without reading it again", "btn");
+    go.disabled = s.compatible === false;
+    row.appendChild(go);
+    const ld = btn("Load now", async () => {
+      $("sh-status").textContent = "Loading " + s.name + " into the engine...";
+      try { const r = await apiReq("POST", "/api/sessions/" + encodeURIComponent(s.name) + "/load", {}); $("sh-status").textContent = "Loaded " + fmtInt(r.tokens) + " tokens in " + fmtSec((r.load_ms || 0) / 1000) + "."; }
+      catch (e) { $("sh-status").textContent = "Not loaded: " + e.message; }
+    }, "Load the snapshot into the engine now, so the first question starts at once", "btn");
+    ld.disabled = s.compatible === false || !state.ready;
+    row.appendChild(ld);
+    const del = btn("Delete", async () => {
+      if (!confirm("Delete the library document " + s.name + " (" + fmtBytes(s.bytes || 0) + ")? Conversations that start from it can no longer be continued.")) return;
+      try { await apiReq("DELETE", "/api/sessions/" + encodeURIComponent(s.name)); state.sessCache.delete(s.name); shelfRender(); }
+      catch (e) { $("sh-status").textContent = "Not deleted: " + e.message; }
+    }, "Delete this snapshot from the disk", "btn danger");
+    row.appendChild(del);
+    box.appendChild(row);
+  }
+}
+async function newChatOnSession(s) {
+  closeModal("shelf-modal");
+  try { await sessionSidecar(s.name); } catch (e) { alert("The document could not be read: " + e.message); return; }
+  await startNewChat();
+  const c = state.activeConv;
+  c.project_id = "";
+  c.session = s.name;
+  c.settings = Object.assign({}, c.settings || {}, { session_title: s.title || s.name });
+  c.title = ("On " + (s.title || s.name)).slice(0, 200);
+  $("s-proj").value = "";
+  renderProjectBar();
+  renderChat({ bottom: true });
+  scheduleCount(0);
+}
+// POST /api/sessions, asking before overwriting a name
+async function sessionCreate(body, statusEl, tokens) {
+  const t0 = performance.now();
+  const est = tokens ? ingestSeconds(tokens) : null;
+  const tick = setInterval(() => {
+    statusEl.textContent = "The engine reads " + (tokens ? fmtInt(tokens) + " tokens" : "the state") + " · " + fmtSec((performance.now() - t0) / 1000) +
+      (est ? " of about " + fmtSec(est) : "");
+  }, 500);
+  try {
+    for (;;) {
+      const r = await fetch("/api/sessions", { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) });
+      if (r.ok) { const j = await r.json(); state.sessCache.delete(body.name); return j; }
+      const e = await errorFrom(r);
+      if (e.code === "name_taken" && !body.overwrite && confirm("The library already has " + body.name + ". Replace it?")) { body.overwrite = true; continue; }
+      throw e;
+    }
+  } finally { clearInterval(tick); }
+}
+function pinCard(conv) {
+  if (!conv || !conv.session) return;
+  const l = $("log");
+  const sc = state.sessCache.get(conv.session);
+  const box = el("div", "pin-card");
+  box.appendChild(el("b", "", "Library document: " + ((conv.settings && conv.settings.session_title) || conv.session)));
+  box.appendChild(el("span", "hint-txt", (sc ? fmtInt(sc.tokens) + " tokens, read once and kept on disk (" + conv.session + "). " : "") +
+    "This conversation starts from the saved state; the system prompt and project files are not used, and tools are off."));
+  l.insertBefore(box, l.firstChild);
+}
+
+// ================================================================== Folder and codebase loader
+const FL_BIN_EXT = new Set(("png jpg jpeg gif bmp ico webp tif tiff psd pdf zip gz tgz bz2 xz 7z rar tar zst exe dll so dylib o obj a lib pdb ilk " +
+  "exp bin dat iso img dmg msi cab mp3 mp4 m4a wav flac ogg avi mov mkv webm woff woff2 ttf otf eot class jar war pyc pyo pyd whl egg " +
+  "safetensors gguf ggml onnx pt pth ckpt npy npz h5 hdf5 pkl pickle parquet arrow feather sqlite sqlite3 db mdb ncx ncsess docx xlsx pptx " +
+  "doc xls ppt odt ods odp ai sketch fig blend fbx glb cubin fatbin ptx nvvp").split(" "));
+const FL_DEP_DIRS = new Set([".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache",
+  ".ruff_cache", ".idea", ".vs", "dist", "build", "out", "target", "bin", "obj", ".next", ".nuxt", ".cache", "coverage", ".gradle", ".terraform"]);
+const FL_SECRET_RE = /^(\.env(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|gpg)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|\.htpasswd|credentials(\..*)?|secrets?(\..*)?|.*secret.*\.(json|ya?ml|toml|txt|ini)|service[-_]account.*\.json|.*\.tfstate(\..*)?)$/i;
+
+// .gitignore: own matcher (patterns, "!" negation, trailing "/" for folders, anchored patterns, *, **, ?, [...])
+function giCompile(text, base) {
+  const rules = [];
+  const esc = ch => ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  for (let line of String(text).split(/\r?\n/)) {
+    if (!line || line.startsWith("#")) continue;
+    line = line.replace(/(?<!\\)\s+$/, "");
+    if (!line) continue;
+    let neg = false;
+    if (line.startsWith("!")) { neg = true; line = line.slice(1); }
+    else if (line.startsWith("\\!") || line.startsWith("\\#")) line = line.slice(1);
+    let dirOnly = false;
+    if (line.endsWith("/")) { dirOnly = true; line = line.slice(0, -1); }
+    if (!line) continue;
+    const anchored = line.includes("/");
+    if (line.startsWith("/")) line = line.slice(1);
+    let re = "";
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === "*") {
+        if (line[i + 1] === "*") {
+          if (line[i + 2] === "/") { re += "(?:.*/)?"; i += 2; } else { re += ".*"; i += 1; }
+        } else re += "[^/]*";
+      } else if (ch === "?") re += "[^/]";
+      else if (ch === "[") {
+        const j = line.indexOf("]", i + 2);
+        if (j > i) { let cls = line.slice(i + 1, j).replace(/\\/g, "\\\\"); if (cls.startsWith("!")) cls = "^" + cls.slice(1); re += "[" + cls + "]"; i = j; }
+        else re += "\\[";
+      } else if (ch === "\\" && i + 1 < line.length) { i++; re += esc(line[i]); }
+      else re += esc(ch);
+    }
+    try { rules.push({ neg, dirOnly, re: new RegExp("^" + (anchored ? "" : "(?:.*/)?") + re + "$"), base }); } catch (_) {}
+  }
+  return rules;
+}
+function giIgnored(rules, path, isDir) {
+  let ign = false;
+  for (const r of rules) {
+    if (r.dirOnly && !isDir) continue;
+    let p = path;
+    if (r.base) { if (!path.startsWith(r.base + "/")) continue; p = path.slice(r.base.length + 1); }
+    if (r.re.test(p)) ign = !r.neg;
+  }
+  return ign;
+}
+function flOpts() {
+  return { gitignore: $("fl-gi").checked, deps: $("fl-deps").checked, binary: $("fl-bin").checked, secrets: $("fl-sec").checked,
+           maxBytes: Number($("fl-max").value) || (1 << 20) };
+}
+function flSkipReason(path, rules, o) {
+  const seg = path.split("/");
+  for (let k = 1; k < seg.length; k++) {
+    const d = seg[k - 1];
+    if (d === ".git") return "git folder";
+    if (o.deps && FL_DEP_DIRS.has(d)) return "build or dependency folder";
+    if (o.gitignore && giIgnored(rules, seg.slice(0, k).join("/"), true)) return ".gitignore";
+  }
+  if (o.gitignore && giIgnored(rules, path, false)) return ".gitignore";
+  const name = seg[seg.length - 1];
+  if (o.secrets && FL_SECRET_RE.test(name)) return "secret-looking name";
+  if (o.binary && FL_BIN_EXT.has(extLower(name))) return "binary type";
+  return "";
+}
+function flOverhead(it) { return 8 + Math.ceil(it.path.length / 3); }      // the <file path=".."> and </file> lines
+function openFolderLoader(target) {
+  state.fl.target = target || "attach";
+  $("fl-title").textContent = state.fl.target === "library" ? "Add a folder or files to the library" : "Load a folder or files";
+  flShowActions();
+  openModalEl("fl-modal", "fl-pick-dir");
+  if (!state.fl.items.length) flStatus("Choose a folder or files, or drop them here.");
+}
+function flShowActions() {
+  const lib = !!state.features.sessions;
+  $("fl-lib-row").hidden = !lib;
+  $("fl-attach").classList.toggle("primary", state.fl.target !== "library");
+  $("fl-attach").classList.toggle("btn", state.fl.target === "library");
+  $("fl-libsave").classList.toggle("primary", state.fl.target === "library");
+  $("fl-libsave").classList.toggle("btn", state.fl.target !== "library");
+}
+function flStatus(s) { $("fl-status").textContent = s; }
+// list: [{file, path}] or [{skip, path}] for folders skipped without reading
+async function flLoad(list, root) {
+  state.fl.list = list;
+  state.fl.root = root || "";
+  state.fl.items = [];
+  const o = flOpts();
+  const rules = [];
+  const gis = list.filter(x => x.file && baseName(x.path) === ".gitignore").sort((a, b) => a.path.split("/").length - b.path.split("/").length);
+  for (const g of gis) { try { rules.push(...giCompile(await g.file.text(), dirName(g.path))); } catch (_) {} }
+  let total = 0, n = 0;
+  for (const x of list) {
+    const it = { path: x.path, size: x.file ? x.file.size : 0, text: null, tokens: null, approx: false, skip: x.skip || "", checked: false };
+    if (!it.skip) it.skip = flSkipReason(x.path, rules, o);
+    if (!it.skip && it.size > o.maxBytes) it.skip = "larger than " + fmtBytes(o.maxBytes);
+    if (!it.skip && total + it.size > FL_MAX_TOTAL) it.skip = "over the 32 MB reading limit";
+    if (!it.skip) {
+      try {
+        const buf = new Uint8Array(await x.file.arrayBuffer());
+        if (o.binary && buf.subarray(0, 8000).includes(0)) it.skip = "binary content";
+        else {
+          try { it.text = new TextDecoder("utf-8", { fatal: true }).decode(buf).replace(/^\uFEFF/, ""); total += it.size; }
+          catch (_) { it.skip = "not UTF-8 text"; }
+        }
+      } catch (e) { it.skip = "could not be read"; }
+    }
+    state.fl.items.push(it);
+    if (++n % 200 === 0) flStatus("Reading " + fmtInt(n) + " of " + fmtInt(list.length) + " files...");
+  }
+  state.fl.items.sort((a, b) => a.path.localeCompare(b.path));
+  flStatus("Counting tokens...");
+  await flCount();
+  if (!$("fl-budget").value || state.fl.autoBudget) {
+    const used = state.count.res ? state.count.res.count || 0 : 0;
+    $("fl-budget").value = Math.max(0, (state.ctx || 262144) - used - (samplerFromFields().max_tokens || 2048) - 1024);
+    state.fl.autoBudget = true;
+  }
+  flRenderTree();
+  flFill();
+}
+async function flCount() {
+  const todo = state.fl.items.filter(x => x.text !== null);
+  let i = 0;
+  while (i < todo.length) {
+    const batch = [];
+    let chars = 0;
+    while (i < todo.length && batch.length < 4096 && (chars < 2000000 || !batch.length)) { batch.push(todo[i]); chars += todo[i].text.length; i++; }
+    let counts = null;
+    if (state.features.tokenize !== false && state.ready) {
+      try {
+        const r = await fetch("/v1/tokenize", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ texts: batch.map(x => x.text) }) });
+        if (r.ok) counts = (await r.json()).counts;
+        else if (routeMissing(r.status)) state.features.tokenize = false;
+      } catch (_) {}
+    }
+    batch.forEach((x, k) => {
+      if (counts && typeof counts[k] === "number") { x.tokens = counts[k]; x.approx = false; }
+      else { x.tokens = Math.ceil(x.text.length / 3.5); x.approx = true; }
+    });
+    flStatus("Counted " + fmtInt(i) + " of " + fmtInt(todo.length) + " files...");
+  }
+}
+function flRenderTree() {
+  const box = $("fl-tree");
+  box.textContent = "";
+  state.fl.dirs = [];
+  const root = { name: "", path: "", dirs: new Map(), files: [], all: [] };
+  const readable = state.fl.items.filter(x => !x.skip);
+  for (const it of readable) {
+    const seg = it.path.split("/");
+    let d = root;
+    d.all.push(it);
+    for (let k = 0; k < seg.length - 1; k++) {
+      if (!d.dirs.has(seg[k])) d.dirs.set(seg[k], { name: seg[k], path: seg.slice(0, k + 1).join("/"), dirs: new Map(), files: [], all: [] });
+      d = d.dirs.get(seg[k]);
+      d.all.push(it);
+    }
+    d.files.push(it);
+  }
+  if (!readable.length) box.appendChild(el("div", "hint-txt", state.fl.items.length ? "No readable text file." : ""));
+  else box.appendChild(flDirEl(root, 0));
+  const sk = state.fl.items.filter(x => x.skip);
+  const det = $("fl-skipped");
+  det.hidden = !sk.length;
+  $("fl-skip-sum").textContent = "Skipped: " + fmtInt(sk.length) + " files or folders";
+  const ul = $("fl-skip-list");
+  ul.textContent = "";
+  for (const x of sk.slice(0, 2000)) ul.appendChild(el("li", "", x.path + " · " + x.skip));
+  if (sk.length > 2000) ul.appendChild(el("li", "", "... and " + fmtInt(sk.length - 2000) + " more"));
+}
+function flDirEl(d, depth) {
+  const ul = el("ul", "fl-ul");
+  if (depth === 0) ul.setAttribute("role", "group");
+  for (const sub of [...d.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+    const li = el("li");
+    const det = el("details");
+    det.open = depth === 0 && d.dirs.size < 12;
+    const sum = el("summary");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.setAttribute("aria-label", "Include the folder " + sub.path);
+    cb.onclick = e => e.stopPropagation();
+    cb.onkeyup = e => { if (e.key === " ") e.preventDefault(); };
+    cb.onchange = () => { for (const it of sub.all) it.checked = cb.checked; flSync(); };
+    sub.cb = cb;
+    sub.tokEl = el("span", "fl-tok");
+    sum.appendChild(cb);
+    sum.appendChild(el("span", "fl-name", sub.name + "/"));
+    sum.appendChild(sub.tokEl);
+    det.appendChild(sum);
+    det.appendChild(flDirEl(sub, depth + 1));
+    li.appendChild(det);
+    ul.appendChild(li);
+    state.fl.dirs.push(sub);
+  }
+  for (const it of d.files) {
+    const li = el("li");
+    const lab = el("label", "fl-file");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = it.checked;
+    cb.onchange = () => { it.checked = cb.checked; flSync(); };
+    it.cb = cb;
+    lab.appendChild(cb);
+    lab.appendChild(el("span", "fl-name", baseName(it.path)));
+    lab.appendChild(el("span", "fl-tok", (it.approx ? "≈ " : "") + fmtInt(it.tokens)));
+    li.appendChild(lab);
+    ul.appendChild(li);
+  }
+  return ul;
+}
+function flSelected() { return state.fl.items.filter(x => !x.skip && x.checked); }
+function flSync() {
+  for (const it of state.fl.items) if (it.cb) it.cb.checked = !!it.checked;
+  for (const d of state.fl.dirs) {
+    const on = d.all.filter(x => x.checked).length;
+    d.cb.checked = on === d.all.length && on > 0;
+    d.cb.indeterminate = on > 0 && on < d.all.length;
+    const tk = d.all.reduce((s, x) => s + (x.checked ? x.tokens : 0), 0), all = d.all.reduce((s, x) => s + x.tokens, 0);
+    d.tokEl.textContent = fmtInt(tk) + " / " + fmtInt(all);
+  }
+  const sel = flSelected();
+  const readable = state.fl.items.filter(x => !x.skip);
+  const tokens = sel.reduce((s, x) => s + x.tokens + flOverhead(x), 0);
+  const approx = sel.some(x => x.approx);
+  const budget = numOrNull($("fl-budget").value) || 0;
+  const sec = ingestSeconds(tokens);
+  $("fl-sum").textContent = "Selected " + fmtInt(sel.length) + " of " + fmtInt(readable.length) + " files · " + (approx ? "≈ " : "") + fmtInt(tokens) +
+    " tokens of a budget of " + fmtInt(budget) + " · reading them takes " +
+    (sec !== null ? "about " + fmtSec(sec) + " (rate measured on earlier answers)" : "an unknown time (no rate measured yet)");
+  $("fl-sum").classList.toggle("over", tokens > budget);
+  state.fl.tokens = tokens;
+  $("fl-attach").disabled = !sel.length;
+  $("fl-libsave").disabled = !sel.length || !state.ready;
+}
+// Fills the budget: documentation first, then shallow paths, then small files.
+function flFill() {
+  const budget = numOrNull($("fl-budget").value) || 0;
+  const items = state.fl.items.filter(x => !x.skip);
+  const prio = x => (/^readme/i.test(baseName(x.path)) ? 0 : /\.(md|rst|txt|adoc)$/i.test(x.path) ? 1 : 2);
+  const order = items.slice().sort((a, b) => prio(a) - prio(b) || a.path.split("/").length - b.path.split("/").length || a.tokens - b.tokens);
+  let used = 0;
+  for (const x of items) x.checked = false;
+  for (const x of order) { const c = x.tokens + flOverhead(x); if (used + c <= budget) { x.checked = true; used += c; } }
+  flSync();
+  flStatus(items.length ? "Filled up to the budget: documentation first, then the files nearest the top, smallest first." : "");
+}
+function flPreamble() {
+  return flSelected().map(x => "<file path=\"" + x.path.replace(/"/g, "&quot;") + "\">\n" + x.text + (x.text.endsWith("\n") ? "" : "\n") + "</file>").join("\n\n");
+}
+async function flAttach() {
+  const sel = flSelected();
+  if (!sel.length) return;
+  const name = (state.fl.root || "files") + " (" + sel.length + " files).txt";
+  try {
+    const meta = await storeUploadBrowserFile(new File([flPreamble()], name, { type: "text/plain" }));
+    meta.bundle = true;
+    state.pendingAtts.push(meta);
+    renderPendingAtts();
+    scheduleCount(0);
+    closeModal("fl-modal");
+    $("input").focus();
+  } catch (e) { flStatus("Could not attach: " + e.message); }
+}
+async function flLibrarySave() {
+  const sel = flSelected();
+  if (!sel.length) return;
+  const title = $("fl-libtitle").value.trim() || state.fl.root || "Documents";
+  const name = sessName($("fl-libname").value.trim() || title);
+  $("fl-libname").value = name;
+  const btnEl = $("fl-libsave");
+  btnEl.disabled = true;
+  try {
+    const sc = await sessionCreate({ name, title, messages: [{ role: "system", content: flPreamble() }], reasoning_effort: $("effort").value },
+                                   $("fl-status"), state.fl.tokens);
+    flStatus("Saved in the library: " + name + " (" + fmtInt(sc.tokens) + " tokens, " + fmtBytes(sc.bytes || 0) + ").");
+    if (confirm("Saved as " + name + ". Start a new chat on it now?")) { closeModal("fl-modal"); await newChatOnSession(sc); }
+  } catch (e) { flStatus("Not saved: " + e.message); }
+  finally { btnEl.disabled = false; }
+}
+function flFromInput(files) {
+  const arr = Array.from(files || []);
+  if (!arr.length) return;
+  const rel = arr[0].webkitRelativePath || "";
+  const root = rel.includes("/") ? rel.split("/")[0] : "";
+  const list = arr.slice(0, FL_MAX_FILES).map(f => {
+    const p = f.webkitRelativePath || f.name;
+    return { file: f, path: root && p.startsWith(root + "/") ? p.slice(root.length + 1) : p };
+  });
+  flLoad(list, root);
+}
+// Drop: the entries must be taken during the event; they are walked afterwards.
+function flEntriesOf(dt) {
+  return Array.from((dt && dt.items) || []).map(it => it.webkitGetAsEntry ? it.webkitGetAsEntry() : null).filter(Boolean);
+}
+async function flFromEntries(entries) {
+  const out = [];
+  const o = flOpts();
+  const walk = async (entry, prefix) => {
+    if (out.length >= FL_MAX_FILES) return;
+    if (entry.isFile) {
+      const f = await new Promise((res, rej) => entry.file(res, rej)).catch(() => null);
+      out.push(f ? { file: f, path: prefix + entry.name } : { path: prefix + entry.name, skip: "could not be read" });
+    } else if (entry.isDirectory) {
+      if (entry.name === ".git") { out.push({ path: prefix + entry.name + "/", skip: "git folder" }); return; }
+      if (o.deps && FL_DEP_DIRS.has(entry.name) && prefix) { out.push({ path: prefix + entry.name + "/", skip: "build or dependency folder" }); return; }
+      const rd = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => rd.readEntries(res, rej)).catch(() => []);
+        if (!batch.length) break;
+        for (const e of batch) await walk(e, prefix + entry.name + "/");
+      }
+    }
+  };
+  flStatus("Reading the folder...");
+  for (const e of entries) await walk(e, "");
+  let root = "";
+  if (entries.length === 1 && entries[0].isDirectory) {
+    root = entries[0].name;
+    for (const x of out) x.path = x.path.slice(root.length + 1);
+  }
+  flLoad(out.filter(x => x.path), root);
+}
+
+// ================================================================== Uncertainty view (logprobs)
+function lpCompact(e) {
+  const o = { t: e.token, lp: e.logprob };
+  if (Array.isArray(e.bytes)) o.b = e.bytes;
+  if (Array.isArray(e.top_logprobs) && e.top_logprobs.length) o.top = e.top_logprobs.map(a => [a.token, a.logprob]);
+  return o;
+}
+function lpText(arr) {
+  if (arr.length && arr.every(x => Array.isArray(x.b))) {
+    const bytes = [];
+    for (const x of arr) for (const v of x.b) bytes.push(v);
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  }
+  return arr.map(x => x.t).join("");
+}
+function uncClass(lp) { const p = Math.exp(lp); return p >= 0.9 ? "" : p >= 0.6 ? "u1" : p >= 0.3 ? "u2" : p >= 0.1 ? "u3" : "u4"; }
+function uncView(msg) {
+  const outer = el("div", "unc-wrap");
+  const lp = msg.logprobs;
+  const low = lp.filter(x => Math.exp(x.lp) < 0.5).length;
+  const leg = el("div", "unc-legend");
+  leg.appendChild(el("span", "", fmtInt(lp.length) + " tokens, " + fmtInt(low) + " below 50% · probability:"));
+  for (const [c, t0] of [["", "90%+"], ["u1", "60-90%"], ["u2", "30-60%"], ["u3", "10-30%"], ["u4", "under 10%"]]) leg.appendChild(el("span", "tk " + c, t0));
+  outer.appendChild(leg);
+  const box = el("div", "unc");
+  box.tabIndex = 0;
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", "Answer tokens coloured by probability. Left and Right arrows move between tokens, Enter lists the alternatives.");
+  const spans = lp.map((x, i) => { const s = el("span", "tk " + uncClass(x.lp), x.t); s.dataset.i = i; box.appendChild(s); return s; });
+  let cur = -1;
+  const setCur = i => {
+    if (!spans.length) return;
+    if (cur >= 0 && spans[cur]) spans[cur].classList.remove("cur");
+    cur = Math.max(0, Math.min(spans.length - 1, i));
+    spans[cur].classList.add("cur");
+    spans[cur].scrollIntoView({ block: "nearest" });
+    uncShow(msg, cur, spans[cur], false);
+  };
+  box.addEventListener("mouseover", e => { const s = e.target.closest && e.target.closest(".tk"); if (s && s.dataset.i) uncShow(msg, +s.dataset.i, s, false); });
+  box.addEventListener("mouseleave", uncHideSoon);
+  box.addEventListener("click", e => { const s = e.target.closest && e.target.closest(".tk"); if (s && s.dataset.i) { cur = +s.dataset.i; uncShow(msg, cur, s, true); } });
+  box.addEventListener("keydown", e => {
+    if (e.key === "ArrowRight") { e.preventDefault(); setCur(cur + 1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); setCur(cur < 0 ? 0 : cur - 1); }
+    else if ((e.key === "Enter" || e.key === "ArrowDown") && cur >= 0) { e.preventDefault(); uncShow(msg, cur, spans[cur], true); }
+    else if (e.key === "Escape" && !$("unc-pop").hidden) { e.preventDefault(); e.stopPropagation(); uncHide(); }
+  });
+  box.addEventListener("blur", () => { if (!$("unc-pop").contains(document.activeElement)) uncHideSoon(); });
+  outer.appendChild(box);
+  return outer;
+}
+function uncShow(msg, i, anchor, focus) {
+  clearTimeout(state.uncTimer);
+  const pop = $("unc-pop");
+  pop.textContent = "";
+  const x = msg.logprobs[i];
+  pop.appendChild(el("div", "unc-h", "Token " + (i + 1) + ": " + JSON.stringify(x.t) + " · " + pct(x.lp)));
+  const alts = (x.top || []).filter(a => a[0] !== x.t);
+  if (!alts.length) pop.appendChild(el("div", "hint-txt", "No other candidate among the top 5."));
+  for (const a of alts) {
+    const b = btn(JSON.stringify(a[0]) + "  " + pct(a[1]), () => { uncHide(); forkAlternative(msg, i, a); },
+      "Branch the answer here with this token and let the model go on (continued from the text: not identical to an uncut answer)");
+    b.disabled = !!state.ctl || !state.ready;
+    pop.appendChild(b);
+  }
+  if (alts.length) pop.appendChild(el("div", "hint-txt", "An alternative starts a new version of the answer from this point."));
+  pop.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = Math.max(4, Math.min(window.innerWidth - 300, r.left)) + "px";
+  const below = r.bottom + 6, h = pop.offsetHeight || 160;
+  pop.style.top = (below + h > window.innerHeight - 8 ? Math.max(4, r.top - h - 6) : below) + "px";
+  state.uncBox = anchor.closest(".unc");
+  if (focus) { const f = pop.querySelector("button"); if (f) f.focus(); }
+}
+function uncHide() {
+  clearTimeout(state.uncTimer);
+  const pop = $("unc-pop");
+  const back = pop.contains(document.activeElement) ? state.uncBox : null;
+  pop.hidden = true;
+  if (back && document.body.contains(back)) back.focus();
+}
+function uncHideSoon() { clearTimeout(state.uncTimer); state.uncTimer = setTimeout(() => { const pop = $("unc-pop"); if (!pop.matches(":hover") && !pop.contains(document.activeElement)) pop.hidden = true; }, 350); }
+async function forkAlternative(node, i, alt) {
+  const c = state.activeConv;
+  if (!c || state.ctl || !state.ready || !node.logprobs) return;
+  const pre = node.logprobs.slice(0, i);
+  const nn = addNode(c, { id: uid("n"), role: "assistant", content: lpText(pre) + alt[0], reasoning: node.reasoning || "",
+                          logprobs: pre.concat([{ t: alt[0], lp: alt[1] }]), alt_of: node.id, created: Date.now() }, node.parent);
+  state.uncNodes.add(nn.id);
+  await persistConv(c);
+  await runAssistantTurn(c, { cont: nn, sampler: node.recipe ? samplerFromRecipe(node.recipe) : undefined });
+}
+
+// ================================================================== Compaction and self-review (contract B9)
+function openCompact() {
+  const c = state.activeConv;
+  if (!c || !c.messages.length) { $("comp-status").textContent = "Nothing to compact: the conversation is empty."; return; }
+  const n = state.count.res ? state.count.res.count : 0;
+  $("cp-intro").textContent = "Both actions make a NEW conversation and leave this one as it is. The engine then reads the new one from the start" +
+    (n ? " (this one is " + fmtInt(n) + " tokens now)." : ".");
+  $("cp-text").hidden = true;
+  $("cp-text").value = "";
+  $("cp-start").hidden = true;
+  $("cp-status").textContent = "";
+  openModalEl("cmpct-modal", "cp-drop");
+}
+async function compactDropReasoning() {
+  const c = state.activeConv;
+  if (!c) return;
+  const path = JSON.parse(JSON.stringify(c.messages));
+  const asst = path.filter(m => m.role === "assistant");
+  const keep = new Set(asst.slice(-2).map(m => m.id));
+  let dropped = 0;
+  for (const m of path) {
+    delete m.note; delete m.noteBad; delete m.logprobs; delete m.review;
+    if (m.role === "assistant" && !keep.has(m.id) && m.reasoning) { dropped++; m.reasoning = ""; }
+  }
+  await compactCreate(c, { title: "Compact: " + (c.title || "chat"), messages: path });
+  announce("New conversation without the reasoning of " + dropped + " older answers.");
+}
+async function compactSummarise() {
+  const c = state.activeConv;
+  if (!c || state.ctl || !state.ready) return;
+  let msgs;
+  try { msgs = await buildApiMessages(c); } catch (e) { $("cp-status").textContent = e.message; return; }
+  const last = msgs[msgs.length - 1];
+  if (last && last.role === "user") {
+    if (typeof last.content === "string") last.content += "\n\n" + SUMMARY_PROMPT;
+    else last.content.push({ type: "text", text: SUMMARY_PROMPT });
+  } else msgs.push({ role: "user", content: SUMMARY_PROMPT });
+  const s = Object.assign(samplerFromFields(), { reasoning_effort: "low", max_tokens: 2048, max_reasoning_tokens: null });
+  const ta = $("cp-text");
+  ta.hidden = false;
+  ta.readOnly = true;
+  ta.value = "";
+  $("cp-status").textContent = "Writing the summary (low effort, at most 2048 tokens)... Esc stops.";
+  try {
+    const r = await sideRequest(requestBody(msgs, s), txt => { ta.value = txt; });
+    ta.value = r.content.trim();
+    $("cp-status").textContent = (r.finish === "length" ? "The summary reached 2048 tokens and is cut. " : "") + "Edit the summary, then start the new conversation.";
+    $("cp-start").hidden = !ta.value;
+  } catch (e) {
+    $("cp-status").textContent = e.name === "AbortError" ? "Stopped." : "The summary failed: " + e.message;
+    $("cp-start").hidden = !ta.value.trim();
+  }
+  ta.readOnly = false;
+  ta.focus();
+}
+async function compactStartSummary() {
+  const c = state.activeConv;
+  const sum = $("cp-text").value.trim();
+  if (!c || !sum) return;
+  const lead = "Summary of the earlier conversation:\n" + sum;
+  if (c.session) {
+    // a library conversation keeps its document; the summary becomes the first message
+    await compactCreate(c, { title: "Summary: " + (c.title || "chat"), messages: [{ id: uid("n"), role: "user", content: lead, created: Date.now() }] });
+  } else {
+    const old = (c.system_prompt || "").trim();
+    await compactCreate(c, { title: "Summary: " + (c.title || "chat"), system_prompt: old ? old + "\n\n" + lead : lead, messages: [] });
+  }
+}
+async function compactCreate(c, extra) {
+  const nc = Object.assign({}, blankConv(), {
+    project_id: c.project_id || "", system_prompt: c.system_prompt || "", session: c.session || null,
+    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice() }, extra);
+  nc.nodes = [];
+  ensureTree(nc);
+  try {
+    const created = await storeCreateConversation(nc);
+    state.conversations = await storeListConversations();
+    renderProjects();
+    closeModal("cmpct-modal");
+    await openConversation(created.id);
+  } catch (e) { $("cp-status").textContent = "Could not create the conversation: " + e.message; }
+}
+async function checkAnswer(node) {
+  const c = state.activeConv;
+  if (!c || state.ctl || !state.ready || !node) return;
+  let msgs;
+  try { msgs = await buildApiMessages(Object.assign({}, c, { messages: pathTo(c, node.id) })); }
+  catch (e) { $("comp-status").textContent = e.message; return; }
+  msgs.push({ role: "user", content: REVIEW_PROMPT });
+  const body = await decorateRequest(requestBody(msgs, samplerFromFields()), c, { noTools: true, noLogprobs: true });
+  node.review = { content: "", running: true, created: Date.now() };
+  renderChat();
+  let tm = 0;
+  const paint = () => {
+    tm = 0;
+    const box = $("log").querySelector('.review-card[data-node="' + node.id + '"] .md');
+    if (box) renderMarkdown(box, node.review.content || "...");
+  };
+  try {
+    const r = await sideRequest(body, txt => { node.review.content = txt; if (!tm) tm = setTimeout(paint, 120); });
+    node.review = { content: r.content, finish: r.finish, created: node.review.created };
+  } catch (e) {
+    node.review = { content: node.review.content, error: e.name === "AbortError" ? "Stopped." : e.message, created: node.review.created };
+  }
+  clearTimeout(tm);
+  await persistConv(c);
+  if (state.activeConv === c) renderChat();
+}
+function reviewCard(msg) {
+  const r = msg.review;
+  const box = el("div", "review-card");
+  box.dataset.node = msg.id;
+  const head = el("div", "rv-head");
+  head.appendChild(el("b", "", r.running ? "Checking this answer..." : "Self-check"));
+  head.appendChild(el("span", "hint-txt", "A separate request; not part of the conversation."));
+  head.appendChild(el("span", "spacer"));
+  if (!r.running) head.appendChild(btn("Dismiss", async () => { delete msg.review; renderChat(); await persistConv(state.activeConv); }, "Remove this self-check"));
+  box.appendChild(head);
+  const md = el("div", "md");
+  renderMarkdown(md, r.content || (r.running ? "..." : ""));
+  box.appendChild(md);
+  if (r.error) box.appendChild(el("div", "msg-note bad", r.error));
+  if (r.finish === "length") box.appendChild(el("div", "msg-note", "The check reached the length limit."));
+  return box;
+}
+
+// ================================================================== Engine status, game mode, queue
+function engUpdate(j) {
+  state.health = j;
+  const g = j.gpu, v = j.vram;
+  const parts = [];
+  if (g && typeof g.temperature_c === "number") parts.push(Math.round(g.temperature_c) + " °C");
+  if (g && typeof g.power_w === "number") parts.push(Math.round(g.power_w) + " W");
+  $("t-gpu-item").hidden = !parts.length;
+  $("t-gpu").textContent = parts.join(" · ");
+  if (g && g.throttle && g.throttle.length) $("t-gpu").textContent += " · throttled (" + g.throttle.join(", ") + ")";
+  const q = (j.queued || 0) + (j.busy ? 1 : 0);
+  $("t-q-item").hidden = !q;
+  $("t-q").textContent = j.busy ? "1 running" + (j.queued ? " + " + j.queued + " waiting" : "") : "";
+  const mode = v && v.mode && v.mode !== "normal" ? v.mode : "";
+  $("eng-mini").textContent = mode ? "· " + mode : (parts.length ? "· " + parts[0] : "");
+  $("btn-engine").classList.toggle("warn", !!mode || !!(g && g.throttle && g.throttle.length));
+  $("btn-library").hidden = !j.features || !j.features.sessions;
+  $("btn-tools").hidden = !toolsAvailable();
+  $("btn-tools").setAttribute("aria-pressed", state.toolsOn && toolsAvailable() ? "true" : "false");
+  if ($("eng-modal").classList.contains("show")) engFill();
+}
+function openEngine() {
+  openModalEl("eng-modal", "eng-close");
+  engFill();
+  engQueue();
+  clearInterval(state.engTimer);
+  state.engTimer = setInterval(() => {
+    if (!$("eng-modal").classList.contains("show")) { clearInterval(state.engTimer); return; }
+    engQueue();
+  }, 1000);
+}
+function engFill() {
+  const j = state.health || {};
+  const kv = $("eng-kv");
+  kv.textContent = "";
+  const row = (k, v) => { if (v === undefined || v === null || v === "") return; kv.appendChild(el("dt", "", k)); kv.appendChild(el("dd", "", String(v))); };
+  const ver = j.version || {};
+  row("Status", j.status || "ok");
+  row("Build", ver.system_fingerprint || state.fingerprint);
+  if (ver.version) row("Version", ver.version + (ver.commit ? " (commit " + ver.commit + (ver.dirty ? ", modified" : "") + ")" : ""));
+  if (j.config) row("Configuration", (j.config.file || "no nc.toml") + (j.config.profile ? ", profile " + j.config.profile : ""));
+  row("Context", j.context_length ? fmtInt(j.context_length) + " tokens" : "");
+  const g = j.gpu;
+  if (g) {
+    row("GPU", g.name);
+    if (typeof g.temperature_c === "number") row("Temperature", Math.round(g.temperature_c) + " °C");
+    if (typeof g.power_w === "number") row("Power", g.power_w.toFixed(0) + " W" + (g.power_limit_w ? " of " + g.power_limit_w.toFixed(0) + " W" : ""));
+    if (typeof g.fan_pct === "number") row("Fan", g.fan_pct + "%");
+    if (typeof g.clock_mhz === "number") row("Clock", g.clock_mhz + " MHz");
+    if (typeof g.util_pct === "number") row("GPU use", g.util_pct + "%");
+    row("Throttle", g.throttle && g.throttle.length ? g.throttle.join(", ") : "none");
+  } else row("GPU", "no sensor data (this build or driver does not report it)");
+  const v = j.vram;
+  if (v) {
+    row("Memory mode", v.mode + (v.state && v.state !== "steady" ? " (" + v.state + ")" : "") + (v.auto ? ", automatic" : ""));
+    if (v.slab_bytes !== undefined) row("Expert slab", fmtBytes(v.slab_bytes) + (v.target_bytes !== undefined && v.target_bytes !== v.slab_bytes ? " → " + fmtBytes(v.target_bytes) : ""));
+  }
+  const p = j.power;
+  if (p) {
+    row("Keep awake", p.keep_awake ? "on while a request runs" : "off");
+    if (p.last_suspend) row("Last sleep", new Date(p.last_suspend * 1000).toLocaleString());
+    if (p.last_resume) row("Last wake", new Date(p.last_resume * 1000).toLocaleString());
+  }
+  row("Queue", (j.busy ? "1 running" : "idle") + (j.queued ? ", " + j.queued + " waiting" : ""));
+  const gm = !!(j.features && j.features.game_mode);
+  $("eng-game").hidden = !gm;
+  $("eng-nogame").hidden = gm;
+  if (gm && v && !state.engPicked) {
+    for (const r of document.querySelectorAll('input[name="eng-mode"]')) r.checked = r.value === v.mode;
+  }
+}
+async function engApply() {
+  const r = document.querySelector('input[name="eng-mode"]:checked');
+  if (!r) return;
+  const body = { mode: r.value };
+  if (r.value === "reduced") body.vram_gb = Math.max(0.5, numOrNull($("eng-gb").value) || 2);
+  $("eng-game-status").textContent = "Applying...";
+  try {
+    const j = await apiReq("POST", "/api/admin/vram", body);
+    state.engPicked = false;
+    $("eng-game-status").textContent = "Mode " + ((j.vram && j.vram.mode) || r.value) + (j.vram && j.vram.slab_bytes !== undefined ? ", slab " + fmtBytes(j.vram.slab_bytes) : "") + ".";
+    pollHealth();
+  } catch (e) {
+    $("eng-game-status").textContent = e.status === 501 ? "Game mode is not available in this build." : "Not applied: " + e.message;
+  }
+}
+async function engQueue() {
+  const box = $("eng-queue");
+  let j;
+  try {
+    const r = await fetch("/v1/requests", { headers: authHeaders(false) });
+    if (!r.ok) { box.textContent = routeMissing(r.status) ? "This server does not list its requests." : "The queue could not be read (" + r.status + ")."; return; }
+    j = await r.json();
+  } catch (_) { box.textContent = "The engine does not answer."; return; }
+  const list = j.data || [];
+  const key = JSON.stringify(list);
+  if (key === state.engQKey) return;
+  state.engQKey = key;
+  box.textContent = "";
+  if (!list.length) { box.appendChild(el("div", "hint-txt", "No request is running or waiting.")); return; }
+  for (const q of list) {
+    const row = el("div", "eng-q");
+    row.appendChild(el("b", "", q.position === 0 ? "Running" : "Waiting #" + q.position));
+    row.appendChild(el("span", "", (q.kind || "chat") + " · " + (q.state || "") +
+      (q.prompt_tokens ? " · prompt " + fmtInt(q.prompt_tokens) + (q.cached_tokens ? " (" + fmtInt(q.cached_tokens) + " reused)" : "") : "") +
+      (q.state === "ingesting" && q.prompt_tokens ? " · read " + fmtInt(q.ingested_tokens || 0) : "") +
+      (q.generated_tokens ? " · generated " + fmtInt(q.generated_tokens) : "")));
+    row.appendChild(el("span", "hint-txt", q.id));
+    row.appendChild(el("span", "spacer"));
+    row.appendChild(btn("Cancel", async () => {
+      try { await apiReq("POST", "/v1/requests/" + encodeURIComponent(q.id) + "/cancel", {}); } catch (e) { alert("Not cancelled: " + e.message); }
+      state.engQKey = "";
+      engQueue();
+    }, "Cancel this request", "btn danger"));
+    box.appendChild(row);
+  }
+}
+
+// ================================================================== Vision follow-ups: crop, size, image tokens, PDF pages
+function cropDialog(blob) {
+  return new Promise(async resolve => {
+    let bmp;
+    try { bmp = await createImageBitmap(blob); } catch (_) { resolve(blob); return; }
+    const W = bmp.width, H = bmp.height;
+    const cv = $("cr-canvas"), cx = cv.getContext("2d");
+    const k = Math.min(1, 640 / W, 380 / H);
+    cv.width = Math.max(1, Math.round(W * k)); cv.height = Math.max(1, Math.round(H * k));
+    let sel = { x: 0, y: 0, w: W, h: H };
+    const ins = ["cr-x", "cr-y", "cr-w", "cr-h"].map(id => $(id));
+    const clamp = () => {
+      sel.w = Math.max(8, Math.min(W, Math.round(sel.w))); sel.h = Math.max(8, Math.min(H, Math.round(sel.h)));
+      sel.x = Math.max(0, Math.min(W - sel.w, Math.round(sel.x))); sel.y = Math.max(0, Math.min(H - sel.h, Math.round(sel.y)));
+    };
+    const draw = () => {
+      cx.clearRect(0, 0, cv.width, cv.height);
+      cx.drawImage(bmp, 0, 0, cv.width, cv.height);
+      cx.fillStyle = "rgba(0,0,0,0.45)";
+      const sx = sel.x * k, sy = sel.y * k, sw = sel.w * k, sh = sel.h * k;
+      cx.fillRect(0, 0, cv.width, sy); cx.fillRect(0, sy + sh, cv.width, cv.height - sy - sh);
+      cx.fillRect(0, sy, sx, sh); cx.fillRect(sx + sw, sy, cv.width - sx - sw, sh);
+      cx.strokeStyle = "#ffd400"; cx.lineWidth = 2; cx.strokeRect(sx + 1, sy + 1, Math.max(0, sw - 2), Math.max(0, sh - 2));
+      [sel.x, sel.y, sel.w, sel.h].forEach((v, i) => { ins[i].value = v; });
+      $("cr-info").textContent = sel.w + " × " + sel.h + " px of " + W + " × " + H + " · about " + fmtInt(imageTokens(sel.w, sel.h)) + " image tokens";
+    };
+    ins.forEach((inp, i) => { inp.oninput = () => { const v = numOrNull(inp.value); if (v === null) return; sel[["x", "y", "w", "h"][i]] = v; clamp(); draw(); }; });
+    let start = null;
+    const pos = e => { const r = cv.getBoundingClientRect(); return { x: Math.max(0, Math.min(W, (e.clientX - r.left) / r.width * W)), y: Math.max(0, Math.min(H, (e.clientY - r.top) / r.height * H)) }; };
+    cv.onpointerdown = e => { start = pos(e); cv.setPointerCapture(e.pointerId); };
+    cv.onpointermove = e => { if (!start) return; const p = pos(e); sel = { x: Math.min(start.x, p.x), y: Math.min(start.y, p.y), w: Math.abs(p.x - start.x), h: Math.abs(p.y - start.y) }; clamp(); draw(); };
+    cv.onpointerup = () => { start = null; };
+    cv.onkeydown = e => {
+      const step = e.altKey ? 1 : 10;
+      const d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+      if (!d) return;
+      e.preventDefault();
+      if (e.shiftKey) { sel.w += d[0]; sel.h += d[1]; } else { sel.x += d[0]; sel.y += d[1]; }
+      clamp(); draw();
+    };
+    $("cr-whole").onclick = () => { sel = { x: 0, y: 0, w: W, h: H }; draw(); };
+    const finish = async use => {
+      $("crop-modal").classList.remove("show");
+      state.cropResolve = null;
+      if (!use) { resolve(null); return; }
+      if (sel.x === 0 && sel.y === 0 && sel.w === W && sel.h === H) { resolve(blob); return; }
+      const oc = document.createElement("canvas");
+      oc.width = sel.w; oc.height = sel.h;
+      oc.getContext("2d").drawImage(bmp, sel.x, sel.y, sel.w, sel.h, 0, 0, sel.w, sel.h);
+      const out = await new Promise(r => oc.toBlob(r, "image/png"));
+      const nm = (blob.name || "screenshot.png").replace(/\.[^.]*$/, "") + "-crop.png";
+      resolve(out ? new File([out], nm, { type: "image/png" }) : blob);
+    };
+    $("cr-use").onclick = () => finish(true);
+    $("cr-cancel").onclick = () => finish(false);
+    $("cr-close").onclick = () => finish(false);
+    state.cropResolve = finish;
+    draw();
+    openModalEl("crop-modal", "cr-use");
+  });
+}
+async function reprocessImage(a, src, maxSide) {
+  const idx = state.pendingAtts.indexOf(a);
+  if (idx < 0) return;
+  try {
+    const meta = await storeUploadBrowserFile(src, maxSide);
+    meta._src = src; meta._orig = a._orig || a._src; meta.max_side = maxSide;
+    storeDeleteFile(a.id);
+    state.pendingAtts[state.pendingAtts.indexOf(a)] = meta;
+    renderPendingAtts();
+    scheduleCount(0);
+  } catch (e) { alert("Could not update the image: " + e.message); }
+}
+// extra controls of a pending image chip: size, crop, image tokens
+function imageChipExtras(a, info) {
+  if (a.w && a.h) info.appendChild(el("span", "att-sub", a.w + " × " + a.h + " · ≈ " + fmtInt(imageTokens(a.w, a.h)) + " image tokens"));
+  if (!a._src) return;
+  const row = el("span", "att-ctl");
+  const sel = el("select");
+  sel.setAttribute("aria-label", "Largest side of " + a.name);
+  sel.title = "Shrink the image before sending: fewer image tokens, faster reading";
+  for (const v of [1540, 1024, 768, 512]) { const o = el("option", "", v === 1540 ? "full (1540 px)" : v + " px"); o.value = v; sel.appendChild(o); }
+  sel.value = a.max_side || 1540;
+  sel.onchange = () => reprocessImage(a, a._src, Number(sel.value));
+  row.appendChild(sel);
+  row.appendChild(btn("Crop", async () => {
+    const out = await cropDialog(a._orig || a._src);
+    if (out) reprocessImage(a, out, a.max_side || IMG_MAX_SIDE);
+  }, "Keep only a region of the image"));
+  info.appendChild(row);
+}
+function isPdf(f) { return f.type === "application/pdf" || /\.pdf$/i.test(f.name || ""); }
+async function pdfOpen(file) {
+  if (!state.workspaceApi) { alert("PDF pages need the disk store of nc serve (/api/files)."); return; }
+  $("comp-status").textContent = "Uploading the PDF...";
+  try {
+    const url = await blobToDataUrl(file);
+    const meta = await apiReq("POST", "/api/files", { name: file.name || "document.pdf", mime_type: "application/pdf", data_base64: url.slice(url.indexOf(",") + 1) });
+    state.pdf = { meta };
+    $("pdf-name").textContent = meta.name + " (" + fmtBytes(meta.size) + ")";
+    $("pdf-status").textContent = "The pages become images for the vision encoder (at most 20 per call).";
+    $("pdf-render").disabled = !state.vision;
+    if (!state.vision) $("pdf-status").textContent = "The loaded model has no vision encoder: PDF pages cannot be read.";
+    openModalEl("pdf-modal", "pdf-pages");
+  } catch (e) { alert("Could not upload the PDF: " + e.message); }
+  finally { $("comp-status").textContent = STATUS_IDLE; }
+}
+async function pdfRender() {
+  const p = state.pdf;
+  if (!p) return;
+  $("pdf-render").disabled = true;
+  $("pdf-status").textContent = "Rendering the pages...";
+  try {
+    const r = await fetch("/api/pdf/render", { method: "POST", headers: authHeaders(true),
+      body: JSON.stringify({ file_id: p.meta.id, pages: $("pdf-pages").value.trim() || "1-5", dpi: Number($("pdf-dpi").value) || 144 }) });
+    if (!r.ok) {
+      if (routeMissing(r.status)) { $("pdf-status").textContent = "This server cannot render PDF pages (no /api/pdf/render in this build)."; return; }
+      throw await errorFrom(r);
+    }
+    const j = await r.json();
+    let n = 0;
+    for (const pg of j.pages || []) {
+      const bin = atob(pg.data || "");
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      const f = new File([u8], p.meta.name.replace(/\.pdf$/i, "") + "-p" + pg.page + ".png", { type: pg.mime_type || "image/png" });
+      const meta = await storeUploadBrowserFile(f);
+      meta._src = f; meta._orig = f;
+      state.pendingAtts.push(meta);
+      n++;
+    }
+    renderPendingAtts();
+    scheduleCount(0);
+    $("pdf-status").textContent = "Attached " + n + " page" + (n === 1 ? "" : "s") + (j.page_count ? " of " + j.page_count : "") + ".";
+    if (n) pdfClose();
+  } catch (e) { $("pdf-status").textContent = "Not rendered: " + e.message; }
+  finally { $("pdf-render").disabled = !state.vision; }
+}
+function pdfClose() {
+  closeModal("pdf-modal");
+  if (state.pdf) { storeDeleteFile(state.pdf.meta.id); state.pdf = null; }      // the PDF itself is not kept
+  $("input").focus();
+}
+
+// ================================================================== Stage 4 wiring
+state.toolsOn = lsRead("nc.tools.on", false);
+state.uncOn = lsRead("nc.unc", false);
+state.uncNodes = new Set();
+state.sessCache = new Map();
+state.fl = { items: [], list: [], root: "", target: "attach", dirs: [], tokens: 0, autoBudget: true };
+$("s-unc").checked = !!state.uncOn;
+$("s-unc").onchange = () => { state.uncOn = $("s-unc").checked; lsWrite("nc.unc", state.uncOn); };
+$("tl-on").onchange = () => { state.toolsOn = $("tl-on").checked; lsWrite("nc.tools.on", state.toolsOn); state.toolDefs = null; scheduleCount(0);
+  $("btn-tools").setAttribute("aria-pressed", state.toolsOn ? "true" : "false"); };
+$("btn-tools").onclick = openTools;
+$("tl-close").onclick = () => closeModal("tools-modal");
+$("tl-cancel").onclick = () => closeModal("tools-modal");
+$("tl-save").onclick = toolsSave;
+$("tl-add-folder").onclick = () => toolsFolderRow({}).focus();
+$("tl-sprov").onchange = toolsProvChanged;
+$("tl-audit-btn").onclick = auditRender;
+$("apr-once").onclick = () => state.aprResolve && state.aprResolve("allow_once");
+$("apr-always").onclick = () => state.aprResolve && state.aprResolve("allow_always");
+$("apr-deny").onclick = () => state.aprResolve && state.aprResolve("deny");
+$("btn-library").onclick = openShelf;
+$("sh-close").onclick = () => closeModal("shelf-modal");
+$("sh-done").onclick = () => closeModal("shelf-modal");
+$("sh-add").onclick = () => { closeModal("shelf-modal"); openFolderLoader("library"); };
+$("sh-save-conv").onclick = async () => {
+  const title = $("sh-title").value.trim() || (state.activeConv && state.activeConv.title) || "Conversation";
+  const name = sessName($("sh-name").value.trim() || title);
+  $("sh-name").value = name;
+  try { const sc = await sessionCreate({ name, title }, $("sh-status"), 0); $("sh-status").textContent = "Saved " + name + " (" + fmtInt(sc.tokens) + " tokens, " + fmtBytes(sc.bytes || 0) + ")."; shelfRender(); }
+  catch (e) { $("sh-status").textContent = "Not saved: " + e.message; }
+};
+$("btn-folder").onclick = () => openFolderLoader("attach");
+$("fl-close").onclick = () => closeModal("fl-modal");
+$("fl-pick-dir").onclick = () => $("fl-dir-input").click();
+$("fl-pick-files").onclick = () => $("fl-files-input").click();
+$("fl-dir-input").onchange = e => { flFromInput(e.target.files); e.target.value = ""; };
+$("fl-files-input").onchange = e => { flFromInput(e.target.files); e.target.value = ""; };
+for (const id of ["fl-gi", "fl-deps", "fl-bin", "fl-sec", "fl-max"]) $(id).onchange = () => { if (state.fl.list.length) flLoad(state.fl.list, state.fl.root); };
+$("fl-budget").oninput = () => { state.fl.autoBudget = false; flSync(); };
+$("fl-fill").onclick = flFill;
+$("fl-all").onclick = () => { for (const x of state.fl.items) if (!x.skip) x.checked = true; flSync(); };
+$("fl-none").onclick = () => { for (const x of state.fl.items) x.checked = false; flSync(); };
+$("fl-attach").onclick = flAttach;
+$("fl-libsave").onclick = flLibrarySave;
+{
+  const dz = $("fl-drop");
+  dz.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); dz.classList.add("over"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+  dz.addEventListener("drop", e => { e.preventDefault(); e.stopPropagation(); dz.classList.remove("over"); state.dragDepth = 0; $("drop-overlay").classList.remove("show"); flFromEntries(flEntriesOf(e.dataTransfer)); });
+  clickable(dz, () => $("fl-dir-input").click(), "Choose a folder");
+}
+$("btn-compact").onclick = openCompact;
+$("cp-close").onclick = () => closeModal("cmpct-modal");
+$("cp-cancel").onclick = () => closeModal("cmpct-modal");
+$("cp-drop").onclick = compactDropReasoning;
+$("cp-sum").onclick = compactSummarise;
+$("cp-start").onclick = compactStartSummary;
+$("btn-engine").onclick = openEngine;
+$("eng-close").onclick = () => closeModal("eng-modal");
+$("eng-done").onclick = () => closeModal("eng-modal");
+$("eng-apply").onclick = engApply;
+for (const r of document.querySelectorAll('input[name="eng-mode"]')) r.addEventListener("change", () => { state.engPicked = true; });
+$("pdf-render").onclick = pdfRender;
+$("pdf-close").onclick = pdfClose;
+$("pdf-cancel").onclick = pdfClose;
+{
+  const pop = $("unc-pop");
+  pop.addEventListener("mouseenter", () => clearTimeout(state.uncTimer));
+  pop.addEventListener("mouseleave", uncHideSoon);
+  pop.addEventListener("keydown", e => {
+    const bs = Array.from(pop.querySelectorAll("button"));
+    const i = bs.indexOf(document.activeElement);
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); uncHide(); }
+    else if (e.key === "ArrowDown" && bs.length) { e.preventDefault(); bs[(i + 1) % bs.length].focus(); }
+    else if (e.key === "ArrowUp" && bs.length) { e.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); }
+  });
+}
+for (const id of ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal"]) $(id).addEventListener("click", e => { if (e.target === $(id)) closeModal(id); });
+SLASH_BUILTINS.push(
+  { cmd: "folder", desc: "Load a folder or files with a token budget", run: () => openFolderLoader("attach") },
+  { cmd: "library", desc: "Open the library of read documents", run: () => openShelf() },
+  { cmd: "compact", desc: "Compact this conversation", run: () => openCompact() },
+  { cmd: "tools", desc: "Tools, web access and MCP settings", run: () => openTools() },
+  { cmd: "engine", desc: "Engine status, game mode and queue", run: () => openEngine() }
+);
+const STAGE4_MODALS = ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "pdf-modal", "apr-modal", "crop-modal"];
+function stage4Esc() {
+  // true when Esc was used by a stage-4 dialog
+  if ($("apr-modal").classList.contains("show")) { if (state.aprResolve) state.aprResolve("deny"); return true; }
+  if ($("crop-modal").classList.contains("show")) { if (state.cropResolve) state.cropResolve(false); return true; }
+  if ($("pdf-modal").classList.contains("show")) { pdfClose(); return true; }
+  if (!$("unc-pop").hidden) { uncHide(); return true; }
+  return false;
+}
 
 // ------------------------------------------------------------------ Boot
 async function boot() {
