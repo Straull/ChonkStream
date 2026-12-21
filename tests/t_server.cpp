@@ -103,7 +103,7 @@ struct Mock : Generator {
         return g;
     }
     std::string check(const ChatRequest& r) const override {
-        if (r.messages.back().role != "user") return "the last message must come from the user";
+        if (r.messages.back().role != "user" && r.messages.back().role != "tool") return "the last message must come from the user";
         return "";
     }
     static long long now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
@@ -140,7 +140,17 @@ struct Mock : Generator {
             s.finish(n >= r.max_tokens ? FinishReason::Length : FinishReason::Stop, us);
             return;
         }
-        if (starts("utf8split")) {
+        if (starts("toolcall")) {           // A6: white space around the arguments, a call without arguments
+            s.content("\n ");
+            s.tool_call(0, "get_weather");
+            s.tool_args(0, "  \n{\"city\": ");
+            s.tool_args(0, "\"Par\xC3");
+            s.tool_args(0, "\xA9s\"} ");
+            s.tool_args(0, " \n");
+            s.tool_call(1, "noargs");
+            us.completion_tokens = 9;
+            s.finish(u == "toolcall-len" ? FinishReason::Length : FinishReason::ToolCalls, us);
+        } else if (starts("utf8split")) {
             for (const char* piece : {"a\xC3", "\xA9" "b", "\xE2\x82", "\xAC", "\xF0\x9F", "\x98", "\x80", "z"}) s.content(piece);
             us.completion_tokens = 8;
             s.finish(FinishReason::Stop, us);
@@ -955,7 +965,8 @@ static void test_errors(Fixture& f) {
         {"{\"messages\":\"hi\"}", 400, "messages"},
         {"{\"messages\":[1]}", 400, "messages[0]"},
         {"{\"messages\":[{\"content\":\"x\"}]}", 400, "role"},
-        {"{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}", 400, "not supported"},
+        {"{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}", 400, "must follow"},
+        {"{\"messages\":[{\"role\":\"function\",\"content\":\"x\"}]}", 400, "not supported"},
         {"{\"messages\":[{\"role\":\"user\"}]}", 400, "content is required"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":5}]}", 400, "content"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}", 400, "only text"},
@@ -2502,6 +2513,85 @@ static void test_night_api() {
     hooks::routes().clear();
 }
 
+static void test_night_tools() {
+    printf("[1.2] tool calling (A6)\n");
+    Fixture f(test_options());
+    const int P = f.port;
+    Json j;
+    const std::string tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"d/\xC3\xA9\","
+                              "\"parameters\":{\"type\":\"object\",\"x\":1.5,\"y\":10,\"z\":1e20,\"w\":[true,null]}}}]";
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("toolcall", false, 20, tools)));
+    bool ok = r.status == 200 && parse_json(r.body, j);
+    if (ok) {
+        const Json& m = j.at("choices").at(0).at("message");
+        const Json& tc = m.at("tool_calls");
+        ok = j.at("choices").at(0).at("finish_reason").as_string() == "tool_calls" && m.at("content").is_null() && tc.size() == 2 &&
+             tc.at(0).at("id").as_string().size() == 29 && tc.at(0).at("id").as_string().compare(0, 5, "call_") == 0 &&
+             tc.at(0).at("type").as_string() == "function" && tc.at(0).at("function").at("name").as_string() == "get_weather" &&
+             tc.at(0).at("function").at("arguments").as_string() == "{\"city\": \"Par\xC3\xA9s\"}" &&
+             tc.at(1).at("function").at("name").as_string() == "noargs" && tc.at(1).at("function").at("arguments").as_string() == "" &&
+             tc.at(0).at("id").as_string() != tc.at(1).at("id").as_string();
+    }
+    CHECK(ok, "tool calls (json): %d %s", r.status, r.body.c_str());
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        CHECK(f.mock.last.tools_json == "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"d/\xC3\xA9\", "
+                                        "\"parameters\": {\"type\": \"object\", \"x\": 1.5, \"y\": 10, \"z\": 1e+20, \"w\": [true, null]}}}]" &&
+                  !f.mock.last.tool_choice_none, "canonical tools: %s", f.mock.last.tools_json.c_str());
+    }
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("toolcall", true, 20, tools + ",\"tool_choice\":\"none\"")));
+    Sse sse = parse_sse(r.body);
+    std::string args, names;
+    int firsts = 0;
+    for (const Json& e : sse.events) {
+        const Json* ch = e.find("choices");
+        if (!ch || ch->size() == 0) continue;
+        const Json* tc = ch->at(0).at("delta").find("tool_calls");
+        if (!tc) continue;
+        const Json& c = tc->at(0);
+        if (c.find("id")) { firsts++; names += c.at("function").at("name").as_string() + ";"; CHECK(c.at("function").at("arguments").as_string().empty(), "first delta has empty arguments"); }
+        else if (c.at("index").as_i64() == 0) args += c.at("function").at("arguments").as_string();
+    }
+    CHECK(sse.ok && sse.done && sse.finish == "tool_calls" && firsts == 2 && names == "get_weather;noargs;" && args == "{\"city\": \"Par\xC3\xA9s\"}" &&
+              sse.content == "\n ", "tool calls (stream): %s", r.body.c_str());
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        CHECK(f.mock.last.tool_choice_none, "tool_choice none reaches the generator");
+    }
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("toolcall-len", false, 20, tools)));
+    CHECK(r.status == 200 && r.body.find("\"finish_reason\":\"length\"") != std::string::npos && r.body.find("\"tool_calls\":[") != std::string::npos,
+          "tool call cut by length: %s", r.body.c_str());
+    // a conversation with tool calls and tool results
+    const std::string conv = "{\"messages\":[{\"role\":\"user\",\"content\":\"w?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+                             "{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\": \\\"P\\\"}\"}}]},"
+                             "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"20 C\"}]}]" + tools + "}";
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", conv));
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        const auto& ms = f.mock.last.messages;
+        CHECK(r.status == 200 && ms.size() == 3 && ms[1].tool_calls.size() == 1 && ms[1].tool_calls[0].name == "get_weather" &&
+                  ms[1].tool_calls[0].arguments == "{\"city\": \"P\"}" && ms[2].role == "tool" && ms[2].content == "20 C",
+              "tool conversation: %d %s", r.status, r.body.c_str());
+    }
+    struct Bad { std::string more, code; };
+    for (const Bad& b : std::vector<Bad>{
+             {",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a b\"}}]", "invalid_tools"},
+             {",\"tools\":{}", "invalid_tools"},
+             {",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\",\"parameters\":3}}]", "invalid_tools"},
+             {tools + ",\"tool_choice\":\"required\"", "not_supported"},
+             {tools + ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}", "not_supported"}}) {
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("x", false, 5, b.more)));
+        CHECK(r.status == 400 && r.body.find("\"" + b.code + "\"") != std::string::npos, "bad tools %s: %d %s", b.more.c_str(), r.status, r.body.c_str());
+    }
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions",
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"tool_calls\":[{\"type\":\"function\",\"function\":"
+                         "{\"name\":\"f\",\"arguments\":{\"a\":1}}}]},{\"role\":\"tool\",\"content\":\"r\"}]}"));
+    CHECK(r.status == 400 && r.body.find("\"invalid_tools\"") != std::string::npos, "arguments as an object: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions",
+                         "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"},{\"role\":\"tool\",\"content\":\"r\"}]}"));
+    CHECK(r.status == 400 && r.body.find("\"invalid_conversation\"") != std::string::npos, "tool after a plain answer: %d %s", r.status, r.body.c_str());
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA w;
@@ -2527,6 +2617,7 @@ int main(int argc, char** argv) {
     test_json_validate();
     test_page_and_stats();
     test_night_api();
+    test_night_tools();
     {
         Fixture f(test_options());
         printf("server on 127.0.0.1:%d\n", f.port);

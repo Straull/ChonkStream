@@ -403,8 +403,9 @@ const char* chat_page_html() { return kPage; }
 namespace {
 
 struct Ev {
-    enum Kind { CONTENT, REASONING, FINISH, ERROR } k;
-    std::string text;           // CONTENT / REASONING; ERROR message
+    enum Kind { CONTENT, REASONING, FINISH, ERROR, TOOL, ARGS } k;
+    std::string text;           // CONTENT / REASONING; ERROR message; TOOL name; ARGS piece
+    int index = 0;              // TOOL / ARGS: the call index
     FinishReason why = FinishReason::Stop;
     Usage usage;
     int status = 0;
@@ -431,6 +432,12 @@ struct Job final : TokenSink {
     bool closed = false;                 // finish / error delivered (guarded by m)
     std::atomic<bool> cancel{false};
     Utf8Stream u_content, u_reason;      // generation thread only
+    // tool calls (generation thread only): arguments are sent with their surrounding white space stripped: leading
+    // space is dropped, trailing space is held until more text follows it
+    Utf8Stream u_args;
+    int args_index = -1;
+    bool args_seen = false;
+    std::string args_hold;
 
     void push(Ev&& e) {
         {
@@ -449,20 +456,62 @@ struct Job final : TokenSink {
     // in the order it was produced (never a reasoning delta that belongs before content already sent).
     void content(std::string_view s) override {
         if (s.empty()) return;
+        end_args();
         if (u_reason.pending()) push({Ev::REASONING, u_reason.flush()});
         std::string t = u_content.push(s);
         if (!t.empty()) push({Ev::CONTENT, std::move(t)});
     }
     void reasoning(std::string_view s) override {
         if (s.empty()) return;
+        end_args();
         if (u_content.pending()) push({Ev::CONTENT, u_content.flush()});
         std::string t = u_reason.push(s);
         if (!t.empty()) push({Ev::REASONING, std::move(t)});
     }
-    void finish(FinishReason why, const Usage& u) override {
+    void flush_text() {
         std::string r = u_reason.flush(), c = u_content.flush();
         if (!r.empty()) push({Ev::REASONING, std::move(r)});
         if (!c.empty()) push({Ev::CONTENT, std::move(c)});
+    }
+    void args_text(const std::string& t) {
+        std::string out;
+        const u8* p = (const u8*)t.data();
+        size_t n = t.size(), i = 0;
+        while (i < n) {
+            u32 cp; int len;
+            utf8_next(p + i, n - i, &cp, &len);
+            if (len < 1) len = 1;
+            std::string_view c(t.data() + i, (size_t)len);
+            i += (size_t)len;
+            if (all_space(c)) { if (args_seen) args_hold.append(c); continue; }
+            args_seen = true;
+            out += args_hold;
+            args_hold.clear();
+            out.append(c);
+        }
+        if (!out.empty()) { Ev e{Ev::ARGS, std::move(out)}; e.index = args_index; push(std::move(e)); }
+    }
+    void end_args() {
+        if (args_index >= 0) args_text(u_args.flush());
+        args_index = -1;
+        args_seen = false;
+        args_hold.clear();
+    }
+    void tool_call(int index, std::string_view name) override {
+        flush_text();
+        end_args();
+        Ev e{Ev::TOOL, api_utf8_sanitize(name)};
+        e.index = index;
+        push(std::move(e));
+        args_index = index;
+    }
+    void tool_args(int index, std::string_view piece) override {
+        if (piece.empty() || index != args_index) return;
+        args_text(u_args.push(piece));
+    }
+    void finish(FinishReason why, const Usage& u) override {
+        flush_text();
+        end_args();
         Ev e{Ev::FINISH};
         e.why = why;
         e.usage = u;
@@ -524,8 +573,23 @@ const char* err_type(int status) {
 }
 
 struct BadParam {
-    std::string msg, param;
+    std::string msg, param, code;
 };
+
+// splitmix64 over the clock and a counter: 24 lower-case hex digits (chat ids, tool call ids)
+std::string hex24(unsigned long long counter) {
+    unsigned long long x = (unsigned long long)Clock::now().time_since_epoch().count() ^ (counter * 0x9E3779B97F4A7C15ull);
+    std::string s;
+    for (int k = 0; k < 2; k++) {
+        x += 0x9E3779B97F4A7C15ull;
+        unsigned long long z = x;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        s += strf(k == 0 ? "%016llx" : "%08llx", k == 0 ? z : (z & 0xFFFFFFFFull));
+    }
+    return s;
+}
 
 } // namespace
 
@@ -579,19 +643,7 @@ struct ApiServer::Impl {
     std::string model_json() const;
 };
 
-std::string ApiServer::Impl::new_id() {
-    unsigned long long x = (unsigned long long)Clock::now().time_since_epoch().count() ^ (++id_counter * 0x9E3779B97F4A7C15ull);
-    std::string s = "chatcmpl-";
-    for (int k = 0; k < 2; k++) {        // splitmix64, two rounds -> 24 hex digits
-        x += 0x9E3779B97F4A7C15ull;
-        unsigned long long z = x;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        z ^= z >> 31;
-        s += strf(k == 0 ? "%016llx" : "%08llx", k == 0 ? z : (z & 0xFFFFFFFFull));
-    }
-    return s;
-}
+std::string ApiServer::Impl::new_id() { return "chatcmpl-" + hex24(++id_counter); }
 
 std::string ApiServer::Impl::model_json() const {
     return "{\"id\":" + jq(info.model_id) + ",\"object\":\"model\",\"created\":0,\"owned_by\":\"nc\",\"context_length\":" +
@@ -857,7 +909,7 @@ void ApiServer::Impl::tokenize(http::Request& rq, http::Exchange& ex) {
     ChatRequest req;
     bool iu = false;
     BadParam bad;
-    if (!parse_chat(root, req, iu, bad)) return send_error(ex, 400, bad.msg, bad.param);
+    if (!parse_chat(root, req, iu, bad)) return send_error(ex, 400, bad.msg, bad.param, bad.code);
     root = Json();
     std::string why = gen.check(req);
     if (!why.empty()) return send_error(ex, 400, why, "messages", "invalid_conversation");
@@ -954,7 +1006,7 @@ void ApiServer::Impl::cancel_request(const std::string& id, http::Request& rq, h
 
 // ---- request body -> ChatRequest
 bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_usage, BadParam& bad) {
-    auto B = [&](const std::string& m, const std::string& p) { bad = {m, p}; return false; };
+    auto B = [&](const std::string& m, const std::string& p, const std::string& code = "") { bad = {m, p, code}; return false; };
     if (!j.is_object()) return B("the request body must be a JSON object", "");
     auto present = [&](const char* k) -> const Json* { const Json* v = j.find(k); return (v && !v->is_null()) ? v : nullptr; };
     // model: informative (single-model server)
@@ -972,12 +1024,21 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         ChatMessage cm;
         cm.role = role->as_string();
         if (cm.role == "developer") cm.role = "system";
-        if (cm.role != "system" && cm.role != "user" && cm.role != "assistant")
-            return B(p + ".role '" + api_utf8_sanitize(cm.role.substr(0, 40)) + "' is not supported (system, user, assistant)", p + ".role");
+        if (cm.role != "system" && cm.role != "user" && cm.role != "assistant" && cm.role != "tool")
+            return B(p + ".role '" + api_utf8_sanitize(cm.role.substr(0, 40)) + "' is not supported (system, user, assistant, tool)", p + ".role");
         if (cm.role == "system" && i != 0) return B("a system message is only allowed as the first message", p + ".role");
+        if (cm.role == "tool") {
+            // A6: after an assistant message with tool calls, or after another tool message
+            const ChatMessage* prev = r.messages.empty() ? nullptr : &r.messages.back();
+            if (!prev || !(prev->role == "tool" || (prev->role == "assistant" && !prev->tool_calls.empty())))
+                return B(p + ": a tool message must follow an assistant message with tool_calls or another tool message", p, "invalid_conversation");
+            for (const char* k : {"tool_call_id", "name"})
+                if (const Json* v = m.find(k); v && !v->is_null() && !v->is_string())
+                    return B(p + "." + k + " must be a string", p + "." + k, "invalid_tools");
+        }
         const Json* c = m.find("content");
         if (!c || c->is_null()) {
-            if (cm.role != "assistant") return B(p + ".content is required", p + ".content");
+            if (cm.role != "assistant" && cm.role != "tool") return B(p + ".content is required", p + ".content");
         } else if (c->is_string()) {
             cm.content = c->as_string();
         } else if (c->is_array()) {
@@ -1045,8 +1106,31 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
             if (!rc->is_string()) return B(p + "." + rk + " must be a string", p + "." + rk);
             cm.reasoning = rc->as_string();
         }
-        if (const Json* tc = m.find("tool_calls"); tc && !tc->is_null() && !(tc->is_array() && tc->size() == 0))
-            return B("tool calls are not supported", p + ".tool_calls");
+        if (const Json* tc = m.find("tool_calls"); tc && !tc->is_null()) {
+            const std::string tp = p + ".tool_calls";
+            if (cm.role != "assistant") return B(tp + " is only allowed on assistant messages", tp, "invalid_tools");
+            if (!tc->is_array()) return B(tp + " must be an array", tp, "invalid_tools");
+            for (size_t k = 0; k < tc->size(); k++) {
+                const Json& x = tc->at(k);
+                const std::string xp = tp + "[" + std::to_string(k) + "]";
+                if (!x.is_object()) return B(xp + " must be an object", xp, "invalid_tools");
+                if (const Json* t = x.find("type"); t && !t->is_null() && !(t->is_string() && t->as_string() == "function"))
+                    return B(xp + ".type must be \"function\"", xp + ".type", "invalid_tools");
+                if (const Json* t = x.find("id"); t && !t->is_null() && !t->is_string()) return B(xp + ".id must be a string", xp + ".id", "invalid_tools");
+                const Json* f = x.find("function");
+                if (!f || !f->is_object()) return B(xp + ".function must be an object", xp + ".function", "invalid_tools");
+                const Json* nm = f->find("name");
+                if (!nm || !nm->is_string() || strip_space(nm->as_string()).empty())
+                    return B(xp + ".function.name must be a non-empty string", xp + ".function.name", "invalid_tools");
+                ToolCall call;
+                call.name = nm->as_string();
+                if (const Json* a = f->find("arguments"); a && !a->is_null()) {
+                    if (!a->is_string()) return B(xp + ".function.arguments must be a string (JSON text)", xp + ".function.arguments", "invalid_tools");
+                    call.arguments = a->as_string();
+                }
+                cm.tool_calls.push_back(std::move(call));
+            }
+        }
         r.messages.push_back(std::move(cm));
     }
     // sampling
@@ -1118,7 +1202,18 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         if (const Json* v = present(k); v && !(v->is_number() && (v->is_int() ? v->as_i64() == 0 : v->as_double() == 0.0)))
             return B(std::string("'") + k + "' is not supported (only 0)", k);
     if (const Json* v = present("logprobs"); v && !(v->is_bool() && !v->as_bool())) return B("logprobs are not supported", "logprobs");
-    if (const Json* v = present("tools"); v && !(v->is_array() && v->size() == 0)) return B("tools are not supported", "tools");
+    if (const Json* v = present("tools")) {
+        std::string te = tools_error(*v);
+        if (!te.empty()) return B(te, "tools", "invalid_tools");
+        r.tools_json = tools_json_canonical(*v);
+    }
+    if (const Json* v = present("tool_choice")) {
+        if (v->is_string() && v->as_string() == "none") r.tool_choice_none = !r.tools_json.empty();
+        else if (v->is_string() && v->as_string() == "auto") {}
+        else if ((v->is_string() && v->as_string() == "required") || v->is_object())
+            return B("tool_choice \"required\" and a named function are not supported (only \"auto\" and \"none\")", "tool_choice", "not_supported");
+        else return B("'tool_choice' must be \"auto\" or \"none\"", "tool_choice");
+    }
     if (const Json* v = present("logit_bias"); v && !(v->is_object() && v->size() == 0)) return B("logit_bias is not supported", "logit_bias");
     if (const Json* v = present("response_format")) {
         const Json* t = v->is_object() ? v->find("type") : nullptr;
@@ -1134,7 +1229,9 @@ static std::string usage_json(const Usage& u) {
     if (!u.engine_json.empty()) r += ",\"engine\":" + u.engine_json;      // the generator's statistics (numbers only)
     return r + "}";
 }
-static const char* finish_str(FinishReason f) { return f == FinishReason::Length ? "length" : "stop"; }
+static const char* finish_str(FinishReason f) {
+    return f == FinishReason::Length ? "length" : f == FinishReason::ToolCalls ? "tool_calls" : "stop";
+}
 
 void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     n_chat++;
@@ -1156,7 +1253,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     std::string().swap(rq.body);     // a large prompt is not kept twice while the request waits and runs
     auto job = std::make_shared<Job>();
     BadParam bad;
-    if (!parse_chat(root, job->req, job->include_usage, bad)) { n_err++; return fail(400, bad.msg, bad.param); }
+    if (!parse_chat(root, job->req, job->include_usage, bad)) { n_err++; return fail(400, bad.msg, bad.param, bad.code); }
     root = Json();                  // release the DOM (the prompt is now held once, in job->req)
     std::string why = gen.check(job->req);
     if (!why.empty()) { n_err++; return fail(400, why, "messages", "invalid_conversation"); }
@@ -1184,6 +1281,8 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     const std::string fp = fp_member();
     const std::vector<http::Header> rid_h = {{"X-Request-Id", rid}};
     std::string content, reasoning, head;
+    struct Call { std::string id, name, args; };
+    std::vector<Call> calls;            // tool calls (the arguments only for a non-streaming answer)
     bool started = false, ended = false, client_left = false;
     auto chunk = [&](const std::string& delta, const char* fin) {
         std::string s = "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
@@ -1232,7 +1331,8 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             Ev e = std::move(evs.front());
             evs.pop_front();
             // merge consecutive deltas of the same kind
-            while ((e.k == Ev::CONTENT || e.k == Ev::REASONING) && !evs.empty() && evs.front().k == e.k) {
+            while ((e.k == Ev::CONTENT || e.k == Ev::REASONING || e.k == Ev::ARGS) && !evs.empty() && evs.front().k == e.k &&
+                   evs.front().index == e.index) {
                 e.text += evs.front().text;
                 evs.pop_front();
             }
@@ -1258,13 +1358,28 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 else (e.k == Ev::CONTENT ? content : reasoning) += e.text;
                 continue;
             }
+            if (e.k == Ev::TOOL) {
+                if (e.index != (int)calls.size()) continue;       // calls come in index order (generator contract)
+                calls.push_back({"call_" + hex24(++id_counter), e.text, ""});
+                if (r.stream)
+                    out += chunk(strf("{\"tool_calls\":[{\"index\":%d,\"id\":", e.index) + jq(calls.back().id) +
+                                 ",\"type\":\"function\",\"function\":{\"name\":" + jq(e.text) + ",\"arguments\":\"\"}}]}", nullptr);
+                continue;
+            }
+            if (e.k == Ev::ARGS) {
+                if (e.index < 0 || e.index >= (int)calls.size()) continue;
+                if (r.stream)
+                    out += chunk(strf("{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":", e.index) + jq(e.text) + "}}]}", nullptr);
+                else calls[(size_t)e.index].args += e.text;
+                continue;
+            }
             // FINISH
             ended = true;
             n_done++;
             double sec = std::chrono::duration<double>(Clock::now() - job->t_start).count();
-            log(strf("%s %s %s msgs=%zu -> %s, %d prompt (%d cached) + %d generated tokens, %.2f s", r.id.c_str(), job->peer.c_str(),
+            log(strf("%s %s %s msgs=%zu -> %s, %d prompt (%d cached) + %d generated tokens, %.2f s%s", r.id.c_str(), job->peer.c_str(),
                      r.stream ? "stream" : "json", r.messages.size(), finish_str(e.why), e.usage.prompt_tokens, e.usage.cached_tokens,
-                     e.usage.completion_tokens, sec));
+                     e.usage.completion_tokens, sec, calls.empty() ? "" : strf(", %zu tool call(s)", calls.size()).c_str()));
             if (r.stream) {
                 out += chunk("{}", finish_str(e.why));
                 if (job->include_usage)
@@ -1274,8 +1389,17 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             } else {
                 std::string b = "{\"id\":\"" + r.id + "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(job->created) +
                                 ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
-                                jq(content);
+                                (!calls.empty() && all_space(content) ? std::string("null") : jq(content));
                 if (!reasoning.empty()) b += ",\"reasoning_content\":" + jq(reasoning);
+                if (!calls.empty()) {
+                    b += ",\"tool_calls\":[";
+                    for (size_t k = 0; k < calls.size(); k++) {
+                        if (k) b += ',';
+                        b += "{\"id\":" + jq(calls[k].id) + ",\"type\":\"function\",\"function\":{\"name\":" + jq(calls[k].name) +
+                             ",\"arguments\":" + jq(calls[k].args) + "}}";
+                    }
+                    b += "]";
+                }
                 b += "},\"finish_reason\":\"" + std::string(finish_str(e.why)) + "\"}],\"usage\":" + usage_json(e.usage) + "}";
                 ex.respond(200, "application/json", b, rid_h);
                 return;

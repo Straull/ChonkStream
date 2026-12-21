@@ -1,6 +1,12 @@
 // chat.cpp — see chat.h. Spec: docs/spec/07-tokenizer-and-chat-template.md sections 4-6.
 #include "chat.h"
 
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+#include "../load/json.h"
+
 namespace nc {
 
 static bool effort_ok(const std::string& e) { return e == "low" || e == "high" || e == "max"; }
@@ -434,6 +440,133 @@ OutputParser::Result OutputParser::result() const {
     r.has_reasoning = saw_think;
     r.finished = done;
     return r;
+}
+
+// ====================================================================================================== tools (A6)
+std::string strip_space(const std::string& s) { return strip_ws(s, true, true); }
+
+bool all_space(std::string_view s) {
+    const u8* p = (const u8*)s.data();
+    size_t n = s.size(), i = 0;
+    while (i < n) {
+        u32 cp; int len;
+        if (utf8_next(p + i, n - i, &cp, &len) != Utf8::OK || !py_space(cp)) return false;
+        i += (size_t)len;
+    }
+    return true;
+}
+
+static bool tool_name_ok(const std::string& n) {
+    if (n.empty() || n.size() > 64) return false;
+    for (char c : n)
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+    return true;
+}
+
+std::string tools_error(const Json& t) {
+    if (!t.is_array()) return "'tools' must be an array";
+    if (t.size() > 128) return "'tools' has more than 128 entries";
+    for (size_t i = 0; i < t.size(); i++) {
+        const Json& e = t.at(i);
+        const std::string p = strf("tools[%zu]", i);
+        if (!e.is_object()) return p + " must be an object";
+        const Json* ty = e.find("type");
+        if (!ty || !ty->is_string() || ty->as_string() != "function") return p + ".type must be \"function\"";
+        const Json* f = e.find("function");
+        if (!f || !f->is_object()) return p + ".function must be an object";
+        const Json* n = f->find("name");
+        if (!n || !n->is_string() || !tool_name_ok(n->as_string())) return p + ".function.name must match ^[A-Za-z0-9_-]{1,64}$";
+        if (const Json* d = f->find("description"); d && !d->is_null() && !d->is_string()) return p + ".function.description must be a string";
+        if (const Json* q = f->find("parameters"); q && !q->is_null() && !q->is_object()) return p + ".function.parameters must be an object";
+    }
+    return std::string();
+}
+
+// repr() of a Python float (shortest round-trip digits; fixed notation for 1e-4 <= |x| < 1e16, else d.ddde+XX)
+static void py_float(std::string& o, double d) {
+    if (!std::isfinite(d)) { o += std::isnan(d) ? "NaN" : (d > 0 ? "Infinity" : "-Infinity"); return; }
+    char buf[64];
+    for (int prec = 1; prec <= 17; prec++) {
+        snprintf(buf, sizeof buf, "%.*e", prec - 1, d);
+        if (strtod(buf, nullptr) == d) break;
+    }
+    std::string m(buf);
+    bool neg = !m.empty() && m[0] == '-';
+    if (neg) m.erase(0, 1);
+    size_t e = m.find('e');
+    int ex = atoi(m.c_str() + e + 1);
+    std::string dig;
+    for (size_t i = 0; i < e; i++) if (m[i] != '.') dig += m[i];
+    while (dig.size() > 1 && dig.back() == '0') dig.pop_back();
+    if (neg) o += '-';
+    if (ex >= -4 && ex < 16) {
+        if (ex >= 0) {
+            std::string ip = dig.substr(0, std::min(dig.size(), (size_t)ex + 1));
+            while ((int)ip.size() < ex + 1) ip += '0';
+            std::string fp = dig.size() > (size_t)ex + 1 ? dig.substr((size_t)ex + 1) : std::string("0");
+            o += ip + "." + fp;
+        } else {
+            o += "0." + std::string((size_t)(-ex - 1), '0') + dig;
+        }
+    } else {
+        o += dig.substr(0, 1);
+        if (dig.size() > 1) o += "." + dig.substr(1);
+        o += strf("e%c%02d", ex < 0 ? '-' : '+', ex < 0 ? -ex : ex);
+    }
+}
+
+static void py_str(std::string& o, const std::string& s) {     // json.dumps(ensure_ascii=False)
+    o += '"';
+    for (char ch : s) {
+        const u8 c = (u8)ch;
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            case '\b': o += "\\b"; break;
+            case '\f': o += "\\f"; break;
+            default:
+                if (c < 0x20) o += strf("\\u%04x", c);
+                else o += ch;
+        }
+    }
+    o += '"';
+}
+
+static void py_dump(std::string& o, const Json& v) {
+    switch (v.type()) {
+        case Json::NUL: o += "null"; break;
+        case Json::BOOL: o += v.as_bool() ? "true" : "false"; break;
+        case Json::NUM:
+            if (v.is_int()) o += strf("%lld", (long long)v.as_i64());
+            else py_float(o, v.as_double());
+            break;
+        case Json::STR: py_str(o, v.as_string()); break;
+        case Json::ARR:
+            o += '[';
+            for (size_t i = 0; i < v.size(); i++) { if (i) o += ", "; py_dump(o, v.at(i)); }
+            o += ']';
+            break;
+        case Json::OBJ:
+            o += '{';
+            for (size_t i = 0; i < v.size(); i++) {
+                if (i) o += ", ";
+                py_str(o, v.key(i));
+                o += ": ";
+                py_dump(o, v.at(i));
+            }
+            o += '}';
+            break;
+    }
+}
+
+std::string tools_json_canonical(const Json& tools) {
+    if (!tools.is_array() || tools.size() == 0) return std::string();
+    std::string o;
+    py_dump(o, tools);
+    return o;
 }
 
 } // namespace nc

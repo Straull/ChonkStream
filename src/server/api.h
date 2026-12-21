@@ -31,14 +31,22 @@
 //                       (joined with "\n"; any other part type -> 400). An assistant message may carry its earlier
 //                       reasoning in "reasoning_content" (or "reasoning"): it is replayed as [THINK]...[/THINK], which
 //                       keeps the conversation a token prefix of the engine state (see "state reuse" below).
-//                       role "tool"/"function" and "tool_calls" -> 400 (not supported yet).
+//                       An assistant message may carry "tool_calls":[{"id","type":"function","function":{"name",
+//                       "arguments":"<string>"}}] (content null or a string; arguments as an object -> 400 invalid_tools).
+//                       role "tool" {"tool_call_id","content"}: content a string or text parts; it must follow an
+//                       assistant message with tool_calls or another tool message (else 400 invalid_conversation).
+//   tools               array of at most 128 {"type":"function","function":{"name","description"?,"parameters"?}}
+//                       (name ^[A-Za-z0-9_-]{1,64}$; else 400 invalid_tools), rendered as [AVAILABLE_TOOLS] with
+//                       tools_json_canonical() (src/tok/chat.h). tool_choice "auto" (default) | "none" (the tools block
+//                       is still rendered, [TOOL_CALLS] is banned: full-logit sampling, opt-in); "required" or an
+//                       object -> 400 not_supported. parallel_tool_calls is ignored.
 //   max_tokens | max_completion_tokens   integer >= 1; default GeneratorInfo::default_max_tokens; clamped to
 //                       ApiOptions::max_tokens_cap (0 = the context length)
 //   temperature [0,2], top_p (0,1], seed (integer, any int64), stream (bool), stream_options.include_usage (bool)
 //   reasoning_effort    extension: "low" | "high" | "max" (default GeneratorInfo::default_effort)
 //   top_k (integer >= 0), min_p [0,1)    extensions (same meaning as the CLI sampler)
 //   accepted only with their neutral value (else 400): n = 1, stop = null/""/[], presence_penalty = frequency_penalty
-//   = 0, logprobs = false, tools = null/[], response_format = {"type":"text"}, logit_bias = {}.
+//   = 0, logprobs = false, response_format = {"type":"text"}, logit_bias = {}.
 // Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
 // wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local),
 // 404, 405, 413 (body > http.max_body_bytes), 415 (not application/json), 503 (queue full, Retry-After: 1).
@@ -47,12 +55,16 @@
 //
 // Response (stream false):
 //   {"id":"chatcmpl-...","object":"chat.completion","created":unix,"model":id,"choices":[{"index":0,
-//    "message":{"role":"assistant","content":"...","reasoning_content":"..."(only if any)},"finish_reason":"stop"|"length"}],
+//    "message":{"role":"assistant","content":"..."|null,"reasoning_content":"..."(only if any)[,"tool_calls":[{"id":"call_<24 hex>",
+//    "type":"function","function":{"name":...,"arguments":"<the generated text, white space stripped>"}}]]},
+//    "finish_reason":"stop"|"length"|"tool_calls"}],      (content is null when calls exist and it is only white space)
 //    "usage":{"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,"prompt_tokens_details":{"cached_tokens":k},
 //             "completion_tokens_details":{"reasoning_tokens":r}[,"engine":{...}]}}   (engine: Usage::engine_json, when set)
 // Response (stream true): 200 text/event-stream, chunked; events "data: <json>\n\n":
 //   {"object":"chat.completion.chunk",...,"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
-//   then deltas {"content":"..."} or {"reasoning_content":"..."}, then {"delta":{},"finish_reason":"stop"|"length"},
+//   then deltas {"content":"..."} or {"reasoning_content":"..."} or, for a tool call, {"tool_calls":[{"index":i,"id":...,
+//   "type":"function","function":{"name":...,"arguments":""}}]} once its name is complete, then {"tool_calls":[{"index":i,
+//   "function":{"arguments":"<piece>"}}]}, then {"delta":{},"finish_reason":"stop"|"length"|"tool_calls"},
 //   then (stream_options.include_usage) a chunk with "choices":[] and "usage", then "data: [DONE]".
 //   The headers are sent when the generator produces its first event, so an error raised before any text (e.g. a
 //   prompt longer than the context) is still a plain HTTP error; an error after text is sent as
@@ -108,7 +120,8 @@
 namespace nc {
 
 // ------------------------------------------------------------------------------------------------ generator API
-enum class FinishReason { Stop, Length };      // "stop" (EOS) | "length" (max_tokens or context full)
+// "stop" (EOS) | "length" (max_tokens or context full) | "tool_calls" (EOS after at least one tool call)
+enum class FinishReason { Stop, Length, ToolCalls };
 
 struct Usage {
     int prompt_tokens = 0;        // tokens of the rendered prompt (all of them, reused or not)
@@ -131,6 +144,8 @@ struct ChatRequest {
     bool has_seed = false;
     unsigned long long seed = 0;
     bool stream = false;                 // informative only (the sink is the same)
+    std::string tools_json;              // "" = no tools; else tools_json_canonical() of the request's "tools"
+    bool tool_choice_none = false;       // tool_choice "none" with tools: [TOOL_CALLS] is banned (full-logit path)
     std::string id;                      // "chatcmpl-..." (for logs)
 };
 
@@ -151,6 +166,10 @@ class TokenSink {
     virtual bool cancelled() const = 0;
     virtual void content(std::string_view utf8) = 0;     // answer text delta (may split UTF-8 characters: handled)
     virtual void reasoning(std::string_view utf8) = 0;   // [THINK] text delta
+    // Tool calls (index 0, 1, ...): tool_call() once the name of call `index` is complete (stripped), then its argument
+    // text in pieces as generated; the sink strips the surrounding white space. Calls come in index order.
+    virtual void tool_call(int index, std::string_view name) { (void)index; (void)name; }
+    virtual void tool_args(int index, std::string_view piece) { (void)index; (void)piece; }
     // Exactly one of finish() / error() ends a generation; later calls are ignored.
     virtual void finish(FinishReason why, const Usage& usage) = 0;
     // status: 400 for a request the model cannot serve (code e.g. "context_length_exceeded"), 500 for a failure.

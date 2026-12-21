@@ -23,6 +23,8 @@
 
 namespace nc {
 
+struct Json;
+
 struct ToolCall {
     std::string name;
     std::string arguments;      // JSON text, used verbatim ("" is rendered as {})
@@ -100,6 +102,19 @@ std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatM
                                       int img_id, int img_break_id, int img_end_id, const std::vector<ImageLayout>& layouts,
                                       std::vector<PromptEmbedRef>& refs, PromptCounts& counts, const std::string& tools_json = "");
 void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<int>& ids);
+
+// ---- tool calling on the server (POST /v1/chat/completions "tools", contract A6)
+// Python str.strip(): leading and trailing white space (str.isspace) removed. Used for tool names and arguments.
+std::string strip_space(const std::string& s);
+// True when every code point of s is white space (str.isspace), or s is empty.
+bool all_space(std::string_view s);
+// "" if `tools` is a valid OpenAI tool list (an array of at most 128 {"type":"function","function":{"name",
+// "description"?,"parameters"?}}, name matching ^[A-Za-z0-9_-]{1,64}$), else the reason.
+std::string tools_error(const Json& tools);
+// The canonical text of a tool list for the [AVAILABLE_TOOLS] block: the value as received (key order kept) with the
+// separators ", " and ": ", non-ASCII kept as UTF-8, '/' not escaped, numbers as Python's json.dumps writes them.
+// The same JSON value always gives the same bytes (the cached prefix stays valid). "" for an empty array.
+std::string tools_json_canonical(const Json& tools);
 
 // State machine over GENERATED ids (spec section 6). Always starts in CONTENT, whatever the prompt contained.
 //   output := [THINK reasoning /THINK] content (TOOL_CALLS name ARGS json)* EOS

@@ -100,3 +100,63 @@ An id outside the vocabulary gives 400 with param `ids`.
   body; a non-empty body must be `application/json` and valid JSON (415 / 400 otherwise).
 - `/health` `vision` and `workspace` are always present now (they were present only when true).
 - While loading, `vision` is false and `context_length` is absent.
+
+## Tool calling on /v1/chat/completions
+
+The server now takes OpenAI tool definitions and returns tool calls. The client runs the tools itself and sends
+the results back as `tool` messages. The server never runs a tool.
+
+Request:
+- `tools`: an array of at most 128 `{"type":"function","function":{"name","description"?,"parameters"?}}`.
+  The name must match `^[A-Za-z0-9_-]{1,64}$`. Anything else gives 400 `invalid_tools`. An empty array means
+  no tools, as in 1.1.0.
+- The list is put into the prompt as `[AVAILABLE_TOOLS]` in a canonical form:
+  - the JSON as received, with key order kept;
+  - `", "` and `": "` as separators;
+  - non-ASCII text kept as UTF-8, and `/` not escaped;
+  - numbers written as Python's `json.dumps` writes them (`1.5`, `10`, `1e+20`).
+
+  The same tools always give the same bytes. **Send your tools in a stable order**, or the cached prompt cannot be
+  reused.
+- `tool_choice`:
+  - `"auto"` is the default.
+  - `"none"` still puts the tools block in the prompt, so the prompt does not change. It bans the `[TOOL_CALLS]`
+    token. That changes the sampling, and it is never on by default.
+  - `"required"` and a named function give 400 `not_supported`, because they need constrained decoding.
+  - `parallel_tool_calls` is ignored: the model may emit several calls.
+- An assistant message can carry `tool_calls:[{"id","type":"function","function":{"name","arguments":"<string>"}}]`
+  with `content` null or a string. `arguments` must be a string: an object gives 400 `invalid_tools`.
+- A message `{"role":"tool","tool_call_id":..,"content":..}` must come after an assistant message with tool calls,
+  or after another tool message. Otherwise the request gets 400 `invalid_conversation`. The content is a string or
+  text parts. `tool_call_id` and `name` are accepted, but the template has no ids, so they are not used.
+
+Response:
+- `message.tool_calls`: one entry per call, with id `call_<24 hex>`. `arguments` is the generated text with the
+  white space around it stripped. It is never repaired, so it may not be valid JSON.
+- `content` is null when calls exist and the content is only white space.
+- `finish_reason` is `tool_calls` when the answer ended normally after at least one call. A call cut by
+  `max_tokens` gives `length`, with the partial call.
+- Streaming, for each call:
+  1. `{"tool_calls":[{"index":i,"id":..,"type":"function","function":{"name":..,"arguments":""}}]}` once the name is
+     complete;
+  2. `{"tool_calls":[{"index":i,"function":{"arguments":"<piece>"}}]}` deltas;
+  3. at the end, `finish_reason` `tool_calls`.
+
+Prompt reuse: the server remembers the calls it returned. A request that holds the previous conversation, then that
+answer, then either one user message or one or more tool messages, continues from the engine state, so the
+conversation is not computed again:
+- the answer must have the same content (compared with white space stripped when there are calls), the same
+  reasoning, and the same calls by name and arguments (stripped);
+- call ids are not compared.
+
+### Decisions
+- `tool_choice:"none"` without tools (or with an empty list) does nothing, so a 1.1.0 request that sent it gets
+  exactly the same tokens.
+- When the model emits `[TOOL_CALLS]` in a request without tools, it is still reported as `tool_calls`. 1.1.0
+  dropped that text.
+- The tool call id is made by the server when the name is complete. It uses the same random source as the chat ids.
+- Whitespace is stripped from the arguments while they stream: leading white space is dropped, and trailing white
+  space is held back until more text follows. So the streamed pieces join up to exactly the non-streaming
+  `arguments`.
+- Role `function` (the old OpenAI form) is still refused.
+- `/v1/tokenize` with `messages` takes the same `tools` and counts the tools block.
