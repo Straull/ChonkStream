@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="t">Prompt ingestion speed against prompt length</title>
-<desc id="d">Prompt ingestion speed in tokens per second: 1,020 tokens: 180 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 4,113 tokens: 540 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 16,394 tokens: 1,130 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 66,066 tokens: 1,268 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 130,407 tokens: 1,251 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 258,924 tokens: 1,138 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 4,113 tokens: 594 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 16,394 tokens: 1,194 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 66,066 tokens: 1,273 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 258,924 tokens: 1,110 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 1,020 tokens: 60.42 tokens/s (token steps, 17 GiB (1.0.1)); 4,113 tokens: 64.48 tokens/s (token steps, 17 GiB (1.0.1)).</desc>
+<desc id="d">Prompt ingestion speed in tokens per second: 1,020 tokens: 180 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 4,113 tokens: 540 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 16,394 tokens: 1,183 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 66,066 tokens: 1,268 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 130,407 tokens: 1,251 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 258,924 tokens: 1,138 tokens/s (pass, 17 GiB, VRAM reserve 1024 MB (1.0.1; 256K: 1.0)); 4,113 tokens: 594 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 16,394 tokens: 1,194 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 66,066 tokens: 1,273 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 258,924 tokens: 1,110 tokens/s (pass, 21 GiB, VRAM reserve 256 MB (1.0.1)); 1,020 tokens: 60.42 tokens/s (token steps, 17 GiB (1.0.1)); 4,113 tokens: 64.48 tokens/s (token steps, 17 GiB (1.0.1)).</desc>
 <rect width="800" height="420" fill="#ffffff"/>
 <text x="24.0" y="34.0" font-size="17" fill="#1f2328" text-anchor="start" font-weight="600">Prompt ingestion speed against prompt length</text>
 <text x="24.0" y="355.0" font-size="12.5" fill="#59636e" text-anchor="start">RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; prompts built from the repository's source files, learnt statistics. 21</text>
@@ -46,15 +46,15 @@
 <text x="78.0" y="64.0" font-size="12.5" fill="#59636e" text-anchor="start">tokens per second</text>
 <text x="419.0" y="335.0" font-size="12.5" fill="#59636e" text-anchor="middle">prompt length (tokens, logarithmic scale)</text>
 <line x1="145.8" y1="268.7" x2="283.0" y2="216.1" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
-<line x1="283.0" y1="216.1" x2="419.1" y2="130.0" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
-<line x1="419.1" y1="130.0" x2="556.2" y2="109.8" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<line x1="283.0" y1="216.1" x2="419.1" y2="122.2" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<line x1="419.1" y1="122.2" x2="556.2" y2="109.8" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
 <line x1="556.2" y1="109.8" x2="623.1" y2="112.4" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
 <line x1="623.1" y1="112.4" x2="690.6" y2="128.8" stroke="#257de0" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>
 <circle cx="145.8" cy="268.7" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
 <text x="145.8" y="258.7" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">180</text>
 <circle cx="283.0" cy="216.1" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<line x1="419.1" y1="137.8" x2="419.1" y2="122.2" stroke="#257de0" stroke-width="1.5" stroke-linecap="butt"/>
-<circle cx="419.1" cy="130.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<line x1="419.1" y1="137.8" x2="419.1" y2="121.6" stroke="#257de0" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="419.1" cy="122.2" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
 <circle cx="556.2" cy="109.8" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
 <circle cx="623.1" cy="112.4" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
 <text x="623.1" y="102.4" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">1,251</text>

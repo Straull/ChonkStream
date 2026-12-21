@@ -245,14 +245,14 @@ a new folder (see below); the 17 GiB rows up to 64K and the 4K and 16K rows at 2
 | 1,020 tokens | 17 GiB (1.0.1) | token steps (`--ingest steps`) | 60.4 [59.7-61.1] | 16.89 s [16.69-17.10] | 42.13 | 5 | suite |
 | 4,113 tokens | 17 GiB (1.0.1) | layer-major pass | 540.5 [539.0-541.9] | 7.62 s [7.60-7.64] | 52.07 (64 tokens) | 2 | suite |
 | 4,113 tokens | 17 GiB (1.0.1) | token steps | 64.5 [64.3-64.8] | 63.80 s [63.46-64.01] | 43.69 | 4 | suite |
-| 16,394 tokens | 17 GiB (1.0.1) | layer-major pass | 1,130 [1,076-1,183] | 14.55 s [13.86-15.24] | 46.50 [42.16-50.84] (64 tokens) | 2 | suite |
+| 16,394 tokens | 17 GiB (1.0.1) | layer-major pass | 1,183 [1,076-1,187] | 13.86 s [13.81-15.24] | 50.75 [42.16-50.84] (64 tokens) | 3 | suite |
 | 66,066 tokens | 17 GiB (1.0.1) | layer-major pass | 1,268.2 | 52.10 s | 54.84 (256 tokens) | 1 | suite, request shape |
 | 130,407 tokens | 17 GiB (1.0.1) | layer-major pass | 1,251 | 104.3 s | 39.2 (64 tokens) | 1 | `nc run`, beside the suite |
 | 258,924 tokens | 17 GiB (1.0) | layer-major pass, in two processes | 1,138 | 227.52 s of ingestion | 33.24 (64 tokens) | 1 | `nc run`, beside the suite |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/chart-ingestion-dark.svg">
-  <img alt="Prompt ingestion speed inside the engine against prompt length, logarithmic axis: at 21 GiB with a 256 MB VRAM reserve (1.0.1) 594 tokens/s at 4K, 1,194 at 16K, 1,273 at 64K, 1,110 at 256K (two processes); at 17 GiB (1.0.1; 256K: 1.0) 180 at 1K, 540 at 4K, 1,130 at 16K (1,076 to 1,183), 1,268 at 64K, 1,251 at 128K, 1,138 at 256K; token steps (1.0.1) 60.42 and 64.48 tokens/s" src="img/chart-ingestion-light.svg" width="100%">
+  <img alt="Prompt ingestion speed inside the engine against prompt length, logarithmic axis: at 21 GiB with a 256 MB VRAM reserve (1.0.1) 594 tokens/s at 4K, 1,194 at 16K, 1,273 at 64K, 1,110 at 256K (two processes); at 17 GiB (1.0.1; 256K: 1.0) 180 at 1K, 540 at 4K, 1,183 at 16K (1,076 to 1,187), 1,268 at 64K, 1,251 at 128K, 1,138 at 256K; token steps (1.0.1) 60.42 and 64.48 tokens/s" src="img/chart-ingestion-light.svg" width="100%">
 </picture>
 
 - **The 256K rows** were fed in two processes through a session file (the first half of the ids, saved, then loaded
@@ -279,7 +279,7 @@ a new folder (see below); the 17 GiB rows up to 64K and the 4K and 16K rows at 2
   always start it from the same folder. At default settings the first 4K prompt of a series took 13.24 and 13.52 s
   and the next one 6.65 and 6.68 s, with a normal warm-up token (0.26 s); whether that was the same compile was not
   checked.
-- **The 16K pass at 17 GiB** took 13.86 s in one run and 15.24 s in the other. During the slower run other programs
+- **The 16K pass at 17 GiB** took 13.81 and 13.86 s in two runs and 15.24 s in a third. During the slower run other programs
   used more CPU time (9.3 against 6.6 CPU-seconds during the prompt) and the pass found fewer experts in VRAM (1,372
   against 1,468; the expert slab had 2,464 slots before it instead of 2,528); the suite did not flag it (its
   threshold is one core on average), so it is kept.
