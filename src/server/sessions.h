@@ -55,6 +55,8 @@ bool same_build(const std::string& a, const std::string& b);
 // those five fields as one 16-digit hash ("" if not a build object)
 std::string build_key(const std::string& build);
 
+bool make_dirs(const std::string& dir);                       // the folder and its parents; true when it exists
+void messages_json(std::string& o, const std::vector<ChatMessage>& msgs);      // appended; images as hash, type and size
 bool write_file_atomic(const std::string& path, const std::string& text);
 // free bytes on the volume of `dir` (or of its nearest existing parent); 0 = unknown
 u64 disk_free_bytes(const std::string& dir);

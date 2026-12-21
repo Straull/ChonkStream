@@ -26,6 +26,7 @@
 #include "load/json.h"
 #include "server/api.h"
 #include "server/hooks.h"
+#include "server/reqlog.h"
 #include "server/sessions.h"
 #include "model/sampler.h"
 
@@ -2887,6 +2888,84 @@ static void test_night_sampling() {
     }
 }
 
+static void test_night_metrics() {
+    printf("[1.2] /metrics, request log, admin routes, lost device (A15, A16)\n");
+    {   // rotation: 3 files in all, the newest lines in the current one
+        const std::string dir = "build\\t_server_log";
+        RequestLog l;
+        std::string e = l.open(dir + "\\a\\r.jsonl", 40, 3);
+        CHECK(e.empty(), "log open: %s", e.c_str());
+        for (int i = 0; i < 9; i++) l.write(strf("line-%d-0123456789", i));      // 18 bytes: two per file
+        l.close();
+        std::vector<char> b;
+        CHECK(read_file(dir + "\\a\\r.jsonl", b) && std::string(b.begin(), b.end()) == "line-8-0123456789\n" && read_file(dir + "\\a\\r.jsonl.2", b) &&
+                  std::string(b.begin(), b.end()).compare(0, 6, "line-4") == 0 && !file_exists(dir + "\\a\\r.jsonl.3"), "log rotation");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    std::mutex m;
+    std::vector<std::string> lines;
+    std::atomic<int> stops{0};
+    ApiOptions o = test_options();
+    o.version_json = "{\"version\":\"9\",\"commit\":\"abc\"}";
+    o.system_fingerprint = "fp";
+    o.request_log = [&](std::string s) { std::lock_guard<std::mutex> g(m); lines.push_back(std::move(s)); };
+    o.log_content = true;
+    o.on_shutdown = [&] { stops++; };
+    Fixture f(o);
+    const int P = f.port;
+    auto last_line = [&] { std::lock_guard<std::mutex> g(m); return lines.empty() ? std::string() : lines.back(); };
+    Json j;
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("budget", true, 9, ",\"seed\":7")));
+    bool ok = parse_json(last_line(), j);
+    CHECK(ok && j.at("id").as_string() == r.hdr("x-request-id") && j.at("kind").as_string() == "chat" && j.at("outcome").as_string() == "completed" &&
+              j.at("status").as_i64() == 200 && j.at("finish_reason").as_string() == "stop" && j.at("completion_tokens").as_i64() == 3 && j.at("seed").as_i64() == 7 &&
+              j.at("output_ids_hash").as_string() == "fedcba9876543210" && j.at("system_fingerprint").as_string() == "fp" && j.at("prompt_ms").is_null() &&
+              j.at("messages").size() == 2 && j.at("content").as_string() == "done", "log line: %s", last_line().c_str());
+    roundtrip(P, req(P, "POST", "/v1/chat/completions", "{"));
+    CHECK(parse_json(last_line(), j) && j.at("outcome").as_string() == "errors" && j.at("status").as_i64() == 400 && j.at("code").as_string() == "invalid_json" &&
+              j.at("seed").is_null(), "log line of a refused request: %s", last_line().c_str());
+    hooks::metrics().push_back([] { return std::string("nc_gpu_power_watts 5\n"); });
+    r = roundtrip(P, req(P, "GET", "/metrics"));
+    CHECK(r.status == 200 && r.hdr("content-type").compare(0, 25, "text/plain; version=0.0.4") == 0, "metrics: %d %s", r.status, r.hdr("content-type").c_str());
+    for (const char* w : {"nc_requests_total{outcome=\"completed\"} 1\n", "nc_requests_total{outcome=\"errors\"} 1\n", "\nnc_generated_tokens_total 3\n", "\nnc_reasoning_tokens_total 1\n",
+                          "\nnc_cached_tokens_total 3\n", "\nnc_busy 0\n", "\nnc_queue_depth 0\n", "nc_info{version=\"9\",commit=\"abc\",system_fingerprint=\"fp\"} 1\n", "\nnc_gpu_power_watts 5\n"})
+        CHECK(r.body.find(w) != std::string::npos, "metrics has %s: %s", w, r.body.c_str());
+    // ---- memory mode
+    r = roundtrip(P, req(P, "POST", "/api/admin/vram", "{\"mode\":\"freed\"}"));
+    CHECK(r.status == 501 && r.body.find("not_implemented") != std::string::npos, "no game mode: %d", r.status);
+    std::string seen;
+    hooks::vram_ctl() = [&](const std::string& mode, double gb) { std::lock_guard<std::mutex> g(m); seen += strf("%s:%g;", mode.c_str(), gb); return std::string(gb == 1 ? "too small" : ""); };
+    hooks::health().push_back([] { return std::string("\"gpu\":{\"a\":[1,2]},\"vram\":{\"mode\":\"x,\\\"\",\"n\":{}}"); });
+    r = roundtrip(P, req(P, "POST", "/api/admin/vram", "{\"mode\":\"reduced\",\"vram_gb\":4}"));
+    CHECK(r.status == 200 && r.body == "{\"vram\":{\"mode\":\"x,\\\"\",\"n\":{}}}" && last_line().find("\"kind\":\"vram\",\"outcome\":\"completed\"") != std::string::npos,
+          "vram: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/api/admin/vram", "{\"mode\":\"reduced\",\"vram_gb\":1}"));
+    CHECK(r.status == 409 && r.body.find("too small") != std::string::npos, "vram refused: %d %s", r.status, r.body.c_str());
+    CHECK(roundtrip(P, req(P, "POST", "/api/admin/vram", "{\"mode\":\"reduced\"}")).status == 400 && roundtrip(P, req(P, "POST", "/api/admin/vram", "{\"mode\":\"off\"}")).status == 400 &&
+              roundtrip(P, req(P, "GET", "/api/admin/vram")).status == 405 &&
+              roundtrip(P, req(P, "POST", "/api/admin/vram", "{\"mode\":\"freed\"}", "Origin: http://evil.example\r\n")).status == 403, "vram: bad requests");
+    hooks::request_vram()("normal", 0);
+    CHECK(wait_until([&] { std::lock_guard<std::mutex> g(m); return seen == "reduced:4;reduced:1;normal:0;"; }, 2000), "request_vram: %s", seen.c_str());
+    hooks::vram_ctl() = nullptr;
+    hooks::health().clear();
+    hooks::metrics().clear();
+    // ---- shutdown
+    r = roundtrip(P, req(P, "POST", "/api/admin/shutdown", "", "", "text/plain"));
+    CHECK(r.status == 415 && stops == 0, "shutdown without a JSON body: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/api/admin/shutdown", "{}"));
+    CHECK(r.status == 202 && r.body == "{\"stopping\":true}" && wait_until([&] { return stops == 1; }, 1000), "shutdown: %d %s", r.status, r.body.c_str());
+    // ---- a lost device: the running stream ends with an error event, new requests get 503
+    std::thread t([&] { sleep_ms(200); hooks::device_lost() = true; });
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("gen:150", true, 40)), 10000);
+    t.join();
+    CHECK(r.status == 200 && r.body.find("\"device_lost\"") != std::string::npos && r.body.find("[DONE]") != std::string::npos, "stream on a lost device: %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hi", false, 3)));
+    CHECK(r.status == 503 && r.body.find("\"device_lost\"") != std::string::npos && roundtrip(P, req(P, "GET", "/health")).body.find("\"device_lost\"") != std::string::npos,
+          "lost device: %d", r.status);
+    hooks::device_lost() = false;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA w;
@@ -2916,6 +2995,7 @@ int main(int argc, char** argv) {
     test_night_sampling();
     test_night_recipe();
     test_night_sessions();
+    test_night_metrics();
     {
         Fixture f(test_options());
         printf("server on 127.0.0.1:%d\n", f.port);

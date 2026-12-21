@@ -21,6 +21,10 @@
 //   GET  /api/sessions         named snapshots (A13): list; POST saves the engine's state, or renders and reads "messages"
 //   GET | DELETE /api/sessions/<name>   its sidecar / deletes it;  POST /api/sessions/<name>/load   restores it
 //   GET | DELETE /api/prompt-cache      the on-disk prompt cache (A14): index and totals / wipes it
+//   GET  /metrics              Prometheus text (A15): requests, tokens, tiers, queue, hooks::metrics()
+//   POST /api/admin/vram       {"mode":"normal"|"reduced"|"freed"[,"vram_gb":x]} (A16): an engine job calling
+//                              hooks::vram_ctl(); 501 when the slot is empty
+//   POST /api/admin/shutdown   {} -> 202 {"stopping":true}, then ApiOptions::on_shutdown; loopback clients only
 //   /api/<prefix>...           routes registered in hooks::routes() (src/server/hooks.h), after the built-in ones
 //
 // Loading (ApiOptions::start_loading): the server answers before the model is ready. Until set_ready(): /health says
@@ -160,6 +164,9 @@ struct Usage {
     std::string prompt_ids_hash, output_ids_hash;   // A12: FNV-1a 64 of the prompt / generated ids, 16 hex ("" = null)
     bool seed_known = false;             // A12: seed_used is the seed of the sampler that produced the answer (the
     unsigned long long seed_used = 0;    //      first request's on the state path of a continue)
+    // A15, filled by the generator (< 0 = not known)
+    double prompt_ms = -1, generation_ms = -1, tokens_per_second = -1;
+    bool prompt_cache_hit = false;
     int reproducible = -1;               // A12: -1 = the server decides from the request; 0 / 1 = the generator knows
 };
 
@@ -310,6 +317,8 @@ class Generator {
     // engine thread, as chat(): jobs. The sink is only used for cancelled() and counts().
     virtual void session_save(const SessionSave& q, TokenSink& sink, ApiReply& a) { (void)q; (void)sink; sessions_list(a); }
     virtual void session_load(const std::string& name, TokenSink& sink, ApiReply& a) { (void)name; (void)sink; sessions_list(a); }
+    // A15: tokens the conversation state holds now (any thread)
+    virtual int context_tokens() const { return 0; }
     // engine thread: a job has ended and no other one waits (A14 autosave)
     virtual void idle() {}
 };
@@ -327,6 +336,15 @@ struct ApiOptions {
     // "" = none; else a JSON object text sent as the "engine" member of /health. Called on I/O threads, concurrently
     // with the generator: it must only read data that is safe to read from any thread (atomics).
     std::function<std::string()> health_extra;
+    // A15: "" or Prometheus lines (each ending with '\n') added to /metrics; same rule as health_extra
+    std::function<std::string()> metrics_extra;
+    // A15: one JSON line per job (chat requests, also the refused ones, snapshots, memory mode); called on any thread,
+    // must not block. log_content adds the messages and the answer text.
+    std::function<void(std::string)> request_log;
+    bool log_content = false;
+    // A16: called on an I/O thread after the 202 of POST /api/admin/shutdown was sent; it must return at once and make
+    // another thread call stop(). Empty: 501.
+    std::function<void()> on_shutdown;
     // DNS-rebinding guard: with a loopback bind address, requests whose Host is not localhost / 127.0.0.1 / [::1] /
     // the bind address itself (any port) get 403. Off automatically for any other bind address.
     bool check_host = true;

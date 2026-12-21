@@ -24,6 +24,7 @@
 #include "model/session.h"
 #include "server/api.h"
 #include "server/hooks.h"
+#include "server/reqlog.h"
 #include "server/sessions.h"
 #include "tok/chat.h"
 #include "common/version.h"
@@ -283,7 +284,8 @@ static Args parse_args() {
                                                 "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
                                                 "version"};
     // api lane (1.2): the ops lane's sets hold these too
-    static const std::set<std::string> valued_api = {"data-dir", "sessions-gb", "prompt-cache-gb", "prompt-cache-min"};
+    static const std::set<std::string> valued_api = {"data-dir", "sessions-gb", "prompt-cache-gb", "prompt-cache-min", "request-log"};
+    static const std::set<std::string> flags_api = {"log-content"};
     int argc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);       // wide argv -> UTF-8
     if (!wargv) die("CommandLineToArgvW failed");
@@ -293,7 +295,7 @@ static Args parse_args() {
         if (i == 1 && s.rfind("--", 0) != 0) { a.cmd = s; continue; }
         if (s.rfind("--", 0) != 0) die("unexpected argument \"%s\"\n%s", s.c_str(), USAGE);
         std::string k = s.substr(2);
-        if (flags.count(k)) { a.kv[k] = "1"; continue; }
+        if (flags.count(k) || flags_api.count(k)) { a.kv[k] = "1"; continue; }
         if (!valued.count(k) && !valued_api.count(k)) die("unknown option --%s\n%s", k.c_str(), USAGE);
         if (i + 1 >= argc) die("option --%s needs a value", k.c_str());
         a.kv[k] = narrow(wargv[++i]);
@@ -3113,20 +3115,40 @@ struct LiveStats {
         vram_pub.store(vram_known, std::memory_order_relaxed);
         seq.store(q + 2, std::memory_order_release);
     }
+    // any thread: one consistent publication; false before the first one
+    bool read(u64 val[N], bool& vk) const {
+        for (int tries = 0;; tries++) {
+            const u64 q1 = seq.load(std::memory_order_acquire);
+            if (q1 == 0) return false;
+            if (q1 & 1) { if (tries > 1000) return false; std::this_thread::yield(); continue; }
+            for (int i = 0; i < N; i++) val[i] = v[i].load(std::memory_order_relaxed);
+            vk = vram_pub.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_relaxed) == q1) return true;
+            if (tries > 1000) return false;
+        }
+    }
+    // any thread: the tier counters of /metrics ("" without tiers or before the first publication)
+    std::string metrics() const {
+        u64 val[N];
+        bool vk = false;
+        if (!tiers || !read(val, vk)) return std::string();
+        std::string o;
+        auto one = [&](const char* name, const char* help, u64 n) {
+            o += strf("# HELP %s %s\n# TYPE %s counter\n%s %llu\n", name, help, name, name, (unsigned long long)n);
+        };
+        one("nc_expert_lookups_total", "Expert lookups", val[LOOKUPS]);
+        one("nc_vram_hits_total", "Expert lookups served from VRAM", val[VRAM_HITS]);
+        one("nc_ram_hits_total", "Expert lookups served from RAM", val[RAM_HITS]);
+        one("nc_ssd_loads_total", "Expert lookups that waited for the SSD", val[SSD_LOADS]);
+        one("nc_ssd_bytes_read_total", "Expert bytes read from the SSD", val[SSD_BYTES]);
+        return o;
+    }
     // any thread: the JSON object of /health "engine" ("" until the first publication)
     std::string json() const {
         u64 val[N];
         bool vk = false;
-        for (int tries = 0;; tries++) {
-            const u64 q1 = seq.load(std::memory_order_acquire);
-            if (q1 == 0) return std::string();
-            if (q1 & 1) { if (tries > 1000) return std::string(); std::this_thread::yield(); continue; }
-            for (int i = 0; i < N; i++) val[i] = v[i].load(std::memory_order_relaxed);
-            vk = vram_pub.load(std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (seq.load(std::memory_order_relaxed) == q1) break;
-            if (tries > 1000) return std::string();
-        }
+        if (!read(val, vk)) return std::string();
         std::string r = strf("{\"uptime_ms\":%llu,\"tokens_generated\":%llu", (unsigned long long)val[UPTIME], (unsigned long long)val[TOKENS]);
         if (tiers)
             r += strf(",\"expert_lookups\":%llu,\"vram_hits\":%llu,\"ram_hits\":%llu,\"ssd_loads\":%llu,\"ssd_bytes_read\":%llu,"
@@ -3573,6 +3595,7 @@ struct EngineGenerator : Generator {
         pub_last = last;
         pub_cut = cut;
     }
+    int context_tokens() const override { std::lock_guard<std::mutex> g(pub_mu); return (int)pub_held.size(); }
     bool can_tokenize() const override { return true; }
     void count_text(std::string_view t, std::vector<int>& ids) const override { ids.clear(); tok.encode(t, ids); }
     int vocab_size() const override { return tok.vocab_size; }
@@ -4078,6 +4101,10 @@ struct EngineGenerator : Generator {
         // usage.engine: exact figures of this answer (fields absent when not available: --provider direct has no tiers)
         u.engine_json = strf("{\"prompt_ms\":%.1f,\"generation_ms\":%.1f,\"tokens_per_second\":%.2f", s_pf * 1e3, s_gen * 1e3,
                              u.completion_tokens > 1 && s_gen > 0 ? (u.completion_tokens - 1) / s_gen : 0.0);
+        u.prompt_ms = s_pf * 1e3;
+        u.generation_ms = s_gen * 1e3;
+        u.tokens_per_second = u.completion_tokens > 1 && s_gen > 0 ? (u.completion_tokens - 1) / s_gen : 0.0;
+        u.prompt_cache_hit = pc_tokens > 0;
         if (vision_encoded_count > 0)
             u.engine_json += strf(",\"vision_ms\":%.1f,\"vision_images\":%d", vision_ms, vision_encoded_count);
         u.engine_json += ",\"ingest\":";
@@ -4183,6 +4210,18 @@ static void serve_load_failed() {           // atexit
     _exit(1);                                // the HTTP threads still run: no static destruction under them
 }
 
+// The GPU layer reports a lost device through hooks::device_lost(): the server answers 503 device_lost for 2 s, then the
+// process ends with exit code 3 (start.ps1 starts it again). The engine thread may hang in the driver by then.
+static void watch_device() {
+    std::thread([] {
+        while (!hooks::device_lost().load()) Sleep(200);
+        fprintf(stderr, "serve: the GPU is no longer available: stopping with exit code 3\n");
+        fflush(stderr);
+        Sleep(2000);
+        _exit(3);
+    }).detach();
+}
+
 static int cmd_serve(const Args& a) {
     fprintf(stderr, "nc %s (commit %s) serve\n", build_version().c_str(), build_commit().c_str());
     // bind address: loopback unless a non-loopback --host is asked for explicitly together with --allow-remote
@@ -4220,6 +4259,7 @@ static int cmd_serve(const Args& a) {
     Tekken tok;
     EngineGenerator gen(s, tok, a.str("model-name", "mistral-5-nano"));
     gen.default_max = default_max;
+    RequestLog reqlog;                            // A15; outlives the server
     LiveStats live;                               // /health "engine" ("" until the first publication)
     BuildIdentity bid;
     bid.kv = a.str("kv", kDefaultKv);
@@ -4228,6 +4268,8 @@ static int cmd_serve(const Args& a) {
     o.version_json = build_json(bid);
     o.page_html = std::move(page);
     o.health_extra = [&live] { return live.json(); };
+    o.metrics_extra = [&live] { return live.metrics(); };
+    o.on_shutdown = [] { std::thread(stop_server).detach(); };       // stop() joins the I/O threads: not on one of them
     o.http.bind = host;
     o.http.port = port;
     o.http.max_body_bytes = (size_t)64 << 20;     // 64 MiB for multi-image base64 chat payloads and file uploads
@@ -4249,6 +4291,16 @@ static int cmd_serve(const Args& a) {
         if (cmin < 2) die("serve: --prompt-cache-min must be >= 2");
         gen.snaps.open(data + "\\sessions", (u64)(sgb * 1073741824.0));
         gen.cache.open(data + "\\prompt-cache", (u64)(cgb * 1073741824.0), cmin);
+        // A15 request log: counts, times and hashes, one line per job; text only with --log-content
+        const std::string rl = a.str("request-log", data + "\\logs\\requests.jsonl");
+        if (!http::iequals(rl, "off")) {
+            if (const std::string e = reqlog.open(rl); e.empty()) {
+                o.request_log = [&reqlog](std::string l) { reqlog.write(std::move(l)); };
+                o.log_content = a.has("log-content");
+                if (o.log_content) fprintf(stderr, "serve: --log-content: the request log holds the text of the conversations\n");
+            } else if (a.has("request-log")) die("serve: --request-log: %s", e.c_str());
+            else fprintf(stderr, "warning: no request log: %s\n", e.c_str());
+        }
         std::string wd = a.str("workspace-dir");
         if (wd.empty()) wd = data + "\\workspace";
         if (!http::iequals(wd, "off") && !http::iequals(wd, "none")) o.workspace_dir = wd;
@@ -4288,12 +4340,13 @@ static int cmd_serve(const Args& a) {
     bid = build_identity_of(s);
     { std::lock_guard<std::mutex> g(gen.pub_mu); gen.build = build_json(bid); }      // constant from here on
     g_serve_loading = false;
-    srv.set_ready(build_json(bid), system_fingerprint(bid));
-    hooks::set_load("ready", 1);
     {
-        std::lock_guard<std::mutex> g(g_srv_mu);
+        std::lock_guard<std::mutex> g(g_srv_mu);      // before set_ready(): POST /api/admin/shutdown needs it
         g_srv = &srv;
     }
+    srv.set_ready(build_json(bid), system_fingerprint(bid));
+    hooks::set_load("ready", 1);
+    watch_device();
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     // the line starts with "serve: http" (scripts wait for it); the product names itself after the address
     fprintf(stderr, "serve: http://%s:%d/ (ChonkStream; model %s, context %d, queue %d%s%s%s)\n", host.c_str(), srv.port(), gen.id.c_str(),

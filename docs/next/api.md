@@ -1,6 +1,55 @@
 # nc serve and the API: what is new in 1.2 (api lane)
 
-This file lists the server and API features added for 1.2. A later step folds it into the main documents.
+This file lists the server and API features added for 1.2. A later step folds it into the main documents. Each table
+entry has its details in a section below.
+
+### Routes
+
+| route | what it does |
+|---|---|
+| `GET /health` | state, load progress, version, features, engine statistics (no key needed) |
+| `GET /metrics` | the same counters for Prometheus |
+| `GET /v1/models` | the model, with `context_length`, `vision`, `system_fingerprint` |
+| `POST /v1/chat/completions` | chat; the new fields are in the next table |
+| `POST /v1/tokenize`, `POST /v1/detokenize` | exact token counts of a text or a whole conversation; ids to text |
+| `GET /v1/requests`, `POST /v1/requests/<id>/cancel` | the running and waiting jobs; cancel one |
+| `/api/sessions`, `/api/sessions/<name>`, `/api/sessions/<name>/load` | named snapshots |
+| `GET`, `DELETE /api/prompt-cache` | list or wipe the prompt cache on the disk |
+| `POST /api/admin/vram`, `POST /api/admin/shutdown` | game mode; stop the server |
+
+With `--api-key`, every route under `/v1/` and `/api/`, and `/metrics`, needs `Authorization: Bearer <key>`. A POST or PUT
+body must be `application/json`.
+
+### New fields of `POST /v1/chat/completions`
+
+| field | meaning | changes the tokens |
+|---|---|---|
+| `tools`, `tool_choice` `"auto"` or `"none"`, role `tool` | tool calling | the tools are part of the prompt; `"none"` bans calls |
+| `stop` | up to 4 stop strings | no, it ends the answer earlier |
+| `logprobs`, `top_logprobs` | log probabilities | no |
+| `presence_penalty`, `frequency_penalty`, `logit_bias` | penalties and biases | yes |
+| `max_reasoning_tokens` | thinking budget | yes, once the budget is reached |
+| `include_reasoning` | `false`: the reasoning is not sent | no |
+| `continue` | goes on with a cut answer | not on the `state` path |
+| `session` | starts from a snapshot | no |
+| `save_prompt_state` | keeps the state after the prompt | no |
+| `stream_options.include_progress` | progress comments while the prompt is read | no |
+
+New in every answer: `system_fingerprint`, `recipe`, the header `X-Request-Id`. A request that uses none of the fields above
+gets the tokens of 1.1.0.
+
+### New options of `nc serve`
+
+| option | default | meaning |
+|---|---|---|
+| `--data-dir DIR` | `data` in the ChonkStream folder | workspace, snapshots, prompt cache and logs |
+| `--sessions-gb N` | 64 | quota of the snapshots; 0 = off |
+| `--prompt-cache-gb N` | 0 = off | quota of the prompt cache |
+| `--prompt-cache-min T` | 4096 | the smallest state worth keeping, in tokens |
+| `--request-log FILE\|off` | `<data>\logs\requests.jsonl` | one line per request, without its text |
+| `--log-content` | off | also writes the text into the request log |
+
+`nc --version` works without a command.
 
 ## Version and build identity
 
@@ -82,7 +131,8 @@ model is ready.
 
   `header` is the BOS token and the settings block; `system`, `tools` and each message count their control tokens.
   `reusable_tokens` is the number of tokens the engine holds now that a chat request with these messages would not
-  compute again (0 when it would start from scratch). `cache_hit_tokens` is 0 (there is no prompt cache yet).
+  compute again (0 when it would start from scratch). `cache_hit_tokens` is the length of the longest state
+  in the prompt cache on the disk that the request extends (0 when the cache is off).
 
 `POST /v1/detokenize` `{"ids":[1,22,333],"keep_special":false}` -> `{"object":"detokenize","text":"..."}` (valid UTF-8).
 An id outside the vocabulary gives 400 with param `ids`.
@@ -211,9 +261,6 @@ conversation is not computed again:
 ### Decisions
 - `stop_reason` appears only for requests that sent stop strings, so that 1.1.0 clients and tests see unchanged
   bodies.
-- The contract's automatic `save_prompt_state` after a stop (prompt cache) is not done yet: the on-disk prompt cache
-  belongs to a later stage (A14). That stage should save the prompt state when `stop` is set and the prompt has at
-  least `--prompt-cache-min` tokens.
 - Tokens of tool calls get no logprob entry (the contract names only the two text channels).
 - The penalty is subtracted first and the bias added second, as two float operations. The contract's formula is the
   same up to float rounding order.
@@ -346,3 +393,58 @@ not cached; `done` is an estimate during a layer-major pass. `ingested_tokens` o
   rendered path.
 - An autosave that has begun is finished before the next request starts (about a second per GB on a fast SSD).
 - `index.json` entries also have `build`, `conv` and `n_msgs`.
+## Metrics, request log, admin routes
+
+### `GET /metrics`
+Prometheus text format (`text/plain; version=0.0.4`). It also answers while the model loads. Nothing is sent anywhere: a
+program on this machine has to ask.
+
+- Counters, from the start of the server: `nc_requests_total{outcome="completed"|"cancelled"|"rejected_busy"|"errors"}` (chat
+  requests), `nc_prompt_tokens_total` (cached ones included), `nc_cached_tokens_total`, `nc_generated_tokens_total`
+  (reasoning included), `nc_reasoning_tokens_total`, `nc_prompt_cache_hits_total`, and for the experts
+  `nc_expert_lookups_total`, `nc_vram_hits_total`, `nc_ram_hits_total`, `nc_ssd_loads_total`, `nc_ssd_bytes_read_total`.
+- Gauges: `nc_busy`, `nc_queue_depth`, `nc_context_tokens` (the conversation the engine holds, not the limit),
+  `nc_uptime_seconds` and `nc_info{version,commit,system_fingerprint} 1`.
+- Other parts of the server add their own lines (GPU temperature and power, memory mode).
+- The token counters move when a job ends; the expert counters move during an answer.
+
+### Request log
+`<data>\logs\requests.jsonl` gets one JSON line when a job ends. `--request-log FILE` moves it, `--request-log off` turns it off.
+
+```json
+{"ts":1766300000.123,"id":"chatcmpl-...","kind":"chat","outcome":"completed","status":200,"finish_reason":"stop",
+ "prompt_tokens":54,"cached_tokens":0,"completion_tokens":500,"reasoning_tokens":420,"prompt_ms":1317.6,"generation_ms":9228.0,
+ "tokens_per_second":54.07,"effort":"high","seed":101,"prompt_ids_hash":"...","output_ids_hash":"...","system_fingerprint":"nc-..."}
+```
+
+- **It holds no text**: only counts, times and hashes. `--log-content` adds `messages` (images as hash, type and size) and
+  `content`. The file then holds your conversations in clear text, and the server says so when it starts.
+- At 16 MB the file becomes `requests.jsonl.1`, the older ones move up. 5 files are kept in all.
+- `kind` is `chat`, `session_save`, `session_load` or `vram`. `outcome` is as in `/metrics`. Refused requests are logged too, with
+  the error `code`; requests refused because the model was still loading are not.
+- `status` is the HTTP status that was sent, so a stream that failed later has 200 with a `code`. 499 means that the client
+  had left. Values that are not known are null.
+- The file is written by a thread of its own: a slow disk does not slow down an answer.
+
+### `POST /api/admin/vram` (game mode)
+`{"mode":"reduced","vram_gb":4}`, `{"mode":"freed"}` or `{"mode":"normal"}`. The change is a job: it waits for the running
+answer, then the reply is `{"vram":{...}}` with the member of `/health`. 409 `vram_mode_failed` with the reason when the engine
+cannot do it, 501 `not_implemented` when this build has no game mode.
+
+### `POST /api/admin/shutdown`
+`{}` answers 202 `{"stopping":true}`. The running answer is cancelled, the usage statistics are saved and the process ends with
+exit code 0. Only a client on this machine may do it (403 otherwise), also with `--allow-remote`.
+
+### When the GPU is lost
+`/health` says `device_lost`, running and new requests fail with 503 `device_lost` (an error event on a stream that has started),
+and after 2 s the process ends with exit code 3, so that a start script can start it again.
+
+### Decisions
+- Memory-mode changes that the engine asks for itself (automatic game mode) go to the front of the queue, replace an earlier
+  one that has not started, and do not use up a place of `--queue`.
+- The admin routes need a JSON body (`{}` at least) and refuse requests from another web site, so that a page in the browser
+  cannot stop the server.
+- If the default log file cannot be opened, the server starts without a log and prints a warning. With an explicit
+  `--request-log` it is an error.
+- The tokens of a job that was cancelled are counted as far as it got.
+- Requests refused while loading count as `errors` in `/metrics`.

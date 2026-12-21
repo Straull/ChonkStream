@@ -43,6 +43,7 @@ std::vector<DirFile> list_dir(const std::string& dir) {
     FindClose(h);
     return out;
 }
+} // namespace
 bool make_dirs(const std::string& dir) {
     const std::wstring w = widen_path(dir);
     for (size_t i = 3; i <= w.size(); i++)
@@ -50,6 +51,7 @@ bool make_dirs(const std::string& dir) {
     const DWORD a = GetFileAttributesW(w.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
+namespace {
 // true when the file is gone afterwards
 bool erase_file(const std::string& path) {
     return DeleteFileW(widen_path(path).c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
@@ -77,6 +79,7 @@ void calls_parse(const Json* v, std::vector<ToolCall>& out) {
         if (const Json* f = v->at(i).find("function")) out.push_back({str_of(*f, "name"), str_of(*f, "arguments")});
 }
 
+} // namespace
 void messages_json(std::string& o, const std::vector<ChatMessage>& msgs) {
     o += "[";
     for (size_t i = 0; i < msgs.size(); i++) {
@@ -101,6 +104,7 @@ void messages_json(std::string& o, const std::vector<ChatMessage>& msgs) {
     }
     o += "]";
 }
+namespace {
 void messages_parse(const Json& v, std::vector<ChatMessage>& out) {
     for (size_t i = 0; v.is_array() && i < v.size(); i++) {
         const Json& x = v.at(i);
