@@ -1694,6 +1694,235 @@ extern "C" __global__ void sh_mv_b4(const unsigned char* __restrict__ A, const u
                                     const u32* __restrict__ XP, const u32* __restrict__ XE,
                                     const float* __restrict__ x, float* __restrict__ y,
                                     int rows, int nb, int cols, int rb_a, int rb_b) { sh_mv_b_impl<4>(A, B, XP, XE, x, y, rows, nb, cols, rb_a, rb_b); }
+
+// ---- Fast draft argmax (Pass 1 only + online softmax max probability)
+__device__ __forceinline__ bool sh_better(float v1, int i1, float v2, int i2) {
+    if (i2 < 0) return i1 >= 0;
+    if (i1 < 0) return false;
+    bool n1 = v1 != v1, n2 = v2 != v2;
+    if (n1 != n2) return n1;
+    if (!n1 && v1 != v2) return v1 > v2;
+    return i1 < i2;
+}
+extern "C" __global__ void sh_pass1_argmax(const unsigned char* __restrict__ A, const float* __restrict__ x,
+                                           float* __restrict__ pv, int* __restrict__ pi, float* __restrict__ ps,
+                                           int rows, int nb, int cols, int rb_a) {
+    extern __shared__ float red[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const bool active = tid < nb;
+    float xr[32];
+    if (active) {
+        const float4* xp = (const float4*)(x + 32 * tid);
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            xr[4 * i] = v.x; xr[4 * i + 1] = v.y; xr[4 * i + 2] = v.z; xr[4 * i + 3] = v.w;
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) xr[i] = 0.0f;
+    }
+    const int r0 = blockIdx.x * R1;
+    const int rn = min(R1, rows - r0);
+    const unsigned char* Wa = A + 32 * tid;
+    const unsigned char* We = A + cols + tid;
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wa[RU1], wb[RU1]; u32 we[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t off = (size_t)(r0 + min(rl + u, rn - 1)) * (size_t)rb_a;
+                wa[u] = *(const uint4*)(Wa + off);
+                wb[u] = *(const uint4*)(Wa + off + 16);
+                we[u] = We[off];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float v = 0.0f;
+            if (active) {
+                float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+                const u32 Eb = we[u] << 23;
+                const bool hx = has_ex4(wa[u].x) || has_ex4(wa[u].y) || has_ex4(wa[u].z) || has_ex4(wa[u].w) ||
+                                has_ex4(wb[u].x) || has_ex4(wb[u].y) || has_ex4(wb[u].z) || has_ex4(wb[u].w);
+                if (hx) SH_BLKC(dec_c_safe, wa[u], wb[u])
+                else SH_BLKC(dec_c_fast, wa[u], wb[u])
+                v = (p0 + p1) + (p2 + p3);
+            }
+            v = wsum(v);
+            if (lane == 0 && rl + u < rn) red[(rl + u) * nw + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = 0.0f;
+        int bi = -1;
+        float vals[R1];
+        for (int r = 0; r < rn; ++r) {
+            float t = 0.0f;
+            for (int k = 0; k < nw; ++k) t += red[r * nw + k];
+            vals[r] = t;
+            if (sh_better(t, r0 + r, bv, bi)) { bv = t; bi = r0 + r; }
+        }
+        float bs = 0.0f;
+        if (isfinite(bv)) {
+            for (int r = 0; r < rn; ++r) bs += expf(vals[r] - bv);
+        }
+        pv[blockIdx.x] = bv;
+        pi[blockIdx.x] = bi;
+        ps[blockIdx.x] = bs;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) sh_amax_reduce(const float* __restrict__ pv, const int* __restrict__ pi,
+                                                                 const float* __restrict__ ps, int m, int* __restrict__ out3) {
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    __shared__ float ss[256];
+    __shared__ float sM;
+    const int t = threadIdx.x;
+    float bv = 0.0f; int bi = -1;
+    for (int i = t; i < m; i += 256)
+        if (sh_better(pv[i], pi[i], bv, bi)) { bv = pv[i]; bi = pi[i]; }
+    sv[t] = bv; si[t] = bi;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s && sh_better(sv[t + s], si[t + s], sv[t], si[t])) { sv[t] = sv[t + s]; si[t] = si[t + s]; }
+        __syncthreads();
+    }
+    if (t == 0) { sM = sv[0]; out3[0] = si[0]; out3[1] = __float_as_int(sv[0]); }
+    __syncthreads();
+    const float M = sM;
+    float acc = 0.0f;
+    if (isfinite(M)) {
+        for (int i = t; i < m; i += 256) {
+            const float vi = pv[i];
+            if (isfinite(vi)) acc += ps[i] * expf(vi - M);
+        }
+    }
+    ss[t] = acc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) ss[t] += ss[t + s];
+        __syncthreads();
+    }
+    if (t == 0) {
+        const float prob = (isfinite(M) && ss[0] > 0.0f) ? (1.0f / ss[0]) : 0.0f;
+        out3[2] = __float_as_int(prob);
+    }
+}
+
+// ---- 4-bit symmetric draft head kernels
+__device__ __forceinline__ float dh4_bf16(unsigned short h) {
+    return __uint_as_float((unsigned int)h << 16);
+}
+__device__ __forceinline__ float dh4_dot32(uint4 wq, float s, const float* xr) {
+    float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+    const unsigned ws[4] = {wq.x, wq.y, wq.z, wq.w};
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const unsigned w = ws[g];
+        const int o = g * 8;
+        p0 = fmaf((float)((int)((w      ) & 15u) - 8), xr[o + 0], p0);
+        p1 = fmaf((float)((int)((w >>  4) & 15u) - 8), xr[o + 1], p1);
+        p2 = fmaf((float)((int)((w >>  8) & 15u) - 8), xr[o + 2], p2);
+        p3 = fmaf((float)((int)((w >> 12) & 15u) - 8), xr[o + 3], p3);
+        p0 = fmaf((float)((int)((w >> 16) & 15u) - 8), xr[o + 4], p0);
+        p1 = fmaf((float)((int)((w >> 20) & 15u) - 8), xr[o + 5], p1);
+        p2 = fmaf((float)((int)((w >> 24) & 15u) - 8), xr[o + 6], p2);
+        p3 = fmaf((float)((int)((w >> 28) & 15u) - 8), xr[o + 7], p3);
+    }
+    return ((p0 + p1) + (p2 + p3)) * s;
+}
+extern "C" __global__ void dh4_argmax(const unsigned char* __restrict__ Q, const unsigned short* __restrict__ S,
+                                      const float* __restrict__ x, float* __restrict__ pv, int* __restrict__ pi,
+                                      float* __restrict__ ps, int rows, int nb, int q_rb) {
+    extern __shared__ float red[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const bool active = tid < nb;
+    float xr[32];
+    if (active) {
+        const float4* xp = (const float4*)(x + 32 * tid);
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            xr[4 * i] = v.x; xr[4 * i + 1] = v.y; xr[4 * i + 2] = v.z; xr[4 * i + 3] = v.w;
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) xr[i] = 0.0f;
+    }
+    const int r0 = blockIdx.x * R1;
+    const int rn = min(R1, rows - r0);
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wq[RU1]; unsigned short sb[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t rr = (size_t)(r0 + min(rl + u, rn - 1));
+                wq[u] = *(const uint4*)(Q + rr * (size_t)q_rb + 16 * tid);
+                sb[u] = S[rr * (size_t)nb + tid];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float v = active ? dh4_dot32(wq[u], dh4_bf16(sb[u]), xr) : 0.0f;
+            v = wsum(v);
+            if (lane == 0 && rl + u < rn) red[(rl + u) * nw + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = 0.0f;
+        int bi = -1;
+        float vals[R1];
+        for (int r = 0; r < rn; ++r) {
+            float t = 0.0f;
+            for (int k = 0; k < nw; ++k) t += red[r * nw + k];
+            vals[r] = t;
+            if (sh_better(t, r0 + r, bv, bi)) { bv = t; bi = r0 + r; }
+        }
+        float bs = 0.0f;
+        if (isfinite(bv)) {
+            for (int r = 0; r < rn; ++r) bs += expf(vals[r] - bv);
+        }
+        pv[blockIdx.x] = bv;
+        pi[blockIdx.x] = bi;
+        ps[blockIdx.x] = bs;
+    }
+}
+extern "C" __global__ void dh4_mv(const unsigned char* __restrict__ Q, const unsigned short* __restrict__ S,
+                                  const float* __restrict__ x, float* __restrict__ y,
+                                  int rows, int nb, int q_rb) {
+    extern __shared__ float red[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const bool active = tid < nb;
+    float xr[32];
+    if (active) {
+        const float4* xp = (const float4*)(x + 32 * tid);
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            xr[4 * i] = v.x; xr[4 * i + 1] = v.y; xr[4 * i + 2] = v.z; xr[4 * i + 3] = v.w;
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) xr[i] = 0.0f;
+    }
+    const int r0 = blockIdx.x * R1;
+    const int rn = min(R1, rows - r0);
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wq[RU1]; unsigned short sb[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t rr = (size_t)(r0 + min(rl + u, rn - 1));
+                wq[u] = *(const uint4*)(Q + rr * (size_t)q_rb + 16 * tid);
+                sb[u] = S[rr * (size_t)nb + tid];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float v = active ? dh4_dot32(wq[u], dh4_bf16(sb[u]), xr) : 0.0f;
+            v = wsum(v);
+            if (lane == 0 && rl + u < rn) red[(rl + u) * nw + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < rn) {
+        float t = 0.0f;
+        for (int k = 0; k < nw; ++k) t += red[tid * nw + k];
+        y[r0 + tid] = t;
+    }
+}
 )KS";
 
 static constexpr u32 kShMaxSurv = 16384u;
@@ -1707,13 +1936,16 @@ struct SplitHead {
     dptr dA = 0, dB = 0, dTab = 0, dEnt = 0, dEps = 0;
     dptr dHi = 0, dPmax = 0, dCnt = 0, dStage = 0, dSurvIds = 0, dSurvVal = 0, dSurvN = 0;
     mutable dptr dHiB = 0, dPmaxB = 0;
+    mutable dptr dDraftV = 0, dDraftI = 0, dDraftS = 0;
     Fn f_p1 = nullptr, f_flt = nullptr, f_fltd = nullptr, f_gat = nullptr, f_p2 = nullptr, f_mv = nullptr, f_fin = nullptr, f_find = nullptr;
     Fn f_p1b[3] = {}, f_mvb[3] = {};
+    Fn f_p1am = nullptr, f_amred = nullptr;
 };
 
 static SplitHead* g_sh_fns_holder = nullptr;
 static Fn g_sh_p1 = nullptr, g_sh_flt = nullptr, g_sh_fltd = nullptr, g_sh_gat = nullptr, g_sh_p2 = nullptr, g_sh_mv = nullptr, g_sh_fin = nullptr, g_sh_find = nullptr;
 static Fn g_sh_p1b[3] = {}, g_sh_mvb[3] = {};
+static Fn g_sh_p1am = nullptr, g_sh_amred = nullptr, g_dh4_am = nullptr, g_dh4_mv = nullptr;
 static void sh_compile() {
     if (g_sh_p1) return;
     Module* m = compile("split_head", SPLIT_HEAD_SRC, {strf("R1=%d", kShR1), strf("RU1=%d", kShRU1)});
@@ -1727,6 +1959,10 @@ static void sh_compile() {
     g_sh_find = function(m, "sh_finalize_dyn");
     g_sh_p1b[0] = function(m, "sh_pass1_b2"); g_sh_p1b[1] = function(m, "sh_pass1_b3"); g_sh_p1b[2] = function(m, "sh_pass1_b4");
     g_sh_mvb[0] = function(m, "sh_mv_b2");    g_sh_mvb[1] = function(m, "sh_mv_b3");    g_sh_mvb[2] = function(m, "sh_mv_b4");
+    g_sh_p1am = function(m, "sh_pass1_argmax");
+    g_sh_amred = function(m, "sh_amax_reduce");
+    g_dh4_am = function(m, "dh4_argmax");
+    g_dh4_mv = function(m, "dh4_mv");
     (void)g_sh_fns_holder;
 }
 
@@ -1883,13 +2119,15 @@ SplitHead* split_head_upload(const HostMat& h) {
     sh->dSurvN = alloc(16);
     sh->f_p1 = g_sh_p1; sh->f_flt = g_sh_flt; sh->f_fltd = g_sh_fltd; sh->f_gat = g_sh_gat;
     sh->f_p2 = g_sh_p2; sh->f_mv = g_sh_mv; sh->f_fin = g_sh_fin; sh->f_find = g_sh_find;
+    sh->f_p1am = g_sh_p1am; sh->f_amred = g_sh_amred;
     for (int i = 0; i < 3; i++) { sh->f_p1b[i] = g_sh_p1b[i]; sh->f_mvb[i] = g_sh_mvb[i]; }
     return sh;
 }
 
 void split_head_release(SplitHead* sh) {
     if (!sh) return;
-    for (dptr p : {sh->dA, sh->dB, sh->dTab, sh->dEps, sh->dHi, sh->dPmax, sh->dHiB, sh->dPmaxB, sh->dCnt, sh->dStage, sh->dSurvIds, sh->dSurvVal, sh->dSurvN})
+    for (dptr p : {sh->dA, sh->dB, sh->dTab, sh->dEps, sh->dHi, sh->dPmax, sh->dHiB, sh->dPmaxB, sh->dDraftV, sh->dDraftI, sh->dDraftS,
+                   sh->dCnt, sh->dStage, sh->dSurvIds, sh->dSurvVal, sh->dSurvN})
         if (p) release(p);
     delete sh;
 }
@@ -1997,6 +2235,148 @@ void split_head_cands_batch(const SplitHead* sh, dptr x, int B, f32 delta, const
         void* a3[] = {(void*)&sh->dSurvIds, (void*)&sh->dSurvVal, (void*)&sh->dSurvN, &delta, &out_b, &cap};
         launch(sh->f_fin, 1u, 1, 1, 256u, 1, 1, 0, a3);
     }
+}
+
+void split_head_draft_argmax(const SplitHead* sh, dptr x, dptr out3) {
+    if (!sh || !x || !out3) die("split_head_draft_argmax: null pointer");
+    if (x & 15) die("split_head_draft_argmax: x not 16-byte aligned");
+    if (!sh->dDraftV) {
+        sh->dDraftV = alloc((size_t)sh->grid1 * 4);
+        sh->dDraftI = alloc((size_t)sh->grid1 * 4);
+        sh->dDraftS = alloc((size_t)sh->grid1 * 4);
+    }
+    const u32 nw = sh->T / 32;
+    const u32 shmem = 4u * (u32)kShR1 * nw;
+    int m = (int)sh->grid1;
+    void* a1[] = {(void*)&sh->dA, &x, (void*)&sh->dDraftV, (void*)&sh->dDraftI, (void*)&sh->dDraftS,
+                  (void*)&sh->rows, (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a};
+    launch(sh->f_p1am, sh->grid1, 1, 1, sh->T, 1, 1, shmem, a1);
+    void* a2[] = {(void*)&sh->dDraftV, (void*)&sh->dDraftI, (void*)&sh->dDraftS, &m, &out3};
+    launch(sh->f_amred, 1u, 1, 1, 256u, 1, 1, 0, a2);
+}
+
+// ---- 4-bit symmetric draft head
+struct DraftHead4 {
+    int rows = 0, cols = 0, nb = 0, q_rb = 0;
+    u32 T = 0, grid = 0;
+    size_t vram = 0;
+    dptr dQ = 0, dS = 0, dPv = 0, dPi = 0, dPs = 0;
+    Fn f_am = nullptr, f_mv = nullptr, f_red = nullptr;
+};
+
+DraftHead4* draft_head4_create(int rows, int cols) {
+    if (rows < 1 || cols < 32 || (cols % 32) != 0 || cols > 32768)
+        die("draft_head4_create: invalid shape %dx%d", rows, cols);
+    sh_compile();
+    DraftHead4* dh = new DraftHead4;
+    dh->rows = rows;
+    dh->cols = cols;
+    dh->nb = cols / 32;
+    dh->q_rb = cols / 2; // multiple of 16 bytes since cols % 32 == 0
+    dh->T = (u32)((dh->nb + 31) / 32 * 32);
+    dh->grid = (u32)((rows + kShR1 - 1) / kShR1);
+    const size_t q_bytes = (size_t)rows * (size_t)dh->q_rb;
+    const size_t s_bytes = (size_t)rows * (size_t)dh->nb * 2;
+    const size_t p_bytes = (size_t)dh->grid * 4;
+    dh->dQ = alloc(q_bytes);
+    dh->dS = alloc(s_bytes);
+    dh->dPv = alloc(p_bytes);
+    dh->dPi = alloc(p_bytes);
+    dh->dPs = alloc(p_bytes);
+    dh->vram = q_bytes + s_bytes + 3 * p_bytes;
+    dh->f_am = g_dh4_am;
+    dh->f_mv = g_dh4_mv;
+    dh->f_red = g_sh_amred;
+    return dh;
+}
+
+void draft_head4_upload_chunk(DraftHead4* dh, int row0, int nrows, const u16* w_bf16) {
+    if (!dh || !w_bf16) die("draft_head4_upload_chunk: null pointer");
+    if (row0 < 0 || nrows < 0 || row0 + nrows > dh->rows) die("draft_head4_upload_chunk: range [%d,+%d) out of %d", row0, nrows, dh->rows);
+    if (nrows == 0) return;
+    const int nb = dh->nb, cols = dh->cols, q_rb = dh->q_rb;
+    std::vector<u8> qbuf((size_t)nrows * (size_t)q_rb);
+    std::vector<u16> sbuf((size_t)nrows * (size_t)nb);
+    const int nt = host_threads();
+    par_ranges(nrows, nt, [&](int, int r0, int r1) {
+        for (int r = r0; r < r1; r++) {
+            const u16* src = w_bf16 + (size_t)r * (size_t)cols;
+            u8* qd = qbuf.data() + (size_t)r * (size_t)q_rb;
+            u16* sd = sbuf.data() + (size_t)r * (size_t)nb;
+            for (int j = 0; j < nb; j++) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int k = 0; k < 32; k++) {
+                    const u32 bits = (u32)src[32 * j + k] << 16;
+                    float v;
+                    memcpy(&v, &bits, 4);
+                    if (!std::isfinite(v)) v = 0.0f;
+                    vals[k] = v;
+                    const float av = std::fabs(v);
+                    if (av > amax) amax = av;
+                }
+                const float s_raw = amax > 0.0f ? amax / 7.0f : 0.0f;
+                u32 sb;
+                memcpy(&sb, &s_raw, 4);
+                sb = (sb + 0x7FFFu + ((sb >> 16) & 1u)) & 0xFFFF0000u; // round-to-nearest-even BF16
+                float s;
+                memcpy(&s, &sb, 4);
+                sd[j] = (u16)(sb >> 16);
+                const float inv_s = s > 0.0f ? (1.0f / s) : 0.0f;
+                u8* qout = qd + 16 * j;
+                for (int k = 0; k < 32; k += 2) {
+                    auto q4 = [&](float v) -> u8 {
+                        if (inv_s == 0.0f) return 8u;
+                        int q = (int)std::lrintf(v * inv_s);
+                        if (q < -7) q = -7;
+                        if (q > 7) q = 7;
+                        return (u8)(q + 8);
+                    };
+                    qout[k >> 1] = (u8)(q4(vals[k]) | (q4(vals[k + 1]) << 4));
+                }
+            }
+        }
+    });
+    upload(dh->dQ + (dptr)((size_t)row0 * (size_t)q_rb), qbuf.data(), qbuf.size());
+    upload(dh->dS + (dptr)((size_t)row0 * (size_t)nb * 2), sbuf.data(), sbuf.size() * 2);
+}
+
+DraftHead4* draft_head4_upload_bf16(const u16* w_bf16, int rows, int cols) {
+    DraftHead4* dh = draft_head4_create(rows, cols);
+    draft_head4_upload_chunk(dh, 0, rows, w_bf16);
+    return dh;
+}
+
+void draft_head4_release(DraftHead4* dh) {
+    if (!dh) return;
+    for (dptr p : {dh->dQ, dh->dS, dh->dPv, dh->dPi, dh->dPs})
+        if (p) release(p);
+    delete dh;
+}
+
+size_t draft_head4_vram_bytes(const DraftHead4* dh) { return dh ? dh->vram : 0; }
+int draft_head4_rows(const DraftHead4* dh) { return dh ? dh->rows : 0; }
+
+void draft_head4_argmax(const DraftHead4* dh, dptr x, dptr out3) {
+    if (!dh || !x || !out3) die("draft_head4_argmax: null pointer");
+    if (x & 15) die("draft_head4_argmax: x not 16-byte aligned");
+    const u32 nw = dh->T / 32;
+    const u32 shmem = 4u * (u32)kShR1 * nw;
+    int m = (int)dh->grid;
+    void* a1[] = {(void*)&dh->dQ, (void*)&dh->dS, &x, (void*)&dh->dPv, (void*)&dh->dPi, (void*)&dh->dPs,
+                  (void*)&dh->rows, (void*)&dh->nb, (void*)&dh->q_rb};
+    launch(dh->f_am, dh->grid, 1, 1, dh->T, 1, 1, shmem, a1);
+    void* a2[] = {(void*)&dh->dPv, (void*)&dh->dPi, (void*)&dh->dPs, &m, &out3};
+    launch(dh->f_red, 1u, 1, 1, 256u, 1, 1, 0, a2);
+}
+
+void draft_head4_mv(const DraftHead4* dh, dptr x, dptr y) {
+    if (!dh || !x || !y) die("draft_head4_mv: null pointer");
+    if (x & 15) die("draft_head4_mv: x not 16-byte aligned");
+    const u32 nw = dh->T / 32;
+    const u32 shmem = 4u * (u32)kShR1 * nw;
+    void* a1[] = {(void*)&dh->dQ, (void*)&dh->dS, &x, &y, (void*)&dh->rows, (void*)&dh->nb, (void*)&dh->q_rb};
+    launch(dh->f_mv, dh->grid, 1, 1, dh->T, 1, 1, shmem, a1);
 }
 
 } // namespace nc::gpu

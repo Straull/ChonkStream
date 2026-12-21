@@ -46,6 +46,8 @@
 
 namespace nc {
 
+enum class MtpHeadKind { FULL, SPLIT, INT4, SHORT64K };
+
 struct MtpOptions {
     int max_ctx = 4096;        // MTP cache capacity in slots (one per trunk position); same meaning as EngineOptions::max_ctx
     bool kv_fp8 = false;       // FP8 K / V / indexer-key cache (AttOpts::fp8; ncref --kv fp8 applies it to the head too)
@@ -55,6 +57,9 @@ struct MtpOptions {
     bool trace = false;        // record the intermediates of every step (adds downloads; validation only)
     bool flush = true;         // flush the driver queue before the provider's CPU work (as the engine does)
     bool verbose = false;
+    MtpHeadKind head_kind = MtpHeadKind::FULL; // Phase 3.4: draft unembedding mode (FULL, SPLIT, INT4, SHORT64K)
+    int sched = 1;             // 1 = Schedule D (host-mapped, overlapping mixer+shared), 0 = old
+    bool rank_sum = true;      // canonical rank-order sum when provider supports ranked()
 };
 
 enum MtpPhase {
@@ -88,7 +93,8 @@ class MtpHead {
     // tests upload their own from load_head) — not owned, must outlive the head. prov: evaluates the head's routed
     // experts with moe_ord = cfg.n_moe (global ids n_moe * n_experts + e); not owned. slab: where the provider's GPU
     // pairs live (the engine's slab; may be null if the provider never returns GPU pairs).
-    MtpHead(const Checkpoint& ck, const gpu::Mat& out, ExpertProvider* prov, gpu::ExpertSlab* slab, const MtpOptions& opt = {});
+    MtpHead(const Checkpoint& ck, const gpu::Mat& out, ExpertProvider* prov, gpu::ExpertSlab* slab, const MtpOptions& opt = {},
+            const gpu::SplitHead* out_split = nullptr);
     ~MtpHead();
     MtpHead(const MtpHead&) = delete;
     MtpHead& operator=(const MtpHead&) = delete;
@@ -107,6 +113,7 @@ class MtpHead {
     // Results of the last step. Each call downloads (syncs) on first use after a step.
     int argmax();                         // first maximum of the logits (NaN counts as the largest value, as numpy)
     f32 max_logit();                      // the logit at argmax()
+    f32 max_prob();                       // softmax probability p(argmax()) of the last draft step
     const f32* logits();                  // host copy [vocab] of the last step's logits (valid until the next step)
     const std::vector<f32>& hidden();     // host copy [dim] of m (the output hidden)
     gpu::dptr hidden_dev() const;         // device m [dim], valid until the next step
@@ -140,6 +147,7 @@ class MtpHead {
     ModelConfig cfg_;
     MtpOptions opt_;
     gpu::Mat out_{};
+    const gpu::SplitHead* out_split_ = nullptr;
     ExpertProvider* prov_ = nullptr;
     gpu::ExpertSlab* slab_ = nullptr;
     gpu::AttCore* att_ = nullptr;
@@ -153,5 +161,7 @@ class MtpHead {
 // The GPU argmax used by the head, exposed for tests: index of the first maximum of x[0..n) (NaN = largest, the first
 // NaN wins), written as {index, float bits of the value} to out2 (device, 2 ints). Queued (no sync).
 void mtp_argmax(gpu::dptr x, int n, gpu::dptr out2);
+// Same, plus softmax probability p(argmax) as float bits in out3[2].
+void mtp_argmax_prob(gpu::dptr x, int n, gpu::dptr out3);
 
 } // namespace nc

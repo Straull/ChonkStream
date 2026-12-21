@@ -3532,11 +3532,81 @@ static void run_batch_case(int rows, int cols, u64 seed) {
     gpu::release(dx); gpu::release(dy0); gpu::release(dy1);
     gpu::split_head_release(sh);
 }
+static void run_draft_heads_case(int rows, int cols, u64 seed) {
+    HostMat m = p12t::gauss_bf16(rows, cols, seed, 0.05);
+    gpu::SplitHead* sh = gpu::split_head_upload(m);
+    if (!sh) { printf("draft_heads %dx%d: split_head_upload null\n", rows, cols); fails++; return; }
+    gpu::DraftHead4* dh = gpu::draft_head4_upload_bf16((const u16*)m.w.data(), rows, cols);
+    gpu::Mat wm = gpu::mat_upload(m);
+    Rng r(seed ^ 0xD4AF7);
+    gpu::dptr dx = gpu::alloc_n<f32>((size_t)cols);
+    gpu::dptr dy_full = gpu::alloc_n<f32>((size_t)rows);
+    gpu::dptr dy_dh4 = gpu::alloc_n<f32>((size_t)rows);
+    gpu::dptr dout3 = gpu::alloc(16);
+    int sp_ok = 0, dh_ok = 0, prob_bad = 0, mv_bad = 0;
+    double max_dh_rel = 0.0;
+    const int n_trials = 16;
+    for (int t = 0; t < n_trials; t++) {
+        std::vector<f32> x((size_t)cols);
+        for (auto& v : x) v = (f32)(r.uni() * 2.0 - 1.0);
+        // Add a realistic token signal so top-1 isn't a near-tie among 8192 i.i.d. Gaussian rows
+        const int target_row = (int)(r.next() % (u64)rows);
+        const u16* wr = (const u16*)m.w.data() + (size_t)target_row * (size_t)cols;
+        for (int c = 0; c < cols; c++) {
+            const u32 bits = (u32)wr[c] << 16;
+            f32 wv; memcpy(&wv, &bits, 4);
+            x[(size_t)c] += 2.0f * wv;
+        }
+        gpu::upload(dx, x.data(), (size_t)cols * 4);
+        gpu::mv(wm, dx, dy_full, 1);
+        auto yf = gpu::download_vec<f32>(dy_full, (size_t)rows);
+        int ref_idx = 0;
+        f32 ref_max = yf[0];
+        for (int i = 1; i < rows; i++) if (yf[(size_t)i] > ref_max) { ref_max = yf[(size_t)i]; ref_idx = i; }
+
+        gpu::split_head_draft_argmax(sh, dx, dout3);
+        auto s3 = gpu::download_vec<u32>(dout3, 3);
+        if ((int)s3[0] == ref_idx) sp_ok++;
+
+        gpu::draft_head4_mv(dh, dx, dy_dh4);
+        auto yd = gpu::download_vec<f32>(dy_dh4, (size_t)rows);
+        int d_idx = 0;
+        f32 d_max = yd[0];
+        for (int i = 1; i < rows; i++) if (yd[(size_t)i] > d_max) { d_max = yd[(size_t)i]; d_idx = i; }
+        double num = 0, den = 0;
+        for (int i = 0; i < rows; i++) {
+            double df = (double)yd[(size_t)i] - (double)yf[(size_t)i];
+            num += df * df;
+            den += (double)yf[(size_t)i] * (double)yf[(size_t)i];
+        }
+        max_dh_rel = std::max(max_dh_rel, den > 0 ? std::sqrt(num / den) : 0.0);
+        double dsum = 0.0;
+        for (int i = 0; i < rows; i++) dsum += std::exp((double)yd[(size_t)i] - (double)d_max);
+        const f32 ref_prob = (f32)(1.0 / dsum);
+        gpu::draft_head4_argmax(dh, dx, dout3);
+        auto d3 = gpu::download_vec<u32>(dout3, 3);
+        f32 got_max = 0, got_prob = 0;
+        memcpy(&got_max, &d3[1], 4);
+        memcpy(&got_prob, &d3[2], 4);
+        if ((int)d3[0] != d_idx || memcmp(&got_max, &d_max, 4) != 0) mv_bad++;
+        if (std::fabs(got_prob - ref_prob) > 1e-4f) prob_bad++;
+        if ((int)d3[0] == ref_idx) dh_ok++;
+    }
+    EXPECT(mv_bad == 0 && prob_bad == 0 && sp_ok == n_trials && dh_ok == n_trials);
+    printf("draft_heads %dx%d: split_top1=%d/%d dh4_top1=%d/%d dh4_l2=%.3f dh4_exact_bad=%d prob_bad=%d vram=%.2fMB : %s\n",
+           rows, cols, sp_ok, n_trials, dh_ok, n_trials, max_dh_rel, mv_bad, prob_bad, gpu::draft_head4_vram_bytes(dh) / 1048576.0,
+           (mv_bad == 0 && prob_bad == 0 && sp_ok == n_trials && dh_ok == n_trials) ? "PASS" : "FAIL");
+    gpu::release(dout3); gpu::release(dy_dh4); gpu::release(dy_full); gpu::release(dx);
+    gpu::mat_release(wm);
+    gpu::draft_head4_release(dh);
+    gpu::split_head_release(sh);
+}
 static void run_all() {
     run_case(12288, 96, 101, false);
     run_case(8192, 3072, 202, false);
     run_case(12288, 96, 303, true);
     run_batch_case(8192, 3072, 404);
+    run_draft_heads_case(8192, 3072, 505);
 }
 } // namespace sh_test
 

@@ -621,7 +621,8 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         if (c.n_moe > 0) {
             const size_t stride = (gpu::expert_record_bytes(c.latent, c.exp_hidden) + 255) & ~(size_t)255;
             const size_t fr = gpu::mem_free();
-            const size_t avail = fr > opt_.vram_reserve ? fr - opt_.vram_reserve : 0;
+            const size_t rsv = opt_.vram_reserve + opt_.vram_extra_reserve;
+            const size_t avail = fr > rsv ? fr - rsv : 0;
             const size_t n_trunk = (size_t)c.n_moe * (size_t)c.n_experts;
             opt_.vram_slots = (int)std::min<size_t>({avail / stride, n_trunk, (size_t)opt_.vram_slots_max});
         }
@@ -1875,7 +1876,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     // host memory the pass may take: the pinned reader ring and staging (Plan::pinned) + per-token routing tables
     // (router logits [T][E], ids / weights [T][K]) + the routing kept for the route hook
     auto host_need = [&](const prefill::Plan& q) {
-        return q.pinned + (size_t)q.segment * ((size_t)c.n_experts * 4 + (size_t)c.top_k * 8) + (hook_ ? (size_t)n * (size_t)c.n_moe * (size_t)(c.top_k + 1) * 4 : 0) +
+        return q.pinned + (size_t)q.segment * ((size_t)c.n_experts * 4 + (size_t)c.top_k * 8) +
+               (o.h_out ? (size_t)n * (size_t)c.dim * sizeof(f32) : 0) +
+               (hook_ ? (size_t)n * (size_t)c.n_moe * (size_t)(c.top_k + 1) * 4 : 0) +
                ((size_t)64 << 20);
     };
     prefill::Plan p;
@@ -1952,6 +1955,15 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     rq.ids = ids;
     rq.n = n;
     rq.pos0 = pos_;
+    std::vector<int> h_rows;
+    if (o.h_out) {
+        h_rows.resize((size_t)n);
+        for (int i = 0; i < n; i++) h_rows[(size_t)i] = i;
+        o.h_out->resize((size_t)n * (size_t)c.dim);
+        rq.h_rows = h_rows.data();
+        rq.n_h = n;
+        rq.h_out = o.h_out->data();
+    }
     rq.on_route = [&](int block, int t0, int nt, const i32* rid) {
         const int K = c.top_k, E = c.n_experts;
         const size_t base = (size_t)m.blk[(size_t)block].spec.moe_ord * (size_t)E;

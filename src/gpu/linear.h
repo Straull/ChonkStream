@@ -177,5 +177,18 @@ void       split_head_mv_batch(const SplitHead* sh, dptr x, int B, dptr y);
 void       split_head_cands(const SplitHead* sh, dptr x, f32 delta, dptr out, int cap);
 void       split_head_cands_dyn(const SplitHead* sh, dptr x, dptr delta_dev, dptr out, int cap);
 void       split_head_cands_batch(const SplitHead* sh, dptr x, int B, f32 delta, const dptr* outs, int cap);
+void       split_head_draft_argmax(const SplitHead* sh, dptr x, dptr out3); // writes {idx, max_bits, prob_bits} (Pass 1 only)
+
+// ---- 4-bit symmetric draft head (Phase 3.4: --mtp-head int4 | short64k)
+// Per 32-column block: signed 4-bit q in [-7..+7] stored as (q+8) nibble + BF16 scale s = max_abs / 7.
+struct DraftHead4;
+DraftHead4* draft_head4_create(int rows, int cols);
+void        draft_head4_upload_chunk(DraftHead4* dh, int row0, int nrows, const u16* w_bf16);
+DraftHead4* draft_head4_upload_bf16(const u16* w_bf16, int rows, int cols);
+void        draft_head4_release(DraftHead4* dh);
+size_t      draft_head4_vram_bytes(const DraftHead4* dh);
+int         draft_head4_rows(const DraftHead4* dh);
+void        draft_head4_argmax(const DraftHead4* dh, dptr x, dptr out3); // writes {idx, max_bits, prob_bits}
+void        draft_head4_mv(const DraftHead4* dh, dptr x, dptr y);
 
 } // namespace nc::gpu

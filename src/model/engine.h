@@ -62,6 +62,7 @@ struct EngineOptions {
                                // minus vram_reserve, at most vram_slots_max (and at most every routed expert of the trunk)
     size_t vram_reserve = (size_t)1024 << 20;    // vram_slots = -1: VRAM left free (desktop, driver); also ensure_free()'s
                                                  // default. Was 512 MB until the 18 Dec display-driver timeout.
+    size_t vram_extra_reserve = 0;               // Phase 3.4: extra VRAM reserved ONLY during initial slab auto-sizing (e.g. MtpHead)
     int vram_slots_max = 1 << 30;
     bool time_attn = false;    // measurement: synchronise around every attention mixer and accumulate its GPU time in
                                // EngineStats::attn_* (adds 4 syncs per attention block: slower, never in production)
@@ -242,6 +243,7 @@ struct IngestOptions {
     // the pass plans 0.7-0.9 GB), so every long prompt was fed by token steps.
     double host_keep_ram_gb = 1.5, host_keep_commit_gb = 3.0;
     std::function<bool()> cancel;   // polled before every block; true = abandon (the sequence is then reset: pos() = 0)
+    std::vector<f32>* h_out = nullptr; // optional: if non-null, receives [n][dim] final normed hidden states (for MTP prefill)
     bool verbose = false;      // the module's per-segment lines
 };
 struct IngestStats {
