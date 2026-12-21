@@ -1,4 +1,5 @@
-// store.h — local on-disk JSON & file workspace store for ChonkStream (/api/projects, /api/conversations, /api/files).
+// store.h — local on-disk JSON & file workspace store for ChonkStream (/api/projects, /api/conversations, /api/files,
+// and, through hooks::add_route, /api/prompts, /api/presets and /api/search).
 // Thread-safe (mutex-guarded), atomic file writes, strict ID validation (no path traversal), zero external dependencies.
 #pragma once
 #include <mutex>
@@ -46,6 +47,16 @@ class WorkspaceStore {
     StoreResult upload_file(const Json& body);
     StoreResult delete_file(std::string_view id);
 
+    // Prompts and sampler presets (kind "prompts" or "presets"): small JSON objects, one file each.
+    StoreResult list_items(const std::string& kind);
+    StoreResult get_item(const std::string& kind, std::string_view id);
+    StoreResult create_item(const std::string& kind, const Json& body);
+    StoreResult update_item(const std::string& kind, std::string_view id, const Json& body);
+    StoreResult delete_item(const std::string& kind, std::string_view id);
+
+    // Full-text search over conversation titles, message content and reasoning, and text files (no index).
+    StoreResult search(const std::string& query, int limit);
+
   private:
     std::string root_;
     std::mutex mu_;
@@ -60,6 +71,11 @@ class WorkspaceStore {
     bool atomic_write(const std::string& path, const void* data, size_t len);
     bool read_all(const std::string& path, std::string& out);
     std::vector<std::string> list_json_ids(const std::string& subdir, const char* suffix = ".json");
+    std::string item_path(const std::string& kind, std::string_view id) const;
+    // file ids referenced by any conversation (messages, nodes, file_ids) or project; caller holds mu_
+    void collect_file_refs(std::vector<std::string>& out);
+    // deletes the given files that nothing references any more; caller holds mu_. Returns the number deleted.
+    int delete_orphan_files(const std::vector<std::string>& candidates);
 };
 
 } // namespace nc

@@ -15,6 +15,8 @@
 
 #include "load/json.h"
 #include "server/api.h"
+#include "server/hooks.h"
+#include "server/store.h"
 
 using namespace nc;
 
@@ -222,8 +224,9 @@ int main() {
     CHECK(r.status == 200, "delete conv: %d", r.status);
     r = http_call(P, "DELETE", "/api/files/" + img_id, "", auth);
     CHECK(r.status == 200, "delete img: %d", r.status);
+    // the text file was only used by the deleted project: the store removed it with the project
     r = http_call(P, "DELETE", "/api/files/" + txt_id, "", auth);
-    CHECK(r.status == 200, "delete txt: %d", r.status);
+    CHECK(r.status == 404, "txt deleted with its project: %d", r.status);
 
     // 5. Multimodal chat completions (image_url data URL)
     printf("[5] /v1/chat/completions multimodal image_url\n");
@@ -249,6 +252,73 @@ int main() {
     r = http_call(P, "POST", "/v1/chat/completions",
                   "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"http://example.com/x.png\"}}]}]}", auth);
     CHECK(r.status == 400, "remote image URL rejected: %d %s", r.status, r.body.c_str());
+    // ---- the interface lane's store additions, called directly (pass-through fields, orphan files, presets, search)
+    {
+        std::wstring wdir2 = wdir + L"_b";
+        rm_tree(wdir2);
+        int n2 = WideCharToMultiByte(CP_UTF8, 0, wdir2.data(), (int)wdir2.size(), nullptr, 0, nullptr, nullptr);
+        std::string d2((size_t)n2, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wdir2.data(), (int)wdir2.size(), d2.data(), n2, nullptr, nullptr);
+        WorkspaceStore st(d2);
+        auto J = [](const std::string& s) { return Json::parse(s.data(), s.size()); };
+        StoreResult f1 = st.upload_file(J("{\"name\":\"a.txt\",\"text\":\"needle in a haystack\"}"));
+        StoreResult f2 = st.upload_file(J("{\"name\":\"b.txt\",\"text\":\"shared\"}"));
+        Json jf1, jf2;
+        CHECK(f1.status == 201 && pjson(f1.body, jf1) && f2.status == 201 && pjson(f2.body, jf2), "uploads %d %d", f1.status, f2.status);
+        const std::string id1 = jf1.string_or("id", ""), id2 = jf2.string_or("id", "");
+        std::string cb = "{\"title\":\"T\",\"messages\":[{\"id\":\"n_1\",\"role\":\"user\",\"content\":\"Find the Zebra here\",\"attachments\":[{\"id\":\"" + id1 +
+                         "\"},{\"id\":\"" + id2 + "\"}]}],\"nodes\":[{\"id\":\"n_1\",\"parent\":null}],\"active_leaf\":\"n_1\",\"pinned\":true}";
+        StoreResult c1 = st.create_conversation(J(cb));
+        Json jc;
+        CHECK(c1.status == 201 && pjson(c1.body, jc) && jc.bool_or("pinned", false) && jc.string_or("active_leaf", "") == "n_1" &&
+                  jc.find("nodes") && jc.find("nodes")->size() == 1, "pass-through fields: %d %s", c1.status, c1.body.c_str());
+        const std::string cid = jc.string_or("id", "");
+        StoreResult c2 = st.update_conversation(cid, J("{\"title\":\"T2\"}"));
+        CHECK(c2.status == 200 && pjson(c2.body, jc) && jc.bool_or("pinned", false) && jc.find("nodes"), "fields kept on update: %s", c2.body.c_str());
+        StoreResult c3 = st.update_conversation(cid, J("{\"pinned\":\"yes\"}"));
+        CHECK(c3.status == 400, "pinned must be a bool: %d", c3.status);
+        // a project keeps b.txt alive
+        StoreResult pr = st.create_project(J("{\"name\":\"P\",\"file_ids\":[\"" + id2 + "\"]}"));
+        CHECK(pr.status == 201, "project: %d", pr.status);
+        StoreResult s1 = st.search("zebra", 50);
+        Json js;
+        CHECK(s1.status == 200 && pjson(s1.body, js) && js.find("data") && js.find("data")->size() == 1 &&
+                  js.find("data")->at(0).string_or("node", "") == "n_1" &&
+                  js.find("data")->at(0).string_or("snippet", "").find("<mark>Zebra</mark>") != std::string::npos,
+              "search conversation: %s", s1.body.c_str());
+        StoreResult s2 = st.search("NEEDLE", 50);
+        CHECK(s2.status == 200 && pjson(s2.body, js) && js.find("data")->size() == 1 && js.find("data")->at(0).string_or("kind", "") == "file",
+              "search file: %s", s2.body.c_str());
+        StoreResult dc = st.delete_conversation(cid);
+        CHECK(dc.status == 200 && pjson(dc.body, js) && js.i64_or("files_deleted", -1) == 1, "orphan delete: %s", dc.body.c_str());
+        CHECK(st.get_file_meta(id1).status == 404 && st.get_file_meta(id2).status == 200, "a.txt gone, b.txt kept");
+        // presets
+        StoreResult p1 = st.create_item("presets", J("{\"name\":\"Det\",\"temperature\":0,\"top_p\":1,\"min_p\":0.005,\"top_k\":0,\"seed\":42,\"reasoning_effort\":\"high\",\"max_tokens\":2048,\"max_reasoning_tokens\":null}"));
+        Json jp;
+        CHECK(p1.status == 201 && pjson(p1.body, jp) && jp.i64_or("seed", 0) == 42, "preset create: %d %s", p1.status, p1.body.c_str());
+        StoreResult p2 = st.update_item("presets", jp.string_or("id", ""), J("{\"seed\":null}"));
+        CHECK(p2.status == 200 && pjson(p2.body, jp) && jp.find("seed") && jp.find("seed")->is_null() && jp.string_or("name", "") == "Det",
+              "preset update: %s", p2.body.c_str());
+        CHECK(st.create_item("presets", J("{\"name\":\"x\",\"temperature\":5}")).status == 400, "preset range check");
+        CHECK(st.create_item("prompts", J("{\"name\":\"Explain\",\"command\":\"explain-code\",\"text\":\"Explain {{code}}\"}")).status == 201, "prompt create");
+        StoreResult pl = st.list_items("presets");
+        CHECK(pl.status == 200 && pjson(pl.body, js) && js.find("data")->size() == 1, "preset list: %s", pl.body.c_str());
+        CHECK(st.delete_item("presets", jp.string_or("id", "")).status == 200, "preset delete");
+        // the hook route is registered and answers through the store pointer
+        hooks::workspace() = &st;
+        bool found = false;
+        for (const hooks::Route& rt : hooks::routes()) {
+            if (rt.prefix != "/api/prompts") continue;
+            hooks::HttpCall hc;
+            hc.method = "GET";
+            hc.path = "/api/prompts";
+            hooks::HttpReply hr;
+            found = rt.fn(hc, hr) && hr.status == 200 && hr.body.find("explain-code") != std::string::npos;
+        }
+        CHECK(found, "hook route /api/prompts");
+        hooks::workspace() = nullptr;
+        rm_tree(wdir2);
+    }
 
     srv.stop();
     runner.join();
