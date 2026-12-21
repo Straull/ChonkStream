@@ -15,8 +15,10 @@ param(
     [string]$ExpertFile2 = '',
     [string]$ToolchainDir = '',
     [string]$EnginePath = '',
-    [switch]$Quick
+    [switch]$Quick,
+    [switch]$Report
 )
+if ($Report) { & (Join-Path $PSScriptRoot 'tools\bugreport.ps1'); exit $LASTEXITCODE }   # -Report: a bug report folder (tools\bugreport.ps1)
 
 # ---------------------------------------------------------------------------------------------- locations
 $Root = $PSScriptRoot                                     # the repository root (this script lives there)
