@@ -1036,6 +1036,53 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
 .seed-row input[type="number"] { flex: 1; min-width: 0; }
 .seed-row label { display: inline-flex; gap: 5px; align-items: center; font-size: 12.5px; color: var(--fg); white-space: nowrap; }
 
+/* ------------------------------------------------------------------ Branches, edit, continue, compare */
+.br-sw { display: inline-flex; align-items: center; gap: 1px; font-size: 11.5px; color: var(--mut); font-variant-numeric: tabular-nums; }
+.br-sw button { padding: 1px 6px !important; }
+.msg-wrap.user.has-br .msg-foot { opacity: 1; }
+.edit-box { display: flex; flex-direction: column; gap: 6px; width: min(640px, 100%); }
+.edit-box textarea { min-height: 90px; resize: vertical; width: 100%; white-space: pre-wrap; }
+.edit-row { display: flex; gap: 6px; justify-content: flex-end; align-items: center; flex-wrap: wrap; }
+.edit-row .hint-txt { flex: 1; }
+.msg-foot button.cont { color: var(--acc); font-weight: 600; }
+.cmp-row { max-width: 1240px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
+.cmp-head { font-size: 12.5px; color: var(--mut); }
+.cmp-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+.cmp-col { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.cmp-col.sel .bubble { border-color: var(--acc) !important; }
+.cmp-label { font-size: 12px; font-weight: 600; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cmp-label button { padding: 1px 8px; font-size: 11.5px; }
+.cmp-col .msg-wrap { max-width: none; }
+@media (max-width: 900px) { .cmp-cols { grid-template-columns: 1fr; } }
+.comp-note { font-size: 12px; padding: 5px 9px; border-radius: 7px; margin-bottom: 6px; display: flex; gap: 8px; align-items: center; color: var(--fg); }
+.comp-note[hidden] { display: none; }
+.comp-note span { flex: 1; }
+.comp-note button { padding: 1px 7px; font-size: 12px; }
+#cmp-chip { background: var(--acc-soft); }
+#branch-warn { background: rgba(217, 119, 6, 0.13); }
+
+/* ------------------------------------------------------------------ Live reasoning pane */
+#rpane { width: 340px; flex-shrink: 0; border-left: 1px solid var(--bd); background: var(--panel); display: flex; flex-direction: column; height: 100%; min-width: 0; }
+#rpane[hidden] { display: none; }
+.rp-head { display: flex; align-items: center; gap: 8px; padding: 0 10px 0 14px; height: 50px; border-bottom: 1px solid var(--bd); font-size: 13.5px; }
+.rp-head .spacer { flex: 1; }
+.rp-stats { padding: 8px 14px 6px; font-size: 12px; color: var(--mut); font-variant-numeric: tabular-nums; min-height: 1.5em; }
+.rp-search { display: flex; gap: 4px; align-items: center; padding: 0 10px 8px 14px; }
+.rp-search input { flex: 1; min-width: 0; }
+.rp-search button { padding: 2px 7px; }
+#rp-count { font-size: 11.5px; color: var(--mut); min-width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
+#rp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px; font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; border-top: 1px solid var(--bd); }
+#rp-body mark { background: rgba(250, 204, 21, 0.45); color: inherit; border-radius: 2px; }
+#rp-body mark.cur { background: var(--warn); color: #000; }
+.rp-foot { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--bd); font-size: 12px; min-height: 42px; }
+.rp-foot .spacer { flex: 1; }
+#rp-badge { color: var(--warn); }
+#rp-stop[hidden] { display: none; }
+#btn-rpane[aria-pressed="true"] { color: var(--acc); border-color: var(--acc); }
+@media (max-width: 1000px) {
+  #rpane { position: fixed; right: 0; top: 0; bottom: 0; width: min(380px, 100vw); z-index: 40; box-shadow: var(--shadow); }
+}
+
 @media (max-width: 560px) {
   #engine-stats { flex-wrap: nowrap; overflow-x: auto; gap: 12px; padding: 5px 10px; white-space: nowrap; }
   #spark, .tel-item.opt { display: none; }
@@ -1046,7 +1093,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
   #ctx-meter .bar { width: 44px; }
 }
 @media print {
-  #sidebar, header, #engine-stats, #proj-bar, #composer-wrap, .msg-foot, .turn-note, #load-panel { display: none !important; }
+  #sidebar, header, #engine-stats, #proj-bar, #composer-wrap, .msg-foot, .turn-note, #load-panel, #rpane, .cmp-label button { display: none !important; }
   html, body, #app, #main { height: auto; overflow: visible; display: block; }
   #log { overflow: visible; display: block; padding: 0; }
   .msg-wrap { margin-bottom: 14px; }
@@ -1121,6 +1168,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
           <option value="high" selected>Effort: high</option>
           <option value="max">Effort: max</option>
         </select>
+        <button class="btn" id="btn-rpane" aria-pressed="false" aria-controls="rpane" title="Show the reasoning in a side pane, live while the model thinks">Reasoning</button>
         <button class="icon" id="btn-settings" title="Settings" aria-label="Settings">&#9881;</button>
       </div>
     </header>
@@ -1160,9 +1208,12 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
       <div class="composer">
         <div id="pending-atts"></div>
         <div id="vision-warn">The loaded model does not have a vision encoder. Remove attached images to send text.</div>
+        <div class="comp-note" id="branch-warn" role="status" hidden><span id="branch-warn-text"></span><button id="branch-warn-x" aria-label="Dismiss">&times;</button></div>
+        <div class="comp-note" id="cmp-chip" hidden><span id="cmp-chip-text"></span><button id="cmp-chip-x" aria-label="Cancel the comparison">&times;</button></div>
         <div class="comp-row">
           <input type="file" id="file-picker" multiple style="display:none;">
           <button class="icon" id="btn-attach" title="Attach files or images (or drag & drop / paste)" aria-label="Attach files">&#128206;</button>
+          <button class="icon" id="btn-compare" title="Compare two answers: two seeds or two settings, side by side" aria-label="Compare two answers">&#8644;</button>
           <textarea id="input" rows="1" placeholder="Message ChonkStream... (drop files or paste images)"></textarea>
           <button class="btn" id="btn-stop" disabled style="display:none;">Stop</button>
           <button class="primary" id="btn-send">Send</button>
@@ -1179,6 +1230,28 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
       <div id="ctx-pop" hidden></div>
     </div>
   </main>
+
+  <aside id="rpane" aria-label="Reasoning" hidden>
+    <div class="rp-head">
+      <b>Reasoning</b>
+      <span class="hint-txt" id="rp-src"></span>
+      <span class="spacer"></span>
+      <button class="icon" id="rp-close" aria-label="Close the reasoning pane">&times;</button>
+    </div>
+    <div class="rp-stats" id="rp-stats" aria-live="off"></div>
+    <div class="rp-search">
+      <input type="search" id="rp-q" placeholder="Search the reasoning" aria-label="Search the reasoning" autocomplete="off">
+      <span id="rp-count"></span>
+      <button id="rp-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">&#8593;</button>
+      <button id="rp-next" title="Next match (Enter)" aria-label="Next match">&#8595;</button>
+    </div>
+    <div id="rp-body" tabindex="0" aria-label="Reasoning text"></div>
+    <div class="rp-foot">
+      <span id="rp-badge"></span>
+      <span class="spacer"></span>
+      <button class="btn" id="rp-stop" hidden title="End the thinking now and make the model write its answer (changes the output)">Stop thinking, answer now</button>
+    </div>
+  </aside>
 </div>
 
 <div id="drop-overlay">
@@ -1349,6 +1422,41 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
   </div>
 </div>
 
+<!-- Compare modal -->
+<div class="modal" id="cmp-modal" role="dialog" aria-modal="true" aria-labelledby="cm-title">
+  <div class="modal-card" style="width:560px;">
+    <div class="modal-head">
+      <span id="cm-title">Compare two answers</span>
+      <button class="icon" id="cm-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="cm-mode">What differs</label>
+        <select id="cm-mode">
+          <option value="seeds">Two seeds, the current settings</option>
+          <option value="presets">Two settings (presets)</option>
+        </select>
+      </div>
+      <div class="field-row" id="cm-seeds">
+        <div class="field"><label for="cm-seed-a">Seed A</label><input id="cm-seed-a" type="number" min="0" step="1"></div>
+        <div class="field"><label for="cm-seed-b">Seed B</label><input id="cm-seed-b" type="number" min="0" step="1"></div>
+      </div>
+      <div class="field-row" id="cm-presets" hidden>
+        <div class="field"><label for="cm-pre-a">Settings A</label><select id="cm-pre-a"></select></div>
+        <div class="field"><label for="cm-pre-b">Settings B</label><select id="cm-pre-b"></select></div>
+      </div>
+      <span class="hint-txt" id="cm-hint">The two answers run one after the other, then show side by side with their statistics.
+        The second one reuses the prompt the first one read.</span>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="cm-last" title="Answer the last question of this branch twice">Compare on the last question</button>
+      <div class="spacer"></div>
+      <button class="btn" id="cm-cancel">Cancel</button>
+      <button class="primary" id="cm-arm">Compare on the next message</button>
+    </div>
+  </div>
+</div>
+
 <!-- Image lightbox -->
 <div id="lightbox" title="Click to close">
   <img id="lb-img" alt="Preview">
@@ -1409,7 +1517,12 @@ const state = {
   editingProjFiles: [],
   editingProjColor: COLORS[0],
   dragDepth: 0,
-  recipeIdx: -1
+  recipeNode: null,          // the assistant node whose recipe is open
+  editingNode: "",           // the user node being edited in place
+  engineHeld: null,          // {conv, ids}: the path of the last request (what the engine holds)
+  cmpArm: null,              // {a:{s,label}, b:{s,label}}: the next message is answered twice
+  cmpRunning: null,          // {group, parent}: a comparison is running
+  rp: { nodeId: "", live: false, text: null, q: null, cur: 0, count: 0 }   // reasoning pane
 };
 
 // ------------------------------------------------------------------ Helpers
@@ -2133,22 +2246,169 @@ function attachmentsEl(atts) {
   return box;
 }
 
-function buildMessageEl(msg, index, isLast) {
+// ------------------------------------------------------------------ Conversation tree
+// conv.nodes holds every message of every branch; conv.messages is the active path (root to conv.active_leaf),
+// made of the same node objects. A conversation saved without nodes is a linear chain.
+function nodeById(c, id) { return id ? (c.nodes || []).find(n => n.id === id) || null : null; }
+function childrenOf(c, id) {
+  return (c.nodes || []).filter(n => (n.parent || null) === (id || null)).sort((a, b) => (a.created || 0) - (b.created || 0));
+}
+function siblingsOf(c, n) { return childrenOf(c, n.parent || null); }
+function pathTo(c, id) {
+  const out = [], seen = new Set();
+  for (let n = nodeById(c, id); n && !seen.has(n.id); n = nodeById(c, n.parent)) { seen.add(n.id); out.push(n); }
+  return out.reverse();
+}
+function deepestFrom(c, n) {          // follows the newest child down to a leaf
+  for (let k = 0; n && k < 100000; k++) {
+    const ch = childrenOf(c, n.id);
+    if (!ch.length) break;
+    n = ch[ch.length - 1];
+  }
+  return n;
+}
+function setLeaf(c, id) {
+  c.active_leaf = id || null;
+  c.messages = id ? pathTo(c, id) : [];
+}
+function addNode(c, n, parentId) {
+  n.parent = parentId || null;
+  if (!n.created) n.created = Date.now();
+  c.nodes.push(n);
+  setLeaf(c, n.id);
+  return n;
+}
+function ensureTree(c) {
+  if (!Array.isArray(c.messages)) c.messages = [];
+  if (Array.isArray(c.nodes) && c.nodes.length) {
+    const ids = new Set(c.nodes.map(n => n.id));
+    for (const n of c.nodes) if (n.parent && !ids.has(n.parent)) n.parent = null;
+    let leaf = ids.has(c.active_leaf) ? c.active_leaf : null;
+    if (!leaf && c.messages.length && ids.has(c.messages[c.messages.length - 1].id)) leaf = c.messages[c.messages.length - 1].id;
+    if (!leaf) { const roots = childrenOf(c, null); leaf = roots.length ? deepestFrom(c, roots[roots.length - 1]).id : null; }
+    setLeaf(c, leaf);
+    return;
+  }
+  let prev = null;
+  for (const m of c.messages) { if (!m.id) m.id = uid("n"); m.parent = prev; prev = m.id; }
+  c.nodes = c.messages.slice();
+  c.active_leaf = prev;
+}
+// The engine keeps the last conversation it read; a branch that leaves that path is read again from the fork point.
+function warnBranch(c) {
+  const h = state.engineHeld;
+  const box = $("branch-warn");
+  if (!h || h.conv !== c) { box.hidden = true; return; }
+  const ids = c.messages.map(m => m.id);
+  let k = 0;
+  while (k < ids.length && k < h.ids.length && ids[k] === h.ids[k]) k++;
+  if (k >= h.ids.length || k >= ids.length) { box.hidden = true; return; }
+  $("branch-warn-text").textContent = "Branch switched. The engine holds the other branch, so the next answer makes it read this " +
+    "conversation again from message " + (k + 1) + " on" + (state.features.prompt_cache ? " (the prompt cache may cover part of it)" : "") +
+    ". The preview below the composer shows how many tokens.";
+  box.hidden = false;
+}
+async function switchBranch(target) {
+  const c = state.activeConv;
+  if (!c || state.ctl || !target) return;
+  state.note = null;
+  state.editingNode = "";
+  setLeaf(c, deepestFrom(c, target).id);
+  renderChat();
+  warnBranch(c);
+  scheduleCount(0);
+  if (c.id) await persistConv(c);
+}
+async function forkConversation(node) {
+  const c = state.activeConv;
+  if (!c || state.ctl) return;
+  const path = JSON.parse(JSON.stringify(pathTo(c, node.id)));
+  for (const m of path) { delete m.note; delete m.noteBad; }
+  const fork = Object.assign({}, blankConv(), {
+    title: ("Fork: " + (c.title || "chat")).slice(0, 200), project_id: c.project_id || "", system_prompt: c.system_prompt || "",
+    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice(), messages: path
+  });
+  ensureTree(fork);
+  try {
+    const created = await storeCreateConversation(fork);
+    state.conversations = await storeListConversations();
+    renderProjects();
+    await openConversation(created.id);
+    announce("Forked into a new conversation of " + path.length + " messages.");
+  } catch (e) { alert("Could not fork: " + e.message); }
+}
+
+function branchSwitcher(c, msg) {
+  const sib = siblingsOf(c, msg);
+  if (sib.length < 2) return null;
+  const i = sib.indexOf(msg);
+  const box = el("span", "br-sw");
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", "Versions of this message");
+  const prev = btn("\u2039", () => switchBranch(sib[i - 1]), "Previous version");
+  prev.setAttribute("aria-label", "Previous version of this message");
+  prev.disabled = i <= 0 || !!state.ctl;
+  const next = btn("\u203A", () => switchBranch(sib[i + 1]), "Next version");
+  next.setAttribute("aria-label", "Next version of this message");
+  next.disabled = i >= sib.length - 1 || !!state.ctl;
+  box.appendChild(prev);
+  box.appendChild(el("span", "", (i + 1) + " / " + sib.length));
+  box.appendChild(next);
+  return box;
+}
+
+function editBox(msg) {
+  const box = el("div", "edit-box");
+  const ta = el("textarea");
+  ta.value = msg.content || "";
+  ta.setAttribute("aria-label", "Edit this message");
+  const row = el("div", "edit-row");
+  row.appendChild(el("span", "hint-txt", "Ctrl+Enter sends · Esc cancels · the old version stays as a branch"));
+  const cancel = () => { state.editingNode = ""; renderChat(); };
+  const go = () => submitEdit(msg, ta.value);
+  row.appendChild(btn("Cancel", cancel, "Keep the message as it is", "btn"));
+  row.appendChild(btn("Send", go, "Send the edited message as a new branch", "primary"));
+  ta.addEventListener("keydown", e => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel(); }
+    else if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); go(); }
+  });
+  box.appendChild(ta);
+  box.appendChild(row);
+  setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 0);
+  return box;
+}
+
+// opts: {isLast, inCompare}
+function buildMessageEl(msg, opts) {
+  opts = opts || {};
+  const c = state.activeConv;
   const wrap = el("div", "msg-wrap " + msg.role);
+  wrap.dataset.node = msg.id;
   const bub = el("div", "bubble");
   const foot = el("div", "msg-foot");
+  const sw = opts.inCompare ? null : branchSwitcher(c, msg);
+  const busy = !!state.ctl;
   if (msg.role === "user") {
+    if (state.editingNode === msg.id) {
+      wrap.appendChild(editBox(msg));
+      return wrap;
+    }
     if (msg.attachments && msg.attachments.length) bub.appendChild(attachmentsEl(msg.attachments));
     if (msg.content) bub.appendChild(el("div", "", msg.content));
     wrap.appendChild(bub);
+    if (sw) { foot.appendChild(sw); wrap.classList.add("has-br"); }
+    const ed = btn("Edit", () => { state.editingNode = msg.id; renderChat(); }, "Edit this message and send it again (a new branch)");
+    ed.disabled = busy || !state.ready;
+    foot.appendChild(ed);
     const cp = btn("Copy", () => copyText(msg.content || "", cp), "Copy this message as Markdown");
     foot.appendChild(cp);
-    foot.appendChild(btn("Delete", () => deleteMessage(index), "Delete this message"));
+    foot.appendChild(btn("Fork", () => forkConversation(msg), "Copy the conversation up to here into a new conversation"));
+    foot.appendChild(btn("Delete", () => deleteNode(msg), "Delete this message"));
     wrap.appendChild(foot);
     return wrap;
   }
   const det = el("details", "reason");
-  det.appendChild(el("summary", "", "Reasoning"));
+  det.appendChild(el("summary", "", msg.reasoning_truncated ? "Reasoning (thinking budget reached)" : "Reasoning"));
   const rbody = el("div", "reason-body", msg.reasoning || "");
   det.appendChild(rbody);
   if (!msg.reasoning) det.style.display = "none";
@@ -2158,20 +2418,57 @@ function buildMessageEl(msg, index, isLast) {
   if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), msg.note));
   foot.appendChild(el("span", "", msg.stats || ""));
   foot.appendChild(el("span", "spacer"));
+  if (sw) foot.appendChild(sw);
   if (msg.recipe) {
     const exact = !!msg.recipe.reproducible;
-    const b = btn(exact ? "Exact" : "Recipe", () => openRecipe(index),
+    const b = btn(exact ? "Exact" : "Recipe", () => openRecipe(msg),
       exact ? "Reproducible: the same request on the same build gives the same tokens. Click for the recipe." : "How this answer was made",
       "badge" + (exact ? " exact" : ""));
     foot.appendChild(b);
   }
+  if (msg.reasoning) foot.appendChild(btn("Thoughts", () => rpOpenNode(msg), "Show this reasoning in the side pane, with search"));
   const cp = btn("Copy", () => copyText(msg.content || "", cp), "Copy the answer as Markdown");
   foot.appendChild(cp);
-  foot.appendChild(btn("Delete", () => deleteMessage(index), "Delete this message"));
-  if (isLast && !state.ctl) foot.appendChild(btn("Regenerate", () => regenerateLast(), "Write this answer again"));
+  if (!opts.inCompare) foot.appendChild(btn("Fork", () => forkConversation(msg), "Copy the conversation up to here into a new conversation"));
+  foot.appendChild(btn("Delete", () => deleteNode(msg), "Delete this message"));
+  if (!busy) {
+    const rg = btn("Regenerate", () => regenerateNode(msg), "Write this answer again; the current one stays as a branch");
+    rg.disabled = !state.ready;
+    foot.appendChild(rg);
+    if (opts.isLast && msg.finish === "length") {
+      const ct = btn("Continue", () => continueAnswer(msg), "Go on from where the length limit cut this answer", "cont");
+      ct.disabled = !state.ready;
+      foot.appendChild(ct);
+    }
+  }
   wrap.appendChild(bub);
   wrap.appendChild(foot);
   return wrap;
+}
+
+function compareLabel(m) { return m.compare_label || "Answer"; }
+function compareRow(c, parentId, group, active, isLast) {
+  const members = childrenOf(c, parentId).filter(n => n.compare === group);
+  const row = el("div", "cmp-row");
+  row.dataset.group = group;
+  const running = state.cmpRunning && state.cmpRunning.group === group;
+  let head = "Compare: " + (members.length >= 2 ? members.map(compareLabel).join(" vs ") : running ? "running..." : "only one answer was made");
+  const hashes = members.map(m => m.recipe && m.recipe.output_ids_hash).filter(Boolean);
+  if (members.length >= 2 && hashes.length === members.length)
+    head += hashes.every(h => h === hashes[0]) ? " · identical tokens (" + hashes[0] + ")" : " · different tokens";
+  row.appendChild(el("div", "cmp-head", head));
+  const cols = el("div", "cmp-cols");
+  for (const m of members) {
+    const col = el("div", "cmp-col" + (m === active ? " sel" : ""));
+    const lab = el("div", "cmp-label", compareLabel(m));
+    if (m === active) lab.appendChild(el("span", "pill", "Selected"));
+    else if (!state.ctl) lab.appendChild(btn("Use this answer", () => switchBranch(m), "Continue the conversation with this answer", "btn"));
+    col.appendChild(lab);
+    col.appendChild(buildMessageEl(m, { isLast: isLast && m === active, inCompare: true }));
+    cols.appendChild(col);
+  }
+  row.appendChild(cols);
+  return row;
 }
 
 function renderChat(opts) {
@@ -2180,19 +2477,30 @@ function renderChat(opts) {
   const stick = opts.bottom || nearBottom();
   const keep = l.scrollTop;
   const conv = state.activeConv;
-  if (!conv || !conv.messages || !conv.messages.length) { renderEmptyState(); return; }
+  if (!conv || !conv.messages || !conv.messages.length) { renderEmptyState(); rpRefresh(); return; }
   l.textContent = "";
-  const n = conv.messages.length;
-  for (let i = 0; i < n; i++) l.appendChild(buildMessageEl(conv.messages[i], i, i === n - 1));
-  const last = conv.messages[n - 1];
-  if (!state.ctl && last.role === "user") {
+  const msgs = conv.messages;
+  const n = msgs.length;
+  for (let i = 0; i < n; i++) {
+    const m = msgs[i];
+    if (m.role === "assistant" && m.compare) l.appendChild(compareRow(conv, m.parent, m.compare, m, i === n - 1));
+    else l.appendChild(buildMessageEl(m, { isLast: i === n - 1 }));
+  }
+  const last = msgs[n - 1];
+  if (state.cmpRunning && last.id === state.cmpRunning.parent) l.appendChild(compareRow(conv, last.id, state.cmpRunning.group, null, false));
+  else if (!state.ctl && last.role === "user") {
     const row = el("div", "turn-note");
     const note = state.note && state.note.convId === (conv.id || "") ? state.note : null;
     row.appendChild(el("div", "msg-note" + (note && note.bad ? " bad" : ""), note ? note.text : "This message has no answer yet."));
-    row.appendChild(btn(note ? "Retry" : "Generate answer", () => regenerateLast(), "Ask the model to answer the last message", "btn"));
+    const kids = childrenOf(conv, last.id);
+    if (kids.length) row.appendChild(btn("Back to the earlier answer", () => switchBranch(kids[kids.length - 1]), "Show the answer this message had before", "btn"));
+    const g = btn(note ? "Retry" : "Generate answer", () => regenerateLast(), "Ask the model to answer the last message", "btn");
+    g.disabled = !state.ready;
+    row.appendChild(g);
     l.appendChild(row);
   }
   if (stick) scrollLog(); else l.scrollTop = keep;
+  rpRefresh();
 }
 
 // ------------------------------------------------------------------ Pending attachments in the composer
@@ -2254,13 +2562,16 @@ async function selectProject(pid) {
 }
 
 function blankConv() {
-  return { id: "", title: "New chat", project_id: state.activeProjectId, system_prompt: "", messages: [], file_ids: [], settings: {} };
+  return { id: "", title: "New chat", project_id: state.activeProjectId, system_prompt: "", messages: [], nodes: [], active_leaf: null,
+           file_ids: [], settings: {} };
 }
 
 async function startNewChat() {
   if (state.ctl) state.ctl.abort();
   discardPending();
   state.note = null;
+  state.editingNode = "";
+  $("branch-warn").hidden = true;
   state.activeConvId = "";
   state.activeConv = blankConv();
   $("s-sys").value = "";
@@ -2277,10 +2588,11 @@ async function openConversation(id) {
   try {
     const full = await storeGetConversation(id);
     if (!full) return;
-    if (!Array.isArray(full.messages)) full.messages = [];
-    for (const m of full.messages) if (!m.id) m.id = uid("n");
+    ensureTree(full);
     discardPending();
     state.note = null;
+    state.editingNode = "";
+    $("branch-warn").hidden = true;
     state.activeConvId = full.id;
     state.activeConv = full;
     $("s-sys").value = full.system_prompt || "";
@@ -2335,11 +2647,20 @@ async function deleteConversation(id) {
   renderConversations();
 }
 
-async function deleteMessage(index) {
+// Deletes one node: its children move up to its parent, so the rest of the branch stays.
+async function deleteNode(node) {
   const c = state.activeConv;
-  if (!c || state.ctl || index < 0 || index >= c.messages.length) return;
+  if (!c || state.ctl || !node) return;
   if (!confirm("Delete this message from the conversation?")) return;
-  c.messages.splice(index, 1);
+  const par = node.parent || null;
+  for (const ch of childrenOf(c, node.id)) ch.parent = par;
+  c.nodes = c.nodes.filter(n => n !== node);
+  let leaf = c.active_leaf;
+  if (leaf === node.id) {
+    const kids = childrenOf(c, par);
+    leaf = par || (kids.length ? deepestFrom(c, kids[kids.length - 1]).id : null);
+  }
+  setLeaf(c, leaf);
   state.note = null;
   renderChat();
   if (c.id) await persistConv(c);
@@ -2569,32 +2890,133 @@ async function send() {
   renderPendingAtts();
   $("input").value = "";
   autoResize();
-  conv.messages.push({ id: uid("n"), role: "user", content: text, attachments: atts, created: Date.now() });
-  if (conv.messages.length === 1) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
+  $("branch-warn").hidden = true;
+  const un = addNode(conv, { id: uid("n"), role: "user", content: text, attachments: atts, created: Date.now() }, conv.active_leaf);
+  if (conv.messages.length === 1 && conv.nodes.length === 1) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
   state.note = null;
   renderChat({ bottom: true });
   await persistConv(conv);             // the question is on disk before the request: an error cannot lose it
-  await runAssistantTurn(conv, {});
+  const arm = state.cmpArm;
+  if (arm) { state.cmpArm = null; renderCmpChip(); await runCompare(conv, un, arm); }
+  else await runAssistantTurn(conv, {});
 }
 
 async function regenerateLast() {
   const c = state.activeConv;
   if (state.ctl || !c || !c.messages.length) return;
   if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
-  if (c.messages[c.messages.length - 1].role === "assistant") c.messages.pop();
+  const last = c.messages[c.messages.length - 1];
+  if (last.role === "assistant") return regenerateNode(last);
+  await runAssistantTurn(c, {});
+}
+// A new answer to the same question, as a sibling branch: the old answer stays reachable with the switcher.
+async function regenerateNode(node, opts) {
+  const c = state.activeConv;
+  if (state.ctl || !c || !node || node.role !== "assistant") return;
+  if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
+  setLeaf(c, node.parent);
+  $("branch-warn").hidden = true;
+  await runAssistantTurn(c, Object.assign({ savePrompt: true }, opts || {}));
+}
+async function regenerateIdentically(node) {
+  if (!node || !node.recipe) return;
+  closeModal("recipe-modal");
+  await regenerateNode(node, { sampler: samplerFromRecipe(node.recipe), expectHash: node.recipe.output_ids_hash || "" });
+}
+async function continueAnswer(node) {
+  const c = state.activeConv;
+  if (state.ctl || !c || !node || c.active_leaf !== node.id) return;
+  if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
+  await runAssistantTurn(c, { cont: node });
+}
+async function submitEdit(old, text) {
+  const c = state.activeConv;
+  if (state.ctl || !c) return;
+  text = String(text || "").trim();
+  if (!text && !(old.attachments || []).length) return;
+  if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
+  state.editingNode = "";
+  $("branch-warn").hidden = true;
+  addNode(c, { id: uid("n"), role: "user", content: text, attachments: (old.attachments || []).map(a => Object.assign({}, a)), created: Date.now() },
+          old.parent);
+  renderChat({ bottom: true });
+  await persistConv(c);
   await runAssistantTurn(c, {});
 }
 
-async function regenerateIdentically(index) {
+// ------------------------------------------------------------------ Compare mode
+function cmpSamplerFor(which) {
+  if (which === "current") return { s: samplerFromFields(), label: "Current settings" };
+  const p = allPresets().find(x => x.id === which);
+  if (!p) return { s: samplerFromFields(), label: "Current settings" };
+  const s = Object.assign(samplerFromFields(), {
+    temperature: p.temperature, top_p: p.top_p, min_p: p.min_p, top_k: p.top_k || 0, seed: p.seed === undefined ? null : p.seed,
+    reasoning_effort: p.reasoning_effort || "high", max_tokens: p.max_tokens || 2048, max_reasoning_tokens: p.max_reasoning_tokens || null });
+  return { s, label: p.name };
+}
+function openCompare() {
+  if (state.ctl) return;
+  const fill = (id, def) => {
+    const sel = $(id);
+    sel.textContent = "";
+    const o = el("option", "", "Current settings"); o.value = "current"; sel.appendChild(o);
+    for (const p of allPresets()) { const q = el("option", "", p.name); q.value = p.id; sel.appendChild(q); }
+    sel.value = def;
+  };
+  fill("cm-pre-a", "current");
+  fill("cm-pre-b", "builtin_deterministic");
+  const r = () => Math.floor(Math.random() * 4294967296);
+  if ($("cm-seed-a").value === "") $("cm-seed-a").value = r();
+  if ($("cm-seed-b").value === "") $("cm-seed-b").value = r();
+  cmpModeChanged();
   const c = state.activeConv;
-  if (state.ctl || !c || index !== c.messages.length - 1) return;
-  const m = c.messages[index];
-  if (!m || !m.recipe) return;
-  closeModal("recipe-modal");
-  c.messages.pop();
-  await runAssistantTurn(c, { sampler: samplerFromRecipe(m.recipe), compare: m.recipe.output_ids_hash || "" });
+  const lastUser = c && c.messages.length ? [...c.messages].reverse().find(m => m.role === "user") : null;
+  $("cm-last").disabled = !lastUser || !state.ready;
+  $("cmp-modal").classList.add("show");
+  $("cm-mode").focus();
+}
+function cmpModeChanged() {
+  const seeds = $("cm-mode").value === "seeds";
+  $("cm-seeds").hidden = !seeds;
+  $("cm-presets").hidden = seeds;
+  $("cm-hint").textContent = (seeds && samplerFromFields().temperature === 0
+    ? "The temperature is 0 (greedy): two seeds give the same tokens. "
+    : "") + "The two answers run one after the other, then show side by side with their statistics. The second one reuses the prompt the first one read.";
+}
+function cmpFromModal() {
+  if ($("cm-mode").value === "seeds") {
+    const a = numOrNull($("cm-seed-a").value), b = numOrNull($("cm-seed-b").value);
+    if (a === null || b === null || a < 0 || b < 0) { alert("Give two seeds (whole numbers from 0)."); return null; }
+    return { a: { s: Object.assign(samplerFromFields(), { seed: Math.floor(a) }), label: "Seed " + Math.floor(a) },
+             b: { s: Object.assign(samplerFromFields(), { seed: Math.floor(b) }), label: "Seed " + Math.floor(b) } };
+  }
+  const a = cmpSamplerFor($("cm-pre-a").value), b = cmpSamplerFor($("cm-pre-b").value);
+  if (a.label === b.label) { a.label += " (A)"; b.label += " (B)"; }
+  return { a, b };
+}
+function renderCmpChip() {
+  const arm = state.cmpArm;
+  $("cmp-chip").hidden = !arm;
+  if (arm) $("cmp-chip-text").textContent = "The next message is answered twice: " + arm.a.label + " vs " + arm.b.label + ".";
+  $("btn-compare").setAttribute("aria-pressed", arm ? "true" : "false");
+}
+async function runCompare(conv, userNode, arm) {
+  const group = uid("cmp");
+  state.cmpRunning = { group, parent: userNode.id };
+  const a = await runAssistantTurn(conv, { sampler: arm.a.s, compare: { group, label: arm.a.label }, savePrompt: true });
+  let b = null;
+  if (a.node && !a.aborted && !a.error && state.activeConv === conv) {
+    setLeaf(conv, userNode.id);
+    b = await runAssistantTurn(conv, { sampler: arm.b.s, compare: { group, label: arm.b.label }, savePrompt: true, retryBusy: true });
+  }
+  state.cmpRunning = null;
+  if (a.node) setLeaf(conv, a.node.id);
+  else if (b && b.node) setLeaf(conv, b.node.id);
+  await persistConv(conv);
+  if (state.activeConv === conv) renderChat();
 }
 
+// ------------------------------------------------------------------ Streaming generation
 function setGenerating(on) {
   $("btn-send").style.display = on ? "none" : "";
   $("btn-stop").style.display = on ? "" : "none";
@@ -2603,12 +3025,29 @@ function setGenerating(on) {
   if (!on) $("comp-status").textContent = STATUS_IDLE;
 }
 
+// opts: sampler, expectHash (regenerate identically), cont (a node cut by length: continue it in place),
+// compare {group,label}, savePrompt, retryBusy, budget (max_reasoning_tokens override), early (after a thinking stop).
+// Returns {node, aborted, error}.
 async function runAssistantTurn(conv, opts) {
+  opts = opts || {};
   state.note = null;
   const ctl = new AbortController();
   state.ctl = ctl;
+  const cont = opts.cont || null;
+  const parentId = cont ? (cont.parent || null) : (conv.active_leaf || null);
   renderChat({ bottom: true });
   const l = $("log");
+  if (cont) { const old = l.querySelector('.msg-wrap[data-node="' + cont.id + '"]'); if (old) (old.closest(".cmp-row") || old).remove(); }
+  let mount = l;
+  if (opts.compare) {
+    const cols = l.querySelector('.cmp-row[data-group="' + opts.compare.group + '"] .cmp-cols');
+    if (cols) {
+      const col = el("div", "cmp-col");
+      col.appendChild(el("div", "cmp-label", opts.compare.label));
+      cols.appendChild(col);
+      mount = col;
+    }
+  }
   const wrap = el("div", "msg-wrap assistant");
   const bub = el("div", "bubble");
   const det = el("details", "reason"); det.style.display = "none";
@@ -2616,7 +3055,7 @@ async function runAssistantTurn(conv, opts) {
   const rbody = el("div", "reason-body");
   det.appendChild(sum); det.appendChild(rbody);
   const ing = el("div", "ingest");
-  const ingText = el("div", "", "Preparing the prompt...");
+  const ingText = el("div", "", cont ? "Preparing to continue..." : "Preparing the prompt...");
   const ingBar = el("div", "bar indet");
   ingBar.appendChild(el("span"));
   ing.appendChild(ingText); ing.appendChild(ingBar);
@@ -2624,20 +3063,34 @@ async function runAssistantTurn(conv, opts) {
   const foot = el("div", "msg-foot");
   const stat = el("span", "", "");
   foot.appendChild(stat);
+  foot.appendChild(el("span", "spacer"));
+  const stopThink = btn("Stop thinking", () => earlyStopThinking(), "End the thinking now and make the model write its answer (changes the output)");
+  stopThink.style.display = "none";
+  foot.appendChild(stopThink);
   bub.appendChild(ing); bub.appendChild(det); bub.appendChild(body);
   wrap.appendChild(bub); wrap.appendChild(foot);
-  l.appendChild(wrap);
+  mount.appendChild(wrap);
   scrollLog();
 
   setGenerating(true);
-  const s = opts.sampler || samplerFromFields();
+  let s = opts.sampler || samplerFromFields();
+  if (cont) {
+    // the partial answer's own settings; only the length is the current one (the extra tokens allowed)
+    s = Object.assign({}, opts.sampler || (cont.recipe ? samplerFromRecipe(cont.recipe) : samplerFromFields()),
+                      { max_tokens: samplerFromFields().max_tokens });
+  }
+  if (opts.budget) s = Object.assign({}, s, { max_reasoning_tokens: opts.budget });
+  const base = cont ? (cont.content || "") : "", rbase = cont ? (cont.reasoning || "") : "";
   let content = "", reasoning = "", usage = null, fin = "", recipe = null, fp = "", sawEnd = false, errMsg = "", aborted = false;
-  let nTok = 0, progress = null, raf = 0;
+  let nTok = 0, nReason = 0, progress = null, raf = 0, truncated = false, reqId = "";
   const t0 = performance.now();
   let tFirst = 0, tThinkEnd = 0;
-  const toRead = state.count.res && !state.count.approx ? Math.max(0, state.count.res.count - Math.max(state.count.res.reusable_tokens || 0, state.count.res.cache_hit_tokens || 0)) : 0;
+  const toRead = !cont && state.count.res && !state.count.approx ? Math.max(0, state.count.res.count - Math.max(state.count.res.reusable_tokens || 0, state.count.res.cache_hit_tokens || 0)) : 0;
   const estSec = toRead ? ingestSeconds(toRead) : null;
-  state.gen = { t0, nTok: 0 };
+  const gen = { t0, nTok: 0, thinking: false, early: false, ctl, reqId: "" };
+  state.gen = gen;
+  state.rp.live = true;
+  state.rp.nodeId = cont ? cont.id : "";
 
   const paint = () => {
     raf = 0;
@@ -2659,33 +3112,53 @@ async function runAssistantTurn(conv, opts) {
         ingBar.firstChild.style.width = (100 * f).toFixed(1) + "%";
         ingText.textContent = "Reading " + fmtInt(toRead) + " new prompt tokens · " + fmtSec(el_s) + " of about " + fmtSec(estSec) + " (estimate)";
       } else {
-        ingText.textContent = "Reading the prompt · " + fmtSec(el_s);
+        ingText.textContent = (cont ? "Continuing" : "Reading the prompt") + " · " + fmtSec(el_s);
       }
     } else {
       ing.style.display = "none";
     }
-    if (reasoning) {
+    const allR = rbase + reasoning;
+    gen.thinking = !!tFirst && !!reasoning && !tThinkEnd && !base;
+    if (!gen.thinking && rbase && !base && !content && tFirst && !tThinkEnd) gen.thinking = true;
+    stopThink.style.display = gen.thinking && !gen.early ? "" : "none";
+    if (allR) {
       det.style.display = "";
-      rbody.textContent = reasoning;
+      rbody.textContent = allR;
       if (det.open) rbody.scrollTop = rbody.scrollHeight;
       sum.textContent = tThinkEnd ? "Thought for " + fmtSec((tThinkEnd - tFirst) / 1000) : "Thinking...";
     }
-    if (content) renderMarkdown(body, content);
+    if (base || content) renderMarkdown(body, base + content);
     if (tFirst) {
       const sec = (now - tFirst) / 1000;
-      stat.textContent = (content ? "Writing" : "Thinking") + " · " + fmtInt(nTok) + " tokens" + (sec > 0.5 ? " · " + (nTok / sec).toFixed(1) + " tokens/s" : "");
+      stat.textContent = (content || base ? "Writing" : "Thinking") + " · " + fmtInt(nTok) + " tokens" + (sec > 0.5 ? " · " + (nTok / sec).toFixed(1) + " tokens/s" : "");
+    }
+    if (rpIsOpen()) {
+      const tsec = ((tThinkEnd || now) - (tFirst || now)) / 1000;
+      const rt = nReason + (cont ? (cont.reasoning_tokens || 0) : 0);
+      rpRender(allR, (gen.thinking ? "Thinking" : (tFirst ? "Thought" : "Waiting")) + " · " + fmtInt(rt) + " reasoning tokens" +
+        (tsec > 0.5 && nReason ? " · " + (nReason / tsec).toFixed(1) + " tokens/s" : "") +
+        (s.max_reasoning_tokens ? " · budget " + fmtInt(s.max_reasoning_tokens) : ""), "Live");
     }
     if (stick) scrollLog();
   };
   const schedule = () => { if (!raf) raf = setTimeout(paint, 60); };   // not rAF: it pauses in a background tab
   const ticker = setInterval(schedule, 500);
 
+  let sentIds = null;
   try {
     const apiMsgs = await buildApiMessages(conv);
-    const resp = await fetch("/v1/chat/completions", {
-      method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(requestBody(apiMsgs, s))
-    });
+    const reqBody = requestBody(apiMsgs, s);
+    if (cont) reqBody.continue = true;
+    if (opts.savePrompt && state.features.prompt_cache) reqBody.save_prompt_state = true;
+    let resp;
+    for (let attempt = 0; ; attempt++) {
+      resp = await fetch("/v1/chat/completions", { method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(reqBody) });
+      if (resp.status !== 503 || !opts.retryBusy || attempt >= 8) break;
+      await new Promise(r => setTimeout(r, 500));
+    }
     if (!resp.ok) throw await errorFrom(resp);
+    sentIds = conv.messages.map(m => m.id);
+    gen.reqId = reqId = resp.headers.get("X-Request-Id") || "";
     const rd = resp.body.getReader(), dec = new TextDecoder();
     let buf = "";
     for (;;) {
@@ -2708,6 +3181,7 @@ async function runAssistantTurn(conv, opts) {
           let j;
           try { j = JSON.parse(d); } catch (_) { continue; }
           if (j.error) throw new Error(j.error.message || "the server reported an error");
+          if (j.id && !gen.reqId) gen.reqId = reqId = j.id;
           if (j.usage) usage = j.usage;
           if (j.recipe) recipe = j.recipe;
           if (j.system_fingerprint) fp = j.system_fingerprint;
@@ -2715,17 +3189,18 @@ async function runAssistantTurn(conv, opts) {
           if (!c) continue;
           if (c.finish_reason) fin = c.finish_reason;
           if (c.recipe) recipe = c.recipe;
+          if (c.reasoning_truncated) truncated = true;
           const dl = c.delta || {};
           const now = performance.now();
-          if (dl.reasoning_content) { if (!tFirst) tFirst = now; nTok++; reasoning += dl.reasoning_content; schedule(); }
+          if (dl.reasoning_content) { if (!tFirst) tFirst = now; nTok++; nReason++; reasoning += dl.reasoning_content; schedule(); }
           if (dl.content) {
             if (!tFirst) tFirst = now;
-            if (reasoning && !tThinkEnd) tThinkEnd = now;
+            if ((reasoning || rbase) && !tThinkEnd) tThinkEnd = now;
             nTok++;
             content += dl.content;
             schedule();
           }
-          state.gen.nTok = nTok;
+          gen.nTok = nTok;
         }
       }
     }
@@ -2736,7 +3211,8 @@ async function runAssistantTurn(conv, opts) {
   clearInterval(ticker);
   if (raf) clearTimeout(raf);
   const tEnd = performance.now();
-  if (reasoning && !tThinkEnd && tFirst) tThinkEnd = tEnd;
+  if ((reasoning || rbase) && !tThinkEnd && tFirst) tThinkEnd = tEnd;
+  const early = aborted && gen.early && !!(rbase + reasoning) && !base && !content;
 
   const eng = usage && usage.engine;
   const genSec = tFirst ? (tEnd - tFirst) / 1000 : 0;
@@ -2755,40 +3231,179 @@ async function runAssistantTurn(conv, opts) {
   if (eng && eng.expert_lookups > 0) {
     parts.push("VRAM " + Math.round(100 * eng.vram_hits / eng.expert_lookups) + "% / RAM " + Math.round(100 * eng.ram_hits / eng.expert_lookups) + "%");
   }
+  if (cont && cont.stats) parts.unshift("continued");
   let note = "", noteBad = false;
-  if (aborted) note = "Stopped.";
+  if (early) note = "Thinking stopped early.";
+  else if (aborted) note = "Stopped.";
   else if (errMsg) { note = errMsg; noteBad = true; }
   else if (!sawEnd && !fin) {
     note = "The answer was cut off: the connection to the engine ended before the answer was complete. Is the engine still running?";
     noteBad = true;
   } else if (fin === "length") {
-    note = content ? "The answer reached the length limit (Max tokens in Settings)."
-                   : "The model used the whole length limit for thinking and wrote no answer. Raise Max tokens or lower the effort, then Regenerate.";
+    note = (base || content) ? "The answer reached the length limit (Max tokens in Settings). Continue goes on from here."
+                             : "The model used the whole length limit for thinking and wrote no answer. Continue lets it go on, or raise Max tokens, then Regenerate.";
   }
-  if (recipe && opts.compare !== undefined && !aborted && !errMsg) {
-    note = (note ? note + " " : "") + (recipe.output_ids_hash && recipe.output_ids_hash === opts.compare
+  if (truncated && !noteBad && !opts.early) note = "The thinking budget was reached: the answer was made to start. " + note;
+  if (cont && eng && eng.continue && (content || reasoning) && !opts.early) {
+    note = (eng.continue === "state" ? "Continued from the engine's state: the same tokens as one uncut answer. "
+                                     : "Continued from the text (rendered): not identical to one uncut answer. ") + note;
+  }
+  if (opts.early && !noteBad) note = "Thinking was stopped early and the answer was made to start (changes the output). " + note;
+  if (recipe && opts.expectHash !== undefined && !aborted && !errMsg) {
+    note = (note ? note + " " : "") + (recipe.output_ids_hash && recipe.output_ids_hash === opts.expectHash
       ? "Identical tokens to the earlier answer (output ids hash " + recipe.output_ids_hash + ")."
-      : "The tokens differ from the earlier answer (" + (opts.compare || "?") + " before, " + (recipe.output_ids_hash || "?") + " now).");
+      : "The tokens differ from the earlier answer (" + (opts.expectHash || "?") + " before, " + (recipe.output_ids_hash || "?") + " now).");
   }
-  if (content || reasoning) {
-    const msg = { id: uid("n"), role: "assistant", content, reasoning, stats: parts.join(" · "), created: Date.now() };
-    if (recipe) msg.recipe = recipe;
-    if (fp || (recipe && recipe.system_fingerprint)) msg.fingerprint = fp || recipe.system_fingerprint;
-    if (fin) msg.finish = fin;
-    if (note) { msg.note = note; if (noteBad) msg.noteBad = true; }
-    conv.messages.push(msg);
+  note = note.trim();
+  const rtok = usage && usage.completion_tokens_details ? usage.completion_tokens_details.reasoning_tokens : null;
+  const thinkMs = tFirst && (reasoning || early) ? Math.round((tThinkEnd || tEnd) - tFirst) : 0;
+  let node = null;
+  if (cont) {
+    node = cont;
+    if (content || reasoning) {
+      node.content = base + content;
+      node.reasoning = rbase + reasoning;
+      node.finish = fin || (early ? "early_stop" : "");
+      if (!node.finish) delete node.finish;
+      if (recipe) node.recipe = recipe;
+      node.stats = parts.join(" · ");
+      node.continued = (node.continued || 0) + 1;
+      node.reasoning_tokens = (node.reasoning_tokens || 0) + (rtok !== null && rtok !== undefined ? rtok : nReason);
+      node.think_ms = (node.think_ms || 0) + thinkMs;
+      if (truncated && !opts.early) node.reasoning_truncated = true;
+      if (opts.early) node.early_stop = true;
+    }
+    if (note) { node.note = note; if (noteBad) node.noteBad = true; else delete node.noteBad; }
+    await persistConv(conv);
+  } else if (content || reasoning) {
+    node = { id: uid("n"), role: "assistant", content, reasoning, stats: parts.join(" · "), created: Date.now() };
+    if (recipe) node.recipe = recipe;
+    if (fp || (recipe && recipe.system_fingerprint)) node.fingerprint = fp || recipe.system_fingerprint;
+    if (fin) node.finish = fin;
+    else if (early) node.finish = "early_stop";
+    if (truncated) node.reasoning_truncated = true;
+    node.reasoning_tokens = rtok !== null && rtok !== undefined ? rtok : nReason;
+    if (thinkMs) node.think_ms = thinkMs;
+    if (opts.compare) { node.compare = opts.compare.group; node.compare_label = opts.compare.label; }
+    if (note) { node.note = note; if (noteBad) node.noteBad = true; }
+    addNode(conv, node, parentId);
     await persistConv(conv);
   } else {
     // nothing was generated: the question stays, with the reason and a Retry button
     state.note = { convId: conv.id || "", text: note || "The engine returned an empty answer.", bad: noteBad || !aborted };
   }
+  if (sentIds && node) state.engineHeld = { conv, ids: cont ? sentIds : sentIds.concat([node.id]) };
+  else if (sentIds) state.engineHeld = { conv, ids: sentIds };
   state.ctl = null;
   state.gen = null;
+  state.rp.live = false;
+  if (node) state.rp.nodeId = node.id;
   setGenerating(false);
+  if (early && node) {
+    // the stream was cancelled at the user's request: answer now, with a budget of one more thinking token
+    return runAssistantTurn(conv, { cont: node, budget: 1, retryBusy: true, early: true, sampler: s });
+  }
   if (state.activeConv === conv) renderChat();
   announce(errMsg ? "The answer failed: " + errMsg : aborted ? "Stopped." : "Answer ready.");
   scheduleCount(0);
   $("input").focus();
+  return { node, aborted: aborted && !early, error: errMsg };
+}
+
+// Ends the thinking of the running answer: cancels the request, then continues the partial answer with
+// max_reasoning_tokens 1, so the engine closes the reasoning and writes the answer.
+async function earlyStopThinking() {
+  const g = state.gen;
+  if (!g || !g.thinking || g.early) return;
+  g.early = true;
+  if (g.reqId) {
+    try { await fetch("/v1/requests/" + encodeURIComponent(g.reqId) + "/cancel", { method: "POST", headers: authHeaders(true), body: "{}" }); } catch (_) {}
+  }
+  g.ctl.abort();
+}
+
+// ------------------------------------------------------------------ Reasoning pane
+function rpIsOpen() { return !$("rpane").hidden; }
+function rpSetOpen(on, keep) {
+  $("rpane").hidden = !on;
+  $("btn-rpane").setAttribute("aria-pressed", on ? "true" : "false");
+  if (!keep) lsWrite("nc.rpane", on ? 1 : 0);
+  state.rp.text = null;
+  if (on) rpRefresh();
+}
+function rpOpenNode(node) {
+  state.rp.nodeId = node.id;
+  state.rp.text = null;
+  if (!rpIsOpen()) rpSetOpen(true); else rpRefresh();
+  $("rp-q").focus();
+}
+function rpNodeMeta(n) {
+  const p = [fmtInt(n.reasoning_tokens || 0) + " reasoning tokens"];
+  if (n.think_ms > 0) {
+    p.push("thought for " + fmtSec(n.think_ms / 1000));
+    if (n.reasoning_tokens) p.push((n.reasoning_tokens / (n.think_ms / 1000)).toFixed(1) + " tokens/s");
+  }
+  if (n.recipe && n.recipe.max_reasoning_tokens && !n.early_stop) p.push("budget " + fmtInt(n.recipe.max_reasoning_tokens));
+  return p.join(" · ");
+}
+function rpRefresh() {
+  if (!rpIsOpen() || state.rp.live) return;
+  const c = state.activeConv;
+  let n = c && state.rp.nodeId ? nodeById(c, state.rp.nodeId) : null;
+  if (!n && c) n = [...c.messages].reverse().find(m => m.role === "assistant" && m.reasoning) || null;
+  $("rp-stop").hidden = true;
+  if (!n) { rpRender("", "", ""); return; }
+  const idx = c.messages.indexOf(n);
+  rpRender(n.reasoning || "", n.reasoning ? rpNodeMeta(n) : "", idx >= 0 ? "message " + (idx + 1) : "other branch");
+  $("rp-badge").textContent = n.reasoning_truncated ? "Budget reached: the answer was made to start" : (n.early_stop || n.finish === "early_stop" ? "Thinking stopped early" : "");
+}
+function rpRender(text, meta, src) {
+  $("rp-stats").textContent = meta;
+  $("rp-src").textContent = src || "";
+  if (state.rp.live) {
+    $("rp-stop").hidden = !(state.gen && state.gen.thinking && !state.gen.early);
+    $("rp-badge").textContent = "";
+  }
+  const q = $("rp-q").value;
+  const bodyEl = $("rp-body");
+  if (text === state.rp.text && q === state.rp.q) return;
+  const stick = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 40;
+  const qChanged = q !== state.rp.q;
+  state.rp.text = text; state.rp.q = q;
+  bodyEl.textContent = "";
+  let count = 0;
+  if (!text) bodyEl.appendChild(el("span", "hint-txt", state.rp.live ? "Waiting for the reasoning..." : "No reasoning to show. Answers with reasoning have a Thoughts button."));
+  else if (!q) bodyEl.textContent = text;
+  else {
+    const lt = text.toLowerCase(), lq = q.toLowerCase();
+    const frag = document.createDocumentFragment();
+    let p = 0, k;
+    while ((k = lt.indexOf(lq, p)) >= 0 && count < 5000) {
+      frag.appendChild(document.createTextNode(text.slice(p, k)));
+      frag.appendChild(el("mark", "", text.slice(k, k + lq.length)));
+      count++;
+      p = k + lq.length;
+    }
+    frag.appendChild(document.createTextNode(text.slice(p)));
+    bodyEl.appendChild(frag);
+  }
+  state.rp.count = count;
+  if (qChanged) state.rp.cur = 0;
+  if (state.rp.cur >= count) state.rp.cur = Math.max(0, count - 1);
+  $("rp-count").textContent = q ? (count ? (state.rp.cur + 1) + " / " + count : "no match") : "";
+  const marks = bodyEl.querySelectorAll("mark");
+  if (marks[state.rp.cur]) marks[state.rp.cur].classList.add("cur");
+  if (qChanged && marks[state.rp.cur]) marks[state.rp.cur].scrollIntoView({ block: "center" });
+  else if (!q && stick) bodyEl.scrollTop = bodyEl.scrollHeight;
+}
+function rpGo(delta) {
+  const n = state.rp.count;
+  if (!n) return;
+  state.rp.cur = (state.rp.cur + delta + n) % n;
+  const marks = $("rp-body").querySelectorAll("mark");
+  marks.forEach((m, i) => m.classList.toggle("cur", i === state.rp.cur));
+  if (marks[state.rp.cur]) marks[state.rp.cur].scrollIntoView({ block: "center" });
+  $("rp-count").textContent = (state.rp.cur + 1) + " / " + n;
 }
 
 // ------------------------------------------------------------------ Context meter, live counter, ingestion preview
@@ -2886,17 +3501,18 @@ function fillCtxPop() {
 // ------------------------------------------------------------------ Answer recipe
 function closeModal(id) { $(id).classList.remove("show"); }
 function psQuote(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }
-async function ncCommand(conv, index) {
-  const m = conv.messages[index];
-  const r = m.recipe;
-  const prefix = Object.assign({}, conv, { messages: conv.messages.slice(0, index) });
-  const api = await buildApiMessages(prefix);
+// node: an assistant node; the prompt is the path that led to it.
+function prefixConv(conv, node) { return Object.assign({}, conv, { messages: pathTo(conv, node.parent) }); }
+async function ncCommand(conv, node) {
+  const r = node.recipe;
+  const api = await buildApiMessages(prefixConv(conv, node));
   const users = api.filter(x => x.role === "user");
   const sys = api.find(x => x.role === "system");
   if (api.length !== users.length + (sys ? 1 : 0) || users.length !== 1) return { why: "Only for a chat of one question and its answer: nc run takes one prompt." };
   if (typeof users[0].content !== "string") return { why: "The question has an image: nc run takes text only." };
   if (r.max_reasoning_tokens) return { why: "This answer used a thinking budget, which nc run has no option for." };
   if (r.penalties) return { why: "This answer used penalties or a logit bias, which nc run has no option for." };
+  if (node.continued) return { why: "This answer was continued after a cut: nc run makes it in one go with a larger --max-tokens." };
   if (users[0].content.length + (sys ? sys.content.length : 0) > 6000)
     return { why: "The prompt is too long for a command line: save it to a file and use --prompt-file instead of --prompt.",
              cmd: "" };
@@ -2908,11 +3524,10 @@ async function ncCommand(conv, index) {
   parts.push("--seed " + r.seed);
   return { cmd: parts.join(" "), messages: api };
 }
-async function openRecipe(index) {
+async function openRecipe(m) {
   const c = state.activeConv;
-  const m = c && c.messages[index];
-  if (!m || !m.recipe) return;
-  state.recipeIdx = index;
+  if (!c || !m || !m.recipe) return;
+  state.recipeNode = m;
   const r = m.recipe;
   $("rc-exact").textContent = r.reproducible
     ? "Exact: this build gives the same tokens for the same request (same seed and settings), whatever the cache held."
@@ -2925,30 +3540,29 @@ async function openRecipe(index) {
   add("Penalties", r.penalties ? "yes" : "no"); add("Prompt tokens", r.prompt_tokens); add("Reused tokens", r.cached_tokens);
   add("Ingestion", r.ingest); add("Prompt ids hash", r.prompt_ids_hash); add("Output ids hash", r.output_ids_hash);
   add("Build", r.system_fingerprint || m.fingerprint);
-  const res = await ncCommand(c, index);
+  if (m.continued) add("Continued", m.continued + " time(s); the recipe is the last part's");
+  const res = await ncCommand(c, m);
   $("rc-cmd").textContent = res.cmd || "";
   $("rc-cmd").style.display = res.cmd ? "" : "none";
   $("rc-cmd-note").textContent = res.cmd ? "Run it in the folder of nc.exe and add the model options you start nc serve with." : res.why;
   $("rc-copy").disabled = !res.cmd;
   $("rc-ids").style.display = state.features.tokenize === false ? "none" : "";
-  const last = index === c.messages.length - 1;
-  $("rc-regen").disabled = !last || !!state.ctl || !state.ready;
-  $("rc-regen").title = last ? "Write this answer again with the same seed and settings" : "Only for the last answer of the conversation";
+  $("rc-regen").disabled = !!state.ctl || !state.ready || !!m.continued;
+  $("rc-regen").title = m.continued ? "Not for an answer that was continued after a cut"
+    : "Write this answer again with the same seed and settings, as a new branch, and compare the tokens";
   $("recipe-modal").classList.add("show");
   $("rc-close").focus();
 }
 async function downloadIds() {
-  const c = state.activeConv, index = state.recipeIdx;
-  const m = c && c.messages[index];
-  if (!m || !m.recipe) return;
-  const prefix = Object.assign({}, c, { messages: c.messages.slice(0, index) });
-  const api = await buildApiMessages(prefix);
+  const c = state.activeConv, m = state.recipeNode;
+  if (!c || !m || !m.recipe) return;
+  const api = await buildApiMessages(prefixConv(c, m));
   try {
     const r = await fetch("/v1/tokenize", { method: "POST", headers: authHeaders(true),
       body: JSON.stringify({ messages: api, reasoning_effort: m.recipe.reasoning_effort || "high", return_ids: true }) });
     if (!r.ok) throw await errorFrom(r);
     const j = await r.json();
-    const res = await ncCommand(c, index);
+    const res = await ncCommand(c, m);
     const out = { recipe: m.recipe, command: res.cmd || null, prompt_tokens: j.count, prompt_ids: j.ids || [] };
     downloadText(slugOf(c) + "-ids.json", JSON.stringify(out, null, 1), "application/json");
   } catch (e) { alert("Could not get the token ids: " + e.message); }
@@ -3337,8 +3951,45 @@ $("import-picker").onchange = e => { importFile(e.target.files && e.target.files
 $("rc-close").onclick = () => closeModal("recipe-modal");
 $("recipe-modal").onclick = e => { if (e.target === $("recipe-modal")) closeModal("recipe-modal"); };
 $("rc-copy").onclick = () => copyText($("rc-cmd").textContent, $("rc-copy"), "Copied");
-$("rc-regen").onclick = () => regenerateIdentically(state.recipeIdx);
+$("rc-regen").onclick = () => regenerateIdentically(state.recipeNode);
 $("rc-ids").onclick = downloadIds;
+
+$("btn-rpane").onclick = () => rpSetOpen(!rpIsOpen());
+$("rp-close").onclick = () => { rpSetOpen(false); $("btn-rpane").focus(); };
+$("rp-stop").onclick = earlyStopThinking;
+$("rp-q").addEventListener("input", () => { state.rp.text = null; if (!state.rp.live) rpRefresh(); });
+$("rp-q").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); rpGo(e.shiftKey ? -1 : 1); }
+  else if (e.key === "Escape" && $("rp-q").value) { e.preventDefault(); e.stopPropagation(); $("rp-q").value = ""; state.rp.text = null; rpRefresh(); }
+});
+$("rp-prev").onclick = () => rpGo(-1);
+$("rp-next").onclick = () => rpGo(1);
+$("branch-warn-x").onclick = () => { $("branch-warn").hidden = true; };
+$("btn-compare").onclick = openCompare;
+$("cmp-chip-x").onclick = () => { state.cmpArm = null; renderCmpChip(); };
+$("cm-mode").onchange = cmpModeChanged;
+$("cm-close").onclick = () => closeModal("cmp-modal");
+$("cm-cancel").onclick = () => closeModal("cmp-modal");
+$("cmp-modal").onclick = e => { if (e.target === $("cmp-modal")) closeModal("cmp-modal"); };
+$("cm-arm").onclick = () => {
+  const arm = cmpFromModal();
+  if (!arm) return;
+  state.cmpArm = arm;
+  closeModal("cmp-modal");
+  renderCmpChip();
+  $("input").focus();
+};
+$("cm-last").onclick = async () => {
+  const arm = cmpFromModal();
+  const c = state.activeConv;
+  if (!arm || !c || state.ctl || !state.ready) return;
+  const u = [...c.messages].reverse().find(m => m.role === "user");
+  if (!u) return;
+  closeModal("cmp-modal");
+  setLeaf(c, u.id);
+  $("branch-warn").hidden = true;
+  await runCompare(c, u, arm);
+};
 
 $("ctx-meter").onclick = () => {
   const pop = $("ctx-pop");
@@ -3348,7 +3999,7 @@ $("ctx-meter").onclick = () => {
 };
 
 function anyOverlayOpen() {
-  return ["proj-modal", "file-modal", "recipe-modal"].some(id => $(id).classList.contains("show")) ||
+  return ["proj-modal", "file-modal", "recipe-modal", "cmp-modal"].some(id => $(id).classList.contains("show")) ||
     $("settings-drawer").classList.contains("show") || $("lightbox").classList.contains("show") || !$("ctx-pop").hidden;
 }
 document.addEventListener("keydown", e => {
@@ -3358,6 +4009,7 @@ document.addEventListener("keydown", e => {
       closeProjectModal();
       closeModal("file-modal");
       closeModal("recipe-modal");
+      closeModal("cmp-modal");
       $("lightbox").classList.remove("show");
       $("ctx-pop").hidden = true;
       $("ctx-meter").setAttribute("aria-expanded", "false");
@@ -3375,6 +4027,7 @@ document.addEventListener("keydown", e => {
 async function boot() {
   loadPrefs();
   renderPresetSelect();
+  { const rp = lsRead("nc.rpane", null); rpSetOpen(rp === null ? window.innerWidth >= 1200 : !!rp, true); }
   const h = await pollHealth();
   state.workspaceApi = !!(h && h.workspace);
   try {

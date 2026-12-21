@@ -75,3 +75,67 @@ workspace store additions. Later stages of the lane append to this file.
 `python web/dev/mock_server.py --port 8090 [--load-seconds 12] [--load-error]` serves the page and answers the
 contract's routes with canned data (standard library only, in memory, 127.0.0.1). Messages containing `!error`,
 `!errmid`, `!cut`, `!length`, `!think`, `!slow` or `!table` trigger the matching cases.
+
+## Conversations as a tree (stage 2)
+
+- **Every message keeps its versions.** A conversation stores all messages of all branches in `nodes` (each with a
+  `parent`) and the branch on screen in `active_leaf`; `messages` stays the active path (what is sent, exported and
+  counted). A conversation saved without `nodes` (1.1.0, older 1.2 chats, imports) is read as one chain.
+- **Edit** (on a user message): edit in place, Ctrl+Enter sends, Esc cancels. The edited text becomes a new branch
+  next to the old one and gets a new answer; the old question and its answers stay.
+- **Regenerate** (on any answer): a new answer to the same question as a sibling branch. **Regenerate identically**
+  in the recipe works on any answer too (not on a continued one) and says whether the output ids hash matches.
+- **Branch switcher** `‹ 2 / 3 ›` under every message that has other versions. Switching shows the newest branch
+  below that version. When the engine holds the other branch, a note under the composer says the next answer makes
+  it read the conversation again from the fork point; the ingestion preview gives the token count.
+- **Fork** (on any message): copies the path up to that message into a new conversation ("Fork: title"). Files are
+  shared, not copied; the store keeps them while any conversation uses them.
+- **Delete** removes one node; its children move up to its parent, so the rest of the branch stays.
+- When a new answer fails or is stopped with nothing written, the question shows **Back to the earlier answer**.
+- With `features.prompt_cache` on, Regenerate and Compare send `save_prompt_state: true` (contract A14).
+
+## Continue
+
+An answer that ended with `finish_reason: "length"` shows **Continue** while it is the last message of the branch.
+It sends `continue: true` with the partial answer (content and reasoning exactly as received) and the answer's
+own sampler settings, with the current Max tokens as the extra length. The new text is appended to the same
+message. The note says whether the engine continued from its state (the same tokens as one uncut answer) or from
+the text (`usage.engine.continue` "rendered": not identical). "Copy as nc.exe command" is refused for a continued
+answer.
+
+## Live reasoning pane
+
+The **Reasoning** button in the header opens a side pane (remembered in `nc.rpane`; open by default on windows at
+least 1200 px wide; an overlay below 1000 px). While the model thinks, the reasoning streams there with its own
+token count, rate and the thinking budget. After the answer, the pane shows the last answer's reasoning; the
+**Thoughts** button of any answer shows that one. Search highlights the matches (Enter / Shift+Enter or the arrows
+move between them, Esc clears).
+
+**Stop thinking, answer now** (in the pane, and under the live answer): cancels the request
+(`/v1/requests/{id}/cancel`), then continues the partial reasoning with `continue: true` and
+`max_reasoning_tokens: 1`, so the engine thinks one more token, closes the reasoning and writes the answer. This
+changes the output by design and is marked on the answer. Answers cut by a thinking budget show "thinking budget
+reached".
+
+## Compare mode
+
+The ⇄ button next to the attach button opens **Compare two answers**: two seeds with the current settings, or two
+settings (the current values or any preset). **Compare on the next message** arms it (a chip above the composer,
+× cancels); **Compare on the last question** runs it now on the last question of the branch. The two requests run
+one after the other (the second retries briefly while the engine is still busy). The answers show side by side
+with their statistics and a line saying whether their tokens are identical (output ids hash); each node keeps
+`compare` (group id) and `compare_label`. The first answer is selected; **Use this answer** continues the
+conversation with the other one. Below 900 px the two columns stack.
+
+## Decisions (stage 2)
+
+- Branch selection goes to the newest child at each level (no per-node memory of the last visited child).
+- Import keeps only the active path of a JSON export (its `messages`); the export itself contains `nodes`.
+- The early thinking stop uses continue + `max_reasoning_tokens: 1` (the contract's minimum), so one more reasoning
+  token is sampled before `[/THINK]` is forced. It needs A3 cancel, A10 and A11 on the server.
+- `save_prompt_state` is sent only when `/health` announces `features.prompt_cache`.
+
+## Mock additions
+
+`--prompt-cache` announces the prompt cache; `continue`, `max_reasoning_tokens` (with `reasoning_truncated`) and
+seed-dependent answers (temperature above 0) are simulated; `GET /mock/last` returns the last chat request body.

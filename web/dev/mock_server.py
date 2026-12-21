@@ -19,6 +19,10 @@ The answer depends on the LAST user message (for tests):
   "!length"  -> finish_reason "length" after a few tokens    "!think" -> a long reasoning part
   "!slow"    -> a slow ingestion with progress comments      "!table" -> markdown with a table and code
   anything else -> a short reasoning part and an answer that quotes the message
+With a temperature above 0 the answer ends with a few words drawn from the seed, so two seeds give two answers.
+"continue": true resumes the canned answer after the partial one (usage.engine.continue "state" when the previous
+request ended with "length", else "rendered"); max_reasoning_tokens cuts the reasoning and sets reasoning_truncated.
+--prompt-cache announces features.prompt_cache. GET /mock/last returns the body of the last chat request.
 """
 import argparse
 import base64
@@ -41,6 +45,7 @@ STATE = {
     "cancelled": set(),
     "tokens_generated": 0,
     "lookups": 0,
+    "last_finish": "", "last_seed": None, "last_body": None,
     "projects": {}, "conversations": {}, "files": {}, "prompts": {}, "presets": {},
 }
 PHASES = ["starting", "checkpoint", "experts", "tiers", "kernels", "warmup"]
@@ -141,7 +146,15 @@ LOREM = ("The engine streams the experts that do not fit in video memory from sy
          "from the disk. ").split(" ")
 
 
-def answer_for(text):
+def answer_for(text, seed=None, temp=0.0):
+    r, c = answer_base(text)
+    if temp and temp > 0 and seed is not None:
+        rng = random.Random(seed)
+        c += "\n\nSampled with seed " + str(seed) + ": " + " ".join(rng.choice(LOREM[:-1]) for _ in range(6)) + "."
+    return r, c
+
+
+def answer_base(text):
     t = text.strip()
     if "!table" in t:
         return ("Let me think about the layout.", "Here is a summary:\n\n| Tier | Latency | Size |\n|---|---|---|\n"
@@ -234,6 +247,8 @@ class H(BaseHTTPRequestHandler):
                               "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"})
         if path == "/health":
             return self.health()
+        if path == "/mock/last":
+            return self.send(200, STATE["last_body"] or {})
         if not self.authed():
             return
         body = self.body_json() if method in ("POST", "PUT") else {}
@@ -287,7 +302,7 @@ class H(BaseHTTPRequestHandler):
             h["version"]["kernel_hash"] = "pending"
             h["version"]["checkpoint_id"] = "pending"
             return self.send(200, h)
-        h["features"] = {"tokenize": True, "sessions": True, "prompt_cache": False, "tools": False, "mcp": False,
+        h["features"] = {"tokenize": True, "sessions": True, "prompt_cache": bool(ARGS.prompt_cache), "tools": False, "mcp": False,
                          "retrieval": False, "game_mode": False}
         with LOCK:
             lk = STATE["lookups"]
@@ -330,6 +345,9 @@ class H(BaseHTTPRequestHandler):
         msgs = b.get("messages")
         if not isinstance(msgs, list) or not msgs:
             return self.err(400, "'messages' must be a non-empty array", param="messages")
+        STATE["last_body"] = b
+        if b.get("continue") and msgs[-1].get("role") != "assistant":
+            return self.err(400, "'continue' needs an assistant message last", param="messages")
         last_user = ""
         for m in msgs:
             if m.get("role") == "user":
@@ -341,7 +359,7 @@ class H(BaseHTTPRequestHandler):
             if STATE["busy"]:
                 return self.err(503, "the server is busy", "server_busy", headers={"Retry-After": "1"})
             cid = "chatcmpl-" + "".join(random.choice("0123456789abcdef") for _ in range(24))
-            ids, _ = render(msgs, b.get("reasoning_effort", "high"))
+            ids, _ = render(msgs, b.get("reasoning_effort", "high"), bool(b.get("continue")))
             cached = common_prefix(ids, STATE["held"])
             STATE["busy"] = {"id": cid, "kind": "chat", "state": "ingesting", "position": 0, "created": int(time.time()),
                              "prompt_tokens": len(ids), "cached_tokens": cached, "ingested_tokens": 0,
@@ -360,16 +378,36 @@ class H(BaseHTTPRequestHandler):
         so = b.get("stream_options") or {}
         max_tokens = int(b.get("max_tokens") or b.get("max_completion_tokens") or 2048)
         seed = b.get("seed")
+        cont = bool(b.get("continue"))
+        cont_mode = None
+        if cont:
+            cont_mode = "state" if STATE["last_finish"] == "length" else "rendered"
+            if cont_mode == "state" and STATE["last_seed"] is not None:
+                seed = STATE["last_seed"]       # the state path keeps the sampler: the seed is ignored
         if seed is None:
             seed = random.randrange(0, 2 ** 53)
         temp = b.get("temperature", 0.7)
-        reasoning, content = answer_for(last_user)
+        reasoning, content = answer_for(last_user, seed, temp)
         if "!length" in last_user:
             max_tokens = min(max_tokens, 30)
         effort = b.get("reasoning_effort", "high")
         if effort == "low":
             reasoning = ""
-        seq = [("r", p) for p in pieces(reasoning)] + [("c", p) for p in pieces(content)]
+        seq_r = [("r", p) for p in pieces(reasoning)]
+        seq_c = [("c", p) for p in pieces(content)]
+        if cont:
+            last = b["messages"][-1]
+            done_r = len(pieces(last.get("reasoning_content") or ""))
+            done_c = len(pieces(part_text(last.get("content"))[0]))
+            if done_c:
+                seq_r, seq_c = [], seq_c[done_c:]
+            else:
+                seq_r = seq_r[done_r:]
+        truncated = False
+        mrt = b.get("max_reasoning_tokens")
+        if isinstance(mrt, int) and mrt >= 1 and len(seq_r) > mrt:
+            seq_r, truncated = seq_r[:mrt], True
+        seq = seq_r + seq_c
         finish = "stop"
         if len(seq) > max_tokens:
             seq, finish = seq[:max_tokens], "length"
@@ -447,6 +485,9 @@ class H(BaseHTTPRequestHandler):
                 return     # the connection closes: no finish_reason, no [DONE]
         gen_ms = (time.time() - t1) * 1000
         n = len(seq)
+        with LOCK:
+            STATE["last_finish"] = finish
+            STATE["last_seed"] = seed
         lk = 44 * n
         usage = {"prompt_tokens": len(ids), "completion_tokens": n, "total_tokens": len(ids) + n,
                  "prompt_tokens_details": {"cached_tokens": cached},
@@ -457,14 +498,19 @@ class H(BaseHTTPRequestHandler):
                             "expert_lookups": lk, "vram_hits": int(lk * 0.6), "ram_hits": int(lk * 0.37),
                             "ssd_loads": lk - int(lk * 0.6) - int(lk * 0.37), "ssd_bytes_read": 0,
                             "experts_in_vram": 2210, "experts_in_ram": 5100, "experts_total": 8192}}
+        if cont_mode:
+            usage["engine"]["continue"] = cont_mode
         recipe = {"seed": seed, "temperature": temp, "top_p": b.get("top_p", 1), "min_p": b.get("min_p", 0.005),
                   "top_k": b.get("top_k", 0), "reasoning_effort": effort, "max_tokens": max_tokens,
                   "max_reasoning_tokens": b.get("max_reasoning_tokens"), "penalties": False,
                   "system_fingerprint": fp, "prompt_tokens": len(ids), "cached_tokens": cached,
                   "ingest": usage["engine"]["ingest"], "prompt_ids_hash": fnv(ids), "output_ids_hash": fnv(gen_ids),
-                  "reproducible": not b.get("continue")}
+                  "reproducible": cont_mode != "rendered"}
         if stream:
-            w(chunk({}, finish, {"recipe": recipe}))
+            fc = json.loads(chunk({}, finish, {"recipe": recipe})[6:])
+            if truncated:
+                fc["choices"][0]["reasoning_truncated"] = True
+            w("data: " + json.dumps(fc) + "\n\n")
             if so.get("include_usage"):
                 c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": "mistral-5-nano",
                      "system_fingerprint": fp, "choices": [], "usage": usage}
@@ -475,7 +521,7 @@ class H(BaseHTTPRequestHandler):
                             "system_fingerprint": fp, "recipe": recipe,
                             "choices": [{"index": 0, "message": {"role": "assistant", "content": out_c,
                                                                  "reasoning_content": out_r or None},
-                                         "finish_reason": finish}], "usage": usage},
+                                         "finish_reason": finish, "reasoning_truncated": truncated}], "usage": usage},
                       headers={"X-Request-Id": cid})
 
     # -- /api/*
@@ -639,6 +685,7 @@ def main():
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--no-workspace", action="store_true")
     ap.add_argument("--key", default="")
+    ap.add_argument("--prompt-cache", action="store_true", help="announce features.prompt_cache")
     ap.add_argument("--verbose", action="store_true")
     ARGS = ap.parse_args()
     srv = ThreadingHTTPServer(("127.0.0.1", ARGS.port), H)
