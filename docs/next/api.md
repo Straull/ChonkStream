@@ -220,3 +220,62 @@ conversation is not computed again:
 - The interface for these features is `ChatRequest::stop`, `logprobs`, `top_logprobs`, `presence_penalty`,
   `frequency_penalty` and `logit_bias`, plus `TokenSink::logprob(channel, TokenLogprob)` and
   `TokenSink::stop_matched(string)`, both with default no-ops. The `StopMatcher` helper is in src/server/api.h.
+
+## Thinking budget, hidden reasoning, continue, answer recipe
+
+### Thinking budget (`max_reasoning_tokens`, opt-in: it changes the tokens)
+- `max_reasoning_tokens` is an integer >= 1. Absent or null means no budget.
+- When that many reasoning tokens were generated and the model is still thinking, the next token is `[/THINK]`. It is
+  forced: it is not sampled and uses no random number. It counts as a completion token, not as a reasoning token.
+- The choice then has `"reasoning_truncated":true` (when streaming, on the final chunk).
+
+### Hidden reasoning (`include_reasoning`)
+- `"include_reasoning":false` sends no `reasoning_content`, neither text nor logprobs. The model thinks as usual, and
+  `usage.completion_tokens_details.reasoning_tokens` still counts it. The generated tokens do not change.
+- The server keeps the reasoning of the last answer in memory. The next turn can send that answer without its
+  reasoning and still continues from the engine state.
+- The price: after another conversation or a restart, that reasoning is lost. The conversation is then rendered without
+  it, so the model no longer sees what it thought before.
+
+### Continue an answer cut by `max_tokens` (`continue`)
+- Send the same conversation plus the partial answer as the last message
+  (`{"role":"assistant","content":...,"reasoning_content":...}`, exactly as received) with `"continue": true`. The
+  response holds only the new text. `usage.prompt_tokens` includes the partial answer.
+- `usage.engine.continue` tells how it was done:
+  - `"state"`: the engine still held the cut answer. It goes on from the last token with the same random state and the
+    same penalty counts, so the tokens are those of an uncut run with the same sampling options. `seed` is ignored.
+    Checked once on the real model: 200 + 300 tokens give the same text as 500, greedy and seeded.
+  - `"rendered"`: anything else (another request came in between, the text was edited, the server restarted). The
+    partial answer is put in the prompt and left open. The model goes on from there, but not exactly as an uncut run
+    would. When only reasoning is given, the answer goes on inside the reasoning.
+- The last message must be an assistant message without tool calls, else 400.
+- Send the same `reasoning_effort` and `tools` as before, or the state cannot be used. The sampling options of the new
+  request apply.
+- `/v1/tokenize` with `messages` accepts `continue` too, and leaves the last message open.
+
+### Answer recipe (`recipe`)
+Every chat answer has a top-level `recipe` (when streaming, on the chunk that has the `finish_reason`):
+
+```json
+"recipe":{"seed":101,"temperature":1,"top_p":1,"min_p":0.005,"top_k":0,"reasoning_effort":"high","max_tokens":500,
+  "max_reasoning_tokens":null,"penalties":false,"system_fingerprint":"nc-...","prompt_tokens":54,"cached_tokens":0,
+  "ingest":"token_steps","prompt_ids_hash":"bee831b813d69311","output_ids_hash":"127858a998403ae7","reproducible":true}
+```
+
+- Without `seed` in the request, the server draws one in [0, 2^53) and reports it here. Send it back to get the same
+  answer again (same build, same request, same cache state).
+- `output_ids_hash` is computed as the `generated ids hash` line of `nc run`, so the two can be compared.
+- `reproducible` is true when the request was greedy or had a seed, and no rendered continue was used.
+
+### Decisions
+- Only the request that directly follows a cut answer can use the state path: any other chat request drops it.
+- After a stop string or inside a tool call the state path is not offered.
+- On the state path the thinking budget counts the reasoning of the whole answer. On the rendered path it counts only
+  the new reasoning.
+- Stop strings are not matched across the cut: the held-back text is sent when the first part ends.
+- An answer cut in the middle of a character ends with U+FFFD, as in 1.1.0. The continuation starts with the whole
+  character. The client may drop that U+FFFD before it sends the partial answer back.
+- With hidden reasoning, an answer cut while still thinking is empty for the client. An empty partial answer is
+  accepted with `continue`; if the state is gone, the answer starts again from the beginning.
+- On the state path `recipe.seed` is the seed of the first part, and `output_ids_hash` covers only the new tokens.
+- `continue` with tool calls in the partial answer gives 400 `not_supported`.

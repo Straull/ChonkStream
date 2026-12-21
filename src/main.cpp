@@ -3156,6 +3156,24 @@ struct EngineGenerator : Generator {
     std::string last_effort, last_content, last_reasoning;
     std::vector<ToolCall> last_calls;     // the tool calls of the last answer, as generated (raw name and arguments)
     bool last_eos = false;
+    bool last_hidden = false;     // A10: the last request had include_reasoning:false (its reasoning was not sent)
+    // A11: the answer that the last request cut by length, as the engine still holds it (held = everything but the
+    // pending token). Immutable once made; the next chat request takes it (whatever that request is).
+    struct Cut {
+        std::vector<ChatMessage> msgs;    // the conversation before the answer (image bytes stripped)
+        std::string effort, tools_json, content, reasoning;   // content / reasoning: the whole answer so far, as sent
+        bool hidden = false;              // its reasoning was not sent (include_reasoning:false)
+        int pending = -1;                 // the last sampled token, not fed
+        Sampler smp{SamplerParams{}};     // its random state
+        OutputParser parser;
+        std::vector<int> gen_ids;         // every generated id of the answer (pending included)
+        int reasoning_tokens = 0;
+        u64 seed = 0;
+        bool seeded = false;              // the first request had a seed
+        bool reproducible = false;
+        explicit Cut(const Tekken& t) : parser(t) {}
+    };
+    std::shared_ptr<const Cut> cut;
     int default_max = 2048;
     EngineGenerator(Session& s_, const Tekken& t, std::string i) : s(s_), tok(t), id(std::move(i)) {}
     GeneratorInfo info() const override {           // also before the model is loaded (nc serve answers while it loads)
@@ -3167,7 +3185,18 @@ struct EngineGenerator : Generator {
         g.vision = vision != nullptr;
         return g;
     }
-    std::string check(const ChatRequest& r) const override { return chat_error(r.messages, r.reasoning_effort); }
+    std::string check(const ChatRequest& r) const override {
+        if (r.cont && !r.messages.empty()) {
+            // A11: the partial answer may be empty (include_reasoning:false and cut while still thinking)
+            const ChatMessage& a = r.messages.back();
+            if (a.role == "assistant" && a.content.empty() && a.reasoning.empty() && a.tool_calls.empty()) {
+                std::vector<ChatMessage> msgs = strip_images(r.messages);
+                msgs.back().content = "-";
+                return chat_error(msgs, r.reasoning_effort);
+            }
+        }
+        return chat_error(r.messages, r.reasoning_effort);
+    }
     static bool same_parts(const std::vector<ContentPart>& a, const std::vector<ContentPart>& b) {
         if (a.size() != b.size()) return false;
         for (size_t i = 0; i < a.size(); i++) {
@@ -3194,12 +3223,13 @@ struct EngineGenerator : Generator {
     // The message-level continuation (1.1.0, extended by A6): the request is the previous conversation + the answer we
     // produced (same content, reasoning and tool calls; call ids are not compared; with calls, the content is compared
     // stripped, since the server sends null for white space) + EITHER one user message OR one or more tool messages.
+    // A10: after include_reasoning:false, the assistant message may come without its reasoning (hidden).
     static bool extends_last(const ChatRequest& r, const std::vector<ChatMessage>& msgs, const std::string& effort, const std::string& content,
-                             const std::string& reasoning, const std::vector<ToolCall>& calls, bool eos, bool have_state) {
+                             const std::string& reasoning, const std::vector<ToolCall>& calls, bool eos, bool have_state, bool hidden) {
         const size_t n = msgs.size();
-        if (!eos || !have_state || r.reasoning_effort != effort || r.messages.size() < n + 2) return false;
+        if (r.cont || !eos || !have_state || r.reasoning_effort != effort || r.messages.size() < n + 2) return false;
         const ChatMessage& a = r.messages[n];
-        if (a.role != "assistant" || a.reasoning != reasoning || !same_calls(a.tool_calls, calls)) return false;
+        if (a.role != "assistant" || !(a.reasoning == reasoning || (hidden && a.reasoning.empty())) || !same_calls(a.tool_calls, calls)) return false;
         if (calls.empty() ? a.content != content : strip_space(a.content) != strip_space(content)) return false;
         if (r.messages[n + 1].role == "user") { if (r.messages.size() != n + 2) return false; }
         else {
@@ -3207,6 +3237,33 @@ struct EngineGenerator : Generator {
             for (size_t i = n + 1; i < r.messages.size(); i++) if (r.messages[i].role != "tool") return false;
         }
         return std::equal(msgs.begin(), msgs.end(), r.messages.begin(), same);
+    }
+    // A11 state path: "continue" of exactly the cut answer (same conversation, effort, tools; the partial answer as sent)
+    // (an answer cut inside a character ends with U+FFFD, as in 1.1.0; the client may drop it, since the continuation
+    // starts with the whole character)
+    static bool same_cut_text(const std::string& got, const std::string& sent) { return got == sent || got + "\xEF\xBF\xBD" == sent; }
+    static bool cut_matches(const ChatRequest& r, const Cut& c) {
+        if (!r.cont || r.messages.size() != c.msgs.size() + 1 || r.reasoning_effort != c.effort || r.tools_json != c.tools_json) return false;
+        const ChatMessage& a = r.messages.back();
+        if (a.role != "assistant" || !a.parts.empty() || !a.tool_calls.empty() || !same_cut_text(a.content, c.content)) return false;
+        if (!(same_cut_text(a.reasoning, c.reasoning) || (c.hidden && a.reasoning.empty()))) return false;
+        return std::equal(c.msgs.begin(), c.msgs.end(), r.messages.begin(), same);
+    }
+    static std::vector<ChatMessage> strip_images(std::vector<ChatMessage> msgs) {     // keep hash + size, not the bytes
+        for (ChatMessage& lm : msgs)
+            for (ContentPart& lp : lm.parts)
+                if (lp.kind == ContentPart::IMAGE) {
+                    const size_t sz = lp.image.size();
+                    lp.image.clear();
+                    lp.image.shrink_to_fit();
+                    lp.text = std::to_string(sz);
+                }
+        return msgs;
+    }
+    static u64 ids_hash(const int* p, size_t n, u64 h = 0xCBF29CE484222325ull) {     // FNV-1a 64 over 4 LE bytes per id
+        for (size_t i = 0; i < n; i++)
+            for (int b = 0; b < 4; b++) { h ^= (u64)(((u32)p[i] >> (8 * b)) & 0xFF); h *= 0x100000001B3ull; }
+        return h;
     }
     const vision::EncodedImage* find_cached_image(u64 hash) {
         for (auto& c : img_cache) {
@@ -3239,7 +3296,8 @@ struct EngineGenerator : Generator {
     std::vector<ChatMessage> pub_msgs;
     std::string pub_effort, pub_content, pub_reasoning;
     std::vector<ToolCall> pub_calls;
-    bool pub_eos = false;
+    bool pub_eos = false, pub_hidden = false;
+    std::shared_ptr<const Cut> pub_cut;
     void publish_state() {
         std::lock_guard<std::mutex> g(pub_mu);
         pub_held = held;
@@ -3250,6 +3308,8 @@ struct EngineGenerator : Generator {
         pub_reasoning = last_reasoning;
         pub_calls = last_calls;
         pub_eos = last_eos;
+        pub_hidden = last_hidden;
+        pub_cut = cut;
     }
     bool can_tokenize() const override { return true; }
     void count_text(std::string_view t, std::vector<int>& ids) const override { ids.clear(); tok.encode(t, ids); }
@@ -3275,13 +3335,25 @@ struct EngineGenerator : Generator {
         const int img_brk = vision ? (tok.find_special("[IMG_BREAK]") >= 0 ? tok.find_special("[IMG_BREAK]") : vision->config().image_break_token_id) : 12;
         const int img_end = vision ? (tok.find_special("[IMG_END]") >= 0 ? tok.find_special("[IMG_END]") : vision->config().image_end_token_id) : 13;
         std::vector<PromptEmbedRef> refs;
-        out.ids = build_prompt_counted(tok, r.messages, r.reasoning_effort, img_id, img_brk, img_end, layouts, refs, out.parts, r.tools_json);
+        if (!r.cont) out.ids = build_prompt_counted(tok, r.messages, r.reasoning_effort, img_id, img_brk, img_end, layouts, refs, out.parts, r.tools_json);
+        else {      // A11: the last assistant message rendered open
+            const std::vector<ChatMessage> prefix(r.messages.begin(), r.messages.end() - 1);
+            out.ids = build_prompt_counted(tok, prefix, r.reasoning_effort, img_id, img_brk, img_end, layouts, refs, out.parts, r.tools_json);
+            PromptCounts::Msg e;
+            e.index = (int)r.messages.size() - 1;
+            e.role = "assistant";
+            const size_t a0 = out.ids.size();
+            chat_assistant_open(tok, r.messages.back(), out.ids);
+            e.tokens = (int)(out.ids.size() - a0);
+            if (!r.messages.back().reasoning.empty()) e.reasoning_tokens = 1 + (int)tok.encode(r.messages.back().reasoning).size() + (r.messages.back().content.empty() ? 0 : 1);
+            out.parts.messages.push_back(std::move(e));
+        }
         std::vector<u64> sig(out.ids.size(), 0);
         for (const PromptEmbedRef& rf : refs) sig[rf.token_index] = patch_sig(img_hash[(size_t)rf.image_ordinal], rf.patch_index);
         // what chat() would reuse: the message-level continuation, else the held ids as a proper prefix
         std::lock_guard<std::mutex> g(pub_mu);
-        const bool extends = extends_last(r, pub_msgs, pub_effort, pub_content, pub_reasoning, pub_calls, pub_eos, !pub_held.empty());
-        if (extends) out.reusable_tokens = (int)pub_held.size();
+        const bool extends = extends_last(r, pub_msgs, pub_effort, pub_content, pub_reasoning, pub_calls, pub_eos, !pub_held.empty(), pub_hidden);
+        if (extends || (pub_cut && !pub_held.empty() && cut_matches(r, *pub_cut))) out.reusable_tokens = (int)pub_held.size();
         else if (!pub_held.empty() && pub_held.size() < out.ids.size() && pub_sig.size() == pub_held.size() &&
                  std::equal(pub_held.begin(), pub_held.end(), out.ids.begin()) && std::equal(pub_sig.begin(), pub_sig.end(), sig.begin()))
             out.reusable_tokens = (int)pub_held.size();
@@ -3324,6 +3396,9 @@ struct EngineGenerator : Generator {
         Engine& eng = *s.eng;
         const int ctx = eng.options().max_ctx;
         Timer t_all;
+        // A11: every request takes the cut answer; only a "continue" of exactly that answer uses it (state path)
+        const std::shared_ptr<const Cut> prev_cut = std::move(cut);
+        const bool cont_state = prev_cut && !held.empty() && cut_matches(r, *prev_cut);
 
         // ---- 1. Multimodal image preparation & encoding (if any image parts are present)
         const bool has_img = chat_has_images(r.messages);
@@ -3400,9 +3475,16 @@ struct EngineGenerator : Generator {
         std::vector<PromptEmbedRef> embed_refs;
         size_t from = 0;
         const size_t n = last_msgs.size();
-        const bool extends = extends_last(r, last_msgs, last_effort, last_content, last_reasoning, last_calls, last_eos, !held.empty());
+        const bool extends = !cont_state && extends_last(r, last_msgs, last_effort, last_content, last_reasoning, last_calls, last_eos, !held.empty(), last_hidden);
         const char* how = "reset";
-        if (extends) {
+        if (cont_state) {          // A11 state path: the pending token comes back as the only new prompt token
+            ids = held;
+            cur_sig = held_sig;
+            ids.push_back(prev_cut->pending);
+            cur_sig.push_back(0);
+            from = held.size();
+            how = "continue, state";
+        } else if (extends) {
             ids = held;
             cur_sig = held_sig;
             ids.push_back(tok.eos);
@@ -3427,14 +3509,22 @@ struct EngineGenerator : Generator {
             from = held.size();
             how = "message-level";
         } else {
+            // A11 rendered path: the conversation before the partial answer, then the partial answer left open
+            std::vector<ChatMessage> prefix;
+            if (r.cont) prefix.assign(r.messages.begin(), r.messages.end() - 1);
+            const std::vector<ChatMessage>& rm = r.cont ? prefix : r.messages;
             if (!has_img) {
-                ids = build_prompt(tok, r.messages, r.reasoning_effort, r.tools_json);
+                ids = build_prompt(tok, rm, r.reasoning_effort, r.tools_json);
                 cur_sig.assign(ids.size(), 0);
             } else {
-                ids = build_prompt_mm(tok, r.messages, r.reasoning_effort, img_id, img_brk, img_end, img_layouts, embed_refs, r.tools_json);
+                ids = build_prompt_mm(tok, rm, r.reasoning_effort, img_id, img_brk, img_end, img_layouts, embed_refs, r.tools_json);
                 cur_sig.assign(ids.size(), 0);
                 for (const PromptEmbedRef& rf : embed_refs)
                     cur_sig[rf.token_index] = patch_sig(img_parts[(size_t)rf.image_ordinal]->hash, rf.patch_index);
+            }
+            if (r.cont) {
+                chat_assistant_open(tok, r.messages.back(), ids);
+                cur_sig.resize(ids.size(), 0);
             }
             if (!held.empty() && held.size() < ids.size() &&
                 std::equal(held.begin(), held.end(), ids.begin()) &&
@@ -3467,8 +3557,17 @@ struct EngineGenerator : Generator {
         sp.top_p = r.top_p;
         sp.min_p = r.min_p;
         sp.top_k = r.top_k;
-        sp.seed = r.has_seed ? (u64)r.seed : (u64)std::chrono::steady_clock::now().time_since_epoch().count();
+        sp.seed = (r.has_seed || r.seed_drawn) ? (u64)r.seed : (u64)std::chrono::steady_clock::now().time_since_epoch().count();
         Sampler smp(sp);
+        if (cont_state) smp.set_rng(prev_cut->smp.rng().s);      // A11: the random draws go on (seed ignored)
+        // A12: what made this answer (the first request's seed on the state path)
+        u.seed_known = true;
+        u.seed_used = cont_state ? prev_cut->seed : sp.seed;
+        const bool seeded = cont_state ? prev_cut->seeded : r.has_seed;
+        const bool repro = (r.temperature == 0.0f || seeded) && (cont_state ? prev_cut->reproducible : !r.cont);
+        u.reproducible = repro ? 1 : 0;
+        u.prompt_ids_hash = strf("%016llx", (unsigned long long)ids_hash(ids.data(), ids.size()));
+        u.continue_mode = !r.cont ? "" : cont_state ? "state" : "rendered";
         f32 delta = 0;
         // tool_choice "none" (A6, opt-in): [TOOL_CALLS] gets logit -inf, so the full row is needed (no GPU candidates)
         const int ban = r.tool_choice_none ? tok.find_special("[TOOL_CALLS]") : -1;
@@ -3481,7 +3580,11 @@ struct EngineGenerator : Generator {
         adj.bias = r.logit_bias;
         const bool adjust = adj.active();
         std::vector<int> gen_counts;
-        if (adjust && (adj.presence != 0.0f || adj.frequency != 0.0f)) gen_counts.assign((size_t)eng.cfg().vocab, 0);
+        if (adjust && (adj.presence != 0.0f || adj.frequency != 0.0f)) {
+            gen_counts.assign((size_t)eng.cfg().vocab, 0);
+            if (cont_state)      // A11: the counts of the answer so far
+                for (int g : prev_cut->gen_ids) if (g >= 0 && g < (int)gen_counts.size()) gen_counts[(size_t)g]++;
+        }
         const bool want_lp = r.logprobs;
         StopMatcher stopm(r.stop);
         bool stopped = false;
@@ -3548,7 +3651,16 @@ struct EngineGenerator : Generator {
             sink.counts(u.prompt_tokens, n_cached, (int)(i + 1) - n_cached, 0, 0);
         }
         const double s_pf = t_pf.sec();
-        OutputParser p(tok);
+        OutputParser p = cont_state ? prev_cut->parser : OutputParser(tok);
+        if (r.cont && !cont_state && r.messages.back().content.empty() && !r.messages.back().reasoning.empty()) {
+            p.state = OutputParser::REASONING;          // A11 rendered: the answer goes on inside the open [THINK]
+            p.saw_think = true;
+        }
+        // A10 thinking budget (on the state path it counts the reasoning of the whole answer)
+        const int reasoning_base = cont_state ? prev_cut->reasoning_tokens : 0;
+        std::vector<int> gen_ids = cont_state ? prev_cut->gen_ids : std::vector<int>();
+        u64 out_hash = 0xCBF29CE484222325ull;
+        int last_t = -1;
         std::vector<OutputParser::Delta> d;
         std::string content, reasoning;
         int announced = -1;           // tool calls whose name was given to the sink (sink.tool_call)
@@ -3587,12 +3699,16 @@ struct EngineGenerator : Generator {
         bool cancelled = false;
         for (int k = 0; k < r.max_tokens; k++) {
             if (sink.cancelled()) { cancelled = true; break; }
+            // A10: the budget is spent and the answer is still thinking: [/THINK] is forced (no draw)
+            const bool forced = r.max_reasoning_tokens > 0 && p.id_end_think >= 0 && p.state == OutputParser::REASONING &&
+                                reasoning_base + u.reasoning_tokens >= r.max_reasoning_tokens;
             int t_ref = -1;
-            if (cd && eng.options().head2_verify && eng.head2_active()) {   // the full row's token, from a copy of the sampler
+            if (!forced && cd && eng.options().head2_verify && eng.head2_active()) {   // the full row's token, from a copy of the sampler
                 Sampler ref = smp;
                 t_ref = ref.sample(eng.fetch_logits(), eng.cfg().vocab);
             }
-            int t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+            int t = forced ? p.id_end_think : cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+            if (forced) u.reasoning_truncated = true;
             if (t < 0) {
                 if (!logits) logits = eng.fetch_logits();
                 const int V = eng.cfg().vocab;
@@ -3605,13 +3721,16 @@ struct EngineGenerator : Generator {
             }
             if (t_ref >= 0 && t_ref != t) die("head2 verify: serve token %d sampled %d from the candidates, %d from the full row", k, t, t_ref);
             if (!gen_counts.empty() && t >= 0 && t < (int)gen_counts.size()) gen_counts[(size_t)t]++;
+            gen_ids.push_back(t);
+            out_hash = ids_hash(&t, 1, out_hash);
+            last_t = t;
             u.completion_tokens++;
             if (live) { live->tokens++; live->publish(s); }
             const bool was_r = p.state == OutputParser::REASONING;
             const bool was_c = p.state == OutputParser::CONTENT;
             if (want_lp && logits && !tok.is_special(t) && (was_r || was_c)) sink.logprob(was_r ? 1 : 0, token_logprob(logits, eng.cfg().vocab, t, r.top_logprobs));
             const bool more = p.feed(t, &d);
-            if (was_r || p.state == OutputParser::REASONING) u.reasoning_tokens++;
+            if (!forced && (was_r || p.state == OutputParser::REASONING)) u.reasoning_tokens++;     // a forced [/THINK] is not reasoning
             sink.counts(u.prompt_tokens, n_cached, u.prompt_tokens - n_cached, u.completion_tokens, u.reasoning_tokens);
             emit();
             if (stopped) { why = FinishReason::Stop; break; }         // A7: a stop string; this token is not fed
@@ -3639,6 +3758,9 @@ struct EngineGenerator : Generator {
             u.engine_json += strf(",\"vision_ms\":%.1f,\"vision_images\":%d", vision_ms, vision_encoded_count);
         u.engine_json += ",\"ingest\":";
         json_quote(u.engine_json, ing_result);
+        u.ingest = ing_result;
+        u.output_ids_hash = strf("%016llx", (unsigned long long)out_hash);
+        if (!u.continue_mode.empty()) { u.engine_json += ",\"continue\":"; json_quote(u.engine_json, u.continue_mode); }
         if (!ing_note.empty()) { u.engine_json += ",\"ingest_note\":"; json_quote(u.engine_json, ing_note); }
         if (s.tiers && st1[0] >= st0[0] && st1[1] >= st0[1] && st1[2] >= st0[2] && st1[3] >= st0[3] && st1[4] >= st0[4]) {
             u.engine_json += strf(",\"expert_lookups\":%llu,\"vram_hits\":%llu,\"ram_hits\":%llu,\"ssd_loads\":%llu,\"ssd_bytes_read\":%llu",
@@ -3654,8 +3776,43 @@ struct EngineGenerator : Generator {
             u.engine_json += strf(",\"ram_experts_bytes\":%llu", (unsigned long long)s.tiers->n_ram_slots() * (unsigned long long)s.tiers->ram_stride());
         }
         u.engine_json += "}";
+        const OutputParser p_cut = p;      // A11: before the flush, so that a character split by the cut can still complete
         p.finish(&d);
         emit();
+        // the answer as a whole (A11: a continue extends the partial answer it was given, or the cut one)
+        std::vector<ChatMessage> base_msgs;
+        std::string full_content = content, full_reasoning = reasoning;
+        bool hidden = !r.include_reasoning;
+        if (cont_state) {
+            base_msgs = prev_cut->msgs;
+            const ChatMessage& a = r.messages.back();      // the texts as the client holds them
+            full_content = a.content + content;
+            full_reasoning = (a.reasoning.empty() ? prev_cut->reasoning : a.reasoning) + reasoning;
+            hidden = hidden || prev_cut->hidden;
+        } else if (r.cont) {
+            base_msgs = strip_images(std::vector<ChatMessage>(r.messages.begin(), r.messages.end() - 1));
+            full_content = r.messages.back().content + content;
+            full_reasoning = r.messages.back().reasoning + reasoning;
+        } else base_msgs = strip_images(r.messages);
+        // A11: an answer cut by max_tokens that the engine can go on with (not after a stop string or a tool call)
+        if (why == FinishReason::Length && !stopped && last_t >= 0 && p.tool_calls.empty() && eng.pos() + 1 < ctx) {
+            auto c = std::make_shared<Cut>(tok);
+            c->msgs = base_msgs;
+            c->effort = r.reasoning_effort;
+            c->tools_json = r.tools_json;
+            c->content = full_content;
+            c->reasoning = full_reasoning;
+            c->hidden = hidden;
+            c->pending = last_t;
+            c->smp = smp;
+            c->parser = p_cut;
+            c->gen_ids = std::move(gen_ids);
+            c->reasoning_tokens = reasoning_base + u.reasoning_tokens;
+            c->seed = u.seed_used;
+            c->seeded = seeded;
+            c->reproducible = repro;
+            cut = std::move(c);
+        }
         if (!stopped) {
             announce((int)p.tool_calls.size() - 1);      // a call cut before its [ARGS] (length) is still reported
             flush_stop();
@@ -3664,21 +3821,13 @@ struct EngineGenerator : Generator {
         // (last_eos stays false; the held ids can still match as a token prefix, which is exact)
         if (stopped) sink.stop_matched(stopm.which());
         if (why != FinishReason::Length && !stopped && !sink.cancelled()) {
-            // Strip raw encoded image bytes from last_msgs (only keep hash + size so RAM isn't wasted)
-            last_msgs = r.messages;
-            for (ChatMessage& lm : last_msgs)
-                for (ContentPart& lp : lm.parts)
-                    if (lp.kind == ContentPart::IMAGE) {
-                        const size_t sz = lp.image.size();
-                        lp.image.clear();
-                        lp.image.shrink_to_fit();
-                        lp.text = std::to_string(sz);   // keep length info out of raw bytes
-                    }
+            last_msgs = std::move(base_msgs);      // image bytes stripped (hash + size kept)
             last_effort = r.reasoning_effort;
-            last_content = content;
-            last_reasoning = reasoning;
+            last_content = full_content;
+            last_reasoning = full_reasoning;
             last_calls = p.tool_calls;
             last_eos = true;
+            last_hidden = hidden;
         }
         sink.finish(why, u);
     }

@@ -499,7 +499,7 @@ struct Job final : TokenSink {
         if (!t.empty()) push({Ev::CONTENT, std::move(t)});
     }
     void reasoning(std::string_view s) override {
-        if (s.empty()) return;
+        if (s.empty() || !req.include_reasoning) return;      // A10 include_reasoning:false: nothing is sent
         end_args();
         if (u_content.pending()) push({Ev::CONTENT, u_content.flush()});
         std::string t = u_reason.push(s);
@@ -547,7 +547,7 @@ struct Job final : TokenSink {
         args_text(u_args.push(piece));
     }
     void logprob(int channel, const TokenLogprob& lp) override {
-        if (!req.logprobs || (channel != 0 && channel != 1)) return;
+        if (!req.logprobs || (channel != 0 && channel != 1) || (channel == 1 && !req.include_reasoning)) return;
         auto num = [](double v) { return std::isfinite(v) ? strf("%.9g", v) : std::string("-9999.0"); };
         auto entry = [&](std::string& o, const std::string& b, double v) {
             o += "{\"token\":";
@@ -1304,6 +1304,30 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         r.top_logprobs = (int)v->as_i64();
         if (r.top_logprobs > 0 && !r.logprobs) return B("'top_logprobs' needs 'logprobs': true", "top_logprobs");
     }
+    // A10 thinking budget, include_reasoning
+    if (const Json* v = present("max_reasoning_tokens")) {
+        if (!v->is_int() || v->as_i64() < 1 || v->as_i64() > (1 << 30)) return B("'max_reasoning_tokens' must be an integer >= 1", "max_reasoning_tokens");
+        r.max_reasoning_tokens = (int)v->as_i64();
+    }
+    if (const Json* v = present("include_reasoning")) {
+        if (!v->is_bool()) return B("'include_reasoning' must be a boolean", "include_reasoning");
+        r.include_reasoning = v->as_bool();
+    }
+    // A11 continue: the last message is the partial answer
+    if (const Json* v = present("continue")) {
+        if (!v->is_bool()) return B("'continue' must be a boolean", "continue");
+        r.cont = v->as_bool();
+        if (r.cont && r.messages.back().role != "assistant")
+            return B("'continue': true needs an assistant message (the partial answer) as the last message", "continue");
+        if (r.cont && !r.messages.back().tool_calls.empty())
+            return B("'continue' of an answer with tool calls is not supported", "continue", "not_supported");
+    }
+    // A12: an unseeded request gets a drawn seed in [0, 2^53) (exact in JavaScript), reported in the recipe
+    if (!r.has_seed) {
+        const std::string h = hex24(++id_counter);
+        r.seed = std::stoull(h.substr(0, 16), nullptr, 16) & ((1ull << 53) - 1);
+        r.seed_drawn = true;
+    }
     if (const Json* v = present("tools")) {
         std::string te = tools_error(*v);
         if (!te.empty()) return B(te, "tools", "invalid_tools");
@@ -1332,6 +1356,33 @@ static std::string usage_json(const Usage& u) {
 }
 static const char* finish_str(FinishReason f) {
     return f == FinishReason::Length ? "length" : f == FinishReason::ToolCalls ? "tool_calls" : "stop";
+}
+// the shortest decimal text that reads back as the same float (0.7f -> "0.7", not "0.699999988")
+static std::string short_float(float f) {
+    for (int p = 1; p <= 9; p++) {
+        std::string s = strf("%.*g", p, (double)f);
+        if ((float)std::strtod(s.c_str(), nullptr) == f) return s;
+    }
+    return strf("%.9g", (double)f);
+}
+// A12: the answer recipe (top-level "recipe" of the JSON answer and of the final chunk)
+static std::string recipe_json(const ChatRequest& r, const Usage& u, const std::string& fingerprint) {
+    auto str_or_null = [](const std::string& s) { std::string o; if (s.empty()) o = "null"; else json_quote(o, s); return o; };
+    // a seed given by a client is echoed as it was sent (an int64, maybe negative); a drawn one is in [0, 2^53)
+    std::string o = "{\"seed\":" + std::to_string((long long)(u.seed_known ? u.seed_used : r.seed));
+    o += ",\"temperature\":" + short_float(r.temperature) + ",\"top_p\":" + short_float(r.top_p) + ",\"min_p\":" + short_float(r.min_p) +
+         ",\"top_k\":" + std::to_string(r.top_k) + ",\"reasoning_effort\":" + str_or_null(r.reasoning_effort) +
+         ",\"max_tokens\":" + std::to_string(r.max_tokens) +
+         ",\"max_reasoning_tokens\":" + (r.max_reasoning_tokens > 0 ? std::to_string(r.max_reasoning_tokens) : std::string("null"));
+    const bool pen = r.presence_penalty != 0.0f || r.frequency_penalty != 0.0f || !r.logit_bias.empty();
+    o += std::string(",\"penalties\":") + (pen ? "true" : "false");
+    o += ",\"system_fingerprint\":" + str_or_null(fingerprint);
+    o += strf(",\"prompt_tokens\":%d,\"cached_tokens\":%d", u.prompt_tokens, u.cached_tokens);
+    o += ",\"ingest\":" + str_or_null(u.ingest) + ",\"prompt_ids_hash\":" + str_or_null(u.prompt_ids_hash) +
+         ",\"output_ids_hash\":" + str_or_null(u.output_ids_hash);
+    const bool repro = u.reproducible >= 0 ? u.reproducible == 1 : (r.temperature == 0.0f || r.has_seed) && u.continue_mode != "rendered";
+    o += std::string(",\"reproducible\":") + (repro ? "true" : "false") + "}";
+    return o;
 }
 
 void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
@@ -1385,10 +1436,10 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     struct Call { std::string id, name, args; };
     std::vector<Call> calls;            // tool calls (the arguments only for a non-streaming answer)
     bool started = false, ended = false, client_left = false;
-    auto chunk = [&](const std::string& delta, const char* fin, const std::string& extra = std::string()) {
+    auto chunk = [&](const std::string& delta, const char* fin, const std::string& extra = std::string(), const std::string& top = std::string()) {
         std::string s = "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
                         ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" +
-                        (fin ? std::string("\"") + fin + "\"" : std::string("null")) + extra + "}]}\n\n";
+                        (fin ? std::string("\"") + fin + "\"" : std::string("null")) + extra + "}]" + top + "}\n\n";
         return s;
     };
     // A8: logprob entries not yet sent (streaming: with the next delta of their channel; JSON: all at the end)
@@ -1507,8 +1558,9 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                      e.usage.completion_tokens, sec, calls.empty() ? "" : strf(", %zu tool call(s)", calls.size()).c_str()));
             if (r.stream) {
                 std::string ex_m = stop_member(e.text);
+                if (e.usage.reasoning_truncated) ex_m += ",\"reasoning_truncated\":true";
                 if (r.logprobs && (!lp_pend[0].empty() || !lp_pend[1].empty())) ex_m += lp_member(!lp_pend[0].empty(), !lp_pend[1].empty());
-                out += chunk("{}", finish_str(e.why), ex_m);
+                out += chunk("{}", finish_str(e.why), ex_m, ",\"recipe\":" + recipe_json(r, e.usage, fingerprint()));
                 if (job->include_usage)
                     out += "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
                            ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[],\"usage\":" + usage_json(e.usage) + "}\n\n";
@@ -1528,7 +1580,9 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                     b += "]";
                 }
                 b += "},\"finish_reason\":\"" + std::string(finish_str(e.why)) + "\"" + stop_member(e.text) +
-                     (r.logprobs ? lp_member(true, true) : std::string()) + "}],\"usage\":" + usage_json(e.usage) + "}";
+                     (e.usage.reasoning_truncated ? ",\"reasoning_truncated\":true" : "") +
+                     (r.logprobs ? lp_member(true, r.include_reasoning) : std::string()) + "}],\"usage\":" + usage_json(e.usage) +
+                     ",\"recipe\":" + recipe_json(r, e.usage, fingerprint()) + "}";
                 ex.respond(200, "application/json", b, rid_h);
                 return;
             }

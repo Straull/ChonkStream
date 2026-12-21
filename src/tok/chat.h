@@ -86,6 +86,9 @@ std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessag
                                  const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
                                  const std::string& tools_json = "");
 void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids);     // ends with EOS
+// A11 (continue, rendered path): the assistant message LEFT OPEN — no EOS; with reasoning and empty content, no
+// [/THINK] either (the answer goes on inside the reasoning). Tool calls are not rendered (continue refuses them).
+void chat_assistant_open(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids);
 
 // How many tokens each part of a rendered prompt takes (POST /v1/tokenize). header = BOS + the settings block;
 // system and tools = their blocks with their control tokens (0 when absent); one entry per message after the leading

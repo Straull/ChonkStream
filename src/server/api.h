@@ -52,6 +52,13 @@
 //                       [...]} of the raw logits (full-row sampling, same tokens); per chunk when streaming.
 //   presence_penalty, frequency_penalty [-2, 2]; logit_bias {"<id>": [-100, 100]} (at most 1024, -100 = banned):
 //                       opt-in, they change the tokens (full-row sampling).
+//   max_reasoning_tokens integer >= 1 (A10, opt-in): once that many reasoning tokens were generated, [/THINK] is
+//                       forced (no draw); the choice gets "reasoning_truncated":true.
+//   include_reasoning   bool, default true (A10): false sends no reasoning (usage still counts it).
+//   continue            bool (A11): the last message is an assistant message, the partial answer to continue (its
+//                       tool_calls -> 400 not_supported). usage.engine.continue = "state" (exact continuation of the
+//                       answer the engine still holds) or "rendered" (the partial answer rendered open).
+//   no seed             the server draws one in [0, 2^53) and reports it in "recipe" (A12).
 //   accepted only with their neutral value (else 400): n = 1, response_format = {"type":"text"}.
 // Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
 // wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local),
@@ -65,7 +72,10 @@
 //    "type":"function","function":{"name":...,"arguments":"<the generated text, white space stripped>"}}]]},
 //    "finish_reason":"stop"|"length"|"tool_calls"}],      (content is null when calls exist and it is only white space)
 //    "usage":{"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,"prompt_tokens_details":{"cached_tokens":k},
-//             "completion_tokens_details":{"reasoning_tokens":r}[,"engine":{...}]}}   (engine: Usage::engine_json, when set)
+//             "completion_tokens_details":{"reasoning_tokens":r}[,"engine":{...}]},   (engine: Usage::engine_json, when set)
+//    "recipe":{"seed","temperature","top_p","min_p","top_k","reasoning_effort","max_tokens","max_reasoning_tokens",
+//              "penalties","system_fingerprint","prompt_tokens","cached_tokens","ingest","prompt_ids_hash",
+//              "output_ids_hash","reproducible"}}    (A12; also on the final chunk, the one with finish_reason)
 // Response (stream true): 200 text/event-stream, chunked; events "data: <json>\n\n":
 //   {"object":"chat.completion.chunk",...,"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
 //   then deltas {"content":"..."} or {"reasoning_content":"..."} or, for a tool call, {"tool_calls":[{"index":i,"id":...,
@@ -136,6 +146,14 @@ struct Usage {
     int reasoning_tokens = 0;     // generated tokens inside [THINK]...[/THINK]
     std::string engine_json;      // "" = none; else a JSON object text built by the generator (numbers only), sent as
                                   // usage.engine after the standard fields (JSON answer and final usage chunk)
+    // A10-A12, filled by the generator (defaults: "not known", the server then uses the request's values)
+    bool reasoning_truncated = false;    // A10: the thinking budget forced [/THINK]
+    std::string continue_mode;           // A11: "" (not a continue), "state" or "rendered"
+    std::string ingest;                  // A12 recipe "ingest" ("token_steps", "pass", "not_run"; "" = null)
+    std::string prompt_ids_hash, output_ids_hash;   // A12: FNV-1a 64 of the prompt / generated ids, 16 hex ("" = null)
+    bool seed_known = false;             // A12: seed_used is the seed of the sampler that produced the answer (the
+    unsigned long long seed_used = 0;    //      first request's on the state path of a continue)
+    int reproducible = -1;               // A12: -1 = the server decides from the request; 0 / 1 = the generator knows
 };
 
 struct ChatRequest {
@@ -160,6 +178,13 @@ struct ChatRequest {
     // A9 (opt-in, changes the tokens): penalties in [-2, 2]; logit_bias (token id, [-100, 100]), zero entries dropped
     float presence_penalty = 0.0f, frequency_penalty = 0.0f;
     std::vector<std::pair<int, float>> logit_bias;
+    // A10: thinking budget (0 = none; opt-in, changes the tokens) and include_reasoning (false: no reasoning sent)
+    int max_reasoning_tokens = 0;
+    bool include_reasoning = true;
+    // A11: "continue": true — the last message is an assistant message, the partial answer to continue
+    bool cont = false;
+    // A12: no "seed" given: the server drew `seed` in [0, 2^53) (has_seed stays false: the request is not seeded)
+    bool seed_drawn = false;
     std::string id;                      // "chatcmpl-..." (for logs)
 };
 

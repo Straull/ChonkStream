@@ -104,6 +104,7 @@ struct Mock : Generator {
         return g;
     }
     std::string check(const ChatRequest& r) const override {
+        if (r.cont && r.messages.back().role == "assistant") return "";      // A11: a partial answer to continue
         if (r.messages.back().role != "user" && r.messages.back().role != "tool") return "the last message must come from the user";
         return "";
     }
@@ -181,6 +182,17 @@ struct Mock : Generator {
             s.content("x\xFFy");
             s.content("\xC3");
             us.completion_tokens = 2;
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("budget")) {          // A10/A11 as the engine reports them
+            s.reasoning("think");
+            s.content("done");
+            us.completion_tokens = 3;
+            us.reasoning_tokens = 1;
+            us.reasoning_truncated = true;
+            us.continue_mode = r.cont ? "rendered" : "";
+            us.ingest = "token_steps";
+            us.prompt_ids_hash = "0123456789abcdef";
+            us.output_ids_hash = "fedcba9876543210";
             s.finish(FinishReason::Stop, us);
         } else if (starts("reason")) {
             s.reasoning("think ");
@@ -721,14 +733,14 @@ static void test_page_and_stats() {
         CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false}}", "health unchanged: %s", r.body.c_str());
         r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 5)));
         const size_t at = r.body.find("\"usage\":");
-        CHECK(r.status == 200 && at != std::string::npos && r.body.substr(at + 8) == usage_today + "}", "usage unchanged: %s", r.body.c_str());
+        CHECK(r.status == 200 && at != std::string::npos && r.body.compare(at + 8, usage_today.size() + 11, usage_today + ",\"recipe\":{") == 0, "usage unchanged: %s", r.body.c_str());
         r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", true, 5, ",\"stream_options\":{\"include_usage\":true}")));
         CHECK(r.status == 200 && r.body.find("\"usage\":" + usage_today + "}") != std::string::npos, "stream usage unchanged: %s", r.body.c_str());
         // a generator that sets engine_json: usage.engine in the JSON answer and in the final usage chunk, still valid JSON
         r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("engine", false, 4)));
         Json j;
         CHECK(r.status == 200 && json_validate(r.body).empty() && parse_json(r.body, j) && j.at("usage").at("engine").at("prompt_ms").as_i64() == 1 &&
-                  j.at("usage").at("completion_tokens").as_i64() == 4 && r.body.find("\"engine\":{\"prompt_ms\":1}}}") != std::string::npos,
+                  j.at("usage").at("completion_tokens").as_i64() == 4 && r.body.find("\"engine\":{\"prompt_ms\":1}},\"recipe\":{") != std::string::npos,
               "usage.engine (JSON): %s", r.body.c_str());
         r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("engine", true, 4, ",\"stream_options\":{\"include_usage\":true}")));
         Sse s = parse_sse(r.body);
@@ -2620,6 +2632,45 @@ static void test_night_tools() {
     CHECK(r.status == 400 && r.body.find("\"invalid_conversation\"") != std::string::npos, "tool after a plain answer: %d %s", r.status, r.body.c_str());
 }
 
+static void test_night_recipe() {
+    printf("[1.2] thinking budget, include_reasoning, continue, recipe (A10-A12)\n");
+    Fixture f(test_options());
+    const int P = f.port;
+    Json j;
+    // recipe of an unseeded request: a drawn seed in [0, 2^53), not reproducible
+    Resp r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 5)));
+    bool ok = r.status == 200 && parse_json(r.body, j);
+    CHECK(ok && j.at("recipe").at("seed").as_i64() >= 0 && j.at("recipe").at("seed").as_i64() < (1ll << 53) && !j.at("recipe").at("reproducible").as_bool() &&
+              j.at("recipe").at("temperature").as_double() > 0.69 && j.at("recipe").at("max_tokens").as_i64() == 5 &&
+              j.at("recipe").at("max_reasoning_tokens").is_null() && !j.at("recipe").at("penalties").as_bool() && f.mock.last.seed_drawn && !f.mock.last.has_seed,
+          "recipe (unseeded): %s", r.body.c_str());
+    CHECK(r.body.find("\"temperature\":0.7,") != std::string::npos, "recipe float text: %s", r.body.c_str());
+    // seeded, with a budget and hidden reasoning: seed echoed, reproducible, reasoning_truncated, no reasoning sent
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("budget", false, 9, ",\"seed\":-5,\"max_reasoning_tokens\":7,\"include_reasoning\":false")));
+    ok = r.status == 200 && parse_json(r.body, j);
+    CHECK(ok && j.at("recipe").at("seed").as_i64() == -5 && j.at("recipe").at("reproducible").as_bool() && j.at("recipe").at("max_reasoning_tokens").as_i64() == 7 &&
+              j.at("choices").at(0).at("reasoning_truncated").as_bool() && r.body.find("reasoning_content") == std::string::npos &&
+              j.at("recipe").at("prompt_ids_hash").as_string() == "0123456789abcdef" && j.at("recipe").at("ingest").as_string() == "token_steps" &&
+              f.mock.last.max_reasoning_tokens == 7 && !f.mock.last.include_reasoning,
+          "budget + hidden reasoning (json): %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("budget", true, 9, ",\"include_reasoning\":false")));
+    Sse sse = parse_sse(r.body);
+    CHECK(sse.ok && sse.done && sse.reasoning.empty() && sse.content == "done" && r.body.find("\"reasoning_truncated\":true") != std::string::npos &&
+              r.body.find("\"recipe\":{") != std::string::npos,
+          "budget + hidden reasoning (stream): %s", r.body.c_str());
+    // continue: the last message must be the assistant's partial answer; a rendered continue is not reproducible
+    const std::string conv = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"budget so far\"}],\"temperature\":0,\"continue\":true";
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", conv + "}"));
+    ok = r.status == 200 && parse_json(r.body, j);
+    CHECK(ok && f.mock.last.cont && !j.at("recipe").at("reproducible").as_bool(), "continue (rendered): %s", r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hi", false, 5, ",\"continue\":true")));
+    CHECK(r.status == 400 && r.body.find("\"param\":\"continue\"") != std::string::npos, "continue after a user message: %d %s", r.status, r.body.c_str());
+    for (const char* bad : {",\"max_reasoning_tokens\":0", ",\"max_reasoning_tokens\":1.5", ",\"include_reasoning\":1", ",\"continue\":\"yes\""}) {
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hi", false, 5, bad)));
+        CHECK(r.status == 400, "bad A10/A11 value %s: %d", bad, r.status);
+    }
+}
+
 static void test_night_sampling() {
     printf("[1.2] stop, logprobs, penalties (A7-A9)\n");
     {   // StopMatcher alone
@@ -2728,6 +2779,7 @@ int main(int argc, char** argv) {
     test_night_api();
     test_night_tools();
     test_night_sampling();
+    test_night_recipe();
     {
         Fixture f(test_options());
         printf("server on 127.0.0.1:%d\n", f.port);

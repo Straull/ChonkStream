@@ -155,6 +155,16 @@ void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& i
     ids.push_back(tok.eos);
 }
 
+void chat_assistant_open(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids) {
+    if (!m.reasoning.empty()) {
+        ids.push_back(tok.special("[THINK]"));
+        tok.encode(m.reasoning, ids);
+        if (m.content.empty()) return;
+        ids.push_back(tok.special("[/THINK]"));
+    }
+    tok.encode(m.content, ids);
+}
+
 void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<int>& ids) {
     ids.push_back(tok.special("[TOOL_RESULTS]"));
     tok.encode(content, ids);
