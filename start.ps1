@@ -7,6 +7,7 @@
 #   .\start.ps1 -Port 8090               another port (default 8080)
 #   .\start.ps1 -RamGB 12                RAM given to the experts (default: the engine's own: free RAM minus 3 GB)
 #   .\start.ps1 -EngineArgs '--vram-reserve-mb 256'   other engine options, added as given (split at spaces)
+#   .\start.ps1 -Profile daily           the engine reads its options from the profile [profile.daily] of nc.toml
 #   .\start.ps1 -PrintOnly               print the commands it would run, run nothing
 #   .\start.ps1 -SelfTest                start, send one short request and a cancelled one, stop: checks the install
 #   .\start.ps1 -Rebuild                 build the engine again (after an update of the sources)
@@ -34,7 +35,8 @@ param(
     [switch]$ShowLog,
     [string]$EnginePath = '',
     [string]$UsageFile = '',
-    [string]$EngineArgs = ''
+    [string]$EngineArgs = '',
+    [string]$Profile = ''
 )
 
 # ---------------------------------------------------------------------------------------------- locations
@@ -298,6 +300,11 @@ if ($UsageFile) { $common += @('--usage', $UsageFile) }
 # binary has no --expfile2 option, or when -EngineArgs chooses the expert files itself.
 $userExpOpt = [bool]($EngineArgs -match '(^|\s)--expfile2?(\s|$)')
 if (($expArg -or $x2Env) -and -not $userExpOpt -and $helpText -match '--expfile2') { $common += @('--expfile2', 'auto') }
+# -Profile: a named profile of nc.toml (the engine reads the file itself; options given here still win)
+if ($Profile) {
+    if ($helpText -match '--profile NAME') { $common += @('--profile', $Profile) }
+    else { Write-Say "warning: this engine has no configuration profiles; -Profile $Profile is ignored (rebuild it with -Rebuild)." 'Yellow' }
+}
 # -EngineArgs: further engine options in one string, split at spaces (a value with a space cannot be passed this way)
 if ($EngineArgs.Trim()) { $common += @($EngineArgs.Trim() -split '\s+') }
 $serveArgs = @('serve') + $common + @('--host', '127.0.0.1', '--port', [string]$enginePort, '--quit-on-stdin')
