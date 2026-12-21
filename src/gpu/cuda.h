@@ -32,6 +32,15 @@ void set_kernel_cache(const std::vector<std::string>& candidates, u64 max_bytes)
 std::string kernel_cache_dir();     // after init(): the folder chosen by set_kernel_cache, "" = the driver's default
 std::string kernel_cache_desc();    // after init(): one line, e.g. "C:\x\kernel-cache (engine folder, limit 512 MB)"
 const char* device_name();
+
+// Device loss. A sticky CUDA error (launch failure, illegal address, device removed or reset, ...) leaves the context
+// unusable: every later call fails too. is_device_lost_error() names those codes. When a handler is installed (nc serve),
+// a failing call with such a code calls it instead of dying with exit code 1; the handler must not return (if it does,
+// the call dies as before). No handler: unchanged behaviour. The handler is called on the thread that saw the error.
+using DeviceLostFn = void (*)(int code, const char* what);
+bool is_device_lost_error(int code);
+void set_device_lost_handler(DeviceLostFn f);
+
 size_t mem_free();
 size_t mem_total();
 
@@ -49,6 +58,10 @@ void free_pinned(void* p);
 // Compile CUDA C++ source for this device. `defines` are passed as -DNAME=VALUE (give "NAME=VALUE").
 // Prints the NVRTC log and dies on a compile error. `name` is only used in diagnostics.
 Module* compile(const char* name, const char* source, const std::vector<std::string>& defines = {});
+// FNV-1a 64 over every source string given to compile() so far, in compile order (the defines are not part of it):
+// identifies the kernel sources of this build once the model is loaded. 0xcbf29ce484222325 before any compile.
+#define NC_HAVE_KERNEL_HASH 1
+u64 kernel_source_hash();
 Fn function(Module* m, const char* entry);                // extern "C" __global__ entry point
 
 // Queue one kernel launch. `args` is an array of pointers to the argument values, in declaration order

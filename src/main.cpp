@@ -13,6 +13,8 @@
 #include <set>
 #include <thread>
 
+#include "common/config.h"
+#include "common/opsrt.h"
 #include "gpu/linear.h"
 #include "load/json.h"
 #include "model/check.h"
@@ -23,10 +25,12 @@
 #include "model/sampler.h"
 #include "model/session.h"
 #include "server/api.h"
+#include "server/hooks.h"
 #include "tok/chat.h"
 #include "cpu/cpuexp.h"
 #include "tier/tier.h"
 #include "tier/tprov.h"
+#include "tier/vmode.h"
 #include "vision/vision.h"
 
 using namespace nc;
@@ -61,6 +65,18 @@ static const char* const USAGE =
     "            at start, at most 4 MB, UTF-8; same headers and content security policy as the built-in page)\n"
     "            --quit-on-stdin: a line \"quit\" or the end of stdin stops the server cleanly (the usage file is saved): the\n"
     "            way scripts stop it\n"
+    "            --sessions-gb N (disk quota of the named snapshots in data\\sessions, default 64)\n"
+    "            --prompt-cache-gb N (on-disk prompt cache in data\\prompt-cache; default 0 = off)  --prompt-cache-min T (the\n"
+    "                          shortest prompt, in tokens, whose state is cached; default 4096)\n"
+    "            --request-log FILE|off (one JSON line per request, default data\\logs\\requests.jsonl; off = none)\n"
+    "            --log-content (the request log also keeps the messages and answers; default: sizes and timings only)\n"
+    "            --tools on|off (the server's tools; default on, every tool still needs to be enabled in data\\tools.json)\n"
+    "            --mcp on|off (connect to the MCP servers of data\\mcp.json; default off)\n"
+    "            --game-mode off|auto (auto: while a full-screen game runs, the expert slab in VRAM shrinks to --game-vram-gb\n"
+    "                          and grows back 30 s after it ends; same tokens, slower; default off)  --game-vram-gb N (default 2)\n"
+    "            POST /api/admin/vram {\"mode\":\"reduced\",\"vram_gb\":N} (or mode normal / freed) switches it by hand\n"
+    "            (test: nc run --vram-test \"N:MODE[:GB],...\" switches after generated token N; MODE normal|reduced|freed|regrow)\n"
+    "            features that a build does not include accept their options and ignore them\n"
     "  nc score  --ids-file FILE --out S.npz --kv fp32|fp8 --iq fp32|fp8 [--full-pos FILE] [--topk K (64)]\n"
     "            teacher-forced scoring written as an NPZ archive: row i = after ids[i], target ids[i+1]; float64 summaries\n"
     "            (logprob_target, entropy, logsumexp, min_logprob), top-K ids and logits, fp32 full rows (full_logits) at\n"
@@ -103,6 +119,12 @@ static const char* const USAGE =
     "            a usage file (version 2: uses and conversation counts; read first if it exists)\n"
     "  nc tokens --prompt TEXT [--system TEXT] [--effort E] [--out ids.txt]     prints the prompt's token ids\n"
     "  nc logits --ids-file FILE --out FILE [--from N]   teacher-forced logits of rows >= N as raw f32 [rows][vocab]\n"
+    "  nc config [show] [serve|run|bench] [--config FILE|off] [--profile NAME]\n"
+    "            prints every option the command line and the configuration file set for that command (default serve),\n"
+    "            with where each value comes from (cli, profile:NAME, file), then the data folders\n"
+    "  nc mcp    [--url URL (http://127.0.0.1:8080)] [--api-key K | env NC_API_KEY] [--allow-dir \"A;B\" (the current folder)]\n"
+    "            an MCP server on stdin / stdout that forwards to a running nc serve (builds with the tools)\n"
+    "  nc version, nc --version   prints the version and the build's commit\n"
     "  nc help   this text\n"
     "common:     --ckpt DIR (default %NC_CKPT%)  --params FILE (when DIR has no params.json)\n"
     "            --provider tier|direct   tier (default for run / bench / serve / logits / score): experts tiered over VRAM /\n"
@@ -224,6 +246,13 @@ static const char* const USAGE =
     "                          exact blended with the prompt's flat counts by --ingest-heat-alpha X in [0, 1], default 0.75; the\n"
     "                          generated tokens do not depend on it; default legacy)  --heat-snapshot FILE (diagnostic: the placement\n"
     "                          and heat before the refill of every pass, overwritten each time)\n"
+    "            configuration: --config FILE|off (default nc.toml in the root folder: the folder of nc.exe, or its parent\n"
+    "                          when that folder is named build; read when it exists; off = none)  --profile NAME (a [profile.NAME]\n"
+    "                          of the file; default: its default-profile, if any). The file sets options by their long names\n"
+    "                          without -- (ram-gb = 17), at the top level, in [serve] [run] [bench] or in a profile; the command\n"
+    "                          line wins. Unknown keys are errors. See nc config.\n"
+    "            --data-dir DIR (the data folder: workspace, sessions, prompt-cache, tools, retrieval, logs, tools.json,\n"
+    "                          mcp.json; default data in the root folder; --workspace-dir still sets the workspace)\n"
     "defaults:   --effort high, --max-tokens 512, --temp 1.0, --top-p 1.0, --min-p 0.005, --top-k 0 (off), --tokens 128\n";
 
 // ------------------------------------------------------------------------------------------------ arguments
@@ -274,18 +303,27 @@ static Args parse_args() {
                                                  "thread-placement", "page", "early-flush", "gap-probe", "head2", "ffn1", "configs", "order", "convs",
                                                  "bell", "bell-limit-us", "bell-sleep-ns", "bell-fault", "miss-delay-ms", "bell-submit", "bell-blocks",
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
-                                                 "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir"};
+                                                 "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
+                                                 // 1.2 (every lane; options of features absent from a build are accepted and unused)
+                                                 "data-dir", "sessions-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
+                                                 "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
+                                                 "vram-test"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
-                                                "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify"};
+                                                "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
+                                                "version", "log-content"};
     int argc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);       // wide argv -> UTF-8
     if (!wargv) die("CommandLineToArgvW failed");
     Args a;
+    std::string positional;              // the words after a hook command (hooks::commands(), e.g. nc config show)
     for (int i = 1; i < argc; i++) {
         std::string s = narrow(wargv[i]);
         if (i == 1 && s.rfind("--", 0) != 0) { a.cmd = s; continue; }
-        if (s.rfind("--", 0) != 0) die("unexpected argument \"%s\"\n%s", s.c_str(), USAGE);
+        if (s.rfind("--", 0) != 0) {
+            if (!a.cmd.empty() && hooks::commands().count(a.cmd)) { positional += (positional.empty() ? "" : "\n") + s; continue; }
+            die("unexpected argument \"%s\"\n%s", s.c_str(), USAGE);
+        }
         std::string k = s.substr(2);
         if (flags.count(k)) { a.kv[k] = "1"; continue; }
         if (!valued.count(k)) die("unknown option --%s\n%s", k.c_str(), USAGE);
@@ -293,6 +331,17 @@ static Args parse_args() {
         a.kv[k] = narrow(wargv[++i]);
     }
     LocalFree(wargv);
+    // nc.toml (src/common/config.h): the file's options for the keys the command line did not give. Not read for help,
+    // so that a broken file never hides the help text.
+    if (!(a.cmd.empty() || a.cmd == "help" || a.has("help") || a.has("version"))) {
+        const std::string e = config::apply(a.cmd, a.kv, config::Options{valued, flags});
+        if (!e.empty()) die("%s", e.c_str());
+    }
+    if (!positional.empty()) a.kv["_args"] = positional;
+    // --data-dir moves the workspace with it (contract 0.6); --workspace-dir still wins
+    if (a.has("data-dir") && !a.has("workspace-dir")) a.kv["workspace-dir"] = a.str("data-dir") + "\\workspace";
+    if (a.has("game-mode") && a.str("game-mode") != "off" && a.str("game-mode") != "auto") die("--game-mode must be off or auto");
+    if (a.has("game-vram-gb") && !(a.num("game-vram-gb", 0) >= 0)) die("--game-vram-gb must be a number of GB >= 0");
     return a;
 }
 
@@ -535,6 +584,7 @@ static std::string exe_dir() {
 static const u64 kKernelCacheMaxBytes = 512ull << 20;
 static std::string g_kcache_opt = "auto";      // what was asked (run.json)
 static void configure_kernel_cache(const Args& a) {
+    if (a.cmd == "serve") opsrt::start_serve();                  // GPU status, keep-awake, sleep / resume, device loss
     std::string v = a.str("kernel-cache");
     if (v.empty()) { const char* e = getenv("NC_KERNEL_CACHE"); if (e && *e) v = e; }
     if (v.empty()) v = "auto";
@@ -708,6 +758,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
     }
     gpu::init();                     // what Engine's constructor does first; here so that the kernel cache is reported before the load
     if (eo.verbose) fprintf(stderr, "kernel cache: %s\n", gpu::kernel_cache_desc().c_str());
+    hooks::set_load("checkpoint", -1);    // the dense weights are read and uploaded, the expert slab allocated
     s.eng.reset(new Engine(s.ck, eo));
     eo.vram_slots = s.eng->slab_slots();
     if (a.has("route-log")) {       // binary trace of the routing: per MoE block evaluation, int32 block then top_k int32 expert ids
@@ -817,8 +868,10 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
                     n_exp, (double)rec / 1e6, eo.vram_slots, (double)eo.vram_slots * (double)rec / 1e9, (double)to.ram_bytes / gib,
                     to.ram_bytes / rec, (double)ms.ullAvailPhys / gib,
                     n_exp - (size_t)eo.vram_slots - std::min(n_exp - (size_t)eo.vram_slots, to.ram_bytes / rec));
+        hooks::set_load("experts", -1);   // the VRAM slab and the RAM arena are filled
         s.tiers.reset(new Tiers(s.ck, s.eng->slab(), *s.cpu, to));
         s.tiers->load_initial();
+        hooks::set_load("tiers", -1);
         if (eo.lookahead > 0 && !a.has("lookahead") && (size_t)s.tiers->n_vram_slots() + (size_t)s.tiers->n_ram_slots() >= n_exp) {
             s.eng->set_lookahead(false);       // every expert is resident: nothing to prefetch, so do not pay for the prediction
             if (eo.verbose) fprintf(stderr, "lookahead: off (no expert on the SSD)\n");
@@ -878,8 +931,17 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         s.tpo = tpo;
         s.la_min = la_min;
         s.slab_start = s.eng->slab_slots();
+        // game mode (src/tier/vmode.h): the server's engine thread calls the slot between jobs
+        if (a.cmd == "serve" && s.eng->slab()) {
+            hooks::vram_ctl() = [sp](const std::string& mode, double gb) { return vmode::set_vram_mode(*sp->eng, sp->tiers.get(), mode, gb); };
+            vmode::attach(*s.eng, s.tiers.get(), a.str("game-mode", "off") == "auto", a.num("game-vram-gb", 2.0));
+        }
+        hooks::set_load("kernels", -1);
         return;
     }
+    if (a.cmd == "serve" && a.str("game-mode", "off") == "auto")
+        fprintf(stderr, "warning: --game-mode auto needs the tier provider (--provider tier); game mode is off\n");
+    hooks::set_load("kernels", -1);
     s.eo = eo;
     s.slab_start = s.eng->slab_slots();
     s.dopt.cache_records = a.integer("cache", 320);
@@ -2001,6 +2063,8 @@ static int cmd_run(const Args& a_in) {
                 sj.integer("saved_at_token", n);
                 cs.pending = -1;
             };
+        // game mode test (ops lane, src/tier/vmode.h): switch the VRAM mode between generated tokens
+        if (a.has("vram-test")) ctl.after_token = vmode::test_plan(a.str("vram-test"), *s.eng, s.tiers.get(), ctl.after_token);
         GenStats g;
         if (!ids.empty()) {
             g = generate(*s.eng, smp, ids, max_new, tok.eos, &unfed, [&](int t) {
@@ -3648,5 +3712,9 @@ int main() {
     if (a.cmd == "logits") return cmd_logits(a);
     if (a.cmd == "score") return cmd_score(a);
     if (a.cmd == "serve") return cmd_serve(a);
+    {   // commands of other parts that need no model (src/server/hooks.h), e.g. nc config
+        auto it = hooks::commands().find(a.cmd);
+        if (it != hooks::commands().end()) return it->second(a.kv);
+    }
     die("unknown command \"%s\"\n%s", a.cmd.c_str(), USAGE);
 }

@@ -80,6 +80,11 @@ size_t slab_shrink(ExpertSlab*, int keep);
 // the first slot of an allocated chunk. No synchronisation (nothing queued can refer to the new slots). Returns the
 // slots added (0 when not even one chunk fits).
 int    slab_grow(ExpertSlab*, int n_slots, size_t min_free);
+// Game mode (src/tier/vmode.h): slab_grow never takes the slab past max_slots slots (< 0 = no limit, the default),
+// whoever asks (a reset's regrow, an ingestion, slab_to). Existing slots are not touched: shrinking is the caller's.
+void   slab_set_limit(ExpertSlab*, int max_slots);
+int    slab_limit(const ExpertSlab*);
+size_t slab_stride(const ExpertSlab*);                     // bytes of VRAM per slot (the record rounded up to 256)
 int    slab_chunk_slots(const ExpertSlab*);                // slots per chunk
 // The largest chunk boundary `keep` < slab_slots() whose slab_shrink(keep) releases at least `bytes` (0 if even
 // releasing everything is not enough, i.e. then keep = 0 releases what there is). bytes == 0 -> slab_slots().
