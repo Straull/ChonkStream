@@ -49,6 +49,8 @@ $programs = [ordered]@{
     'xf_expfile2'  = 'tools\expfile2\xf_expfile2.cpp'
     'bench_kernel' = 'tools\bench_kernel.cpp'
     'nc_tray'      = 'tools\tray\nc_tray.cpp'
+    'nc-sandbox'   = 'tools\sandbox\nc_sandbox.cpp'      # the tool sandbox broker; ships next to nc.exe
+    'sb-probe'     = 'tools\sandbox\sb_probe.cpp'        # helper that t_sandbox runs inside the sandbox
 }
 foreach ($f in Get-ChildItem (Join-Path $root 'tests') -Filter 't_*.cpp' | Sort-Object Name) { $programs[$f.BaseName] = "tests\$($f.Name)" }
 $testNames = @($programs.Keys | Where-Object { $_ -like 't_*' })
@@ -58,6 +60,7 @@ $alias = @{ 'test' = 't_engine'; 'canon' = 't_canon'; 'kvadv' = 't_kvadv'; 'tier
 # tests that need neither the model nor a generated file, with their arguments ({out} = a scratch folder under build\)
 $checkList = @(
     @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_vision'), @('t_workspace'), @('t_ops_config'), @('t_ops_power'), @('t_ops_game'), @('t_load', '--no-real'), @('t_base'), @('t_stream'),
+    @('t_caps_tools', '{out}\caps_tools'), @('t_caps_mcp', '{out}\caps_mcp'), @('t_caps_retrieval', '{out}\caps_retrieval'), @('t_egress'),
     @('t_avx2'), @('t_compact', '--no-real'), @('t_attnb'), @('t_attn'), @('t_gdp'), @('t_gemm'), @('t_ffn1'), @('t_head2'),
     @('t_engine')
 )
@@ -188,6 +191,9 @@ if ($flagsOld -ne $flagsNow) {
 # that the check runs before the C runtime and every static initialiser.
 $extraSrc = @{ 'nc' = @((Join-Path $root 'src\common\cpufeat.cpp'), (Join-Path $root 'src\common\cpucheck.cpp')) }
 $extraSrc['t_cpucheck'] = $extraSrc['nc']            # the order test of the check is linked like nc
+# The network exit (src\net\egress*.cpp): linked into nc so that it builds with the engine's flags, until the web tools
+# include it (then the include closure finds it too). t_egress finds it from its includes.
+$extraSrc['nc'] = @($extraSrc['nc']) + @('src\net\egress.cpp', 'src\net\egress_text.cpp', 'src\net\egress_cli.cpp' | ForEach-Object { Join-Path $root $_ })
 $extraLink = @{ 'nc' = @('-Wl,--entry=nc_cpucheck_entry'); 't_cpucheck' = @('-Wl,--entry=nc_cpucheck_entry') }
 $baselineUnits = @{ ([System.IO.Path]::GetFullPath((Join-Path $root 'src\common\cpucheck.cpp'))) = 1 }
 $baseFlags = @($flags | Where-Object { $_ -notmatch '^-march=' -and $_ -notmatch '^-mtune=' }) + @('-march=x86-64')
