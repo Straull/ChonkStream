@@ -29,6 +29,7 @@
 #include "mcp/server.h"
 #include "server/hooks.h"
 #include "server/http.h"
+#include "net/egress_text.h"
 #include "tools/settings.h"
 #include "tools/tjson.h"
 #include "tools/toolbox.h"
@@ -68,6 +69,14 @@ static tj::Value J(const std::string& s) {
     std::string e;
     if (!tj::parse(s, v, e)) printf("  (unparsable JSON: %s: %.200s)\n", e.c_str(), s.c_str());
     return v;
+}
+// the text of a tool between the markers of the engine ("" when it is not marked)
+static std::string inner(const tj::Value& r) {
+    std::string c = r.str_or("content", "");
+    if (c.find("<untrusted_content id=\"") == std::string::npos) return "";
+    c = net::unwrap_untrusted(c);
+    if (!c.empty() && c.back() == '\n') c.pop_back();       // the marker starts on its own line
+    return c;
 }
 static tj::Value call(const std::string& name, const std::string& args) {
     auto r = route("POST", "/api/tools/call", "{\"name\":" + tj::quoted(name) + ",\"arguments\":" + tj::quoted(args) + ",\"conversation_id\":\"conv_mcp\"}");
@@ -342,17 +351,20 @@ int main(int argc, char** argv) {
     {
         std::string summary;
         tj::Value r = call_approved("mcp__ps__echo", "{\"text\":\"hi <there>\"}", "allow_once", &summary);
-        CHECK(r.str_or("status", "") == "done" && !r.bool_or("is_error", true) && r.str_or("content", "") == "echo: hi <there> (env v1)", "%s", r.dump().c_str());
+        CHECK(r.str_or("status", "") == "done" && !r.bool_or("is_error", true) && inner(r) == "echo: hi <there> (env v1)", "%s", r.dump().c_str());
         CHECK(summary.find("\"echo\" of the MCP server \"ps\"") != std::string::npos && summary.find("{\"text\":\"hi \\u003cthere\\u003e\"}") != std::string::npos, "%s", summary.c_str());
-        r = call_approved("mcp__ps__add", "{\"a\":2,\"b\":3.5}", "allow_always");
-        CHECK(r.str_or("content", "") == "5.5", "%s", r.dump().c_str());
-        r = call("mcp__ps__add", "{\"a\":1,\"b\":1}");
-        CHECK(r.str_or("status", "") == "done" && r.str_or("content", "") == "2", "trusted, no question: %s", r.dump().c_str());
+        r = call_approved("mcp__ps__add", "{\"a\":2,\"b\":3.5}");
+        CHECK(inner(r) == "5.5", "%s", r.dump().c_str());
+        std::string e;
+        CHECK(tools::settings_trust_tool("mcp__ps__add", e), "%s", e.c_str());
+        r = call("mcp__ps__add", "{\"a\":1,\"b\":1}");       // the descriptions of the server are text from outside
+        CHECK(r.str_or("status", "") == "needs_approval" && r.str_or("tier", "") == "strict" && !r.bool_or("can_always", true), "trusted, still asks: %s", r.dump().c_str());
+        CHECK(inner(decide(r, "allow_once")) == "2", "allowed once");
         CHECK(J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__add")->str_or("asks", "") == "never", "asks never once trusted");
         r = call_approved("mcp__ps__fail", "{}");
-        CHECK(r.bool_or("is_error", false) && r.str_or("content", "") == "it failed", "%s", r.dump().c_str());
+        CHECK(r.bool_or("is_error", false) && inner(r) == "it failed", "%s", r.dump().c_str());
         r = call_approved("mcp__ps__picture", "");
-        CHECK(!r.bool_or("is_error", true) && r.str_or("content", "") == "[image content omitted]\nafter", "%s", r.dump().c_str());
+        CHECK(!r.bool_or("is_error", true) && inner(r) == "[image content omitted]\nafter", "%s", r.dump().c_str());
         tj::Value pend = call("mcp__ps__echo", "{\"text\":\"no\"}");
         r = decide(pend, "deny");
         CHECK(r.str_or("status", "") == "denied", "%s", r.dump().c_str());
@@ -362,17 +374,14 @@ int main(int argc, char** argv) {
     {
         std::string summary;
         tj::Value r = call_approved("web_search", "{\"query\":\"cats\",\"count\":3}", "allow_once", &summary);
-        CHECK(r.str_or("content", "") == "results for cats (3)", "%s", r.dump().c_str());
+        CHECK(inner(r) == "results for cats (3)", "%s", r.dump().c_str());
         CHECK(summary.find("MCP server \"web\"") != std::string::npos, "%s", summary.c_str());
         g_forget = true;           // the server forgets the session: the client starts a new one, once
         int before = g_inits.load();
         r = call_approved("mcp__web__search", "{\"q\":\"dogs\"}");
-        CHECK(r.str_or("content", "") == "results for dogs (-1)" && g_inits.load() == before + 1, "%s inits %d", r.dump().c_str(), g_inits.load());
-        r = call_approved("web_search", "{\"query\":\"birds\"}", "allow_always");
-        CHECK(r.str_or("content", "") == "results for birds (8)", "%s", r.dump().c_str());
-        CHECK(tools::settings_get().to_json().dump().find("\"mcp__web__search\"") != std::string::npos, "web_search trust goes to the MCP tool");
-        r = call("web_search", "{\"query\":\"fish\"}");
-        CHECK(r.str_or("status", "") == "done" && r.str_or("content", "") == "results for fish (8)", "%s", r.dump().c_str());
+        CHECK(inner(r) == "results for dogs (-1)" && g_inits.load() == before + 1, "%s inits %d", r.dump().c_str(), g_inits.load());
+        r = call_approved("web_search", "{\"query\":\"birds\"}");
+        CHECK(inner(r) == "results for birds (8)", "%s", r.dump().c_str());
     }
 
     printf("--- nc mcp directly\n");
@@ -429,9 +438,9 @@ int main(int argc, char** argv) {
         for (auto& l : a.get("data")->a) {
             if (l.str_or("tool", "") == "mcp__ps__echo" && l.str_or("decision", "") == "user_allow_once" && l.str_or("risk", "") == "mcp") echo_once++;
             if (l.str_or("tool", "") == "mcp__ps__echo" && l.str_or("decision", "") == "user_deny") deny++;
-            if (l.str_or("tool", "") == "mcp__ps__add" && l.str_or("decision", "") == "policy") trusted++;
+            if (l.str_or("tool", "") == "mcp__ps__add" && l.str_or("decision", "") == "user_allow_once" && l.str_or("tier", "") == "strict") trusted++;
         }
-        CHECK(echo_once == 1 && deny == 1 && trusted == 1, "%d %d %d", echo_once, deny, trusted);
+        CHECK(echo_once == 1 && deny == 1 && trusted == 2, "%d %d %d", echo_once, deny, trusted);
     }
 
     printf("--- stop\n");

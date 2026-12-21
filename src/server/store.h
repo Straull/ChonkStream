@@ -9,6 +9,7 @@
 
 #include "../common/base.h"
 #include "../load/json.h"
+#include "../tools/taint.h"
 
 namespace nc {
 
@@ -72,6 +73,13 @@ class WorkspaceStore {
     bool read_all(const std::string& path, std::string& out);
     std::vector<std::string> list_json_ids(const std::string& subdir, const char* suffix = ".json");
     std::string item_path(const std::string& kind, std::string_view id) const;
+    // text from outside in a conversation being saved (see mark_conversation in store.cpp); caller holds mu_
+    std::string file_source(const std::string& id, std::string& name, std::string* text);
+    void add_file(const std::string& conv, const std::string& id, std::string name, std::vector<taint::Source>& v);
+    std::vector<taint::Source> node_sources(const Json& m, const std::string& conv);
+    std::string mark_nodes(const Json& arr, const std::string& conv, std::vector<taint::Source>& all);
+    void mark_conversation(const std::string& conv, const std::string& project, const std::string& sys, const Json& body, const Json* cur,
+                           std::string& msgs_json, std::string& extra);
     // file ids referenced by any conversation (messages, nodes, file_ids) or project; caller holds mu_
     void collect_file_refs(std::vector<std::string>& out);
     // deletes the given files that nothing references any more; caller holds mu_. Returns the number deleted.

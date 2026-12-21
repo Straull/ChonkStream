@@ -8,6 +8,9 @@
 #include <ctime>
 #include <set>
 
+#include "../net/egress_text.h"
+#include "../tools/taint.h"
+#include "../tools/web.h"
 #include "../vision/img_decode.h"
 #include "api.h"   // json_quote, api_utf8_sanitize
 #include "hooks.h"
@@ -527,6 +530,149 @@ static std::string conv_extras(const Json& body, const Json* cur, std::string& o
     return "";
 }
 
+// ---- text from outside (src/tools/taint.h). Every node of a stored conversation carries "untrusted":
+// [{"kind","source"}] when it holds an attachment, a retrieved passage or a tool result, and the conversation lists every
+// distinct source it has ever held ("untrusted"; it never shrinks, and forks, compact copies and imports pass theirs on).
+// Saving a conversation records the same sources for the approval tier of the tools, and tells the exfiltration check what
+// is private in it.
+static void add_source(std::vector<taint::Source>& v, std::string kind, const std::string& source) {
+    if (!taint::valid_kind(kind)) kind = "unknown";
+    std::string s = net::clean_source(api_utf8_sanitize(source));
+    for (auto& x : v) if (x.kind == kind && x.source == s) return;
+    if (v.size() < 1000) v.push_back({std::move(kind), std::move(s)});
+}
+static void add_given(std::vector<taint::Source>& v, const Json* given) {
+    if (!given || !given->is_array()) return;
+    for (size_t i = 0; i < given->size(); i++)
+        if (given->at(i).is_object()) add_source(v, given->at(i).string_or("kind", "unknown"), given->at(i).string_or("source", ""));
+}
+static std::string sources_text(const std::vector<taint::Source>& v) {
+    std::string o = "[";
+    for (size_t i = 0; i < v.size(); i++) { if (i) o += ","; o += taint::source_json(v[i].kind, v[i].source); }
+    return o + "]";
+}
+
+// kind and name of a stored file; "" when it is unknown. text receives its content when it is a text file.
+std::string WorkspaceStore::file_source(const std::string& id, std::string& name, std::string* text) {
+    std::string raw;
+    Json j;
+    if (!valid_id(id) || !read_all(file_meta_path(id), raw) || !safe_parse_json(raw, j) || !j.is_object()) return "";
+    name = j.string_or("name", id);
+    const bool img = j.bool_or("is_image", false);
+    if (text && !img && j.bool_or("is_text", false)) read_all(file_bin_path(id), *text);
+    return img ? "image" : "document";
+}
+
+std::vector<taint::Source> WorkspaceStore::node_sources(const Json& m, const std::string& conv) {
+    std::vector<taint::Source> v;
+    const std::string role = m.string_or("role", "");
+    const Json* given = m.find("untrusted");
+    add_given(v, given);
+    std::string content = m.string_or("content", "");
+    if (role == "tool" && !(given && given->is_array())) add_source(v, "tool", "tool " + m.string_or("name", "?"));
+    // The text itself, scanned once per piece. A result of this conversation is known already (tool_call recorded it); it
+    // is new in a fork. Of the other messages, only imported ones are outside text themselves.
+    if (role == "tool" && !v.empty()) {
+        const std::string text = net::unwrap_untrusted(content);
+        taint::add(conv, v[0].kind, v[0].source, text, taint::result_key(content));
+        if (v[0].kind != "web" && v[0].kind != "search") tools::private_context_add(conv, text);
+    } else if (role != "tool") {
+        for (auto& s : std::vector<taint::Source>(v)) if (s.kind == "import") taint::add(conv, s.kind, s.source, content);
+    }
+    if (role == "user") { tools::private_context_add(conv, content); tools::user_urls_add(conv, content); }
+    if (const Json* at = m.find("attachments"); at && at->is_array())
+        for (size_t k = 0; k < at->size(); k++) {
+            if (!at->at(k).is_object()) continue;
+            const std::string id = at->at(k).string_or("id", "");
+            add_file(conv, id, at->at(k).string_or("name", id), v);
+        }
+    if (const Json* r = m.find("retrieval"); r && r->is_object() && r->find("context")) {
+        const std::string ctx = r->string_or("context", ""), src = "index " + r->string_or("index", "?");
+        add_source(v, "retrieval", src);
+        taint::add(conv, "retrieval", v.back().source, ctx);
+        tools::private_context_add(conv, ctx);
+    }
+    return v;
+}
+
+void WorkspaceStore::add_file(const std::string& conv, const std::string& id, std::string name, std::vector<taint::Source>& v) {
+    const std::string key = "file:" + id;
+    const bool seen = tools::private_file_seen(conv, id);        // text read at the first save of this process only
+    std::string text, kind = file_source(id, name, seen ? nullptr : &text);
+    if (kind.empty()) kind = "document";
+    add_source(v, kind, name);
+    taint::add(conv, kind, name, text, key);
+    if (!text.empty()) tools::private_context_add(conv, text);
+}
+
+// messages or nodes with the "untrusted" member of each recomputed; every source found is added to all
+std::string WorkspaceStore::mark_nodes(const Json& arr, const std::string& conv, std::vector<taint::Source>& all) {
+    std::string out = "[";
+    for (size_t i = 0; i < arr.size(); i++) {
+        if (i) out += ",";
+        const Json& m = arr.at(i);
+        if (!m.is_object()) { json_dump(m, out); continue; }
+        const std::vector<taint::Source> v = node_sources(m, conv);
+        for (auto& s : v) add_source(all, s.kind, s.source);
+        out += "{";
+        bool first = true;
+        for (size_t k = 0; k < m.size(); k++) {
+            if (m.key(k) == "untrusted") continue;
+            if (!first) out += ",";
+            first = false;
+            json_quote(out, m.key(k));
+            out += ":";
+            json_dump(m.at(k), out);
+        }
+        // a tool result keeps an empty list: the engine wrote it (a calculation, a refusal)
+        if (!v.empty() || m.string_or("role", "") == "tool") out += std::string(first ? "" : ",") + "\"untrusted\":" + sources_text(v);
+        out += "}";
+    }
+    return out + "]";
+}
+
+// the whole conversation: marks messages and nodes, then writes the "untrusted" member of the conversation into extra
+void WorkspaceStore::mark_conversation(const std::string& conv, const std::string& project, const std::string& sys, const Json& body, const Json* cur,
+                                       std::string& msgs_json, std::string& extra) {
+    std::vector<taint::Source> all;
+    if (cur) add_given(all, cur->find("untrusted"));
+    add_given(all, body.find("untrusted"));
+    Json msgs, ex;
+    if (safe_parse_json(msgs_json, msgs) && msgs.is_array()) msgs_json = mark_nodes(msgs, conv, all);
+    const std::string t = "{" + (extra.empty() ? extra : extra.substr(1)) + "}";
+    if (safe_parse_json(t, ex) && ex.is_object()) {
+        extra.clear();
+        for (size_t k = 0; k < ex.size(); k++) {
+            extra += ",";
+            json_quote(extra, ex.key(k));
+            extra += ":";
+            if (ex.key(k) == "nodes" && ex.at(k).is_array()) extra += mark_nodes(ex.at(k), conv, all);
+            else json_dump(ex.at(k), extra);
+        }
+        if (const Json* s = ex.find("session"); s && s->is_string() && !s->as_string().empty()) add_source(all, "library", s->as_string());
+    }
+    tools::private_context_add(conv, sys);
+    if (!project.empty()) {
+        std::string raw;
+        Json p;
+        std::vector<std::string> fids;
+        if (read_all(proj_path(project), raw) && safe_parse_json(raw, p) && p.is_object()) {
+            tools::private_context_add(conv, p.string_or("system_prompt", ""));
+            extract_string_array(p.find("file_ids"), fids);
+        }
+        for (auto& id : fids) add_file(conv, id, id, all);
+    }
+    // sources known by name only (a fork, a compact copy, an import, a library document)
+    const std::vector<taint::Source> have = taint::sources(conv);
+    for (auto& s : all) {
+        bool h = false;
+        for (auto& x : have) h |= x.kind == s.kind && x.source == s.source;
+        if (!h) taint::add(conv, s.kind, s.source);
+    }
+    for (auto& s : have) add_source(all, s.kind, s.source);
+    if (!all.empty()) extra += ",\"untrusted\":" + sources_text(all);
+}
+
 // file ids that a conversation or project object refers to (attachments of messages and nodes, file_ids)
 static void file_refs_of(const Json& j, std::vector<std::string>& out) {
     if (const Json* f = j.find("file_ids"); f && f->is_array())
@@ -648,6 +794,7 @@ StoreResult WorkspaceStore::create_conversation(const Json& body) {
     std::lock_guard<std::mutex> lk(mu_);
     const std::string id = new_id("conv");
     const i64 ts = now_ms();
+    mark_conversation(id, pid, sys, body, nullptr, msgs_json, extra);
     std::string raw = serialize_conversation(id, title, pid, sys, msgs_json, fids, set_json, extra, ts, ts);
     if (raw.size() > kConvLimit) return err_res(413, "conversation exceeds 64 MB limit");
     if (!atomic_write(conv_path(id), raw.data(), raw.size()))
@@ -698,6 +845,7 @@ StoreResult WorkspaceStore::update_conversation(std::string_view id, const Json&
     if (std::string e = conv_extras(body, &cur, extra); !e.empty()) return err_res(400, e);
     const i64 created_at = cur.i64_or("created_at", now_ms());
     const i64 updated_at = now_ms();
+    mark_conversation(std::string(id), pid, sys, body, &cur, msgs_json, extra);
     std::string raw = serialize_conversation(std::string(id), title, pid, sys, msgs_json, fids, set_json, extra, created_at, updated_at);
     if (raw.size() > kConvLimit) return err_res(413, "conversation exceeds 64 MB limit");
     if (!atomic_write(conv_path(id), raw.data(), raw.size()))
@@ -716,6 +864,8 @@ StoreResult WorkspaceStore::delete_conversation(std::string_view id) {
         if (read_all(conv_path(id), raw) && safe_parse_json(raw, j) && j.is_object()) file_refs_of(j, cand);
     }
     if (!delete_file_path(conv_path(id))) return err_res(500, "failed to delete conversation");
+    taint::forget(std::string(id));
+    tools::private_context_forget(std::string(id));
     // the conversation's attachments go with it, unless another conversation or a project still uses them
     const int nf = delete_orphan_files(cand);
     return {200, "application/json", strf("{\"deleted\":true,\"files_deleted\":%d}", nf), ""};

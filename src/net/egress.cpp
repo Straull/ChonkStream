@@ -93,6 +93,15 @@ static bool secure_random(void* p, size_t n) {
     return fn(nullptr, (unsigned char*)p, (ULONG)n, 0x00000002 /*BCRYPT_USE_SYSTEM_PREFERRED_RNG*/) == 0;
 }
 
+std::string random_hex(size_t bytes) {
+    std::vector<unsigned char> r(bytes);
+    if (!bytes || !secure_random(r.data(), bytes)) return {};
+    static const char* hx = "0123456789abcdef";
+    std::string o;
+    for (unsigned char c : r) { o += hx[c >> 4]; o += hx[c & 15]; }
+    return o;
+}
+
 // ================================================================================================ addresses
 bool IpAddr::operator==(const IpAddr& o) const { return v6 == o.v6 && memcmp(b, o.b, v6 ? 16 : 4) == 0; }
 

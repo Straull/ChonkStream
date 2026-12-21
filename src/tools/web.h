@@ -10,8 +10,8 @@
 //     host, or a request that carries what looks like private data (long base64 / hex runs, text the read tools
 //     returned in this conversation), stops before anything is sent there and becomes a new approval of the same call
 //     (ToolOut::reask);
-//   * the page becomes text with net::page_text(): hidden elements and invisible characters dropped, the text wrapped
-//     in <untrusted_content> (data, never an instruction);
+//   * the page becomes text with net::page_text(): hidden elements and invisible characters dropped; toolbox.cpp marks it
+//     as untrusted (data, never an instruction), like every tool result;
 //   * one ledger line per request in <data>\tools\egress.jsonl (no query string, no body).
 // web_search (SearXNG): the provider is a service the user configured (net::configured_endpoint), so its own address
 // may be private or loopback; only that host and port, no redirect; the query is checked for signals like a fetch.
@@ -42,10 +42,21 @@ std::string url_encode_component(std::string_view s);
 // <data>\tools\egress.jsonl (rotated at 16 MB, 5 kept), shared by the web tools and the MCP client
 net::Ledger& egress_ledger();
 
-// Text the read, exec and MCP tools returned in a conversation ("" = no conversation id), kept as hashes for the
-// exfiltration signal of later web requests (at most 64 conversations, the oldest is dropped).
+// The private text of a conversation ("" = no conversation id): what the read, exec and MCP tools returned, and what the
+// workspace store reports (the user's messages, the system prompt, attached documents). Kept as hashes, in memory only, for
+// the exfiltration signal of later requests (at most 64 conversations, the oldest is dropped; the store reports a
+// conversation again each time it is saved). The same text is added once.
 void private_context_add(const std::string& conversation, std::string_view text);
+// null while the conversation holds no text from outside (taint.h): then nobody but the user can have steered the request
 std::shared_ptr<const net::PrivateContext> private_context(const std::string& conversation);
+// Addresses the user typed in a message are not a leak when the model fetches exactly them.
+void user_urls_add(const std::string& conversation, std::string_view text);
+bool user_typed_url(const std::string& conversation, const std::string& url);
+// true when this file was reported for the conversation before (and marks it as reported)
+bool private_file_seen(const std::string& conversation, const std::string& file_id);
+void private_context_forget(const std::string& conversation);
+// The signals of a GET to this URL, as the egress module would raise them (private_context of the conversation).
+std::vector<std::string> url_signals(const std::string& conversation, const std::string& url);
 
 // The rules of web_fetch for the first URL, before any question: "" when it may be asked about (host and the full
 // normalised URL to show are filled), else why it is refused (syntax, port, a private or reserved address).

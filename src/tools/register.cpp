@@ -3,7 +3,8 @@
 //   GET  /api/tools                       the enabled tools as OpenAI tool objects (sorted by name) + meta
 //   GET  /api/tools/settings              tools.json
 //   PUT  /api/tools/settings              replace it (the whole object; folders must exist)
-//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id","project_id"} -> done | needs_approval
+//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id","project_id","untrusted"} -> done | needs_approval
+//   GET  /api/tools/untrusted/{conversation}   the text from outside a conversation holds: tier, sources, flagged passages
 //   GET  /api/tools/approvals             pending approvals
 //   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"deny"}
 //   GET  /api/tools/audit?limit=100       latest audit lines first
@@ -26,6 +27,7 @@
 #include "../server/hooks.h"
 #include "exec.h"
 #include "settings.h"
+#include "taint.h"
 #include "tjson.h"
 #include "toolbox.h"
 
@@ -120,7 +122,14 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         if (conv.size() > 128) { r = hooks::error_reply(400, "\"conversation_id\" is too long"); return true; }
         std::string project = j.str_or("project_id", "");
         if (!project.empty() && !tools::valid_project_id(project)) { r = hooks::error_reply(400, "\"project_id\" must match ^[A-Za-z0-9_-]{1,64}$"); return true; }
-        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv, project));
+        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv, project, j.get("untrusted")));
+        return true;
+    }
+    if (p.rfind("/api/tools/untrusted/", 0) == 0) {
+        if (!is_get(c)) return method_not_allowed(r, "GET");
+        std::string conv = p.substr(21);
+        if (!valid_id(conv, 64)) { r = hooks::error_reply(400, "invalid conversation id"); return true; }
+        json_reply(r, 200, std::string("{\"tier\":\"") + (taint::tainted(conv) ? "strict" : "normal") + "\",\"untrusted\":" + taint::card_json(conv) + "}");
         return true;
     }
     if (p == "/api/tools/approvals") {

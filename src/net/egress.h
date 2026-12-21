@@ -75,6 +75,7 @@ bool parse_url(std::string_view text, Url& out, std::string& why);
 bool resolve_location(const Url& base, std::string_view location, Url& out, std::string& why);
 bool redirect_allowed(const Url& from, const Url& to, std::string& why);   // https -> http refused
 std::string percent_decode(std::string_view s);
+std::string random_hex(size_t bytes);      // from the system's secure generator; "" when it is not available
 
 // ------------------------------------------------------------------------------------------------ resolution
 using ResolveFn = std::function<bool(const std::string& host, std::vector<IpAddr>& out, std::string& why)>;

@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "../net/egress.h"
+#include "../net/egress_text.h"
 #include "../tools/exec.h"
 #include "../tools/sandbox_client.h"
 #include "../tools/settings.h"
@@ -670,7 +671,7 @@ void register_tool(const ServerConf& conf, const Tool& t) {
     d.risk = "mcp";
     d.source = "mcp:" + server;
     std::string srv = server, tool = t.name, exposed = t.exposed;
-    std::string desc = "(tool \"" + tool + "\" of the MCP server \"" + server + "\") " + t.description;
+    std::string desc = "(tool \"" + tool + "\" of the MCP server \"" + server + "\") " + net::deface_markers(t.description);
     std::string schema = t.schema.dump();
     d.offered = [srv, tool](const tools::Settings&) { return tool_ready(srv, tool); };
     d.description = [desc](const tools::Settings&) { return desc; };

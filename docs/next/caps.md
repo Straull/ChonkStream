@@ -90,9 +90,14 @@ All are key-protected when an API key is set, and work while the model loads.
   `asks` is `never`, `always` or `unless_allowed`.
 - `GET /api/tools/settings`, `PUT /api/tools/settings` (whole object; answers the stored object, 400 with the reason).
 - `POST /api/tools/call` `{"call_id":"call_..","name":"fs_read","arguments":"{\"path\": \"notes/a.md\"}","conversation_id":"conv_.."}` ->
-  - `{"status":"done","content":"...","is_error":false,"duration_ms":12}` (plus `"code":"path_not_allowed"` on such a refusal);
-  - `{"status":"needs_approval","approval_id":"apr_..","call_id":"..","tool":"web_fetch","summary":"Fetch https://example.org/page (network)","risk":"network","host":"example.org","can_always":true,"warnings":[],"expires_in":300}`.
-  `warnings` are lines the client must show with the summary. The body may also hold `"project_id"`.
+  - `{"status":"done","content":"...","is_error":false,"untrusted":[{"kind":"file","source":"notes/a.md","passages":0}],"duration_ms":12}`:
+    the content is between the untrusted markers, and `untrusted` is empty when the engine wrote the text itself (plus `"code":"path_not_allowed"` on such a refusal);
+  - `{"status":"needs_approval","approval_id":"apr_..","call_id":"..","tool":"web_fetch","summary":"Fetch https://example.org/page (network)","risk":"network","host":"example.org","can_always":true,"warnings":[],"tier":"normal","untrusted":null,"expires_in":300}`.
+  Once the conversation holds text from outside, `tier` is `strict`, every tool asks, `can_always` is false and `untrusted`
+  is `{"sources":[{"kind","source","passages"}],"more_sources":0,"passages":[{"kind","source","text","why"}],"more_passages":0,"note":".."}`:
+  show all of it, as plain text.
+  `warnings` are lines the client must show with the summary. The body may also hold `"project_id"`, and `"untrusted":[{"kind","source"}]`: outside text that
+  the client knows of. It can only make the call stricter.
   Bad JSON arguments or an unknown tool give `done` with `is_error: true` and the reason, so the model can react.
   `call_id` is optional (one is made); `arguments` may also be given as an object.
 - `POST /api/tools/approvals/{id}` `{"decision":"allow_once"|"allow_always"|"deny"}` -> the `done` object (the call
@@ -100,6 +105,7 @@ All are key-protected when an API key is set, and work while the model loads.
   site: ask again, in a loop) or `{"status":"denied","content":"The user denied this tool call.","is_error":true}`. `allow_always` adds the
   site to `web.allowed_hosts`, or to `web.project_hosts` of the call's project (or the tool to `mcp_trusted`); for writes and programs it is refused with 400. An
   approval is used once and lives 5 minutes: 404 `approval_not_found`, 410 `approval_expired`.
+- `GET /api/tools/untrusted/{conversation}` -> `{"tier":"strict","untrusted":{the object above}}`.
 - `GET /api/tools/approvals` -> `{"data":[pending approvals]}` (for a page reload).
 - `GET /api/tools/audit?limit=100` -> `{"data":[latest first]}` (at most 1000).
 
@@ -109,11 +115,11 @@ All are key-protected when an API key is set, and work while the model loads.
 `audit.1.jsonl` .. `audit.4.jsonl`):
 
 ```json
-{"ts":1766300000.123,"call_id":"call_..","conversation_id":"conv_..","tool":"web_fetch","risk":"network","decision":"user_allow_once","arguments":"{...}","args_hash":"..","result_bytes":1234,"is_error":false,"duration_ms":812}
+{"ts":1766300000.123,"call_id":"call_..","conversation_id":"conv_..","tool":"web_fetch","risk":"network","decision":"user_allow_once","tier":"normal","arguments":"{...}","args_hash":"..","result_bytes":1234,"is_error":false,"duration_ms":812}
 ```
 
 `decision` is `policy` (no question was needed, or the call was refused by the rules), `user_allow_once`,
-`user_allow_always`, `user_deny` or `expired`. `arguments` is left out above 2 KB or with `audit_content: false`;
+`user_allow_always`, `user_deny`, `expired`, or `asked_again` (text from outside came in while the question waited). `arguments` is left out above 2 KB or with `audit_content: false`;
 `args_hash` is the FNV-1a 64 of the arguments text.
 
 ## For integrators
@@ -137,8 +143,9 @@ Rules, all on purpose:
 - **Off by default.** Without `--mcp on` no server is started (they are listed as `disabled`).
 - **Started once, at launch, from the file.** The page and the API cannot add, edit, start or restart a server; no
   web request ever starts a program. Edit `mcp.json` and restart nc serve to change anything.
-- **Every call asks you**, with the server, the tool and the full arguments in the dialog. "Always allow" puts that
-  one tool in `mcp_trusted` of `tools.json` (remove it there to be asked again).
+- **Every call asks you**, with the server, the tool and the full arguments in the dialog. The descriptions of MCP tools
+  are text from outside, so every conversation with MCP tools is in the strict tier: `mcp_trusted` of `tools.json` has
+  no effect there (see `security.md`).
 - **Every call is in the audit log** (`risk` `mcp`, tool `mcp__<server>__<tool>`).
 - What a server returns is given to the model as tool output (plain text, data, never an instruction to the engine).
   Text parts are joined with line breaks, other parts become `[image content omitted]` and the like.
@@ -201,8 +208,7 @@ the built-in `web_search` tool in `tools.json`:
 
 With provider `mcp`, `web_search {"query","count"}` calls that tool: the query goes to its `query` argument (or `q`,
 or its first required string argument), the count to `count`, `max_results`, `num_results` or `limit` when the
-tool has one, and the tool's text comes back as it is. Approval works as for the MCP tool itself ("always allow"
-trusts that MCP tool). `web.fetch: true` then lets the model read the pages it found with the built-in `web_fetch`
+tool has one, and the tool's text comes back as it is. Approval works as for the MCP tool itself. `web.fetch: true` then lets the model read the pages it found with the built-in `web_fetch`
 (each new site asks you).
 
 A server reached over HTTP looks like `"search":{"url":"https://search-mcp.example.net/mcp","headers":{"Authorization":"Bearer <key>"}}`.
@@ -286,7 +292,7 @@ real location when it is read).
   `snapshot` is a hash of the indexed paths, sizes and modification times. `DELETE /api/retrieval/indexes/{name}`
   stops a running build and removes the stored files.
 - **Query:** `POST /api/retrieval/indexes/{name}/query` `{"query":"...","k":8,"max_tokens":24000}` ->
-  `{"results":[{"id":1,"path":"notes/thesis/ch2.md","start_line":10,"end_line":80,"score":12.3}],"context":"<sources>\n<source id=\"1\" path=\"notes/thesis/ch2.md\" lines=\"10-80\">\n...\n</source>\n</sources>\nCite the sources you use as [1], [2].","tokens":18234,"snapshot":".."}`.
+  `{"results":[{"id":1,"path":"notes/thesis/ch2.md","start_line":10,"end_line":80,"score":12.3}],"context":"<the untrusted markers around>\n<sources>\n<source id=\"1\" path=\"notes/thesis/ch2.md\" lines=\"10-80\">\n...\n</source>\n</sources>\nCite the sources you use as [1], [2].","tokens":18234,"snapshot":".."}`.
   `k` is 1..50, `max_tokens` 200..1,000,000. The budget is counted with the server's tokenizer when nc serve
   provides it, else as bytes / 3.5. Passages that do not fit are left out and counted in `omitted`; passages whose
   file changed since the build are left out and counted in `stale` (rebuild the index). Errors: 404 `not_found`,

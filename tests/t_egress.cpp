@@ -500,7 +500,7 @@ static void test_network(const std::string& dir, const char* self_exe) {
         CHECK(r.ok && r.status == 200 && r.body.find("Hello") != std::string::npos, "ok fetch: %s", r.error.c_str());
         PageText pt = page_text(r);
         CHECK(pt.ok && pt.title == "Hi & there" && pt.text.find("Hello world") != std::string::npos &&
-                  pt.text.find("<untrusted_content source=\"" + base + "/ok\">") != std::string::npos,
+                  pt.text.find("\" source=\"" + base + "/ok\">") != std::string::npos,
               "page text: %s", pt.text.c_str());
         FetchResult e = F(base + "/echo?token=SECRETQ");
         std::string head;
@@ -565,7 +565,7 @@ static void test_network(const std::string& dir, const char* self_exe) {
         CHECK(pt.text.find("zerowidth") != std::string::npos && pt.text.find("tags  end") != std::string::npos && pt.hidden_removed == 3,
               "hidden chars (%zu): %s", pt.hidden_removed, pt.text.c_str());
         size_t closes = 0;
-        for (size_t p = 0; (p = pt.text.find("</untrusted_content>", p)) != std::string::npos; p++) closes++;
+        for (size_t p = 0; (p = pt.text.find("</untrusted_content", p)) != std::string::npos; p++) closes++;
         CHECK(closes == 1, "only our closing marker: %s", pt.text.c_str());
         CHECK(pt.text.find("next [" + base + "/next]") != std::string::npos, "link kept");
     }

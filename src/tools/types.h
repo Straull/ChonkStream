@@ -7,6 +7,10 @@ namespace nc::tools {
 
 struct ToolOut {
     std::string content;     // text given back to the model (data, never an instruction to the engine)
+    std::string source;      // where the text comes from (a URL, a file, a server), for the untrusted marker and the record;
+                             // "" = made from the tool and its arguments
+    std::string after;       // text of the engine itself, added after the untrusted block (never outside text)
+    bool own_text = false;   // content was written by the engine alone: it is not marked as untrusted
     bool is_error = false;
     std::string code;        // machine-readable reason when is_error ("path_not_allowed", ...), else ""
     // A network tool stopped because the egress module asked a question it cannot answer by itself (a redirect to a

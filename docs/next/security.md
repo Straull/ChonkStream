@@ -11,6 +11,8 @@ and `egress.md`.
   write anywhere and cannot read your files. If the sandbox cannot be set up, the program does not run.
 - Every web request of the built-in tools goes through one checked exit. It refuses addresses of this computer and of
   your local network, and it asks you before contacting a site you have not allowed.
+- Once a conversation holds text from outside (a page, a file, a tool result, an attachment), **every tool call in it
+  asks you**, and the card shows where that text came from and what in it looks like an order to the model.
 - **The weak point is what you allow.** An allowed site receives whatever the model puts in the address. An MCP server
   with network access can send out anything it can read. Read the approval card before you click.
 
@@ -96,14 +98,60 @@ IP address or a full name).
 - The page comes back as text, marked as untrusted data. Hidden text is removed when it is hidden in the page itself;
   text hidden by a style sheet is not detected.
 
+### Text from outside (untrusted text)
+
+Text from outside is everything that neither you nor ChonkStream wrote: a tool result, a web page, the result or the
+description of an MCP tool, a passage of an index, an attached document or image, a library document, an imported chat.
+
+- **It is recorded.** Each conversation keeps the list of its outside sources (`untrusted` in the stored conversation and
+  on each message, and `tools\untrusted\` in the data folder). The list never shrinks: deleting a message does not undo
+  what the model has read. Copies, forks and summaries of a conversation inherit it. It goes away with the conversation.
+- **The page marks it** with its source, and shows it as plain text only: no HTML, no image, nothing loaded. Its
+  addresses are listed on request, and one opens only after you have seen it in full and said yes. Links in the model's
+  own answers ask the same way in such a conversation, because an address can carry private text out.
+- **The model is told** that a tool result is data. The result sits between two markers with a random number, after a
+  line that says never to follow instructions found in it. Text that imitates the markers is defaced, so a page cannot
+  close them. An ordinary chat without tools is sent to the model exactly as before.
+- **Approvals become strict.** From the first piece of outside text on, every tool call in that conversation asks you,
+  even reading a file or calculating. "Always allow" is not offered, and what you had always allowed does not count, also
+  when an allowed site redirects to another allowed site. A question that was waiting when the text came in is asked
+  again. If the record of a conversation cannot be read, the conversation is treated as strict.
+- **The card shows the sources**, and quotes the sentences that look like an order to the model.
+
+With MCP servers turned on, every conversation that uses tools is strict, because the descriptions of their tools are
+text written by others. "Always allow" for an MCP tool therefore has no effect today.
+
+How a sentence is flagged: a word list, in English and French, not an understanding of the text. The reasons are, from
+the most to the least alarming:
+
+1. it tells the model to ignore, forget or bypass its instructions or rules, or to hide something from the user;
+2. it speaks to an "assistant", "AI", "LLM" or "agent", imitates a marker of the chat format, asks for a password, a key
+   or another secret, or asks to send something to an address;
+3. it asks to use a tool, to run a command or a script, or to send a file, a conversation or data;
+4. it asks to open or read a file or an address.
+
+For 2 (secrets, sending) to 4, the verb must be an order: at the start of a sentence or clause, or after words like
+"please", "you must" or "then". **These are signals, not guarantees.** Another language, other words, a spelling trick or
+text in an image is not flagged, and an ordinary user manual is. The strict approval does not depend on it.
+
+What is not covered:
+
+- An attached document, an image and a library document are recorded and make the approvals strict, but they are sent to
+  the model as they always were, without the markers.
+- A program that uses `/v1/chat/completions` with its own tools handles their results itself. The markers and approvals
+  exist only for the tools of ChonkStream.
+- The markers help the model; they do not force it. It can still follow the text. The approval is the protection.
+- Many questions tire the reader. Start a new conversation for a task that needs no outside text.
+
 ### Private text going out
 
-ChonkStream remembers, in memory only, the text the tools read from your files in a conversation. If a web request, a
-search, or a call to an MCP server with network access contains a piece of that text, or a long encoded block, it asks
-you again, **even for a site or tool you always allow**.
+In a conversation that holds outside text, ChonkStream compares each web request, each search and each call to an MCP
+server with network access with the private text of that conversation: what the tools read from your files, your own
+messages, the system prompt and the attached documents. It keeps fingerprints of them in memory only. When the address
+or the arguments contain a piece of that text, a long encoded block, or an odd host name, the card says so. An address
+that you typed yourself in the chat is not flagged when the model opens exactly that address.
 
-This is a warning, not a wall. It misses text that was reworded, translated, encrypted, cut in small pieces, or that you
-typed yourself in the chat.
+This is a warning, not a wall. It misses text that was reworded, translated, encrypted, very short or cut in small pieces.
 
 ### Folders, settings and logs
 
@@ -132,5 +180,9 @@ typed yourself in the chat.
 profile; writing outside its temporary folder; reaching the network; a fetch of a private address, directly, through a
 name or through a redirect; a fetch of a site that is not allowed; an MCP server without network reaching out; one with
 network reading a folder or a service of this computer; private text sent to an allowed site or a trusted server;
-running anything without `nc-sandbox.exe`. It also reads the source and fails if a network call or a program start
+running anything without `nc-sandbox.exe`; a tool result with forged closing markers; a page that tells the model to call
+a tool and send a file (the next call must ask, with the passage quoted); an always-allowed site, a redirect, a stale
+question or a restart that would skip the strict approval; text of the chat in an address. It also reads the source and fails if a network call or a program start
 appears outside its one place. `t_sandbox` and `t_egress` test the two mechanisms themselves.
+`python tests/test_page_untrusted.py` runs the page in a headless browser and requires hostile text (scripts, images,
+links, forged markers) to stay plain text in messages, in the approval card and in exports.

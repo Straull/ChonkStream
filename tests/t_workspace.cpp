@@ -17,6 +17,7 @@
 #include "server/api.h"
 #include "server/hooks.h"
 #include "server/store.h"
+#include "tools/settings.h"
 
 using namespace nc;
 
@@ -133,6 +134,8 @@ int main() {
     std::string u8dir((size_t)n_u8, '\0');
     WideCharToMultiByte(CP_UTF8, 0, wdir.data(), (int)wdir.size(), u8dir.data(), n_u8, nullptr, nullptr);
     rm_tree(wdir);
+
+    tools::set_data_dir(u8dir + "\\data");         // the records of text from outside
 
     VisionMock mock;
     ApiOptions opt;

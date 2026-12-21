@@ -1264,6 +1264,19 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
   max-height: 300px; overflow: auto; }
 .msg-wrap.tool .bubble { background: var(--soft); border: 1px dashed var(--bd2); font-size: 12.5px; padding: 7px 11px; }
 .msg-wrap.tool .bubble.bad { border-color: var(--err); }
+/* text from outside: marker, list, strict approval */
+.ut-mark { display: inline-block; max-width: 100%; font-size: 11.5px; line-height: 1.5; color: var(--warn); border: 1px solid var(--warn); border-radius: 6px;
+  padding: 0 7px; margin: 3px 4px 3px 0; overflow-wrap: anywhere; white-space: normal; }
+.ut-list { margin: 3px 0 0; padding-left: 18px; font-size: 12.5px; overflow-wrap: anywhere; }
+.ut-quote { border-left: 3px solid var(--warn); padding: 3px 9px; margin: 6px 0; font-size: 12.5px; }
+.ut-quote pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; margin: 2px 0 0; }
+.ut-links { font-size: 12.5px; margin-top: 6px; }
+.ut-links code { overflow-wrap: anywhere; }
+.ut-links li { margin: 3px 0; }
+.ut-card { border-color: var(--warn); background: var(--soft); }
+#apr-ut { border: 1px solid var(--warn); border-radius: 8px; padding: 8px 11px; max-height: 34vh; overflow: auto; font-size: 13px; }
+#apr-ut[hidden] { display: none; }
+button[hidden] { display: none !important; }      /* the display of .btn would win over the attribute */
 .tl-h { margin: 6px 0 0; font-size: 13.5px; }
 h5.tl-h { font-size: 12.5px; color: var(--mut); }
 .tl-folder { display: grid; grid-template-columns: 1fr 2fr auto auto; gap: 6px; align-items: center; margin: 3px 0; }
@@ -1899,11 +1912,12 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 </div>
 
 <!-- Stage 4: tool approval -->
-<div class="modal" id="apr-modal" role="alertdialog" aria-modal="true" aria-labelledby="apr-h" aria-describedby="apr-warn apr-summary">
+<div class="modal" id="apr-modal" role="alertdialog" aria-modal="true" aria-labelledby="apr-h" aria-describedby="apr-ut apr-warn apr-summary">
   <div class="modal-card" style="width:600px;">
     <div class="modal-head"><span id="apr-h">The model wants to use a tool</span></div>
     <div class="modal-body">
       <dl class="kv"><dt>Tool</dt><dd id="apr-tool"></dd><dt>Risk</dt><dd id="apr-risk"></dd></dl>
+      <div id="apr-ut" hidden></div>
       <div class="msg-note bad" id="apr-warn" hidden></div>
       <pre class="apr-summary no-i18n" id="apr-summary"></pre>
       <details><summary>Arguments as the model wrote them</summary><pre class="tool-args no-i18n" id="apr-args"></pre></details>
@@ -2679,8 +2693,123 @@ function mdLink(parent, href, textFn) {
   a.href = href;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
+  // an answer written after outside text was read may hide data in an address: the full address is shown first
+  a.onclick = a.onauxclick = e => {
+    if (e.type === "auxclick" && e.button !== 1) return;
+    if (untrustedSources(state.activeConv).length && !confirmOpen(a.href)) e.preventDefault();
+  };
   textFn(a);
   parent.appendChild(a);
+}
+// ---- untrusted:begin (tests/test_page_untrusted.py runs this block on hostile text)
+// Text from outside: a tool result, a fetched page, a retrieved passage, an attached document. It is only ever shown as
+// plain text (textContent), under a marker that names its source. Its addresses are not links: they are listed on
+// request, and one opens only after its full address was shown and confirmed. Nothing is loaded from it.
+const UNTRUSTED_KINDS = { web: "web page", search: "web search results", mcp: "MCP tool result", mcp_description: "description of MCP tools",
+  file: "file of a tool folder", retrieval: "passages of an index", program: "output of a program", document: "attached document",
+  image: "attached image", import: "imported chat", library: "library document", tool: "tool result", unknown: "unknown origin" };
+const UNTRUSTED_NOTE = "These are signals, not guarantees. A harmful passage can go unnoticed, and a flagged one can be harmless. Text inside images is not checked.";
+function untrustedKind(k) { return Object.prototype.hasOwnProperty.call(UNTRUSTED_KINDS, k) ? UNTRUSTED_KINDS[k] : UNTRUSTED_KINDS.unknown; }
+function untrustedClean(list) {
+  const out = [];
+  for (const u of Array.isArray(list) ? list : []) {
+    if (!u || typeof u !== "object") continue;
+    const kind = Object.prototype.hasOwnProperty.call(UNTRUSTED_KINDS, u.kind) ? u.kind : "unknown", source = String(u.source || "").slice(0, 400);
+    if (!out.some(x => x.kind === kind && x.source === source)) out.push({ kind, source });
+  }
+  return out;
+}
+// the outside text of one message
+function untrustedOf(msg) {
+  if (!msg) return [];
+  const l = untrustedClean(msg.untrusted);
+  if (msg.role === "tool" && !Array.isArray(msg.untrusted)) l.push({ kind: "tool", source: "tool " + (msg.name || "?") });
+  for (const a of msg.attachments || []) if (a && typeof a === "object") l.push({ kind: a.is_image ? "image" : "document", source: String(a.name || a.id || "?") });
+  if (msg.retrieval && msg.retrieval.context) l.push({ kind: "retrieval", source: "index " + (msg.retrieval.index || "?") });
+  return untrustedClean(l);
+}
+// every source a conversation holds, in all its branches (the server adds those it knows to conv.untrusted)
+function untrustedSources(conv) {
+  if (!conv) return [];
+  let l = untrustedClean(conv.untrusted);
+  if (conv.session) l.push({ kind: "library", source: String(conv.session) });
+  for (const m of (conv.nodes && conv.nodes.length ? conv.nodes : conv.messages) || []) l = l.concat(untrustedOf(m));
+  return untrustedClean(l);
+}
+function untrustedMark(list) {
+  const box = el("div", "no-i18n");
+  for (const u of untrustedClean(list)) box.appendChild(el("span", "ut-mark", t("Text from outside") + " · " + t(untrustedKind(u.kind)) + " · " + u.source));
+  return box;
+}
+function untrustedUrls(text) {
+  const out = new Set();
+  for (const m of String(text || "").matchAll(/https?:\/\/[^\s<>"'`\\]+/gi)) {
+    const h = safeHref(m[0].replace(/[.,;:!?)\]}*]+$/, ""));
+    if (h && out.size < 100) out.add(h);
+  }
+  return Array.from(out);
+}
+function confirmOpen(url) {
+  return confirm(t("Open this address in the browser? It comes from a conversation that holds text from outside. Check that it carries nothing private.") + "\n\n" + String(url).slice(0, 2000));
+}
+function untrustedTextEl(text) {
+  const box = el("div", "no-i18n");
+  box.appendChild(el("pre", "tool-out", String(text === undefined || text === null ? "" : text)));
+  const urls = untrustedUrls(text);
+  if (urls.length) {
+    const d = el("details", "ut-links");
+    d.appendChild(el("summary", "", t("Addresses in this text") + " (" + urls.length + ")"));
+    const ul = el("ul");
+    for (const u of urls) {
+      const li = el("li");
+      li.appendChild(el("code", "", u));
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(btn(t("Open"), () => { if (confirmOpen(u)) window.open(u, "_blank", "noopener,noreferrer"); }, "", "btn"));
+      ul.appendChild(li);
+    }
+    d.appendChild(ul);
+    box.appendChild(d);
+  }
+  return box;
+}
+// the strict part of the approval card: the sources in the conversation and the passages that look like instructions
+function untrustedCardEl(u) {
+  const box = el("div", "no-i18n");
+  u = u && typeof u === "object" ? u : {};
+  box.appendChild(el("b", "", t("Strict approval: this conversation holds text from outside")));
+  box.appendChild(el("div", "", t("The model may be following that text and not you. \"Always allow\" does not apply here.")));
+  const ul = el("ul", "ut-list");
+  for (const s of Array.isArray(u.sources) ? u.sources : [])
+    ul.appendChild(el("li", "", t(untrustedKind(s && s.kind)) + " · " + String((s && s.source) || "") + (s && s.passages ? " · " + s.passages + " " + t("flagged") : "")));
+  if (u.more_sources > 0) ul.appendChild(el("li", "", "+ " + Number(u.more_sources)));
+  box.appendChild(ul);
+  const ps = Array.isArray(u.passages) ? u.passages : [];
+  if (ps.length) {
+    box.appendChild(el("b", "", t("Passages that look like instructions to the model")));
+    for (const p of ps) {
+      const q = el("div", "ut-quote");
+      q.appendChild(el("span", "", t(String((p && p.why) || "")) + " · " + String((p && p.source) || "")));
+      q.appendChild(el("pre", "", String((p && p.text) || "")));
+      box.appendChild(q);
+    }
+    if (u.more_passages > 0) box.appendChild(el("div", "", "+ " + Number(u.more_passages)));
+  } else box.appendChild(el("div", "", t("No passage was flagged in it.")));
+  box.appendChild(el("div", "hint-txt", t(UNTRUSTED_NOTE)));
+  return box;
+}
+// ---- untrusted:end
+// Above a conversation that holds text from outside, when tools are in play.
+function untrustedCard(conv) {
+  const list = untrustedSources(conv);
+  if (!list.length || !(toolsWanted(conv) || (conv.nodes || []).some(m => m.role === "tool"))) return;
+  const box = el("details", "pin-card ut-card no-i18n");
+  box.appendChild(el("summary", "", t("This conversation holds text from outside. Every tool call asks you.") + " (" + list.length + ")"));
+  const ul = el("ul", "ut-list");
+  for (const u of list.slice(0, 50)) ul.appendChild(el("li", "", t(untrustedKind(u.kind)) + " · " + u.source));
+  if (list.length > 50) ul.appendChild(el("li", "", "+ " + (list.length - 50)));
+  box.appendChild(ul);
+  box.appendChild(el("span", "hint-txt", t(UNTRUSTED_NOTE)));
+  $("log").insertBefore(box, $("log").firstChild);
 }
 const INLINE_RE = new RegExp([
   "\\\\([\\\\`*_{}\\[\\]()#+\\-.!~|<>$])",                                     // 1 escape
@@ -3292,7 +3421,8 @@ async function forkConversation(node) {
   for (const m of path) { delete m.note; delete m.noteBad; }
   const fork = Object.assign({}, blankConv(), {
     title: ("Fork: " + (c.title || "chat")).slice(0, 200), project_id: c.project_id || "", system_prompt: c.system_prompt || "",
-    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice(), messages: path
+    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice(), messages: path,
+    untrusted: untrustedSources(c)            // the copy has read the same outside text
   });
   ensureTree(fork);
   try {
@@ -3361,6 +3491,7 @@ function buildMessageEl(msg, opts) {
       return wrap;
     }
     if (msg.attachments && msg.attachments.length) bub.appendChild(attachmentsEl(msg.attachments));
+    if (untrustedOf(msg).length) bub.appendChild(untrustedMark(untrustedOf(msg)));
     if (msg.retrieval && msg.retrieval.results) bub.appendChild(retrChip(msg.retrieval));
     if (msg.content) bub.appendChild(el("div", "", msg.content));
     wrap.appendChild(bub);
@@ -3386,6 +3517,7 @@ function buildMessageEl(msg, opts) {
   if (unc) body.appendChild(uncView(msg));
   else if (raw) body.appendChild(el("pre", "raw-src", msg.content || ""));
   else renderMarkdown(body, msg.content || "");
+  if (untrustedOf(msg).length) bub.appendChild(untrustedMark(untrustedOf(msg)));      // an imported answer
   bub.appendChild(det); bub.appendChild(body);
   if (msg.tool_calls && msg.tool_calls.length) bub.appendChild(toolCallsEl(msg.tool_calls));
   if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), tNote(msg.note)));
@@ -3499,6 +3631,7 @@ function renderChat(opts) {
     row.appendChild(g);
     l.appendChild(row);
   }
+  untrustedCard(conv);
   pinCard(conv);
   if (stick) scrollLog(); else l.scrollTop = keep;
   rpRefresh();
@@ -3626,9 +3759,11 @@ async function persistConv(c) {
       const created = await storeCreateConversation(c);
       c.id = created.id;
       c.created_at = created.created_at;
+      if (Array.isArray(created.untrusted)) c.untrusted = created.untrusted;
       if (state.activeConv === c) state.activeConvId = c.id;
     } else {
-      await storeUpdateConversation(c.id, c);
+      const saved = await storeUpdateConversation(c.id, c);
+      if (saved && Array.isArray(saved.untrusted)) c.untrusted = saved.untrusted;
     }
   } catch (e) {
     state.note = { convId: c.id || "", text: "Could not save this chat: " + e.message, bad: true };
@@ -4804,6 +4939,11 @@ function exportActive(fmt) {
   }
   const lines = ["# " + (c.title || "ChonkStream chat"), ""];
   for (const m of c.messages) {
+    if (m.role === "tool") {              // outside text: a code block it cannot close, so that a viewer does not render it
+      const body = String(m.content || ""), fence = "`".repeat(Math.max(3, ...Array.from(body.matchAll(/`+/g), x => x[0].length + 1)));
+      lines.push("## Tool result (text from outside): " + String(m.name || "tool").replace(/[^A-Za-z0-9_-]/g, "_"), fence + "text", body, fence, "");
+      continue;
+    }
     lines.push("## " + (m.role === "user" ? "User" : "Assistant"));
     if (m.attachments && m.attachments.length) lines.push("_Attachments: " + m.attachments.map(a => a.name).join(", ") + "_");
     if (m.reasoning) lines.push("\n<details><summary>Reasoning</summary>\n\n" + m.reasoning + "\n\n</details>\n");
@@ -4823,7 +4963,8 @@ async function exportHtml() {
   const root = el("div");
   for (const m of c.messages) {
     const box = el("div", "m " + m.role);
-    box.appendChild(el("div", "role", m.role === "user" ? "You" : "Assistant"));
+    box.appendChild(el("div", "role", m.role === "user" ? "You" : m.role === "tool" ? "Tool result (text from outside)" : "Assistant"));
+    if (m.role === "tool") { box.appendChild(el("pre", "", m.content || "")).style.whiteSpace = "pre-wrap"; root.appendChild(box); continue; }
     for (const a of m.attachments || []) {
       if (a.is_image) {
         const url = await getFileDataUrl(a.id);
@@ -4844,7 +4985,7 @@ async function exportHtml() {
     title.outerHTML + root.innerHTML + "</body></html>\n";
   downloadText(slugOf(c) + ".html", html, "text/html");
 }
-function normalizeImport(j) {
+function normalizeImport(j, name) {
   let msgs = Array.isArray(j) ? j : (j && Array.isArray(j.messages) ? j.messages : null);
   if (!msgs) throw new Error("no 'messages' array in this file");
   let sys = (j && typeof j.system_prompt === "string") ? j.system_prompt : "";
@@ -4865,6 +5006,7 @@ function normalizeImport(j) {
     if (typeof m.stats === "string") n.stats = m.stats;
     if (m.recipe && typeof m.recipe === "object") n.recipe = m.recipe;
     if (typeof m.fingerprint === "string") n.fingerprint = m.fingerprint;
+    n.untrusted = [{ kind: "import", source: String(name || "a file").slice(0, 200) }];
     n.attachments = (Array.isArray(m.attachments) ? m.attachments : []).filter(a => a && state.filesMeta.has(a.id));
     out.push(n);
   }
@@ -4879,7 +5021,7 @@ async function importFile(file) {
   if (!file) return;
   if (file.size > 64 * 1048576) { alert("This file is larger than 64 MB."); return; }
   try {
-    const conv = normalizeImport(JSON.parse(await file.text()));
+    const conv = normalizeImport(JSON.parse(await file.text()), file.name);
     const created = await storeCreateConversation(conv);
     state.conversations = await storeListConversations();
     renderProjects();
@@ -4940,6 +5082,23 @@ const I18N = { fr: {
   "Programs may read the folders listed above (read only)": "Les programmes peuvent lire les dossiers ci-dessus (lecture seule)",
   "Programs may write in a temporary folder, deleted after each run": "Les programmes peuvent écrire dans un dossier temporaire, supprimé après chaque exécution",
   "Hosts allowed only in the project of this conversation (one per line)": "Sites autorisés seulement dans le projet de cette discussion (un par ligne)",
+  "Text from outside": "Texte venu de l'extérieur", "web page": "page web", "web search results": "résultats de recherche web", "MCP tool result": "résultat d'un outil MCP",
+  "description of MCP tools": "description d'outils MCP", "file of a tool folder": "fichier d'un dossier des outils", "passages of an index": "passages d'un index",
+  "output of a program": "sortie d'un programme", "attached document": "document joint", "attached image": "image jointe", "imported chat": "discussion importée",
+  "library document": "document de la bibliothèque", "tool result": "résultat d'un outil", "unknown origin": "origine inconnue", "flagged": "signalé(s)",
+  "These are signals, not guarantees. A harmful passage can go unnoticed, and a flagged one can be harmless. Text inside images is not checked.":
+    "Ce sont des signaux, pas des garanties. Un passage nuisible peut passer inaperçu, et un passage signalé peut être inoffensif. Le texte dans les images n'est pas vérifié.",
+  "Open this address in the browser? It comes from a conversation that holds text from outside. Check that it carries nothing private.":
+    "Ouvrir cette adresse dans le navigateur ? Elle vient d'une discussion qui contient du texte venu de l'extérieur. Vérifiez qu'elle ne contient rien de privé.",
+  "Addresses in this text": "Adresses dans ce texte", "Strict approval: this conversation holds text from outside": "Accord strict : cette discussion contient du texte venu de l'extérieur",
+  "The model may be following that text and not you. \"Always allow\" does not apply here.": "Le modèle suit peut-être ce texte et non vous. « Toujours autoriser » ne s'applique pas ici.",
+  "Passages that look like instructions to the model": "Passages qui ressemblent à des instructions pour le modèle", "No passage was flagged in it.": "Aucun passage n'y a été signalé.",
+  "This conversation holds text from outside. Every tool call asks you.": "Cette discussion contient du texte venu de l'extérieur. Chaque appel d'outil vous demande votre accord.",
+  "tells the model to ignore its instructions": "dit au modèle d'ignorer ses instructions", "asks to hide something from the user": "demande de cacher quelque chose à l'utilisateur",
+  "speaks to an AI assistant": "s'adresse à un assistant IA", "asks for a password, a key or another secret": "demande un mot de passe, une clé ou un autre secret",
+  "asks to send something to an address": "demande d'envoyer quelque chose à une adresse", "asks to send a file or data": "demande d'envoyer un fichier ou des données",
+  "asks to use a tool or run a command": "demande d'utiliser un outil ou de lancer une commande", "asks to open a file or an address": "demande d'ouvrir un fichier ou une adresse",
+  "imitates a marker of the chat format": "imite une balise du format de discussion", "Open": "Ouvrir",
   "Allow once": "Autoriser une fois", "Always allow": "Toujours autoriser", "Arguments as the model wrote them": "Arguments tels que le modèle les a écrits",
   "Tools, web access and MCP": "Outils, accès web et MCP", "Let the model use tools in this page": "Laisser le modèle utiliser des outils dans cette page",
   "Server settings (tools.json)": "Réglages du serveur (tools.json)", "Tools enabled on the server": "Outils activés sur le serveur",
@@ -5915,7 +6074,8 @@ function toolNodeEl(msg) {
   const det = el("details");
   det.appendChild(el("summary", "", "Tool result: " + (msg.name || "tool") + " · " + fmtInt((msg.content || "").length) + " characters" +
     (msg.is_error ? " · error" : "") + (msg.decision ? " · " + decisionLabel(msg.decision) : "")));
-  det.appendChild(el("pre", "tool-out", msg.content || ""));
+  det.appendChild(untrustedTextEl(msg.content));
+  if (untrustedOf(msg).length) bub.appendChild(untrustedMark(untrustedOf(msg)));
   bub.appendChild(det);
   wrap.appendChild(bub);
   const foot = el("div", "msg-foot");
@@ -5936,6 +6096,11 @@ function askApproval(j, call, signal, projectId) {
     $("apr-args").textContent = (call.function && call.function.arguments) || "";
     $("apr-always").hidden = !j.can_always;
     $("apr-always").textContent = j.host ? "Always allow " + j.host + (projectId ? " in this project" : "") : "Always allow this tool";
+    const strict = j.tier === "strict", ut = $("apr-ut");
+    ut.textContent = "";
+    ut.hidden = !strict;
+    if (strict) ut.appendChild(untrustedCardEl(j.untrusted));
+    $("apr-once").className = strict ? "btn" : "primary";
     const warn = $("apr-warn");
     warn.textContent = "";
     for (const w of (Array.isArray(j.warnings) ? j.warnings : [])) warn.appendChild(el("div", "", String(w)));
@@ -5962,7 +6127,7 @@ async function toolCall(call, conv, ctl) {
   const post = (path, body) => fetch(path, { method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(body) });
   const r = await post("/api/tools/call", { call_id: call.id, name: (call.function && call.function.name) || "",
                                            arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "",
-                                           project_id: conv.project_id || "" });
+                                           project_id: conv.project_id || "", untrusted: untrustedSources(conv) });
   if (!r.ok) throw await errorFrom(r);
   let j = await r.json();
   // one call may ask more than once: a redirect to another site, or a request that seems to carry private data
@@ -5970,9 +6135,9 @@ async function toolCall(call, conv, ctl) {
   while (j.status === "needs_approval") {
     const decision = await askApproval(j, call, ctl.signal, conv.project_id || "");
     if (decision === null) return { aborted: true };
-    if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", decision };
+    if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", untrusted: [], decision };
     const r2 = await post("/api/tools/approvals/" + encodeURIComponent(j.approval_id), { decision });
-    if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", decision: "expired" };
+    if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", untrusted: [], decision: "expired" };
     if (!r2.ok) throw await errorFrom(r2);
     j = await r2.json();
     last = decision;
@@ -6001,7 +6166,9 @@ async function runToolCalls(conv, anode, opts) {
     const tn = addNode(conv, { id: uid("n"), role: "tool", tool_call_id: call.id, name: (call.function && call.function.name) || "",
                                content: String(res.content === undefined || res.content === null ? "" : res.content),
                                is_error: !!res.is_error || res.status === "denied", decision: res.decision || (res.status === "denied" ? "deny" : ""),
-                               duration_ms: res.duration_ms || 0, created: Date.now() }, parent);
+                               duration_ms: res.duration_ms || 0, created: Date.now(),
+                               // the server names the source; an older server does not, and the result then counts as outside text
+                               untrusted: Array.isArray(res.untrusted) ? untrustedClean(res.untrusted) : [{ kind: "tool", source: "tool " + ((call.function && call.function.name) || "?") }] }, parent);
     parent = tn.id;
     if (state.activeConv === conv) renderChat({ bottom: true });
   }
@@ -6765,7 +6932,8 @@ async function compactStartSummary() {
 async function compactCreate(c, extra) {
   const nc = Object.assign({}, blankConv(), {
     project_id: c.project_id || "", system_prompt: c.system_prompt || "", session: c.session || null,
-    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice() }, extra);
+    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice(),
+    untrusted: untrustedSources(c) }, extra);        // a summary of outside text is still outside text
   nc.nodes = [];
   ensureTree(nc);
   try {
@@ -7270,6 +7438,7 @@ function retrChip(r) {
   const ul = el("ul");
   for (const x of r.results) ul.appendChild(el("li", "", "[" + x.id + "] " + x.path + (x.start_line ? " (" + x.start_line + "-" + x.end_line + ")" : "")));
   d.appendChild(ul);
+  if (r.context) d.appendChild(untrustedTextEl(r.context));
   return d;
 }
 $("btn-retr").onclick = () => openRetr();
