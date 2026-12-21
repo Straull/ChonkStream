@@ -461,3 +461,78 @@ Formule identique à l'Annexe A (`C_verify(d+1) = T_dense(d+1) + T_cpu · U(d+1)
 | Sensibilité L3 `W1` (`3,82 ms`) | **`short64k`** | **1,328×** | **1,301×** | **1,221×** | **1,519×** | **1,251×** | **GO** |
 
 *(Confirmation du GO Phase 3 avec draft head rapide `short64k` ou `int4`, profondeur par défaut `K = 1`. Réévaluer `--l3-warm on` dès que `CpuGroup` `B = 2..4` est opérationnel.)*
+
+---
+
+## Annexe D — Résultats Phase 3 (MTP spéculatif lossless)
+
+*(Branche locale `opt/chonkstream-v1`, commits `e46ae28` (3.1), `122810b` (3.2), `7ef312f` (3.3), `b0453ec` (3.4) + Lot 3.5 & optimisations structurelles Phase 3. Tous les résultats ci-dessous sont mesurés sur RTX 5070 Ti 16 Go + Ryzen 7 9800X3D + Samsung 990 PRO NVMe, `data\experts.ncx`, `usage_warm.bin`, `--ram-gb 21 --vram-reserve-mb 256`. Binaire final sauvegardé dans `build\ab\p3-final\` (`nc.exe` SHA-256 `72b78da315e70f9d`), référence Phase 2 dans `build\ab\p2-final\` (`887e08dda03ded3d`).)*
+
+### D.1 Contenu des lots 3.1 → 3.5 & optimisations structurelles
+
+- **3.1 (`e46ae28`)** : fix OOB `cnt_old`/`cnt_new` dans l'ingestion, strides `B > 1` dans GDP, somme MoE batchée et Split-p12 head batchée.
+- **3.2 (`122810b`)** : experts groupés `B=2..4` sur CPU (`CpuGroup`) et GPU (`experts_run_y`), `Tiers::begin_batch_ranked`, `Engine::step_batch`.
+- **3.3 (`7ef312f`)** : rollback GDP O(1) par anneau d'états et `Engine::rollback`.
+- **3.4 (`b0453ec`)** : têtes de draft MTP rapides (`split`, `int4`, `short64k`), Schedule D et plafond VRAM sur l'ordinal 28 dans `Tiers`.
+- **3.5 + correctifs structurels Phase 3** :
+  - Câblage CLI `--mtp on|off` (défaut **`off`**), `--draft-k 1..3` (défaut **`1`**), `--mtp-head full|split|int4|short64k` (défaut **`short64k`**), `--mtp-conf-thr X` (défaut **`0,65`**) dans `run`/`bench`/`serve` + sauvegarde/chargement de session (`aux_att=1`, `h_last_hex`).
+  - **Anomalie A** (`EngineOptions::keep_hidden`) : force le calcul de `m.h` même sans `want_logits` (activé automatiquement par `enable_rollback()` et `--mtp on`).
+  - **Anomalie B** (`src/gpu/linear.cpp`) : cache registres `xr[BX][32]` dans `sh_pass1_b_impl`/`sh_mv_b_impl` (logits batch `4,86 → 0,91 ms/tok` à `B=2`, `4,75 → 0,70 ms/tok` à `B=3`).
+  - **Win A** (`src/tier/tier.{h,cpp}`) : `mtp_max_vram_slots = 0` par défaut (interdit strictement l'ordinal 28 en VRAM), `mtp_init_ram = 512`, `vram_extra_reserve` ajusté à `112 Mo + (int4 ? 440 : short64k ? 112 : 0) Mo`.
+  - **Win B** (`src/gpu/expert.cpp`) : noyaux `ey_p1_grp2/4` et `ey_p2_grp2/4` à registres (réduction de la mémoire partagée et de la pression d'occupation).
+  - **Win C** (`src/gpu/{gdp,attn,small,linear}.{h,cpp}`, `src/model/engine.cpp`) : CUDA Graphs segmentés pour `B=1` avec rollback ET pour `step_batch` (`B=2..4`), ramenant `launches/tok` de `230 → 42–56` et `gpu_queue` de `1,04 → 0,32–0,45 ms/tok`.
+  - **Épinglage RAM ordinal 28** (`src/tier/tier.cpp`) : empêche `take_ram_slots()` d'évincer les experts de l'ordinal 28 vers le SSD lorsque `n_ram >= 4 * n_exp` (`2048` slots sur Nano), et amorce toujours `min(mtp_init_ram, nr/8, n_exp)` experts de l'ordinal 28 dans `load_initial()` (même si `usage.bin` contient déjà des compteurs partiels). Effet mesuré (`s64k_k1_t50`, `seed=42`) : `pf_miss` **`code` 771→660, `fr` 526→345, `story` 392→213, `math` 836→575**, `gen_miss` `code` 1489→1457, `fr` 1360→1203, `story` 1001→750, `math` 1304→1225, médiane `80,66 → 81,98 tok/s`.
+
+### D.2 Sweep 21 GiB (`--draft-k` & `--mtp-conf-thr`, 1 rép., `seed=42`, `T=1.0`, `min_p=0.005`, `diag3`)
+
+| Config | `code` | `fr` | `story` | `math` | **Médiane** | **Δ vs `p2_off`** | `E[a]` (`code`/`fr`/`story`/`math`) | `gate_skip` (`code`/`fr`/`story`/`math`) |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `p2_off` (`p2-final`) | 76,84 | 78,35 | 84,05 | 78,26 | **78,30** | — | — | — |
+| `s64k_k1_t00` | 78,70 | 73,08 | 78,10 | 84,05 | 78,40 | +0,13 % | 0,656 / 0,457 / 0,427 / 0,700 | 0 / 0 / 0 / 0 |
+| `s64k_k1_t35` | 79,48 | 74,82 | 81,55 | 84,74 | 80,52 | +2,84 % | 0,680 / 0,507 / 0,503 / 0,719 | 8 / 35 / 36 / 4 |
+| `s64k_k1_t50` | 80,71 | 76,56 | 83,26 | **86,18** | 81,98 | +4,70 % | 0,750 / 0,616 / 0,580 / 0,786 | 31 / 74 / 66 / 21 |
+| `s64k_k1_t60` | 80,69 | **77,37** | **84,40** | 85,83 | 82,54 | +5,42 % | 0,793 / 0,644 / 0,611 / 0,806 | 38 / 89 / 80 / 31 |
+| **`s64k_k1_t65`** *(défaut)* | **82,69** | 77,11 | 84,26 | 85,11 | **83,48** | **+6,62 %** | 0,850 / 0,670 / 0,627 / 0,814 | 46 / 98 / 88 / 41 |
+| `s64k_k1_t70` | 82,45 | 77,36 | 83,74 | 85,54 | 83,09 | +6,12 % | 0,855 / 0,670 / 0,635 / 0,841 | 51 / 108 / 97 / 47 |
+| `s64k_k2_t50` | 81,78 | 72,82 | 80,17 | 85,72 | 80,98 | +3,42 % | 1,192 / 0,745 / 0,764 / 1,260 | 26 / 70 / 60 / 20 |
+| `s64k_k3_t50` | 78,14 | 69,67 | 76,53 | 81,19 | 77,34 | −1,23 % | 1,436 / 0,796 / 0,822 / 1,485 | 26 / 70 / 59 / 14 |
+
+- **Choix retenu** : `K=1`, `--mtp-head short64k`, `--mtp-conf-thr 0.65` (pic de médiane à `+6,62 %` sur `seed=42`).
+- **Décomposition `draft` / `catchup`** (`s64k_k1_t00`, `gs=0`) : `draft` `0,97–1,12 ms/appel` (~0,42 ms 10 experts CPU DRAM-cold + ~0,40 ms bloc GPU MTP + ~0,18 ms `short64k` argmax), `catchup` `0,51–0,81 ms/round` (~1,16–1,19 ms quand `a=1`, drainant les uploads PCIe `promote_async` sur Stream 0).
+- **`--l3-warm on`** sous `B=2` : testé en `diag2` (`s64k_k1_t50_l3`), neutre/légèrement négatif (`code` −0,8 %, `story` −0,2 %) → reste `off` par défaut.
+
+### D.3 Gate final Phase 3 à 21 GiB — 3 répétitions (`bench\run_bench.ps1 -Profile standard -Scenarios gen -RamGb 21 -RamMarginGb 1.5 -Repeats 3`)
+
+*(Dossiers : `bench\results\p3-ab-p2-final\`, `bench\results\p3-ab-p3-off\`, `bench\results\p3-ab-p3-on\`. Seeds officiels : `code=1101`, `fr=2203`, `story=3307`, `math=4409`. Note : 1 run `fr` dans `p3-mtp-on` (`r1`, `76,13 tok/s`) a été flaggé par `run_bench.ps1` pour 1,0 cœur CPU externe durant le préfill ; les 11 autres runs sont propres.)*
+
+| Prompt | `p2-final` (tok/s) | `p3-mtp-off` (tok/s) | `p3-mtp-on` (tok/s) | **Δ `on` vs `p2`** | `p50 / p99` (ms) `p2 → on` | `miss/tok` `p2 → on` | `lnch/tok` `p2 → on` | `E[a]` / `gs` | `draft` / `verify` / `catchup` (ms/rd) | Hash |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| `code` | 76,38 [76,34–76,74] | 76,44 [76,27–76,47] | **78,05** [77,72–78,45] | **+2,19 %** | 12,27/21,43 → **11,74**/29,80 | 4,1 → 5,1 | 84,9 → **49,3** | 0,727 / 45 | 1,49 / 19,95 / 0,89 | `9e07a74059013670` OK |
+| `fr` | 77,92 [77,90–78,13] | 77,73 [77,66–77,84] | 76,76 [76,45–77,06] *(2/3)* | −1,49 % | 12,29/21,10 → **12,23**/26,98 | 3,6 → 4,1 | 84,9 → **56,5** | 0,677 / 93 | 2,42 / 18,64 / 0,82 | `4d255390b10585ee` OK |
+| `story` | 84,28 [84,26–84,34] | 84,18 [83,98–84,19] | **84,75** [84,23–84,88] | **+0,56 %** | 11,45/16,05 → **10,75**/23,30 | 2,2 → 2,6 | 85,0 → **54,2** | 0,667 / 79 | 2,06 / 16,75 / 0,79 | `7539f18f5f09271c` OK |
+| `math` | 79,48 [79,18–79,48] | 79,57 [79,21–79,93] | **85,80** [85,39–86,09] | **+7,95 %** | 12,06/21,09 → **10,58**/22,25 | 3,3 → 3,9 | 85,0 → **50,3** | 0,805 / 50 | 1,52 / 18,28 / 0,96 | `b977da110b2a9deb` OK |
+| **Médiane 4 prompts** | **78,70** | **78,65** *(−0,06 %)* | **81,40** | **+3,43 %** | **12,12/21,09 → 10,91/23,36** | **3,4 → 3,9** | **85,0 → 52,3** | — | — | **4/4 OK (36/36)** |
+| *`summary.md` all prompts* | *78,66 (12/12)* | *78,53 (12/12)* | *84,23 (11/12)* | *(+7,08 %)* | — | — | — | — | — | — |
+
+- **`p3-mtp-off` vs `p2-final`** : **−0,06 %** de médiane (`78,70 → 78,65 tok/s`), zéro régression et 4/4 hashs bit-identiques.
+- **VRAM / RAM** (`p3-mtp-on`) : `2656` slots VRAM (−128 vs `p2-final` `2784`), `6746` slots RAM (dont 512 ordinal 28 épinglés), Peak RAM `23,0 Go` (vs `22,8 Go`), Peak VRAM `15,7 Go`, min free VRAM `0,26–0,36 Go`.
+- **Débit `phases_ms` (génération, par pas)** : `gpu_q 0,53 → 0,37–0,45 ms`, `sync_a 4,82 → 2,76–3,90 ms`, `logits 1,66 → 1,04–1,21 ms`.
+
+### D.4 Validation complète Phase 3
+
+- **Tests unitaires** :
+  - `build.ps1 check -Jobs 8` : **11/11 PASS** (`t_engine` **197/197**).
+  - `t_engine.exe --batch-only` : **25/25 PASS** (inclut `rollback+cuda_graph`, `keep_hidden`, `step_batch+cuda_graph+rollback` `B=2..4`).
+  - `t_engine.exe --graph-only` : **4/4 PASS**.
+  - `t_gexpert.exe --no-bench` : **ALL: PASS**.
+  - `t_linear.exe --split-only` : **ALL: PASS**.
+  - `t_mtp.exe` : **43/43 PASS**.
+  - `t_tier.exe` : **ALL: PASS** (avec épinglage RAM ordinal 28).
+- **Identité stricte token pour token (`--temp 0`, 21 GiB, `experts.ncx`, `seed=42`, 256 tok)** :
+  - `code` : `0d5d688c202b17d1` (`--mtp off` = `K=1 short64k t65` = `K=2 short64k t0` = `K=3 split t0`).
+  - `fr` : `1102c4cee329556a` (`--mtp off` = `K=1 short64k t65` = `K=2 short64k t0`).
+  - `story` : `ab80b300e4a716f7` (`--mtp off` = `K=1 short64k t65` = `K=2 short64k t0`).
+  - `math` : `41a7f207b02467c8` (`--mtp off` = `K=1 short64k t65` = `K=2 short64k t0` = `K=3 split t0`).
+  - Prompt long (`src\main.cpp`, `--ingest auto --temp 0 --max-tokens 64`) : `904bfc57ea7c9d31` (`--mtp off` = `--mtp on`).
+- **Fidélité** : `bench\fidelity\fidelity.ps1 -Nc dist\nc.exe -Ckpt D:\models\nano -Set quick` : **PASS** (`exact_*` `0960072ea7e4e841` 100 % bit-identiques, `det_run1..3` `92c328258ff2c14f` 100 % identiques, `pack12` max rel `9,2e-07`, top-1 `55/55`, FP8 top-1 `1198/1210`).
+- **Détection de régression** : **--mtp off** reste le défaut (bit-exact `B=1`, `0` coût mémoire MTP) ; **`--mtp on`** active le décodage spéculatif lossless (`K=1`, `short64k`, `conf-thr=0,65`).
