@@ -2969,6 +2969,8 @@ static void test_night_metrics() {
 }
 
 int main(int argc, char** argv) {
+    // the server alone: without the routes, health members and features that the other parts of nc serve register
+    hooks::routes().clear(); hooks::health().clear(); hooks::metrics().clear(); hooks::features().clear();
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
