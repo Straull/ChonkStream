@@ -4,12 +4,13 @@
 // scalar quantiser, progressive reservation (growth across chunk boundaries, allocation hook), 300,000-token caches.
 // Prints "ALL: PASS" and returns 0 on success.
 // Build:  . .\env.ps1; Invoke-NcBuild t_attn.exe tests\t_attn.cpp src\gpu\attn.cpp src\gpu\cuda.cpp
-// Usage: t_attn.exe [--noperf | --perfonly | --base | --adv | --lc [fp8|grow|big|perf] | --rev | --real <dump dir>]
+// Usage: t_attn.exe [--noperf | --perfonly | --base | --adv | --lc [fp8|grow|big|huge|perf] | --rev | --real <dump dir>]
 //   (no option) everything; --noperf: every correctness test; --perfonly: every measurement
 //   --base  only the original module tests (fp32 caches, default options)
 //   --adv   only the adversarial tests (namespace adv: independent model, operation fuzz, tie stress, peaked softmax)
 //   --lc    only the long-context tests (namespace lc), or one group of them: fp8 (FP8 caches / query, both selection
 //           kernels), grow (progressive reservation), big (300,000-token caches), perf (long-context measurements)
+//           huge (on request only, not in --lc alone: caches of 1,048,576 tokens FP8 and 524,288 fp32, CPU reference)
 //   --rev   only the review tests of the long-context work (namespace lcr: injected scores up to 1,048,576 positions,
 //           growth at exactly the chunk boundary, a token attending to its dequantised self)
 //   --real  only the comparison with dumps of the real checkpoint made with ref/ncref.py (see adv::real_check)
@@ -1964,7 +1965,7 @@ static void big_cache(bool fp8, int LMAX) {
     }
     int kind = 0;
     std::string lens;
-    for (int Lc : {LMAX, 262144, 131073, 65536, 20000, 2049}) {       // descending: each step truncates to its context
+    for (int Lc : {LMAX, 524288, 262144, 131073, 65536, 20000, 2049}) {       // descending: each step truncates to its context
         if (Lc > LMAX) continue;
         for (int rep = 0; rep < 2; rep++) {
             std::vector<f32> tq, tk, ti;
@@ -2635,13 +2636,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--lc")) {
             lc_only = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') lc_group = argv[++i];
-            if (*lc_group && strcmp(lc_group, "fp8") && strcmp(lc_group, "grow") && strcmp(lc_group, "big") && strcmp(lc_group, "perf"))
-                die("--lc takes one of: fp8, grow, big, perf");
+            if (*lc_group && strcmp(lc_group, "fp8") && strcmp(lc_group, "grow") && strcmp(lc_group, "big") && strcmp(lc_group, "huge") && strcmp(lc_group, "perf"))
+                die("--lc takes one of: fp8, grow, big, huge, perf");
         }
         else if (!strcmp(argv[i], "--real") && i + 1 < argc) real_dir = argv[++i];
         else if (!strcmp(argv[i], "--child-die") && i + 1 < argc) return child_die(argv[i + 1]);
         else if (!strcmp(argv[i], "--child-grow") && i + 1 < argc) return lc::child_grow(argv[i + 1]);
-        else die("usage: t_attn [--noperf | --perfonly | --base | --adv | --lc [fp8|grow|big|perf] | --rev | --real <dump dir>]");
+        else die("usage: t_attn [--noperf | --perfonly | --base | --adv | --lc [fp8|grow|big|huge|perf] | --rev | --real <dump dir>]");
     }
     gpu::init();
     printf("gpu: %s\n", gpu::device_name());
@@ -2650,6 +2651,9 @@ int main(int argc, char** argv) {
         if (!*grp || !strcmp(grp, "fp8")) lc::run_fp8();
         if (!*grp || !strcmp(grp, "grow")) lc::run_grow(argv[0]);
         if (!*grp || !strcmp(grp, "big")) { lc::big_cache(true, 300000); lc::big_cache(false, 300000); }
+        // beyond the default window, on request only (--lc huge): the model's full window of 1,048,576 positions (FP8)
+        // and 524,288 (fp32), CPU reference over the whole context of every checked row
+        if (!strcmp(grp, "huge")) { lc::big_cache(true, 1 << 20); lc::big_cache(false, 1 << 19); }
     };
     if (real_dir) { adv::real_check(real_dir); printf("ALL: %s (real-weight dumps only, the rest NOT run)\n", fails ? "FAIL" : "PASS"); return fails ? 1 : 0; }
     if (perf_only) { perf(); lc_perf(); printf("ALL: %s (performance only, correctness NOT run)\n", fails ? "FAIL" : "PASS"); return fails ? 1 : 0; }
