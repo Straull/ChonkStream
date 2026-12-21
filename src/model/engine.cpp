@@ -12,6 +12,7 @@
 #include <atomic>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "../gpu/attn.h"
 #include "../gpu/gdp.h"
@@ -280,6 +281,26 @@ struct Engine::Blk {
     int la_tgt[2] = {-1, -1};          // block index of the next / second next MoE block, -1 = none (dense: [1] >= 0 implies [0] >= 0)
 };
 
+// The lookahead targets of every MoE block: the next MoE block(s) of the step; with wrap, the last MoE block(s) go on
+// with the first MoE block(s), whose routing is the NEXT token's (EngineOptions::lookahead_wrap). skip: the nearest
+// `skip` MoE blocks are left out (EngineOptions::lookahead_skip).
+template <class B>
+static void la_targets(std::vector<B>& blk, int n_run, int depth, bool wrap, int skip) {
+    for (int b = 0; b < n_run; b++) {
+        B& k = blk[(size_t)b];
+        k.la_tgt[0] = k.la_tgt[1] = -1;
+        if (k.spec.ffn != 'E') continue;
+        int nt = -skip;
+        auto add = [&](int t) {
+            if (blk[(size_t)t].spec.ffn != 'E') return;
+            if (nt >= 0) k.la_tgt[nt] = t;
+            nt++;
+        };
+        for (int t = b + 1; t < n_run && nt < depth; t++) add(t);
+        for (int t = 0; wrap && t < b && nt < depth; t++) add(t);
+    }
+}
+
 struct Engine::Impl {
     std::vector<Blk> blk;
     f32 r_out[3] = {0, 0, 0};
@@ -291,6 +312,30 @@ struct Engine::Impl {
     dptr qkvg = 0, db = 0, y = 0, qkv = 0, ikw = 0, iq = 0, o = 0;
     // host
     std::vector<f32> h_emb, h_gd, h_zc, h_logits, h_w;
+    // EngineOptions::emb_cache: BF16 rows of the first emb_low_n token ids, and of the other tokens met so far
+    std::vector<u16> emb_low;
+    int emb_low_n = 0;
+    std::unordered_map<int, std::vector<u16>> emb_seen;
+    void embedding(const Checkpoint& ck, int token, int rows, f32* dst) {
+        const int H = ck.cfg.dim;
+        const u16* r = nullptr;
+        if (rows > 0) {
+            const int n = std::min(rows, ck.cfg.vocab);
+            if (emb_low_n < n) { emb_low.resize((size_t)n * (size_t)H); read_embedding_rows(ck, 0, n, emb_low.data()); emb_low_n = n; }
+            if (token >= 0 && token < emb_low_n) r = emb_low.data() + (size_t)token * (size_t)H;
+            else {
+                auto it = emb_seen.find(token);
+                if (it == emb_seen.end() && (int)emb_seen.size() < rows) {
+                    std::vector<u16> v((size_t)H);
+                    read_embedding_rows(ck, token, 1, v.data());
+                    it = emb_seen.emplace(token, std::move(v)).first;
+                }
+                if (it != emb_seen.end()) r = it->second.data();
+            }
+        }
+        if (!r) { read_embedding(ck, token, dst); return; }
+        for (int k = 0; k < H; k++) dst[k] = bf16_to_f32(r[k]);
+    }
     std::vector<int> h_ids, g_slots;
     std::vector<f32> g_weights;
     std::chrono::steady_clock::time_point t_last;
@@ -310,6 +355,8 @@ struct Engine::Impl {
     // schedule D: host-mapped buffers (alloc_mapped, not write-combined)
     f32* gd_h = nullptr; dptr gd_d = 0;            // router logits + latent (+ predicted logits), written by to_host
     u32* flag_h = nullptr; dptr flag_d = 0;        // completion flag of to_host
+    u32* flag2_h = nullptr; dptr flag2_d = 0;      // ... of the predicted logits (EngineOptions::lookahead_split; same page)
+    u32 la_seq = 0;                                // the seq their readback will carry, 0 = none pending
     u32 seq = 0;
     f32* zc_h = nullptr; dptr zc_d = 0;            // z_cpu, one row of `latent` floats per MoE ordinal
     f32* emb_h = nullptr; dptr emb_d = 0;          // the embedding row (read by streams_init(_read) from host memory)
@@ -625,10 +672,9 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             Blk& k = m.blk[(size_t)b];
             if (k.spec.ffn != 'E') continue;
             k.gate = Mat{k.gate_down.kind, c.n_experts, c.dim, k.gate_down.w, k.gate_down.s};      // the first n_experts rows
-            int nt = 0;
-            for (int t = b + 1; t < n_run_ && nt < opt_.lookahead_depth; t++)
-                if (m.blk[(size_t)t].spec.ffn == 'E') k.la_tgt[nt++] = t;
         }
+        la_targets(m.blk, n_run_, opt_.lookahead_depth, opt_.lookahead_wrap, opt_.lookahead_skip);
+        la_depth_built_ = opt_.lookahead_depth;
         gd_floats = m.la_off + (size_t)opt_.lookahead_depth * (size_t)c.n_experts;
         for (int d = 0; d < opt_.lookahead_depth; d++) {
             m.xla[d] = fl(H);
@@ -663,8 +709,11 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     if (opt_.sched != 0 && opt_.sched != 1) die("engine: sched = %d (0 = old, 1 = D)", opt_.sched);
     {
         m.gd_h = (f32*)gpu::alloc_mapped(gd_floats * sizeof(f32), &m.gd_d);
-        m.flag_h = (u32*)gpu::alloc_mapped(64, &m.flag_d);
+        m.flag_h = (u32*)gpu::alloc_mapped(128, &m.flag_d);
+        m.flag2_h = m.flag_h + 16;
+        m.flag2_d = m.flag_d + 64;
         *(volatile u32*)m.flag_h = 0;               // != the first seq (1): alloc_mapped memory is not zeroed
+        *(volatile u32*)m.flag2_h = 0;
         m.seq = 0;
         m.zc_h = (f32*)gpu::alloc_mapped((size_t)std::max(c.n_moe, 1) * (size_t)std::max(c.latent, 1) * sizeof(f32), &m.zc_d);
         m.emb_h = (f32*)gpu::alloc_mapped(H * sizeof(f32), &m.emb_d);
@@ -738,7 +787,7 @@ void Engine::reset_stats() {
     for (const Blk& k : m_->blk) stats_.ffn1 |= (k.w2.w && gpu::mat_is_cols(k.w2)) || (k.sw2.w && gpu::mat_is_cols(k.sw2));
     if (stats_.ffn1) gpu::ffn_cols_stats_reset();
     if (opt_.lookahead <= 0 || cfg_.n_moe == 0) return;
-    for (int d = 0; d < opt_.lookahead_depth; d++) {
+    for (int d = 0; d < std::max(opt_.lookahead_depth, la_depth_built_); d++) {
         stats_.la_p[d] = d == 0 ? opt_.lookahead : opt_.lookahead2;
         stats_.la[d].assign((size_t)n_run_, LookStats());
         stats_.la_dist[d].assign((size_t)n_run_, 0);
@@ -746,7 +795,7 @@ void Engine::reset_stats() {
     for (int b = 0; b < n_run_; b++)
         for (int d = 0; d < opt_.lookahead_depth; d++) {
             const int t = m_->blk[(size_t)b].la_tgt[d];
-            if (t >= 0) stats_.la_dist[d][(size_t)t] = t - b;
+            if (t >= 0) stats_.la_dist[d][(size_t)t] = (t - b + n_run_) % n_run_;      // a wrapped target: the next token
         }
 }
 
@@ -806,6 +855,34 @@ void Engine::set_gap_probe(bool on) {
 }
 
 int Engine::lookahead_p_max() const { return (int)m_->la_ids.size(); }
+
+void Engine::set_lookahead_wrap(bool on) {
+    if (opt_.lookahead <= 0 || cfg_.n_moe == 0 || on == opt_.lookahead_wrap) return;
+    opt_.lookahead_wrap = on;
+    la_retarget_();
+}
+void Engine::set_lookahead_skip(int skip) {
+    if (skip < 0 || skip > 1) die("engine: set_lookahead_skip(%d): 0 or 1", skip);
+    if (opt_.lookahead <= 0 || cfg_.n_moe == 0 || skip == opt_.lookahead_skip) return;
+    opt_.lookahead_skip = skip;
+    la_retarget_();
+}
+void Engine::set_lookahead_depth(int depth) {
+    if (opt_.lookahead <= 0 || cfg_.n_moe == 0 || depth == opt_.lookahead_depth) return;
+    if (depth < 1 || depth > la_depth_built_) die("engine: set_lookahead_depth(%d): 1 .. %d (the depth the engine was built with)", depth, la_depth_built_);
+    opt_.lookahead_depth = depth;
+    la_retarget_();
+}
+void Engine::la_retarget_() {
+    la_targets(m_->blk, n_run_, opt_.lookahead_depth, opt_.lookahead_wrap, opt_.lookahead_skip);
+    m_->la_folded = -1;
+    for (int d = 0; d < 2; d++) std::fill(stats_.la_dist[d].begin(), stats_.la_dist[d].end(), 0);
+    for (int b = 0; b < n_run_; b++)
+        for (int d = 0; d < opt_.lookahead_depth; d++) {
+            const int t = m_->blk[(size_t)b].la_tgt[d];
+            if (t >= 0) stats_.la_dist[d][(size_t)t] = (t - b + n_run_) % n_run_;
+        }
+}
 
 void Engine::set_lookahead_p(int p) {
     if (opt_.lookahead <= 0 || cfg_.n_moe == 0) die("engine: set_lookahead_p: the engine was built without the routing lookahead");
@@ -1105,7 +1182,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // embedding row -> the three streams -> entry reads of block 0
     const bool emb_mapped = sD && m.has_moe;
     if (embed_override) memcpy(emb_mapped ? m.emb_h : m.h_emb.data(), embed_override, (size_t)H * sizeof(f32));
-    else read_embedding(ck_, token, emb_mapped ? m.emb_h : m.h_emb.data());
+    else m.embedding(ck_, token, opt_.emb_cache, emb_mapped ? m.emb_h : m.h_emb.data());
     if (!emb_mapped) gpu::upload(m.emb, m.h_emb.data(), (size_t)H * sizeof(f32));
     const dptr emb = emb_mapped ? m.emb_d : m.emb;
     lap(PH_EMBED);
@@ -1166,10 +1243,13 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         else gpu::residual(m.S, B, H, u, u2, w, rho, r, n, eps);
     };
     // the router of MoE block b (+ the lookahead's read-only pass and gate mat-vecs); returns the floats to read back
-    auto queue_router = [&](int b, int* nla_out) -> size_t {
+    // split (EngineOptions::lookahead_split, schedule D): the router output is sent to the host between the two, with flag
+    // m.flag_d = seq, the predicted logits behind them with flag m.flag2_d = seq
+    auto queue_router = [&](int b, int* nla_out, bool split = false, u32 seq = 0) -> size_t {
         Blk& k = m.blk[(size_t)b];
         const int E = c.n_experts, L = c.latent;
         gpu::mv(k.gate_down, m.xs, m.gd, B);
+        if (split) gpu::to_host(m.gd, m.gd_d, E + L, m.flag_d, seq);
         int nla = 0;
         if (la_on && k.la_tgt[0] >= 0) {
             // lookahead: the streams S are those that enter this block (the pass that produced x / xs is the last
@@ -1187,6 +1267,12 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 gpu::mv(m.blk[(size_t)k.la_tgt[i]].gate, m.xla[i], m.gd + (dptr)(m.la_off + (size_t)i * (size_t)E) * sizeof(f32), B);
         }
         *nla_out = nla;
+        if (split && nla) {
+            const dptr o = (dptr)m.la_off * sizeof(f32);
+            gpu::to_host(m.gd + o, m.gd_d + o, nla * E, m.flag2_d, seq);
+            m.la_seq = seq;
+        }
+        if (split) return (size_t)(E + L);
         return nla ? m.la_off + (size_t)nla * (size_t)E : (size_t)(E + L);
     };
     // routing of MoE block b from m.h_gd, provider.begin; returns n_gpu, sets *cpu
@@ -1234,6 +1320,13 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         Blk& k = m.blk[(size_t)b];
         lap(PH_QUEUE);
         const int E = c.n_experts, K = c.top_k;
+        if (m.la_seq) {                    // lookahead_split: the predictions of this block, queued right behind its router
+            int nla = 0;
+            while (nla < opt_.lookahead_depth && k.la_tgt[nla] >= 0) nla++;
+            wait_flag(m.flag2_h, m.la_seq);
+            memcpy(m.h_gd.data() + m.la_off, m.gd_h + m.la_off, (size_t)nla * (size_t)E * sizeof(f32));
+            m.la_seq = 0;
+        }
         // recall of the predictions that earlier blocks made for THIS block (h_ids = what was really routed)
         for (int d = 0; d < opt_.lookahead_depth; d++) {
             if (m.la_stamp[d][(size_t)b] != m.stamp) continue;
@@ -1289,6 +1382,8 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // from the gate's result word while it waits for b2's readback, and then queues the sequence again (redo).
     const bool bl = opt_.bell && sD && rk && opt_.flush && !opt_.time_attn;
     auto u2_of = [&](const Blk& k) -> dptr { return bl && opt_.bell_fault != 8 && (k.spec.moe_ord & 1) ? m.u2b : m.u2; };
+    int last_moe = -1;             // ExpertProvider::moe_done
+    for (int t = 0; t < n_run_; t++) if (m.blk[(size_t)t].spec.ffn == 'E') last_moe = t;
     int skip_to = -1;              // blocks before it (and after the gated block) were queued by a gated batch
     int pre_b = -1;                // MoE block whose router, readback, mixer and shared expert a gated batch queued
     size_t pre_nrd = 0;
@@ -1340,9 +1435,11 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     auto queue_front = [&](int b, size_t* n_rd_out, u32* seq_out) {
         Blk& k = m.blk[(size_t)b];
         int nla = 0;
-        const size_t n_rd = queue_router(b, &nla);
         const u32 seq = ++m.seq;
-        gpu::to_host(m.gd, m.gd_d, (int)n_rd, m.flag_d, seq);
+        m.la_seq = 0;
+        const bool split = opt_.lookahead_split && la_on;
+        const size_t n_rd = queue_router(b, &nla, split, seq);
+        if (!split) gpu::to_host(m.gd, m.gd_d, (int)n_rd, m.flag_d, seq);
         queue_mixer(b);
         gpu::Read rf;                                         // mixer write + FFN read
         memcpy(rf.r, k.c_ffn.r, sizeof(rf.r));
@@ -1534,6 +1631,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 else prov_->finish(m.h_gd.data() + c.n_experts, zrow);   // CPU experts overlap with the queued GPU work
                 lap(PH_FINISH);
             }
+            if (b == last_moe) prov_->moe_done();
             if (gp) {
                 // the queue is empty here (flushed after the experts), so this query submits nothing
                 const bool late = gpu::event_done(m.gap_ev[(size_t)ord].a);

@@ -37,8 +37,10 @@ namespace nc {
 //     (n - 1 - t) + (L - 1 - o) / L tokens old), and the earlier heat decays by n tokens.
 //   mix: (1 - alpha) x exact + alpha x the prompt's counts spread evenly over its tokens (same total weight per expert as
 //     if every token had the prompt's average routing), with the ordinal factor and the decayed earlier heat of exact.
+//   automatic: mix for a prompt of at least TierProviderOptions::heat_auto_tokens tokens, legacy below (the rule the
+//     paired measurements support: mix pays after long prompts, and after any prompt with a small arena).
 // Placement only: the generated tokens do not depend on it.
-enum class IngestHeat { legacy, exact, mix };
+enum class IngestHeat { legacy, exact, mix, automatic };
 
 struct TierProviderOptions {
     int rebalance_moves = 1;      // promotions per rebalance call; 0 = never rebalance
@@ -72,6 +74,10 @@ struct TierProviderOptions {
     // promotions only (rebalance_async); with the synchronous rebalance the free slots are filled from RAM by its moves.
     // 12 is not tuned: no paired run compares it with another value.
     int refill_per_token = 12;
+    // true: the promotion work of end_token (issue what is prepared, prepare the next ones: a conversion of 3.3 MB each on
+    // an I/O thread) starts when the last MoE block of the token is done (ExpertProvider::moe_done), so that the
+    // conversions run while the CPU experts are idle. Placement and timing only.
+    bool promote_tail = false;
     // the usage file is written every save_every tokens (atomically) besides the clean exit; 0 = never
     // here. A failed periodic save is reported once and does not stop the generation (Tiers::save_usage(false)).
     int save_every = 512;
@@ -81,6 +87,7 @@ struct TierProviderOptions {
     int ingest_refill_ms = 3000;
     IngestHeat heat_mode = IngestHeat::legacy;    // weighting of an ingested prompt's routing (IngestHeat above)
     double heat_alpha = 0.75;     // IngestHeat::mix: the share of the even spread, in [0, 1]
+    int heat_auto_tokens = 16384; // IngestHeat::automatic: prompts of at least this many tokens use mix, shorter ones legacy
     // diagnostic: after every ingestion pass (before the heat is changed and before the refill) this file is overwritten
     // with "CHS1 n managed vram_slots ram_slots half_life" and one line "tier heat" per expert (tier: 0 SSD, 1 RAM, 2 VRAM)
     std::string heat_snapshot;
@@ -115,17 +122,31 @@ class TierProvider : public ExpertProvider {
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     int pending_misses() const override { return t_.pending_misses(); }
     bool wants_prefetch() const override { return want_; }
+    void moe_done() override {
+        if (!o_.promote_tail) return;
+        promote_step(tokens_ + 1);
+        promoted_ = true;
+    }
     void end_token() override {
         tokens_++;
+        if (!promoted_) promote_step(tokens_);
+        promoted_ = false;
+        end_token_rest();
+    }
+
+  private:
+    void promote_step(u64 token) {
         // the rate of this call: the starved rate while the load average (of the tokens before this one) is high
         const bool starved = o_.rebalance_moves_starved > 0 && ema_ > o_.rebalance_starved_loads;
         const int moves = starved ? o_.rebalance_moves_starved : o_.rebalance_moves;
         tokens_starved_ += starved;
-        const bool due = moves > 0 && tokens_ % (u64)o_.rebalance_every == 0;
+        const bool due = moves > 0 && token % (u64)o_.rebalance_every == 0;
         if (o_.rebalance_async) {
             // every token: completes / issues what earlier tokens prepared; prepares new moves on the due tokens
             if (moves > 0 || t_.promote_outstanding() > 0) t_.promote_async(due ? moves : 0);
         } else if (due) t_.rebalance(moves);
+    }
+    void end_token_rest() {
         // free VRAM slots: start filling them (issued by the next token's promote_async).
         // Only with asynchronous promotions. With rebalance_async = false the next token's Tiers::rebalance
         // drains — i.e. CANCELS — every fill prepared here before it could be issued (refilling there would start up to
@@ -146,6 +167,8 @@ class TierProvider : public ExpertProvider {
         if (want_ && ema_ < o_.lookahead_off_loads) { want_ = false; switches_++; }
         else if (!want_ && ema_ > o_.lookahead_on_loads) { want_ = true; switches_++; }
     }
+
+  public:
     double load_average() const { return ema_; }      // loads per token, moving average
     std::string stats_line() const override {
         const Tiers::Stats s = t_.stats();
@@ -240,6 +263,7 @@ class TierProvider : public ExpertProvider {
     // IngestHeat exact / mix: the prompt's routing weighted by token, accumulated during the pass (the pass's thread)
     void ingest_routes(int n, int moe_ord, int t0, int nt, const i32* ids, int k) override {
         if (o_.heat_mode == IngestHeat::legacy) return;
+        if (o_.heat_mode == IngestHeat::automatic && n < o_.heat_auto_tokens) return;     // legacy for this prompt
         const int E = t_.experts_per_ordinal(), L = t_.n_managed() / E;
         if (doc_n_ == 0) {
             doc_n_ = n;
@@ -274,7 +298,7 @@ class TierProvider : public ExpertProvider {
             if (doc_n_ != n) die("TierProvider::ingest_end: %d prompt tokens, the routing of %d reported", n, doc_n_);
             const int E = t_.experts_per_ordinal(), L = M / E;
             const double h = t_.half_life_tokens(), decay = std::exp2(-(double)n / h);
-            const double a = o_.heat_mode == IngestHeat::mix ? o_.heat_alpha : 0.0;
+            const double a = o_.heat_mode == IngestHeat::exact ? 0.0 : o_.heat_alpha;     // mix, or automatic on a long prompt
             next.resize((size_t)M);
             for (int g = 0; g < M; g++) {
                 const double tail = std::exp2(-((double)(L - 1 - g / E) / (double)L) / h);    // the ordinal's age
@@ -367,6 +391,7 @@ class TierProvider : public ExpertProvider {
     u64 tokens_ = 0, tokens_starved_ = 0;
     // lookahead gate
     bool want_ = true, used_ = false;
+    bool promoted_ = false;            // moe_done() did this token's promotion work
     bool refill_due_ = true;           // free VRAM slots may exist: try refill_vram at the end of the tokens
     double ema_ = 0;
     u64 last_loads_ = 0, tokens_on_ = 0, switches_ = 0;

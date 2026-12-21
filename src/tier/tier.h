@@ -206,6 +206,7 @@
 // 5,799 (about +0.3 GiB of raw capacity more, 0.1 ms per token by the measured price curve) at the cost of separate pools
 // whose evictions are no longer the global coldest. The CPU kernel evaluates a compact record directly
 // (cx::alt_kernel() on the raw kernel's pool, CpuExperts::evaluate_each_alt).
+// TierOptions::ram_classes > 1 builds the slots in that many sizes (see there); everything below holds for them too.
 //   Reads: a miss, a speculative read and the start-up fill of the arena read the record straight into its slot (one
 //   unbuffered read of the record's length rounded up to a sector, split as SPLIT READS says), and the I/O thread runs
 //   cx::validate on it (3 us: a compact record holds offsets, so a damaged one could make the kernel read outside its slot)
@@ -355,6 +356,20 @@ struct TierOptions {
     bool prefetch_offload = true;    // hand the ReadFile call of a speculative read to an I/O thread (false: measurement only)
     bool prefetch_arm = true;        // with prefetch_yield: prepare one speculative read while real reads are in flight; the
                                      // I/O thread that completes the last real read starts it (measured: better than without)
+    bool prefetch_low_prio = false;  // speculative reads of the expert files go through second handles with the low I/O
+                                     // priority hint (demand reads keep the normal handles); placement only (nc --pf-prio)
+    // demand reads (the misses of a step) from the compact file go through a Windows I/O ring: one submission call per
+    // step, completions taken by the engine thread without an I/O thread in between. Needs Windows 11; anything missing
+    // falls back to the completion port. Same bytes, same checks (nc --miss-io ring|port). The arena is not registered
+    // with the ring: with registered buffers the submission call blocked for milliseconds (measured)
+    bool miss_ring = false;
+    // compact arena: slots of up to this many sizes instead of one (nc --ram-classes). A record goes into any slot that is
+    // large enough: a miss evicts the coldest resident among those slots. 1 = one size, the global coldest
+    int ram_classes = 1;
+    // promotions into the VRAM are copied on a stream of their own, so that the first kernels of the next token do not
+    // wait behind them; the promoted expert stays a RAM resident until the host has seen its copy complete
+    // (nc --promote-stream). Not with demote_keep.
+    bool promote_stream = false;
     bool verbose = true;             // progress line of load_initial() and warnings on stderr
     bool debug_no_ws_grow = false;   // tests only: do not raise the working-set quota, so that VirtualLock really
                                      // fails and the "cannot pin" fallback is exercised
@@ -445,6 +460,11 @@ class Tiers {
     // queued ones). Not allowed between begin() and finish().
     void prefetch_wait();
     int  prefetch_outstanding() const;   // predictions queued + speculative reads not yet seen complete by the engine thread
+    // TierOptions of the same names, switched between tokens with nothing outstanding (nc abbench)
+    void set_prefetch_low_prio(bool on);
+    void set_miss_ring(bool on);
+    void set_prefetch_limits(int inflight, int queue);        // TierOptions::prefetch_inflight (at most its value at construction) / prefetch_queue
+    void set_promote_stream(bool on);
 
     // At most max_moves promotions (see "rebalance"). Returns the number of moves made. Not allowed while
     // has_cpu_work(). Synchronises with the GPU (download + upload of 3.3 MB per swap): call it between tokens.
@@ -595,6 +615,7 @@ class Tiers {
         u64 promo_free = 0;          // issued into a free VRAM slot (no victim)
         u64 demote_ram = 0, demote_ssd = 0;            // victims kept in RAM (downloaded) / dropped to the SSD
         u64 promo_settled = 0;       // a demoting victim routed before its record was ready: begin() waited for it
+        u64 ring_reads = 0;          // misses read through the I/O ring (TierOptions::miss_ring)
         double ms_promo = 0;         // engine thread inside promote_async / promote_drain
         double ms_promo_settle = 0;  // engine thread waiting in begin() for demoting victims
         u64 bytes_read = 0;          // bytes requested from the SSD by misses (sector-aligned supersets)

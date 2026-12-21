@@ -577,15 +577,21 @@ std::vector<ExpertLoc> expert_locs(const Checkpoint& ck, int moe_ord) {
     return locs;
 }
 
-void read_embedding(const Checkpoint& ck, int token, f32* dst) {
+void read_embedding_rows(const Checkpoint& ck, int first, int n, u16* dst) {
     const ModelConfig& c = ck.cfg;
     const TensorInfo& t = ck.get(embedding_name(ck));
     if (t.dtype != DType::BF16 || t.shape.size() != 2 || t.shape[0] != c.vocab || t.shape[1] != c.dim)
         die("read_embedding: \"%s\" is %s %s, expected BF16 [%d, %d]", t.name.c_str(), dtype_name(t.dtype), shape_str(t.shape).c_str(), c.vocab, c.dim);
-    if (token < 0 || token >= c.vocab) die("read_embedding: token id %d out of range (vocabulary %d)", token, c.vocab);
+    if (first < 0 || n < 0 || first >= c.vocab || n > c.vocab - first)
+        die("read_embedding: token id %d (%d rows) out of range (vocabulary %d)", first, n, c.vocab);
+    ck.read_bytes(t.shard, t.offset + (u64)first * (u64)c.dim * 2, (u64)n * (u64)c.dim * 2, dst);
+}
+
+void read_embedding(const Checkpoint& ck, int token, f32* dst) {
+    const ModelConfig& c = ck.cfg;
     thread_local std::vector<u16> row;
     row.resize((size_t)c.dim);
-    ck.read_bytes(t.shard, t.offset + (u64)token * (u64)c.dim * 2, (u64)c.dim * 2, row.data());
+    read_embedding_rows(ck, token, 1, row.data());
     for (int k = 0; k < c.dim; k++) dst[k] = bf16_to_f32(row[(size_t)k]);
 }
 
