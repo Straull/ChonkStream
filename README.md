@@ -9,6 +9,28 @@ on a 32 GB machine with nothing else running; **71.6 tokens/s with no option at 
 
 **Only two thirds of the experts fit in memory, yet 98.6 % of expert lookups need no on-demand SSD read.**
 
+> ### Branch `opt/chonkstream-v1` — Phases 1–2 Performance Summary (vs `main` 1.0.1)
+>
+> Measured on the same machine (RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB DDR5, Samsung 990 PRO NVMe) with `--ram-gb 21 --vram-reserve-mb 256`, 256 generated tokens, `usage_warm.bin`, and `data\experts.ncx` (`12/12` clean runs, 3 repeats × 4 prompts). **100 % bit-identical** to `main`: all 4 determinism hashes unchanged (`9e07a74059013670`, `4d255390b10585ee`, `7539f18f5f09271c`, `b977da110b2a9deb`).
+>
+> | Metric | `main` (1.0.1) | `opt/chonkstream-v1` | Δ |
+> |---|---:|---:|---:|
+> | **`code`** | 69.02 tok/s | **74.80 tok/s** | **+8.37 %** |
+> | **`fr`** | 73.48 tok/s | **80.24 tok/s** | **+9.20 %** |
+> | **`math`** | 74.03 tok/s | **79.96 tok/s** | **+8.01 %** |
+> | **`story`** | 78.30 tok/s | **85.59 tok/s** | **+9.31 %** |
+> | **Median** | **73.85 tok/s** | **80.04 tok/s** | **+8.38 %** |
+> | Inter-token `p50 / p99` | 13.00 / 20.75 ms | **12.04 / 19.75 ms** | −0.96 / −1.00 ms |
+> | Kernel launches / token | ~456 | **85** | **−81 %** |
+> | GPU queue (`gpu_q`) | ~2.4 ms | **0.53 ms** | −1.9 ms |
+> | Output head (`logits`) | ~2.1 ms | **1.66 ms** | −0.45 ms |
+>
+> **What landed (all reversible via CLI flags):**
+> - **Phase 1 (Quick wins):** host/routing overhead cleanup, selective VRAM→RAM demotion (`--demote smart`), early AVX-512 CPU expert launch (`--cpu-early on|off`), and faster long-context prefill/refill (reusable thread pool, event-driven `ingest_end`, pipelined `shrink_vram`).
+> - **Phase 2 (Structural `B=1`):** segmented CUDA Graphs (`--cuda-graph on|off`), 2-pass exact Split-p12 output head (`--head-split on|off`), and opt-in 3D V-Cache L3 pre-warming (`--l3-warm on|off`, default `off` at `B=1`).
+> - **Checks:** `build.ps1 check` **11/11 PASS** (`t_engine` 172/172), `t_linear --no-bench` PASS, `t_cpuexp` PASS.
+> - **Details & next step:** full breakdown and empirical Phase 0 measurements in [OPTIMIZATION_PLAN.md](OPTIMIZATION_PLAN.md) (Annexes A–C). Next: **Phase 3** (lossless MTP speculative decoding).
+
 ChonkStream is a standalone C++20 and CUDA inference engine for Mistral 5 Nano (a 95B-parameter mixture of experts,
 63 GB checkpoint), written from scratch for memory-constrained consumer hardware.
 
