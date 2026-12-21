@@ -84,8 +84,11 @@ TOOL_META = {"calculator": {"risk": "none", "asks": "never", "source": "builtin"
              "web_fetch": {"risk": "network", "asks": "unless the host is allowed", "source": "builtin"}}
 ALTS = ["the", "a", "this", "engine", "model", "answer", "token", ",", ".", " and"]
 PHASES = ["starting", "checkpoint", "experts", "tiers", "kernels", "warmup"]
-CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; "
-       "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+# as page_policy() of src/server/guard.cpp
+CSP = ("default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; style-src-attr 'unsafe-inline'; "
+       "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
+       "require-trusted-types-for 'script'; trusted-types 'none'")
+TOKEN = "%064x" % random.SystemRandom().getrandbits(256)      # X-NC-Token, as the engine: new at each start
 VERSION = {"version": "1.2.0-dev", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
            "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.2.0-dev-0000000-5e6f7a8b-fp8"}
 
@@ -392,8 +395,10 @@ class H(BaseHTTPRequestHandler):
         if path == "/" and method == "GET":
             with open(ARGS.page, "rb") as f:
                 page = f.read()
+            nonce = "%032x" % random.SystemRandom().getrandbits(128)
+            page = page.replace(b"__NC_NONCE__", nonce.encode()).replace(b"__NC_TOKEN__", TOKEN.encode())
             return self.send(200, page, "text/html; charset=utf-8",
-                             {"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff",
+                             {"Content-Security-Policy": CSP % (nonce, nonce), "X-Content-Type-Options": "nosniff",
                               "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"})
         if path == "/health":
             return self.health()
@@ -404,6 +409,8 @@ class H(BaseHTTPRequestHandler):
             return self.err(404, "unknown route " + path, "not_found")     # 1.1.0 has no other route
         if not self.authed():
             return
+        if path.startswith("/api/") and not ARGS.legacy and self.headers.get("X-NC-Token") != TOKEN:
+            return self.err(403, "this route needs the X-NC-Token of the running server", "invalid_token")
         body = self.body_json() if method in ("POST", "PUT") else {}
         if body is None:
             return

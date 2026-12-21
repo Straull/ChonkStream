@@ -243,11 +243,12 @@ function Test-PortFree([int]$p) {
     catch { return $false }
     finally { if ($l) { $l.Stop() } }
 }
-function Invoke-Local([string]$Url, [int]$TimeoutMs = 2000) {
+function Invoke-Local([string]$Url, [int]$TimeoutMs = 2000, [string]$Token = '') {
     # GET on 127.0.0.1 without any proxy; returns @{ Status; Body } (Status 0 = no answer)
     try {
         $rq = [Net.HttpWebRequest]::Create($Url)
         $rq.Proxy = $null; $rq.Timeout = $TimeoutMs; $rq.ReadWriteTimeout = $TimeoutMs
+        if ($Token) { $rq.Headers.Add('X-NC-Token', $Token) }
         $rs = $rq.GetResponse()
         try { $sr = New-Object IO.StreamReader($rs.GetResponseStream()); return @{ Status = [int]$rs.StatusCode; Body = $sr.ReadToEnd() } }
         finally { $rs.Close() }
@@ -256,6 +257,15 @@ function Invoke-Local([string]$Url, [int]$TimeoutMs = 2000) {
         if ($r) { try { $sr = New-Object IO.StreamReader($r.GetResponseStream()); return @{ Status = [int]$r.StatusCode; Body = $sr.ReadToEnd() } } finally { $r.Close() } }
         return @{ Status = 0; Body = '' }
     }
+}
+function Get-ServerToken([int]$p) {
+    # The /api/ routes of the engine need a token that is new at each start. The engine writes it to data\run\server-<port>.json
+    # (only this Windows account can read it) and deletes the file when it stops. '' = no such file.
+    $d = Split-Path $engine
+    if ((Split-Path $d -Leaf) -eq 'build') { $d = Split-Path $d }
+    $d = Join-Path $d 'data'
+    if ($EngineArgs -match '(^|\s)--data-dir\s+(\S+)') { $d = $Matches[2] }
+    try { return [string]([IO.File]::ReadAllText((Join-Path $d "run\server-$p.json")) | ConvertFrom-Json).token } catch { return '' }
 }
 if ($Port -lt 1 -or $Port -gt 65534) { Stop-WithHint "-Port $Port is outside 1..65534." }
 if (-not $PrintOnly -and -not $Console -and -not (Test-PortFree $Port)) {
@@ -500,6 +510,15 @@ function Invoke-SelfTest([string]$Base) {
     $okB = $b.Aborted -and $idle
     Write-Say ('  {0}: cancelled after {1} deltas; the engine was idle again after {2} ms' -f $(if ($okB) { 'PASS' } else { 'FAIL' }), $b.Deltas, $ms) $(if ($okB) { 'Green' } else { 'Red' })
     if (-not $okB) { $fail++ }
+
+    if ($helpText -match '--allow-host') {
+        Write-Say 'Self-test 3: the tools and files of the server need its token...' 'Cyan'
+        $no = Invoke-Local "${Base}api/tools"
+        $yes = Invoke-Local "${Base}api/tools" 2000 (Get-ServerToken $enginePort)
+        $okC = $no.Status -eq 403 -and $yes.Status -eq 200
+        Write-Say ('  {0}: HTTP {1} without the token, {2} with the one of data\run' -f $(if ($okC) { 'PASS' } else { 'FAIL' }), $no.Status, $yes.Status) $(if ($okC) { 'Green' } else { 'Red' })
+        if (-not $okC) { $fail++ }
+    }
     foreach ($l in (Read-Child $script:eng)) { Show-EngineLine $l }
     if ($fail) { Write-Say "Self-test: $fail check(s) failed." 'Red'; return 1 }
     Write-Say 'Self-test: everything works.' 'Green'

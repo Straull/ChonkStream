@@ -20,6 +20,11 @@ entry has its details in a section below.
 With `--api-key`, every route under `/v1/` and `/api/`, and `/metrics`, needs `Authorization: Bearer <key>`. A POST or PUT
 body must be `application/json`.
 
+Every `/api/` route also needs the header `X-NC-Token`, with the token of the running server (403 `invalid_token` otherwise). The
+chat page has it; a script reads it in `data\run\server-<port>.json`. Requests from a web page of another origin get 403
+`foreign_origin` on every route, and a `Host` that does not name this machine gets 403 `host_not_allowed` (`--allow-host NAME`
+adds a name). `/v1/` needs no token. See "The local server" in `security.md`.
+
 ### New fields of `POST /v1/chat/completions`
 
 | field | meaning | changes the tokens |

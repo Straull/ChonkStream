@@ -12,6 +12,7 @@
 
 #include "../load/json.h"
 #include "../vision/img_decode.h"
+#include "guard.h"
 #include "hooks.h"
 #include "sessions.h"      // messages_json
 #include "store.h"
@@ -347,7 +348,7 @@ std::string json_validate(std::string_view t, int max_depth, size_t max_values) 
 static const char kPage[] = R"HTML(<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ChonkStream chat</title>
-<style>
+<style nonce="__NC_NONCE__">
 :root{color-scheme:light dark;--fg:#1d1d1f;--bg:#fafafa;--mut:#6e6e73;--u:#e8eefc;--a:#fff;--bd:#d2d2d7}
 @media (prefers-color-scheme:dark){:root{--fg:#eee;--bg:#161618;--mut:#98989d;--u:#23304d;--a:#1f1f22;--bd:#3a3a3c}}
 *{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg);display:flex;flex-direction:column;height:100vh}
@@ -371,7 +372,7 @@ textarea{flex:1;resize:vertical;min-height:44px;max-height:40vh}button{cursor:po
 <div id="log"></div>
 <footer><textarea id="in" placeholder="Message (Enter to send, Shift+Enter for a new line)"></textarea>
 <button id="send">Send</button><button id="stop" disabled>Stop</button></footer>
-<script>
+<script nonce="__NC_NONCE__">
 "use strict";
 const $=id=>document.getElementById(id);
 let msgs=[],ctl=null;
@@ -707,7 +708,7 @@ struct ApiServer::Impl {
     GeneratorInfo info;
     std::unique_ptr<http::Server> http;
     std::unique_ptr<WorkspaceStore> store;
-    bool host_check = false;
+    std::string token;                       // X-NC-Token of this start (guard.h)
 
     std::mutex qm;
     std::condition_variable qcv;
@@ -765,7 +766,6 @@ struct ApiServer::Impl {
     bool read_json_body(http::Request& rq, http::Exchange& ex, Json& out, bool allow_empty);
     void handle_sessions(http::Request& rq, http::Exchange& ex);
     void run_job(http::Request& rq, http::Exchange& ex, const char* kind, std::function<void(TokenSink&, ApiReply&)> fn);
-    bool same_origin(http::Request& rq, http::Exchange& ex);
     void send_reply(http::Exchange& ex, const ApiReply& a, std::vector<http::Header> extra = {}) {
         if (a.status >= 400) return send_error(ex, a.status, a.message, a.param, a.code, extra);
         extra.push_back({"Cache-Control", "no-store"});
@@ -782,88 +782,36 @@ std::string ApiServer::Impl::model_json() const {
            std::to_string(info.context_length) + ",\"vision\":" + (info.vision ? "true" : "false") + fp_member() + "}";
 }
 
-// `bind` is the (loopback) address the server listens on: a Host naming it literally is local too.
-static bool host_is_local(const std::string& h, const std::string& bind) {
-    std::string_view v(h), host;
-    if (!v.empty() && v[0] == '[') {
-        size_t e = v.find(']');
-        if (e == std::string_view::npos) return false;
-        host = v.substr(0, e + 1);
-        v.remove_prefix(e + 1);
-    } else {
-        size_t c = v.find(':');
-        host = v.substr(0, c);
-        v.remove_prefix(c == std::string_view::npos ? v.size() : c);
-    }
-    if (!v.empty()) {                       // ":port"
-        if (v[0] != ':' || v.size() < 2 || v.size() > 6) return false;
-        for (size_t i = 1; i < v.size(); i++)
-            if (v[i] < '0' || v[i] > '9') return false;
-    }
-    return http::iequals(host, "localhost") || host == "127.0.0.1" || host == "[::1]" || http::iequals(host, bind) ||
-           http::iequals(host, "[" + bind + "]");
-}
-
-static bool consteq(const std::string& a, const std::string& b) {
-    size_t n = std::max(a.size(), b.size());
-    unsigned d = (unsigned)(a.size() ^ b.size());
-    for (size_t i = 0; i < n; i++) d |= (unsigned)(uchar)(i < a.size() ? a[i] : 0) ^ (unsigned)(uchar)(i < b.size() ? b[i] : 0);
-    return d == 0;
-}
-
 static bool starts_with(const std::string& s, const char* p) { return s.compare(0, strlen(p), p) == 0; }
-// prefix "/api/x" matches "/api/x" and "/api/x/..."
+// a prefix matches itself and everything below it ("/" follows)
 static bool prefix_match(const std::string& path, const std::string& prefix) {
     return path.size() >= prefix.size() && path.compare(0, prefix.size(), prefix) == 0 &&
            (path.size() == prefix.size() || path[prefix.size()] == '/');
 }
 
 void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
-    if (host_check) {
-        const std::string* h = rq.header("host");
-        if (h && !host_is_local(*h, opt.http.bind)) return send_error(ex, 403, "the Host header must name this machine (localhost)");
-    }
     const std::string& path = rq.path;
+    const guard::RouteRule* rule = guard::find_route(path);
+    // ---- the checks of guard.h, before any route. A request without Host (HTTP/1.0) does not come from a browser.
+    if (opt.check_host) {
+        const std::string* h = rq.header("host");
+        if (h && !guard::host_allowed(*h, opt.http.bind, opt.allow_hosts))
+            return send_error(ex, 403, "the Host header must name this machine (localhost), or a name given with --allow-host", "", "host_not_allowed");
+    }
+    const bool page = rule && rule->access == guard::Access::Page;
+    if (page ? !guard::page_request_ok(rq) : guard::foreign_origin(rq))
+        return send_error(ex, 403, "requests from a web page of another origin are refused", "", "foreign_origin");
     const bool get = rq.method == "GET" || rq.method == "HEAD";
-    const bool v1 = path.compare(0, 4, "/v1/") == 0 || path == "/v1";
-    const bool is_api = store && (path.compare(0, 5, "/api/") == 0);
     const bool ready = is_ready();
-    // ---- route table: path -> allowed methods
-    std::string allow, cancel_id;
-    const bool sess = prefix_match(path, "/api/sessions") || path == "/api/prompt-cache";
+    std::string allow;
     const hooks::Route* hook = nullptr;
-    const bool admin_route = path == "/api/admin/vram" || path == "/api/admin/shutdown";
-    if (path == "/" && opt.serve_page) allow = "GET, HEAD, OPTIONS";
-    else if (admin_route) allow = "POST, OPTIONS";
-    else if (path == "/health" || path == "/metrics" || path == "/v1/models" || path.compare(0, 11, "/v1/models/") == 0 || path == "/v1/requests")
-        allow = "GET, HEAD, OPTIONS";
-    else if (path == "/v1/chat/completions" || path == "/v1/tokenize" || path == "/v1/detokenize") allow = "POST, OPTIONS";
-    else if (starts_with(path, "/v1/requests/") && path.size() > 20 && path.compare(path.size() - 7, 7, "/cancel") == 0) {
-        cancel_id = path.substr(13, path.size() - 20);
-        if (!cancel_id.empty() && cancel_id.find('/') == std::string::npos) allow = "POST, OPTIONS";
-    }
-    else if (path == "/api/sessions") allow = "GET, HEAD, POST, OPTIONS";
-    else if (path == "/api/prompt-cache") allow = "GET, HEAD, DELETE, OPTIONS";
-    else if (sess) {
-        const std::string rest = path.substr(13);              // after "/api/sessions": "/<name>" or "/<name>/load"
-        const size_t sl = rest.find('/', 1);
-        if (rest.size() > 1 && sl == std::string::npos) allow = "GET, HEAD, DELETE, OPTIONS";
-        else if (sl != std::string::npos && sl > 1 && rest.substr(sl) == "/load") allow = "POST, OPTIONS";
-    }
-    else if (is_api && (path == "/api/projects" || path == "/api/conversations" || path == "/api/files"))
-        allow = "GET, HEAD, POST, OPTIONS";
-    else if (is_api && (path.compare(0, 14, "/api/projects/") == 0 || path.compare(0, 19, "/api/conversations/") == 0))
-        allow = "GET, HEAD, PUT, DELETE, OPTIONS";
-    else if (is_api && path.compare(0, 11, "/api/files/") == 0) {
-        if (path.size() > 16 && path.compare(path.size() - 5, 5, "/meta") == 0) allow = "GET, HEAD, OPTIONS";
-        else allow = "GET, HEAD, DELETE, OPTIONS";
-    }
-    else if (path == "*" && rq.method == "OPTIONS") allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
-    if (allow.empty() && starts_with(path, "/api/")) {
-        for (const hooks::Route& rt : hooks::routes())
-            if (prefix_match(path, rt.prefix)) { hook = &rt; break; }
+    if (!rule || rule->part == guard::Part::Hook) {
+        if (starts_with(path, "/api/"))
+            for (const hooks::Route& rt : hooks::routes())
+                if (prefix_match(path, rt.prefix)) { hook = &rt; break; }
         if (hook) allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";       // the hook checks its own methods (405)
-    }
+        else if (path == "*" && rq.method == "OPTIONS") allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
+    } else if (!(page && !opt.serve_page) && !(rule->part == guard::Part::Workspace && !store)) allow = rule->methods;
     if (allow.empty()) return send_error(ex, 404, "unknown route " + api_utf8_sanitize(path.substr(0, 200)), "", "not_found");
     if (rq.method == "OPTIONS") { ex.respond(204, "", "", {{"Allow", allow}}); return; }
     bool ok_method = (allow.find("GET") != std::string::npos && get) ||
@@ -871,38 +819,40 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
                      (allow.find("PUT") != std::string::npos && rq.method == "PUT") ||
                      (allow.find("DELETE") != std::string::npos && rq.method == "DELETE");
     if (!ok_method) return send_error(ex, 405, "method " + rq.method + " not allowed on " + path, "", "method_not_allowed", {{"Allow", allow}});
-    // ---- authentication (/v1/*, /api/* and /metrics)
-    if ((v1 || is_api || hook || sess || admin_route || path == "/metrics") && !opt.api_key.empty()) {
+    const guard::Access access = rule ? rule->access : guard::Access::Private;       // a hook without a line in the table
+    if (access != guard::Access::Page && access != guard::Access::Status && !opt.api_key.empty()) {
         const std::string* a = rq.header("authorization");
         bool ok = false;
         if (a && a->size() > 7 && http::iequals(std::string_view(*a).substr(0, 7), "bearer ")) {
             std::string k = a->substr(7);
             while (!k.empty() && k.front() == ' ') k.erase(0, 1);
-            ok = consteq(k, opt.api_key);
+            ok = guard::equal_secret(k, opt.api_key);
         }
         if (!ok) return send_error(ex, 401, "missing or invalid API key (Authorization: Bearer <key>)", "", "invalid_api_key",
                                    {{"WWW-Authenticate", "Bearer"}});
     }
-    if (path == "/") {
-        ex.respond(200, "text/html; charset=utf-8", opt.page_html.empty() ? std::string_view(kPage) : std::string_view(opt.page_html),
-                   {{"Cache-Control", "no-store"},
-                    {"X-Content-Type-Options", "nosniff"},
-                    {"X-Frame-Options", "DENY"},
-                    {"Referrer-Policy", "no-referrer"},
-                    {"Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                                                "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; "
-                                                "form-action 'none'; frame-ancestors 'none'"}});
+    if (access == guard::Access::Private) {
+        const std::string* t = rq.header("x-nc-token");
+        if (!t || !guard::equal_secret(*t, token))
+            return send_error(ex, 403, "this route needs the X-NC-Token of the running server: reload the chat page; a script finds it in "
+                                       "run\\server-<port>.json of the data folder", "", "invalid_token");
+    }
+    if (page) {
+        const std::string nonce = guard::random_secret(16);
+        ex.respond(200, "text/html; charset=utf-8",
+                   guard::render_page(opt.page_html.empty() ? std::string_view(kPage) : std::string_view(opt.page_html), nonce, token),
+                   {{"Cache-Control", "no-store"}, {"Cross-Origin-Opener-Policy", "same-origin"}, {"Content-Security-Policy", guard::page_policy(nonce)}});
         return;
     }
     if (path == "/health") return health(ex);
     if (path == "/metrics") return metrics(ex);
     // ---- while the model loads: the engine routes wait (the chat route answers with its request id)
-    if (!ready && path != "/v1/chat/completions" && (v1 || (prefix_match(path, "/api/sessions") && !get) || prefix_match(path, "/api/admin")))
+    if (!ready && path != "/v1/chat/completions" && (starts_with(path, "/v1/") || (prefix_match(path, "/api/sessions") && !get) || prefix_match(path, "/api/admin")))
         return send_error(ex, 503, "the model is still loading; retry in a few seconds", "", "model_loading", {{"Retry-After", "2"}});
-    if (admin_route) return admin(rq, ex);
     if (hook) return handle_hook(*hook, rq, ex);
-    if (sess) return handle_sessions(rq, ex);
-    if (is_api) { handle_workspace(rq, ex); return; }
+    if (rule->part == guard::Part::Workspace) return handle_workspace(rq, ex);
+    if (prefix_match(path, "/api/admin")) return admin(rq, ex);
+    if (access == guard::Access::Private) return handle_sessions(rq, ex);
     if (path == "/v1/models") {
         ex.respond(200, "application/json", "{\"object\":\"list\",\"data\":[" + model_json() + "]}");
         return;
@@ -915,7 +865,7 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     if (path == "/v1/tokenize") return tokenize(rq, ex);
     if (path == "/v1/detokenize") return detokenize(rq, ex);
     if (path == "/v1/requests") return list_requests(ex);
-    if (!cancel_id.empty()) return cancel_request(cancel_id, rq, ex);
+    if (prefix_match(path, "/v1/requests")) return cancel_request(path.substr(13, path.size() - 20), rq, ex);      // "/v1/requests/<id>/cancel"
     chat(rq, ex);
 }
 
@@ -931,7 +881,6 @@ bool ApiServer::Impl::read_json_body(http::Request& rq, http::Exchange& ex, Json
 
 // ---- hook routes (hooks.h): after the Host and key checks; the body of a POST / PUT is checked JSON ("{}" if empty)
 void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex) {
-    if (rq.method != "GET" && rq.method != "HEAD" && !same_origin(rq, ex)) return;      // tools, MCP, prompts: never from another web site
     hooks::HttpCall c;
     c.method = rq.method;
     c.path = rq.path;
@@ -1110,7 +1059,6 @@ void ApiServer::Impl::record(const std::string& id, const char* kind, const char
 
 // ---- /api/admin/* (A16)
 void ApiServer::Impl::admin(http::Request& rq, http::Exchange& ex) {
-    if (!same_origin(rq, ex)) return;
     Json b;
     if (!read_json_body(rq, ex, b, false)) return;
     if (!b.is_object()) return send_error(ex, 400, "the request body must be a JSON object");
@@ -1892,17 +1840,6 @@ static std::string query_param(std::string_view query, std::string_view key) {
 
 // writes from another web site are refused: a browser sends Origin with every cross-site POST/PUT/DELETE, and a
 // "simple" cross-site POST (text/plain, form) needs no preflight, so both the origin and the JSON type are checked
-bool ApiServer::Impl::same_origin(http::Request& rq, http::Exchange& ex) {
-    const std::string* org = rq.header("origin");
-    const std::string* hst = rq.header("host");
-    const std::string* sfs = rq.header("sec-fetch-site");
-    if ((org && !(hst && (http::iequals(*org, "http://" + *hst) || http::iequals(*org, "https://" + *hst)))) || (sfs && http::iequals(*sfs, "cross-site"))) {
-        send_error(ex, 403, "cross-origin writes are refused", "", "forbidden");
-        return false;
-    }
-    return true;
-}
-
 // ================================================================================================ snapshots, prompt cache
 // A job on the engine thread that is not a chat (GET /v1/requests lists it, cancel works): fn fills the reply.
 void ApiServer::Impl::run_job(http::Request& rq, http::Exchange& ex, const char* kind, std::function<void(TokenSink&, ApiReply&)> fn) {
@@ -1964,7 +1901,6 @@ void ApiServer::Impl::run_job(http::Request& rq, http::Exchange& ex, const char*
 void ApiServer::Impl::handle_sessions(http::Request& rq, http::Exchange& ex) {
     const std::string& path = rq.path;
     const bool get = rq.method == "GET" || rq.method == "HEAD";
-    if (!get && !same_origin(rq, ex)) return;
     ApiReply a;
     if (path == "/api/prompt-cache") { gen.prompt_cache(!get, a); return send_reply(ex, a); }
     if (path == "/api/sessions" && get) { gen.sessions_list(a); return send_reply(ex, a); }
@@ -2017,7 +1953,6 @@ void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
     const std::string& path = rq.path;
     const bool is_get = rq.method == "GET" || rq.method == "HEAD";
     if (!is_get) {
-        if (!same_origin(rq, ex)) return;
         if (rq.method != "DELETE") {
             const std::string* ct = rq.header("content-type");
             std::string mt = ct ? http::to_lower(ct->substr(0, ct->find(';'))) : std::string();
@@ -2032,7 +1967,7 @@ void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
         return true;
     };
     auto finish = [&](const StoreResult& sr) {
-        std::vector<http::Header> hdrs = {{"X-Content-Type-Options", "nosniff"}};
+        std::vector<http::Header> hdrs;
         if (sr.content_type == "application/json") hdrs.push_back({"Cache-Control", "no-store"});
         else hdrs.push_back({"Cache-Control", "private, max-age=3600"});
         if (!sr.content_disposition.empty()) hdrs.push_back({"Content-Disposition", sr.content_disposition});
@@ -2103,9 +2038,12 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
         std::lock_guard<std::mutex> g(w->mu);
         if (w->p) w->p->queue_vram(mode, gb);
     };
-    m_->host_check = opt.check_host && http::is_loopback_address(opt.http.bind);
+    m_->token = opt.token.empty() ? guard::random_secret() : opt.token;
     // every running or queued chat request holds an I/O thread while it waits: keep 3 more for /health, 503s, etc.
     http::Options ho = opt.http;
+    // on every answer: no type guessing, no use by pages of another origin, nothing in it runs or is framed
+    ho.headers = {{"X-Content-Type-Options", "nosniff"}, {"X-Frame-Options", "DENY"}, {"Referrer-Policy", "no-referrer"},
+                  {"Cross-Origin-Resource-Policy", "same-origin"}, {"Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"}};
     ho.io_threads = std::max(ho.io_threads, std::max(opt.max_queue, 0) + 4);
     m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) { m_->handle(rq, ex); }));
 }
@@ -2129,6 +2067,7 @@ std::string ApiServer::start() {
 }
 
 int ApiServer::port() const { return m_->http->port(); }
+const std::string& ApiServer::token() const { return m_->token; }
 
 void ApiServer::set_ready(const std::string& version_json, const std::string& fingerprint) {
     if (m_->is_ready()) return;

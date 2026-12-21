@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="nc-token" content="__NC_TOKEN__">
 <title>ChonkStream</title>
-<style>
+<style nonce="__NC_NONCE__">
 :root {
   color-scheme: light dark;
   --bg: #f6f6f7;
@@ -2133,10 +2134,40 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 
 <div id="unc-pop" class="no-i18n" role="dialog" aria-label="Alternatives for this token" hidden></div>
 
-<script>
+<script nonce="__NC_NONCE__">
 "use strict";
 
 const $ = id => document.getElementById(id);
+
+// ------------------------------------------------------------------ The token of the /api/ routes
+// The server puts a random token, new at each start, in the page: a page of another site cannot read it, so it cannot use
+// the tools, the files or the chats. Every fetch() of an /api/ path gets it here. After a restart of the server the token
+// of this page is old: it is read again, once, from the page the server serves now.
+const plainFetch = window.fetch.bind(window);
+let ncToken = document.querySelector('meta[name="nc-token"]').content, ncTokenAsk = null;
+async function renewToken(old) {
+  if (ncToken !== old) return true;                          // another request has just done it
+  ncTokenAsk = ncTokenAsk || (async () => {
+    try {
+      const m = /<meta name="nc-token" content="([0-9a-f]+)">/.exec(await (await plainFetch("/", { cache: "no-store" })).text());
+      if (m) ncToken = m[1];
+    } catch (_) {}
+    ncTokenAsk = null;
+  })();
+  await ncTokenAsk;
+  return ncToken !== old;
+}
+window.fetch = async (url, opts) => {
+  if (typeof url !== "string" || !url.startsWith("/api/")) return plainFetch(url, opts);
+  for (let k = 0; ; k++) {
+    const used = ncToken;
+    const r = await plainFetch(url, Object.assign({}, opts, { headers: Object.assign({}, opts && opts.headers, { "X-NC-Token": used }) }));
+    if (r.status !== 403 || k > 0) return r;
+    let code = "";
+    try { code = (await r.clone().json()).error.code; } catch (_) {}
+    if (code !== "invalid_token" || !await renewToken(used)) return r;
+  }
+};
 const COLORS = ["#2563eb", "#0d9488", "#16a34a", "#d97706", "#dc2626", "#7c3aed", "#64748b"];
 const IMG_MAX_SIDE = 1540;          // the vision encoder's largest side: bigger images are shrunk in the page
 const MAX_IMAGES = 16;              // images per request accepted by the server
@@ -2630,8 +2661,7 @@ async function getFileDataUrl(id) {
 async function setImageSrc(imgEl, att) {
   if (state.fileDataUrlCache.has(att.id)) { imgEl.src = state.fileDataUrlCache.get(att.id); return; }
   if (!state.workspaceApi) return;
-  const url = "/api/files/" + encodeURIComponent(att.id);
-  if (!apiKey()) { imgEl.src = url; return; }
+  const url = "/api/files/" + encodeURIComponent(att.id);       // never as the src itself: the route needs the token
   if (state.fileBlobUrlCache.has(att.id)) { imgEl.src = state.fileBlobUrlCache.get(att.id); return; }
   try {
     const r = await fetch(url, { headers: authHeaders(false) });
@@ -3881,8 +3911,7 @@ async function saveProjectModal() {
 // ------------------------------------------------------------------ Preview modal and lightbox
 async function previewAttachment(meta) {
   if (meta.is_image) {
-    const url = state.fileDataUrlCache.get(meta.id) ||
-      (state.workspaceApi && !apiKey() ? "/api/files/" + encodeURIComponent(meta.id) : await getFileDataUrl(meta.id));
+    const url = await getFileDataUrl(meta.id);
     if (url) openLightbox(url);
     return;
   }

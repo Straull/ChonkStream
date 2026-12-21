@@ -387,7 +387,7 @@ std::string tool_call(const std::string& call_id0, const std::string& name, cons
         }
     }
     c.approved_host = ck.host;
-    if (c.strict) {
+    if (c.strict && !d.pure) {
         ck.ask = true;
         if (ck.summary.empty()) ck.summary = "Run " + d.name + " (" + d.risk + ") with these arguments:\n" + trunc_chars(args.dump(), 4000);
     }
@@ -635,7 +635,7 @@ void register_builtins() {
     add_tool(d);
 
     d = ToolDef();
-    d.name = "calculator"; d.risk = "none"; d.offered = [](const Settings&) { return true; };
+    d.name = "calculator"; d.risk = "none"; d.pure = true; d.offered = [](const Settings&) { return true; };
     d.description = [](const Settings&) {
         return std::string("Evaluate an arithmetic expression in double precision (15 digits): + - * / % ^ and parentheses, sqrt, ln, log10, "
                            "sin, cos, tan (radians), abs, exp, floor, ceil, round, pi, e.");

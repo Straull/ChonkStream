@@ -25,6 +25,7 @@
 #include "model/sampler.h"
 #include "model/session.h"
 #include "server/api.h"
+#include "server/guard.h"
 #include "server/hooks.h"
 #include "server/reqlog.h"
 #include "server/sessions.h"
@@ -64,8 +65,12 @@ static const char* const USAGE =
     "            projects, conversations and attached files on disk under --workspace-dir (default data\\workspace);\n"
     "            GET /health: state and engine statistics. Tier options as for run. --queue: requests that may wait\n"
     "            behind the running one. A non-loopback --host needs --allow-remote.\n"
+    "            --allow-host NAME[,NAME] (more names accepted in the address of the server; default: localhost and, with\n"
+    "            --allow-remote, IP addresses). The /api/ routes need the header X-NC-Token: the page has it, scripts of\n"
+    "            this Windows account find it in data\\run\\server-PORT.json while the server runs\n"
     "            --page FILE: serve FILE at GET / instead of the built-in chat page (for example web\\chat.html; read once\n"
-    "            at start, at most 4 MB, UTF-8; same headers and content security policy as the built-in page)\n"
+    "            at start, at most 4 MB, UTF-8; same headers and content security policy as the built-in page, so its\n"
+    "            <script> and <style> tags need nonce=\"__NC_NONCE__\")\n"
     "            --quit-on-stdin: a line \"quit\" or the end of stdin stops the server cleanly (the usage file is saved): the\n"
     "            way scripts stop it\n"
     "            --sessions-gb N (disk quota of the named snapshots in data\\sessions, default 64)\n"
@@ -299,7 +304,7 @@ static Args parse_args() {
                                                  "rebalance-starved", "starved-loads", "sched", "fuse", "fuse-db", "gpu-sample",
                                                  "rank-sum", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
                                                  "json", "force-ids", "save-session", "load-session", "save-at", "session-verify",
-                                                 "port", "host", "api-key", "queue", "model-name", "full-pos", "topk",
+                                                 "port", "host", "allow-host", "api-key", "queue", "model-name", "full-pos", "topk",
                                                  "expfile", "expfile-vram", "expfile-spot", "miss-split", "expfile2", "expfile2-spot",
                                                  "ingest", "ingest-min", "ingest-segment", "ingest-seg-max", "gemm-order", "ingest-sets",
                                                  "ingest-source", "ingest-threads", "ingest-io", "ingest-keep-gb",
@@ -4298,6 +4303,7 @@ static void serve_load_failed() {           // atexit
     }
     fflush(stderr);
     Sleep(5000);
+    guard::remove_token_file();
     _exit(1);                                // the HTTP threads still run: no static destruction under them
 }
 
@@ -4309,6 +4315,7 @@ static void watch_device() {
         fprintf(stderr, "serve: the GPU is no longer available: stopping with exit code 3\n");
         fflush(stderr);
         Sleep(2000);
+        guard::remove_token_file();
         _exit(3);
     }).detach();
 }
@@ -4364,6 +4371,7 @@ static int cmd_serve(const Args& a) {
     o.http.bind = host;
     o.http.port = port;
     o.http.max_body_bytes = (size_t)64 << 20;     // 64 MiB for multi-image base64 chat payloads and file uploads
+    std::string data_dir;
     {
         std::string data = a.str("data-dir");      // default <root>\data; <root> = the folder of nc.exe, or its parent if that is "build"
         if (data.empty()) {
@@ -4374,6 +4382,7 @@ static int cmd_serve(const Args& a) {
             const bool in_build = http::iequals(leaf, "build");
             data = (in_build ? parent : d) + "\\data";
         }
+        data_dir = data;
         // A13 snapshots, A14 prompt cache (off by default)
         const double sgb = a.num("sessions-gb", 64), cgb = a.num("prompt-cache-gb", 0);
         const int cmin = a.integer("prompt-cache-min", 4096);
@@ -4399,6 +4408,16 @@ static int cmd_serve(const Args& a) {
     o.api_key = a.str("api-key", "");
     if (o.api_key.empty())
         if (const char* k = getenv("NC_API_KEY")) o.api_key = k;
+    // --allow-host NAME[,NAME]: more names in the Host header (a name of this PC on the network, a reverse proxy)
+    for (std::string l = a.str("allow-host"), n; !l.empty();) {
+        const size_t c = std::min(l.find_first_of(",;"), l.size());
+        n = l.substr(0, c);
+        l.erase(0, c + 1);
+        n.erase(std::remove(n.begin(), n.end(), ' '), n.end());
+        if (n.empty()) continue;
+        if (n.find_first_of(":/*[]") != std::string::npos) die("serve: --allow-host %s: give the name alone, without http://, port or wildcard", n.c_str());
+        o.allow_hosts.push_back(n);
+    }
     o.max_queue = queue;
     o.log = [](const std::string& l) { fprintf(stderr, "%s\n", l.c_str()); };
     if (!http::is_loopback_address(o.http.bind) && o.api_key.empty())
@@ -4411,6 +4430,13 @@ static int cmd_serve(const Args& a) {
     caps::start_mcp(a.str("mcp", "off") == "on");
     ApiServer srv(gen, o);
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
+    // the token of this start, for scripts of this account (guard.h); deleted at every exit
+    atexit(guard::remove_token_file);
+    if (std::string e = guard::write_token_file(data_dir, strf("http://%s:%d", host.find(':') != std::string::npos ? ("[" + host + "]").c_str() : host.c_str(), srv.port()),
+                                                srv.port(), srv.token()); !e.empty())
+        fprintf(stderr, "warning: no token file for scripts: %s\n", e.c_str());
+    if (!o.page_html.empty() && o.page_html.find("__NC_NONCE__") == std::string::npos)
+        fprintf(stderr, "warning: --page: the page has no __NC_NONCE__: its scripts and styles are blocked (docs: write <script nonce=\"__NC_NONCE__\">)\n");
     {
         static bool registered = false;
         if (!registered) { atexit(serve_load_failed); registered = true; }
@@ -4465,6 +4491,7 @@ static int cmd_serve(const Args& a) {
     // complete (I/O threads joined), so that the request cancelled by the stop is in the statistics below (it was
     // missing: "27 chat requests: 18 completed, 2 cancelled, 6 errors")
     srv.stop();
+    guard::remove_token_file();
     caps::stop_mcp();
     SetConsoleCtrlHandler(on_ctrl, FALSE);
     {

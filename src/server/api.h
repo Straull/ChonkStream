@@ -345,9 +345,11 @@ struct ApiOptions {
     // A16: called on an I/O thread after the 202 of POST /api/admin/shutdown was sent; it must return at once and make
     // another thread call stop(). Empty: 501.
     std::function<void()> on_shutdown;
-    // DNS-rebinding guard: with a loopback bind address, requests whose Host is not localhost / 127.0.0.1 / [::1] /
-    // the bind address itself (any port) get 403. Off automatically for any other bind address.
+    // DNS-rebinding guard: requests whose Host is not localhost / 127.0.0.1 / [::1] / the bind address itself / one of
+    // allow_hosts (any port) get 403. With a bind address that is not loopback any IP address is accepted too.
     bool check_host = true;
+    std::vector<std::string> allow_hosts;            // --allow-host: more names of this server, without port
+    std::string token;                               // tests only: a fixed X-NC-Token; "" = a random one (guard.h)
     std::function<void(const std::string&)> log;     // one line per chat request (and server events); may be empty
     // true: start() serves the loading state until set_ready() (Generator::info() is read again there). false: ready
     // at once (the generator is complete when the server is constructed).
@@ -383,6 +385,7 @@ class ApiServer {
     // cancelled, the I/O threads are joined; run() returns once the generator has returned.
     void stop();
     int port() const;
+    const std::string& token() const;    // the X-NC-Token of this object (every /api/ route needs it, see guard.h)
     ApiStats stats() const;
 
     struct Impl;

@@ -50,6 +50,8 @@ struct Check {
 struct ToolDef {
     std::string name;            // ^[A-Za-z0-9_-]{1,64}$
     std::string risk;            // none | read | write | network | exec | mcp
+    bool pure = false;           // computes from its arguments only (reads, writes and sends nothing, and its result holds
+                                 // no text from outside): never asks, not even in a conversation with outside text
     std::string source = "builtin";   // "builtin" or "mcp:<server>"
     std::function<bool(const Settings&)> offered;                         // listed and callable now?
     std::function<std::string(const Settings&)> description;

@@ -143,6 +143,7 @@ int main() {
     opt.http.port = 0;
     opt.workspace_dir = u8dir;
     opt.api_key = "secret-key";
+    opt.token = "token-of-the-test";
 
     ApiServer srv(mock, opt);
     std::string err = srv.start();
@@ -150,7 +151,7 @@ int main() {
     const int P = srv.port();
     std::thread runner([&] { srv.run(); });
 
-    const std::string auth = "Authorization: Bearer secret-key\r\n";
+    const std::string auth = "Authorization: Bearer secret-key\r\nX-NC-Token: token-of-the-test\r\n";
     Json j;
 
     // 1. Health & Models advertise vision + workspace; /api/* enforces api_key

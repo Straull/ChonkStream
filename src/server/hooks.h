@@ -17,8 +17,9 @@ class WorkspaceStore;
 namespace hooks {
 
 // ---- HTTP routes of other lanes. prefix starts with "/api/"; it matches path == prefix or path starting with
-// prefix + "/". Called after the Host and API-key checks, for paths no built-in route matched, also while the model
-// loads. Return false when the path is not yours (the server then answers 404). Method checks (405) are yours.
+// prefix + "/". Called after the checks of guard.h (Host, origin, API key, token), for paths no built-in route matched,
+// also while the model loads. Return false when the path is not yours (the server then answers 404). Method checks (405)
+// are yours. Every route needs a line in the table of guard.cpp: t_server fails without it.
 struct HttpCall {
     std::string method;          // "GET", "HEAD", "POST", "PUT", "DELETE"
     std::string path;            // not percent-decoded

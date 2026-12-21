@@ -7,7 +7,7 @@ no tools in a request, answers are exactly as before.
 
 ## How a tool call works
 
-1. The client (the chat page, or your own program) gets the tool list with `GET /api/tools` and sends it unchanged in
+1. The client (the chat page, or your own program; every `/api/` route needs the header `X-NC-Token`, see `security.md`) gets the tool list with `GET /api/tools` and sends it unchanged in
    the `tools` field of `/v1/chat/completions`. The bytes are stable, so the cached prompt prefix stays valid.
 2. When the model answers with `tool_calls`, the client posts each call to `POST /api/tools/call`.
 3. The answer is either the result (`"status":"done"`) or a question for you (`"status":"needs_approval"`, with a

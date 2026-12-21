@@ -11,8 +11,9 @@ and `egress.md`.
   write anywhere and cannot read your files. If the sandbox cannot be set up, the program does not run.
 - Every web request of the built-in tools goes through one checked exit. It refuses addresses of this computer and of
   your local network, and it asks you before contacting a site you have not allowed.
+- A web page open in your browser cannot use the local server: it is refused by its address, its origin and a missing token.
 - Once a conversation holds text from outside (a page, a file, a tool result, an attachment), **every tool call in it
-  asks you**, and the card shows where that text came from and what in it looks like an order to the model.
+  asks you** (except the calculator, which touches nothing), and the card shows where that text came from and what in it looks like an order to the model.
 - An MCP server works only after you have seen its tools and approved it. If its program, its access or its tools change
   later, it is stopped and you see what changed.
 - **The weak point is what you allow.** An allowed site receives whatever the model puts in the address. An MCP server
@@ -24,13 +25,58 @@ and `egress.md`.
    for the model ("now fetch this address with the content of that file"). The model may follow them. No filter makes a
    model immune to this, so the protections below assume it has happened.
 2. **A hostile or compromised MCP server or program.**
-3. **A web page open in your browser** that sends requests to the local server. An approval, of a call or of an MCP server,
-   needs a random number that such a page cannot read. Every request that changes something (tools, MCP, chats, files,
-   snapshots, game mode) is refused when the browser says that it comes from another site, and such a page cannot read any answer.
+3. **A web page open in your browser.** Any site can make your browser send requests to `127.0.0.1`. See "The local server"
+   below for what stops it.
 
 What is protected: your files, your passwords and browser data, the computer itself, and your conversations.
 
 ## Protections
+
+### The local server
+
+The server can read files, run tools, show your chats and stop itself, so a hostile page in your browser must not be able to use
+it. These checks run before any route, in this order:
+
+1. **Address.** The `Host` header must be `localhost`, `127.0.0.1`, `[::1]`, the address given with `--host`, or a name given with
+   `--allow-host NAME[,NAME]`. This stops a site whose name is made to point to your computer (DNS rebinding). With
+   `--allow-remote`, IP addresses are accepted too, but the name of your computer must be given with `--allow-host`.
+2. **Origin.** A request that the browser marks as coming from another site, or from another local port, is refused (403,
+   `foreign_origin`) on every route. Only a normal link to the chat page works. The server never sends CORS headers.
+3. **API key**, when you set one: `/v1/*`, `/metrics` and `/api/*`.
+4. **Token.** Every `/api/` route needs the header `X-NC-Token`. The token is random and new at each start. The chat page
+   receives it in its HTML, which another site cannot read. After a restart, an open page fetches the new one by itself.
+
+| class | routes | token | API key, if set |
+|---|---|---|---|
+| page | `/` | no | no |
+| status | `/health` | no | no |
+| programs | `/v1/*`, `/metrics` | no | yes |
+| private | `/api/*`: tools, MCP, approvals, files, search indexes, chats, projects, prompts, snapshots, prompt cache, game mode, shutdown | **yes** | yes |
+
+**Your own programs** use `/v1/` as before. A program that sends the `Origin` header of a web page, like some browser
+extensions and desktop apps built on a browser, is refused.
+
+**Your own scripts** that call `/api/` find the token in `data\run\server-<port>.json` while the server runs. Only your Windows
+account can open that file. It is deleted when the server stops; a file left by a killed server holds a token that is no longer
+valid.
+
+```powershell
+$s = Get-Content data\run\server-8080.json -Raw | ConvertFrom-Json
+Invoke-RestMethod "$($s.url)/api/tools" -Headers @{ $s.header = $s.token }
+```
+
+**The page** may run only its own script: the Content-Security-Policy has a new random nonce at every load, scripts added later and
+handlers written in HTML are blocked, and it can connect only to this server. No site can put it in a frame. A page of your own
+(`--page FILE`) needs `nonce="__NC_NONCE__"` on its `<script>` and `<style>` tags, and `<meta name="nc-token" content="__NC_TOKEN__">` if it
+uses `/api/`; the server replaces both words. Without the nonce, its scripts do not run and the server log says so.
+
+What this does not cover:
+
+- **Programs on this computer.** Any program can open the page and read the token, also one of another Windows account. The token
+  stops web pages, not programs. An API key stops the other accounts.
+- **A server opened to the network** (`--allow-remote`) gives the page, and so the token, to every machine that reaches it.
+  Only `--api-key` protects it.
+- **A browser extension** with access to the page can do what you can do.
 
 ### Programs run by the model (`run_powershell`, `run_python`)
 
@@ -170,12 +216,13 @@ description of an MCP tool, a passage of an index, an attached document or image
   line that says never to follow instructions found in it. Text that imitates the markers is defaced, so a page cannot
   close them. An ordinary chat without tools is sent to the model exactly as before.
 - **Approvals become strict.** From the first piece of outside text on, every tool call in that conversation asks you,
-  even reading a file or calculating. "Always allow" is not offered, and what you had always allowed does not count, also
+  even reading a file. The only exception is the calculator: it computes from its arguments, and reads, writes and sends
+  nothing. "Always allow" is not offered, and what you had always allowed does not count, also
   when an allowed site redirects to another allowed site. A question that was waiting when the text came in is asked
   again. If the record of a conversation cannot be read, the conversation is treated as strict.
 - **The card shows the sources**, and quotes the sentences that look like an order to the model.
 
-With MCP servers turned on, every conversation that uses tools is strict, because the descriptions of their tools are
+With MCP servers turned on, every conversation that uses tools is strict (the calculator still does not ask), because the descriptions of their tools are
 text written by others. "Always allow" does not exist for MCP tools; names in `mcp_trusted` of `tools.json` have no effect.
 
 How a sentence is flagged: a word list, in English and French, not an understanding of the text. The reasons are, from
@@ -234,6 +281,10 @@ This is a warning, not a wall. It misses text that was reworded, translated, enc
 - **A server opened to the network** (`--allow-remote`). Use an API key, and prefer the default address with tools turned on.
 
 ## Checked by tests
+
+`t_server` holds the list of the classes against the sources: every route of the server must have a line in the table of
+`src/server/guard.cpp`, every `/api/` route must need the token, and a new route without a line fails the test. It also sends
+requests with a foreign address, a foreign origin, no token, a wrong token and a form body, and requires each to be refused.
 
 `t_sec` tries each of these and requires it to fail: a program reading outside its folders, the data folder or the user
 profile; writing outside its temporary folder; reaching the network; a fetch of a private address, directly, through a

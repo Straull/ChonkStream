@@ -25,6 +25,7 @@
 
 #include "load/json.h"
 #include "server/api.h"
+#include "server/guard.h"
 #include "server/hooks.h"
 #include "server/reqlog.h"
 #include "server/sessions.h"
@@ -459,9 +460,11 @@ struct Cli {
     }
 };
 
+static const char kToken[] = "test-token-0123456789";      // ApiOptions::token of the fixtures
 static std::string req(int port, const std::string& method, const std::string& path, const std::string& body = "",
                        const std::string& extra = "", const char* ct = "application/json") {
     std::string r = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n";
+    if (path.compare(0, 5, "/api/") == 0) r += std::string("X-NC-Token: ") + kToken + "\r\n";
     if (ct && (method == "POST" || !body.empty())) r += std::string("Content-Type: ") + ct + "\r\n";
     if (method == "POST" || !body.empty()) r += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     r += extra + "\r\n" + body;
@@ -564,6 +567,7 @@ static ApiOptions test_options() {
     o.http.body_timeout_ms = 1500;
     o.http.max_body_bytes = 2u << 20;
     o.max_queue = 2;
+    o.token = kToken;
     return o;
 }
 static bool wait_until(std::function<bool()> f, int ms) {
@@ -748,8 +752,14 @@ static void test_page_and_stats() {
         Fixture f(test_options());
         const int P = f.port;
         Resp r = roundtrip(P, req(P, "GET", "/"));
-        CHECK(r.ok && r.status == 200 && r.body == chat_page_html(), "built-in page: %d, %zu bytes", r.status, r.body.size());
+        // a new nonce at every request, the same in the policy and in the page
+        auto nonce_of = [](Resp& x) { const std::string p = x.hdr("content-security-policy"); const size_t a = p.find("script-src 'nonce-"); return a == std::string::npos ? std::string() : p.substr(a + 18, 32); };
+        const std::string nonce = nonce_of(r);
+        CHECK(r.ok && r.status == 200 && nonce.size() == 32 && r.body == guard::render_page(chat_page_html(), nonce, kToken) && r.body.find("<script nonce=\"" + nonce + "\">") != std::string::npos &&
+                  r.body.find("__NC_") == std::string::npos, "built-in page: %d, %zu bytes", r.status, r.body.size());
         for (const char* k : kHdrs) built_in[k] = r.hdr(k);
+        r = roundtrip(P, req(P, "GET", "/"));
+        CHECK(nonce_of(r).size() == 32 && nonce_of(r) != nonce && r.hdr("content-security-policy").find("script-src 'unsafe-inline'") == std::string::npos, "another nonce: %s", r.hdr("content-security-policy").c_str());
         CHECK(built_in["content-security-policy"].find("default-src 'none'") != std::string::npos, "built-in CSP: %s", built_in["content-security-policy"].c_str());
         r = roundtrip(P, req(P, "GET", "/health"));
         CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false,\"prompt_cache\":false}}", "health unchanged: %s", r.body.c_str());
@@ -782,9 +792,9 @@ static void test_page_and_stats() {
         const int P = f.port;
         Resp r = roundtrip(P, req(P, "GET", "/"));
         CHECK(r.ok && r.status == 200 && r.body == "<!DOCTYPE html><p>x", "page_html: %d '%s'", r.status, r.body.c_str());
-        for (const char* k : kHdrs) CHECK(r.hdr(k) == built_in[k], "header %s: '%s' against '%s'", k, r.hdr(k).c_str(), built_in[k].c_str());
+        for (const char* k : kHdrs) CHECK(r.hdr(k).size() == built_in[k].size() && (!strcmp(k, "content-security-policy") || r.hdr(k) == built_in[k]), "header %s: '%s' against '%s'", k, r.hdr(k).c_str(), built_in[k].c_str());
         r = roundtrip(P, req(P, "HEAD", "/"), 5000, true);
-        CHECK(r.status == 200 && r.body.empty() && r.hdr("content-security-policy") == built_in["content-security-policy"], "HEAD / with page_html: %d",
+        CHECK(r.status == 200 && r.body.empty() && r.hdr("content-security-policy").size() == built_in["content-security-policy"].size(), "HEAD / with page_html: %d",
               r.status);
         r = roundtrip(P, req(P, "GET", "/health"));
         Json j;
@@ -949,7 +959,7 @@ static void test_keepalive(Fixture& f) {
     CHECK(h.ok && h.status == 200 && atoi(h.hdr("content-length").c_str()) > 0, "HEAD: %d len=%s", h.status, h.hdr("content-length").c_str());
     c.send_all(req(P, "HEAD", "/"));
     h = c.read(5000, true);
-    CHECK(h.status == 200 && atoi(h.hdr("content-length").c_str()) == (int)strlen(chat_page_html()), "HEAD /: %s", h.hdr("content-length").c_str());
+    CHECK(h.status == 200 && atoi(h.hdr("content-length").c_str()) == (int)guard::render_page(chat_page_html(), std::string(32, 'n'), kToken).size(), "HEAD /: %s", h.hdr("content-length").c_str());
     c.send_all(req(P, "GET", "/health"));
     h = c.read();
     CHECK(h.ok && h.status == 200 && h.body.find("\"ok\"") != std::string::npos, "GET after HEAD (no stray body bytes): %d '%s'", h.status, h.body.c_str());
@@ -1884,10 +1894,10 @@ static void test_adv_params(Fixture& f) {
         Resp x = roundtrip(P, raw);
         bool cors = false;
         for (auto& [k, v] : x.h) cors = cors || k.compare(0, 15, "access-control-") == 0;
-        CHECK(x.ok && !cors, "cross-origin headers in a response (%d)", x.status);
+        CHECK(x.ok && x.status == 403 && !cors, "cross-origin headers in a response (%d)", x.status);
     }
     // a "simple" cross-origin POST (no preflight) cannot carry application/json
-    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("x", false, 1), "Origin: http://evil.example\r\n", "text/plain"));
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("x", false, 1), "", "text/plain"));
     CHECK(r.status == 415, "text/plain POST: %d", r.status);
     // a client that half-closes after a GET still gets its answer
     {
@@ -2577,6 +2587,123 @@ static void test_night_api() {
     hooks::routes().clear();
 }
 
+// guard.h: every route has a class. `hooked`: the routes the other parts registered, before main() cleared them.
+static std::string source_text(const std::string& path) {
+    std::string t;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char b[65536];
+        for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) t.append(b, n);
+        fclose(f);
+    }
+    return t;
+}
+static void test_guard(const std::vector<std::string>& hooked) {
+    printf("[guard] the class of every route, Host, Origin, token\n");
+    using guard::Access;
+    // ---- the table itself
+    std::map<std::string, Access> seen;
+    for (const guard::RouteRule& r : guard::route_table()) {
+        const std::string p = r.pattern;
+        CHECK(seen.emplace(p, r.access).second && guard::find_route(p) == &r, "%s is listed once and found", r.pattern);
+        const bool api = p.compare(0, 5, "/api/") == 0;
+        CHECK(api == (r.access == Access::Private), "%s: every /api/ route, and no other, needs the token", r.pattern);
+    }
+    // ---- the routes of the hooks and every route named in the sources have a line in it
+    auto listed = [&](const std::string& p) {
+        for (auto& [pat, a] : seen) if (pat == p || (pat.size() > p.size() && pat.compare(0, p.size(), p) == 0 && pat[p.size()] == '/')) return true;
+        return guard::find_route(p) != nullptr;
+    };
+    CHECK(hooked.size() >= 7, "%zu hook routes", hooked.size());
+    for (const std::string& h : hooked) CHECK(listed(h), "%s has no class: add it to route_table() in src/server/guard.cpp", h.c_str());
+    std::string root = __FILE__;             // relative to the repository (build.ps1 removes the prefix)
+    root = root.substr(0, root.size() - strlen("tests/t_server.cpp"));
+    char exe[MAX_PATH] = "";
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    if (source_text(root + "src/server/api.cpp").empty()) root = std::string(exe).substr(0, std::string(exe).find_last_of("\\/")) + "\\..\\";      // build\t_server.exe
+    int found = 0;
+    std::function<void(const std::string&)> walk = [&](const std::string& dir) {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            const std::string n = fd.cFileName;
+            if (n == "." || n == "..") continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { walk(dir + "\\" + n); continue; }
+            if (n == "guard.cpp" || n.size() < 5 || n.compare(n.size() - 4, 4, ".cpp") != 0) continue;
+            const std::string t = source_text(dir + "\\" + n);
+            for (const char* pre : {"\"/api/", "\"/v1/"})
+                for (size_t p = 0; (p = t.find(pre, p)) != std::string::npos; p++) {
+                    std::string lit = t.substr(p + 1, t.find('"', p + 1) - p - 1);
+                    if (lit.find_first_of(" \\%?") != std::string::npos) continue;               // a sentence, not a route
+                    if (lit.back() == '/') lit.pop_back();
+                    if (lit == "/api" || lit == "/v1") continue;
+                    found++;
+                    CHECK(listed(lit), "%s names %s, which has no class: add it to route_table() in src/server/guard.cpp", n.c_str(), lit.c_str());
+                }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    };
+    walk(root + "src");
+    CHECK(found > 40, "the sources were read (%d route names)", found);
+    CHECK(!guard::find_route("/api/new-thing") && !guard::find_route("/api/files/") && !guard::find_route("/api/sessions/a/b") && !guard::find_route("/v1") &&
+              guard::find_route("/v1/models/a/b") && guard::find_route("/v1/requests/x/cancel"), "patterns");
+    // ---- the checks on real requests
+    hooks::add_route("/api/testhook", [](const hooks::HttpCall&, hooks::HttpReply& r) { r.body = "{}"; return true; });
+    ApiOptions o = test_options();
+    o.allow_hosts = {"desk.lan"};
+    Fixture f(o);
+    const int P = f.port;
+    auto send = [&](const std::string& m, const std::string& path, const std::string& host, const std::string& extra, const std::string& ct = "application/json") {
+        const std::string body = m == "POST" ? "{}" : "";
+        return roundtrip(P, m + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n" + (body.empty() ? "" : "Content-Type: " + ct + "\r\nContent-Length: 2\r\n") + extra + "Connection: close\r\n\r\n" + body);
+    };
+    const std::string me = "127.0.0.1:" + std::to_string(P), tok = std::string("X-NC-Token: ") + kToken + "\r\n";
+    auto code = [](const Resp& r, const char* c) { return r.body.find(std::string("\"code\":\"") + c + "\"") != std::string::npos; };
+    for (const char* path : {"/", "/health", "/v1/models", "/api/testhook"}) {
+        Resp r = send("GET", path, "evil.example:" + std::to_string(P), tok);
+        CHECK(r.status == 403 && code(r, "host_not_allowed"), "%s with a foreign Host: %d", path, r.status);
+        CHECK(send("GET", path, "desk.lan:" + std::to_string(P), tok).status == 200 && send("GET", path, "localhost", tok).status == 200, "%s with a known Host", path);
+        for (const std::string& x : {std::string("Origin: http://evil.example\r\n"), std::string("Origin: null\r\n"), std::string("Origin: http://127.0.0.1:1\r\n"),
+                                     std::string("Sec-Fetch-Site: cross-site\r\n"), std::string("Sec-Fetch-Site: same-site\r\n")}) {
+            r = send("GET", path, me, tok + x);
+            CHECK(r.status == 403 && code(r, "foreign_origin"), "%s, %s: %d", path, x.substr(0, x.size() - 2).c_str(), r.status);
+        }
+        r = send("GET", path, me, tok + "Origin: http://" + me + "\r\nSec-Fetch-Site: same-origin\r\n");
+        CHECK(r.status == 200 && r.hdr("x-content-type-options") == "nosniff" && r.hdr("x-frame-options") == "DENY" && r.hdr("referrer-policy") == "no-referrer" &&
+                  r.hdr("cross-origin-resource-policy") == "same-origin" && r.hdr("content-security-policy").find("default-src 'none'") == 0, "%s from the page: %d", path, r.status);
+    }
+    CHECK(send("GET", "/", me, "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n").status == 200, "a link to the page works");
+    CHECK(send("GET", "/", me, "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n").status == 403, "a frame does not");
+    CHECK(send("GET", "/health", me, "").status == 200 && send("GET", "/v1/models", me, "").status == 200, "a local program needs no token there");
+    for (const char* t : {"", "X-NC-Token: \r\n", "X-NC-Token: test-token-0123456788\r\n", "X-NC-Token: test-token-0123456789a\r\n", "X-NC-Token: test\r\n"}) {
+        Resp r = send("GET", "/api/testhook", me, t);
+        CHECK(r.status == 403 && code(r, "invalid_token"), "token '%s': %d", t, r.status);
+        r = send("POST", "/api/testhook", me, t);
+        CHECK(r.status == 403 && code(r, "invalid_token"), "POST, token '%s': %d", t, r.status);
+    }
+    CHECK(send("POST", "/api/testhook", me, tok, "text/plain").status == 415 && send("POST", "/v1/tokenize", me, "", "application/x-www-form-urlencoded").status == 415, "a form post");
+    CHECK(guard::host_allowed("192.168.1.5:80", "0.0.0.0", {}) && guard::host_allowed("[fe80::1]", "::", {}) && !guard::host_allowed("192.168.1.5", "127.0.0.1", {}) &&
+              !guard::host_allowed("rebind.example", "0.0.0.0", {}) && !guard::host_allowed("1.2.3.4.example", "0.0.0.0", {}) && !guard::host_allowed("", "127.0.0.1", {}), "Host on the network");
+    {   // no fixed token: a random one, another at each start; the file for scripts
+        Mock m;
+        ApiOptions a, b;
+        ApiServer s1(m, a), s2(m, b);
+        CHECK(s1.token().size() == 64 && s1.token() != s2.token(), "random token");
+        char tmp[MAX_PATH];
+        GetTempPathA(MAX_PATH, tmp);
+        const std::string dir = std::string(tmp) + "nc_guard_" + std::to_string(GetCurrentProcessId());
+        std::string e = guard::write_token_file(dir, "http://127.0.0.1:1", 1, s1.token());
+        const std::string file = dir + "\\run\\server-1.json", t = source_text(file);
+        Json j;
+        CHECK(e.empty() && parse_json(t, j) && j.at("token").as_string() == s1.token() && j.at("header").as_string() == "X-NC-Token", "token file: %s %s", e.c_str(), t.c_str());
+        guard::remove_token_file();
+        CHECK(GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES, "deleted at exit");
+        RemoveDirectoryA((dir + "\\run").c_str());
+        RemoveDirectoryA(dir.c_str());
+    }
+    hooks::routes().clear();
+}
+
 static void test_night_tools() {
     printf("[1.2] tool calling (A6)\n");
     Fixture f(test_options());
@@ -2970,6 +3097,8 @@ static void test_night_metrics() {
 
 int main(int argc, char** argv) {
     // the server alone: without the routes, health members and features that the other parts of nc serve register
+    std::vector<std::string> hooked;
+    for (const hooks::Route& r : hooks::routes()) hooked.push_back(r.prefix);
     hooks::routes().clear(); hooks::health().clear(); hooks::metrics().clear(); hooks::features().clear();
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA w;
@@ -2994,6 +3123,7 @@ int main(int argc, char** argv) {
     test_json_quote();
     test_json_validate();
     test_page_and_stats();
+    test_guard(hooked);
     test_night_api();
     test_night_tools();
     test_night_sampling();
