@@ -371,7 +371,7 @@ Plan Prefill::plan(int n, int pos0) const {
     // a plan made before run() (by a caller, or pf_main's printout) overestimates what is left for the module
     size_t att_grow = 0;
     for (const BlockRef& k : m_.blk)
-        if (k.att && gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < pos0 + n)
+        if (k.att && !(o_.park && o_.park->parked(k.att)) && gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < pos0 + n)
             att_grow += (size_t)(pos0 + n - gpu::attn_capacity(k.att)) * gpu::attn_cache_layout(k.att).bytes_per_token;
     const size_t fr0 = gpu::mem_free();
     const size_t fr = fr0 > att_grow ? fr0 - att_grow : 0;
@@ -437,7 +437,7 @@ void Prefill::Impl::run(const Request& rq) {
         if (k.att) {
             if (gpu::attn_len(k.att) != rq.pos0) die("prefill: attention core of block %d holds %d rows, request starts at %d", (int)(&k - &M.blk[0]), gpu::attn_len(k.att), rq.pos0);
             if (rq.pos0 + rq.n > gpu::attn_max_ctx(k.att)) die("prefill: %d + %d tokens exceed max_ctx = %d", rq.pos0, rq.n, gpu::attn_max_ctx(k.att));
-            if (gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < rq.pos0 + rq.n) gpu::attn_reserve(k.att, rq.pos0 + rq.n);
+            if (!(o.park && o.park->parked(k.att)) && gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < rq.pos0 + rq.n) gpu::attn_reserve(k.att, rq.pos0 + rq.n);
         }
     note_mem();
     for (const BlockRef& k : M.blk) if (k.gdp) gpu::gdp_prefill_variant(k.gdp);   // compiles now, not inside the pass
@@ -850,6 +850,8 @@ void Prefill::Impl::run(const Request& rq) {
                 for (int kk = 0; kk < n_mb; kk++) order[(size_t)kk] = kk;
                 if (o.fault == 13 && fb && n_mb >= 2) std::swap(order[0], order[1]);
                 bool iq_fault_done = false;
+                const bool pk = k.att && o.park && o.park->parked(k.att);
+                if (pk) { o.park->load(k.att, p0); service(); }
                 for (int kk : order) {
                     const int mr = mb_rows(kk);
                     const int pos = p0 + kk * m;
@@ -947,6 +949,7 @@ void Prefill::Impl::run(const Request& rq) {
                     }
                     pace_after();
                 }
+                if (pk) { o.park->store(k.att, p0, Ts); gpu::flush(); service(); }
             };
             // ---------------- P3: routed experts, chunks of C tokens (chunks partition the tokens: rank-order sums)
             auto p3 = [&]() {

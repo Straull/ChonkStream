@@ -213,6 +213,10 @@ static const char* const USAGE =
     "                          --ingest-source tiers|vram|ssd (where the pass takes the experts: slab in place + RAM arena converted\n"
     "                          + SSD, default tiers; vram: slab + SSD; ssd: every expert from the SSD)  --ingest-threads N (RAM\n"
     "                          records converted in parallel, default 4)  --ingest-verbose (one line per segment and block)\n"
+    "                          --ingest-park auto|off (very long contexts: attention caches that leave no room for large segments wait\n"
+    "                          in RAM during the pass and take turns on the GPU; same results; default auto)\n"
+    "                          --ingest-long-reserve-mb N (VRAM kept free during the pass when the wanted segment does not fit with\n"
+    "                          --vram-reserve-mb; at least 256; 0 = off, the default)\n"
     "                          --ingest-keep-gb X (GB of RAM that must stay available while the pass runs, at least 0.5,\n"
     "                          default 1.5; with less, the prompt is fed by token steps, much slower, and a warning names the remedy)\n"
     "                          --ingest-budget graded|fixed (graded: when the RAM available does not leave --ingest-keep-gb next to the\n"
@@ -270,7 +274,7 @@ static Args parse_args() {
                                                  "port", "host", "api-key", "queue", "model-name", "full-pos", "topk",
                                                  "expfile", "expfile-vram", "expfile-spot", "miss-split", "expfile2", "expfile2-spot",
                                                  "ingest", "ingest-min", "ingest-segment", "ingest-seg-max", "gemm-order", "ingest-sets",
-                                                 "ingest-source", "ingest-threads", "ingest-io", "ingest-keep-gb",
+                                                 "ingest-source", "ingest-park", "ingest-long-reserve-mb", "ingest-threads", "ingest-io", "ingest-keep-gb",
                                                  "thread-placement", "page", "early-flush", "gap-probe", "head2", "ffn1", "configs", "order", "convs",
                                                  "bell", "bell-limit-us", "bell-sleep-ns", "bell-fault", "miss-delay-ms", "bell-submit", "bell-blocks",
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
@@ -660,6 +664,14 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         g_ing.io.host_threads = a.integer("ingest-threads", 4);
         if (g_ing.io.host_threads < 1 || g_ing.io.host_threads > 16) die("--ingest-threads must be in [1, 16]");
         g_ing.io.verbose = a.has("ingest-verbose");
+        {
+            const std::string pk = a.str("ingest-park", "auto");
+            if (pk != "auto" && pk != "off") die("--ingest-park must be auto or off");
+            g_ing.io.park = pk == "auto" ? -1 : 0;
+            const int lr = a.integer("ingest-long-reserve-mb", 0);
+            if (lr != 0 && lr < 256) die("--ingest-long-reserve-mb must be 0 (off) or at least 256");
+            g_ing.io.long_reserve = (size_t)lr << 20;
+        }
         // RAM that must stay available while the pass runs (IngestOptions::host_keep_ram_gb, default 1.5)
         g_ing.io.host_keep_ram_gb = a.num("ingest-keep-gb", g_ing.io.host_keep_ram_gb);
         if (!(g_ing.io.host_keep_ram_gb >= 0.5) || !std::isfinite(g_ing.io.host_keep_ram_gb))
@@ -1488,6 +1500,8 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     cf.integer("ingest_seg_max", g_ing.io.seg_max);
     cf.str("gemm_order", g_ing.io.gemm_order ? "mv" : "seq");
     cf.integer("ingest_sets", g_ing.io.bank_sets);
+    cf.str("ingest_park", g_ing.io.park < 0 ? "auto" : "off");
+    cf.integer("ingest_long_reserve_mb", (long long)(g_ing.io.long_reserve >> 20));
     cf.str("ingest_source", !g_ing.io.src_vram ? "ssd" : g_ing.io.src_ram ? "tiers" : "vram");
     cf.num("ingest_keep_gb", g_ing.io.host_keep_ram_gb);
     cf.str("ingest_budget", g_ing.io.io_graded ? "graded" : "fixed");
@@ -1585,6 +1599,11 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         ig.integer("segments", i.segments);
         ig.integer("segment", i.segment);
         ig.integer("bank_sets", i.bank_sets);
+        ig.integer("parked_caches", i.parked);
+        ig.num("park_copy_s", i.sec_park_copy);
+        ig.u64v("park_bytes", i.park_bytes);
+        ig.num("park_s", i.sec_park_in + i.sec_park_out);
+        ig.num("vram_reserve_mb", (double)i.vram_reserve / 1048576.0);
         ig.integer("io_inflight", i.io_inflight);
         ig.integer("io_buffers", i.io_buffers);
         ig.integer("io_records", i.io_records);

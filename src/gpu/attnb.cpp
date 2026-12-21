@@ -572,10 +572,11 @@ void attn_prefill(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int po
         {
             Phase ph(2);
             // candidates per selection block: at most SBMAX blocks per row (attn.cpp's per-row counters), and about
-            // opts.sel_blocks blocks in all (each block re-derives its row's histogram buckets: few, fat blocks are
+            // AttbOpts::sel_blocks blocks in all (each block re-derives its row's histogram buckets: few, fat blocks are
             // cheaper once the rows themselves give the parallelism). The selection is exact for any split.
             const long long tot = (long long)Lmax * nq;
-            int SJ = (int)std::max<long long>((Lmax + SBMAX_ - 1) / SBMAX_, (tot + opts.sel_blocks - 1) / std::max(1, opts.sel_blocks));
+            const int sblk = opts.sel_blocks > 0 ? opts.sel_blocks : Lmax < 40960 ? 1024 : Lmax < 163840 ? 4096 : 8192;
+            int SJ = (int)std::max<long long>((Lmax + SBMAX_ - 1) / SBMAX_, (tot + sblk - 1) / sblk);
             SJ = std::max(8, (SJ + 7) / 8 * 8);
             const u32 nsb = (u32)((Lmax + SJ - 1) / SJ);
             NC_ASSERT(nsb <= (u32)SBMAX_);

@@ -101,6 +101,12 @@ struct ExpertProvider {
     virtual bool ingest_host(int moe_ord, int e) const { (void)moe_ord; (void)e; return false; }
     virtual void ingest_host_fill(int moe_ord, int e, u8* dst) const { (void)moe_ord; (void)e; (void)dst; die("ExpertProvider::ingest_host_fill: not implemented"); }
     virtual int ingest_recent_tokens() const { return 0; }
+    //   ingest_borrow_ram(bytes): between ingest_begin and ingest_end: a contiguous range of the provider's page-locked RAM
+    //     (its experts leave it for the SSD), nullptr = not possible. ingest_return_ram(): gives it back (before
+    //     ingest_end). ingest_refill_ram(): after ingest_end: fills what was borrowed with experts again.
+    virtual u8* ingest_borrow_ram(size_t bytes) { (void)bytes; return nullptr; }
+    virtual void ingest_return_ram() {}
+    virtual void ingest_refill_ram() {}
     virtual void ingest_end(const u32* counts_old, int n_old, const u32* counts_recent, int n_recent) {
         (void)counts_old; (void)n_old; (void)counts_recent; (void)n_recent;
     }

@@ -87,7 +87,19 @@ struct ExpertSource {
     virtual void host_fill(int moe_ord, int e, u8* dst) { (void)moe_ord; (void)e; (void)dst; die("ExpertSource::host_fill not implemented"); }
 };
 
+// Attention caches kept in host memory during the pass, all of them using ONE device cache memory in turn (Engine::ingest
+// "parked caches"): around the mixer of a parked core's block, load() queues the copy of its rows [0, rows) to the
+// device and store() the copy of the rows it appended back to the host. Both queue on the default stream, in order with
+// the kernels: no synchronisation, and the bytes the kernels see are those of a cache that never moved.
+struct CachePark {
+    virtual ~CachePark() = default;
+    virtual bool parked(const gpu::AttCore* a) const = 0;
+    virtual void load(gpu::AttCore* a, int rows) = 0;
+    virtual void store(gpu::AttCore* a, int row0, int n) = 0;
+};
+
 struct Options {
+    CachePark* park = nullptr;     // parked attention caches (not owned); their memory is the caller's business
     int segment = 0;               // tokens per segment; 0 = automatic (largest that fits, <= 65536)
     int micro = 2048;              // rows per micro-batch
     int pexp_chunk = 0;            // tokens per pexp_run; 0 = min(segment, 8192)

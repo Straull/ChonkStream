@@ -186,6 +186,7 @@ struct Tiers::Impl {
 
     // ---- asynchronous promotions (engine thread)
     std::vector<std::unique_ptr<Promo>> promos;
+    int lent_from = -1, lent_refill = 0; // borrow_ram: first slot lent (-1 none); slots refill_ram() may fill
     std::vector<u8> ram_prot;            // per RAM slot: 1 = holds a promoted expert being prepared (never evicted)
     int promo_busy = 0;                  // RAM slots held by promotions (preparing, or demoting into them)
 
@@ -2419,6 +2420,75 @@ bool Tiers::ram_resident(int g) const {
 void Tiers::ram_canonical(int g, u8* dst) const {
     if (g < 0 || g >= im->n || im->tier[(size_t)g] != RAM) die("Tiers::ram_canonical: expert %d is not a complete RAM resident", g);
     im->slot_to_canonical(im->ram_ptr(im->slot[(size_t)g]), dst);
+}
+u8* Tiers::borrow_ram(size_t bytes) {
+    Impl& I = *im;
+    if (I.lent_from >= 0) die("Tiers::borrow_ram: a loan is outstanding");
+    if (!I.loaded || !quiescent()) die("Tiers::borrow_ram: the tier manager is not quiescent");
+    const size_t k = (bytes + I.stride - 1) / I.stride;
+    if (k == 0 || k > (size_t)I.n_ram / 2 || (size_t)I.n_ram - k < (size_t)I.top_k + 2) return nullptr;
+    const int first = I.n_ram - (int)k;
+    for (int s = first; s < I.n_ram; s++) {
+        const i32 g = I.ram_owner[(size_t)s];
+        if (g < 0) continue;
+        if (I.ram_pf[(size_t)s] == PF_FRESH) { I.pf_fresh--; I.pf_live_remove((int)g); I.st.pf_wasted++; }
+        else if (I.ram_pf[(size_t)s] == PF_STALE) I.st.pf_wasted++;
+        I.ram_pf[(size_t)s] = 0;
+        I.tier[(size_t)g] = SSD;
+        I.slot[(size_t)g] = -1;
+        I.ram_owner[(size_t)s] = -1;
+    }
+    I.ram_free.erase(std::remove_if(I.ram_free.begin(), I.ram_free.end(), [first](i32 s) { return s >= first; }), I.ram_free.end());
+    I.lent_from = first;
+    return I.ram_ptr(first);
+}
+void Tiers::return_ram() {
+    Impl& I = *im;
+    if (I.lent_from < 0) return;
+    std::vector<i32> back;
+    for (int s = I.n_ram - 1; s >= I.lent_from; s--) back.push_back(s);
+    I.ram_free.insert(I.ram_free.begin(), back.begin(), back.end());         // the other free slots are taken first
+    I.lent_refill = I.n_ram - I.lent_from;
+    I.lent_from = -1;
+}
+int Tiers::refill_ram() {
+    Impl& I = *im;
+    if (I.lent_from >= 0) die("Tiers::refill_ram: the loan has not been returned");
+    const int want = std::min(I.lent_refill, (int)I.ram_free.size());
+    I.lent_refill = 0;
+    if (want <= 0) return 0;
+    if (!quiescent()) die("Tiers::refill_ram: the tier manager is not quiescent");
+    std::vector<int> gs;
+    for (int g = 0; g < I.n; g++) if (I.tier[(size_t)g] == SSD && I.heat[(size_t)g] > 0) gs.push_back(g);
+    std::stable_sort(gs.begin(), gs.end(), [&](int a, int b) { return I.heat[(size_t)a] > I.heat[(size_t)b]; });
+    if ((int)gs.size() > want) gs.resize((size_t)want);
+    std::sort(gs.begin(), gs.end());                                          // file order
+    I.in_load = true;                                                         // not counted as run statistics
+    const double wait0 = I.st.ms_wait;
+    const int window = std::min(I.opt.load_inflight, (int)I.reqs.size());
+    size_t next = 0, finished = 0;
+    while (finished < gs.size()) {
+        while (I.inflight < window && next < gs.size()) {
+            const int s = I.ram_free.back();
+            I.ram_free.pop_back();
+            I.start_real(I.alloc_req(gs[next], K_RAM, s, (int)next, true, true));
+            next++;
+        }
+        for (Req* q = I.wait_done(); q;) {
+            Req* nx = q->next;
+            if (q->bad && I.cpu.fast()) I.bad_scale(q->g, q->bad);
+            I.tier[(size_t)q->g] = RAM;
+            I.slot[(size_t)q->g] = q->slot;
+            I.ram_owner[(size_t)q->slot] = q->g;
+            I.ram_pf[(size_t)q->slot] = 0;
+            I.release(q);
+            finished++;
+            q = nx;
+        }
+    }
+    I.st.ms_wait = wait0;
+    I.in_load = false;
+    return (int)gs.size();
 }
 bool Tiers::quiescent() const {
     if (im->pending || im->spec_out != 0 || !im->specq.empty()) return false;

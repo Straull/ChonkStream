@@ -45,6 +45,11 @@ void sync();                                              // wait for everything
 
 void* alloc_pinned(size_t bytes);   // page-locked host memory (faster transfers)
 void free_pinned(void* p);
+// Page-locks an existing host range for the device (cuMemHostRegister): copies from and to it then need no staging.
+// false = the driver refused (nothing is changed). A copy must stay inside ONE registered range. host_unregister() only
+// once the copies that use the range are complete, and before the memory is released.
+bool host_register(void* p, size_t bytes);
+void host_unregister(void* p);
 
 // Compile CUDA C++ source for this device. `defines` are passed as -DNAME=VALUE (give "NAME=VALUE").
 // Prints the NVRTC log and dies on a compile error. `name` is only used in diagnostics.

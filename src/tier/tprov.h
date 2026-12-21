@@ -237,6 +237,14 @@ class TierProvider : public ExpertProvider {
     bool ingest_host(int moe_ord, int e) const override { return t_.ram_resident(moe_ord * t_.experts_per_ordinal() + e); }
     void ingest_host_fill(int moe_ord, int e, u8* dst) const override { t_.ram_canonical(moe_ord * t_.experts_per_ordinal() + e, dst); }
     int ingest_recent_tokens() const override { return (int)std::ceil(4.0 * t_.half_life_tokens()); }
+    u8* ingest_borrow_ram(size_t bytes) override { return t_.borrow_ram(bytes); }
+    void ingest_return_ram() override { t_.return_ram(); }
+    void ingest_refill_ram() override {
+        if (t_.promote_outstanding() > 0) t_.promote_drain();
+        Timer t;
+        const int n = t_.refill_ram();
+        if (n > 0 && o_.verbose) fprintf(stderr, "tiers: after the ingestion: %d RAM slots lent to it filled with the hottest experts again in %.1f ms\n", n, t.ms());
+    }
     // IngestHeat exact / mix: the prompt's routing weighted by token, accumulated during the pass (the pass's thread)
     void ingest_routes(int n, int moe_ord, int t0, int nt, const i32* ids, int k) override {
         if (o_.heat_mode == IngestHeat::legacy) return;

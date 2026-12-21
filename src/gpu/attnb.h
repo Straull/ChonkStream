@@ -41,7 +41,11 @@ struct AttbOpts {
     size_t score_bytes = 0;
     int part_rows = 32;               // rows per attention launch (scratch: part_rows * NBLKMAX * (2*heads + heads*hd) floats)
     int max_pass_rows = 256;          // most query rows of one sparse pass
-    int sel_blocks = 1024;            // target thread blocks of one selection launch (all rows of a pass together)
+    // target thread blocks of one selection launch (all rows of a pass together; at most 256 per row). The selection is the
+    // same for any value. 0 (default) = by context L: 1024 below 40,960 tokens, 4096 below 163,840, 8192 from there on.
+    // Measured, selection only, us per token at 16K / 64K / 256K / 1M tokens: 1024 blocks 0.41 / 2.47 / 9.4 / 37.6,
+    // 4096 0.64 / 1.96 / 9.3 / 36.9, 8192 1.10 / 2.16 / 7.6 / 29.4.
+    int sel_blocks = 0;
 };
 
 // qkv [M][qkv_cols], ikw [M][ikw_cols], iq [M][iq_cols] (may be 0 if pos0 + M <= idx_topk), o [M][out_cols] (must not

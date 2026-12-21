@@ -346,6 +346,17 @@ struct IngestOptions {
     // runs: the driver rounds every allocation up and the desktop shares the GPU, and an allocation of the pass that
     // does not fit above the reserve is fatal (engine.cpp "DEFECT FIXED"). 128 MB = a little more than one slab chunk.
     size_t vram_margin = (size_t)128 << 20;
+    // Parked attention caches: when the caches of the whole context leave no room for the wanted segment, some of them live
+    // in host memory during the pass (RAM slots borrowed from the provider, else page-locked memory when enough RAM is
+    // available) and take turns in ONE device cache memory, around the mixer of their block. Every segment then costs a
+    // copy of their rows to the device; the kernels, their inputs and the results are the same.
+    // -1 = automatic (requests of at least park_min_tokens, as few parked caches as the wanted segment allows, only when the
+    // segment grows by a quarter or more), 0 = never, N >= 2 = that many caches whatever the memory (tests).
+    int park = -1;
+    int park_min_tokens = 16384;
+    // > 0: the VRAM reserve during the pass (and the growth of the caches before it) when the wanted segment does not fit
+    // with EngineOptions::vram_reserve; the configured reserve is back after the pass. 0 = off (default).
+    size_t long_reserve = 0;
     // host memory that must stay after the pass took what it plans (IngestStats::host_planned): available
     // physical RAM (checked BEFORE the slab is shrunk for the pass, and again before the pass) and system commit left
     // (before the pass). Tests raise them. host_keep_ram_gb is `nc --ingest-keep-gb` (>= 0.5): 1.5 since 1.0.1; the 2.5 of
@@ -381,6 +392,13 @@ struct IngestStats {
     size_t host_planned = 0;
     size_t commit_start = 0, commit_before = 0, commit_peak = 0, commit_after = 0;   // start = before the slab shrink
     double ram_avail_gb = 0, ram_avail_min_gb = 0;     // available physical RAM before the pass / smallest seen during it
+    // parked attention caches (IngestOptions::park): how many (0 = none), the host bytes they took, the bytes copied to the
+    // device during the pass and the GPU time of the copies (both ways), the time to park them and to bring them back
+    int parked = 0;
+    size_t park_host = 0;
+    u64 park_bytes = 0;
+    double sec_park_copy = 0, sec_park_in = 0, sec_park_out = 0;
+    size_t vram_reserve = 0;   // reserve in effect during the pass
 };
 
 class Engine {
