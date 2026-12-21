@@ -166,4 +166,14 @@ void    p12_verify(const HostMat&, const P12Host&);
 MvGeom  mv_geom_p12(int rows, int cols, int B);       // automatic geometry of the packed kernel
 MvInfo  mv_info_p12(int B, int RU, bool fused_act);
 
+// ---- Split-p12 2-pass exact output head (Phase 2.2: --head-split on|off)
+struct SplitHead;
+SplitHead* split_head_upload(const HostMat& h);      // nullptr if exception fraction exceeds p12_max_exc or cols > 32768
+void       split_head_release(SplitHead* sh);
+int        split_head_rows(const SplitHead* sh);
+int        split_head_cols(const SplitHead* sh);
+void       split_head_mv(const SplitHead* sh, dptr x, dptr y);
+void       split_head_cands(const SplitHead* sh, dptr x, f32 delta, dptr out, int cap);
+void       split_head_cands_dyn(const SplitHead* sh, dptr x, dptr delta_dev, dptr out, int cap);
+
 } // namespace nc::gpu

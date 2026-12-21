@@ -19,6 +19,7 @@
 //   mat-vec, every row bit-identical to the two separate launches (B = 1..4, pack off / on, synthetic and real tensors)
 // Every reference below is a plain scalar loop written from docs/spec (01 §5, 02 §2-4) with double accumulation.
 #include "../src/gpu/linear.h"
+#include "../src/gpu/small.h"
 #include <algorithm>
 #include <atomic>
 #include <thread>
@@ -3419,9 +3420,92 @@ static void run_all(bool real) {
 
 } // namespace p3
 
+namespace sh_test {
+static HostMat rand_bf16_exc(int rows, int cols, u64 seed, bool add_nonfin) {
+    HostMat m = new_mat(MatKind::BF16, rows, cols);
+    Rng r(seed);
+    u16* q = (u16*)m.w.data();
+    for (int row = 0; row < rows; row++) {
+        for (int col = 0; col < cols; col++) {
+            f32 v = r.sym(0.05f);
+            if ((col % 197 == 0) && (row % 7 == 0)) v = r.sym(1e-6f); // force delta-15 exception
+            u32 b;
+            memcpy(&b, &v, 4);
+            q[(size_t)row * cols + col] = (u16)(b >> 16);
+        }
+    }
+    if (add_nonfin && rows > 4) {
+        q[(size_t)2 * cols + 5] = 0x7FC0; // NaN
+        q[(size_t)3 * cols + 7] = 0x7F80; // +Inf
+    }
+    return m;
+}
+static void run_case(int rows, int cols, u64 seed, bool nonfin) {
+    HostMat hm = rand_bf16_exc(rows, cols, seed, nonfin);
+    gpu::linear_set_pack12(true);
+    gpu::Mat wm = gpu::mat_upload(hm);
+    gpu::SplitHead* sh = gpu::split_head_upload(hm);
+    EXPECT(sh != nullptr);
+    if (!sh) { gpu::mat_release(wm); return; }
+    Rng rx(seed ^ 0xA5A5A5A5ull);
+    std::vector<f32> x((size_t)cols);
+    for (int i = 0; i < cols; i++) x[(size_t)i] = rx.sym(1.5f);
+    gpu::dptr dx = gpu::upload_new(x);
+    gpu::dptr dy0 = gpu::alloc_n<f32>((size_t)rows), dy1 = gpu::alloc_n<f32>((size_t)rows);
+    gpu::mv(wm, dx, dy0, 1);
+    gpu::split_head_mv(sh, dx, dy1);
+    std::vector<f32> y0 = gpu::download_vec<f32>(dy0, (size_t)rows);
+    std::vector<f32> y1 = gpu::download_vec<f32>(dy1, (size_t)rows);
+    int mv_bad = 0;
+    for (int r = 0; r < rows; r++) if (memcmp(&y0[(size_t)r], &y1[(size_t)r], 4) != 0) mv_bad++;
+    EXPECT(mv_bad == 0);
+    // verify cands vs full reference
+    const int cap = 4096;
+    gpu::dptr scr = gpu::alloc(gpu::cand_scratch_bytes(rows));
+    gpu::dptr out0 = gpu::alloc(gpu::cand_out_bytes(cap));
+    gpu::dptr out1 = gpu::alloc(gpu::cand_out_bytes(cap));
+    gpu::dptr out2 = gpu::alloc(gpu::cand_out_bytes(cap));
+    gpu::dptr dlt_d = 0;
+    f32* delta_h = (f32*)gpu::alloc_mapped(64, &dlt_d);
+    for (f32 delta : {0.0f, -0.5f, -5.3f}) {
+        *delta_h = delta;
+        gpu::logits_cand(dy0, rows, delta, scr, out0, cap);
+        gpu::split_head_cands(sh, dx, delta, out1, cap);
+        gpu::split_head_cands_dyn(sh, dx, dlt_d, out2, cap);
+        std::vector<u32> c0 = gpu::download_vec<u32>(out0, gpu::cand_out_bytes(cap) / 4);
+        std::vector<u32> c1 = gpu::download_vec<u32>(out1, gpu::cand_out_bytes(cap) / 4);
+        std::vector<u32> c2 = gpu::download_vec<u32>(out2, gpu::cand_out_bytes(cap) / 4);
+        if (nonfin) {
+            // NaN/Inf rows may trigger overflow fallback (c1[0] > cap) OR exact match
+            const bool ok1 = (c1[0] > (u32)cap) || (memcmp(c0.data(), c1.data(), (4 + 2 * std::min<size_t>(c0[0], cap)) * 4) == 0);
+            const bool ok2 = (c2[0] > (u32)cap) || (memcmp(c0.data(), c2.data(), (4 + 2 * std::min<size_t>(c0[0], cap)) * 4) == 0);
+            EXPECT(ok1 && ok2);
+            printf("split_head %dx%d nonfin delta=%g: mv_bad=%d ref_n=%u sh_n=%u dyn_n=%u : %s\n", rows, cols, (double)delta, mv_bad, c0[0], c1[0], c2[0], (ok1 && ok2 && mv_bad == 0) ? "PASS" : "FAIL");
+        } else {
+            const bool eq1 = (c0[0] == c1[0]) && (c0[1] == c1[1]) && (memcmp(c0.data() + 4, c1.data() + 4, 2 * std::min<size_t>(c0[0], cap) * 4) == 0);
+            const bool eq2 = (c0[0] == c2[0]) && (c0[1] == c2[1]) && (memcmp(c0.data() + 4, c2.data() + 4, 2 * std::min<size_t>(c0[0], cap) * 4) == 0);
+            EXPECT(eq1 && eq2);
+            printf("split_head %dx%d delta=%g: mv_bad=%d n=%u (ref=%u dyn=%u) : %s\n", rows, cols, (double)delta, mv_bad, c1[0], c0[0], c2[0], (eq1 && eq2 && mv_bad == 0) ? "PASS" : "FAIL");
+        }
+    }
+    gpu::sync();
+    gpu::free_pinned(delta_h);
+    gpu::release(scr); gpu::release(out0); gpu::release(out1); gpu::release(out2);
+    gpu::release(dx); gpu::release(dy0); gpu::release(dy1);
+    gpu::split_head_release(sh);
+    gpu::mat_release(wm);
+}
+static void run_all() {
+    run_case(12288, 96, 101, false);
+    run_case(8192, 3072, 202, false);
+    run_case(12288, 96, 303, true);
+}
+} // namespace sh_test
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; i++) {   // packed-12 modes
+        if (!strcmp(argv[i], "--split-only")) { gpu::init(); sh_test::run_all(); printf("ALL: %s\n", fails ? "FAIL" : "PASS"); return fails ? 1 : 0; }
         if (!strcmp(argv[i], "--die-case") && i + 1 < argc && atoi(argv[i + 1]) >= 100) return p12t::die_child(atoi(argv[i + 1]));
         if (!strcmp(argv[i], "--p12-startup")) { p12t::startup_real(); return 0; }
         if (!strcmp(argv[i], "--p12-sweep")) { gpu::init(); p12t::sweep(9); return 0; }

@@ -224,6 +224,7 @@ struct Engine::Impl {
     f32 r_out[3] = {0, 0, 0};
     dptr g_out = 0;
     Mat out{};
+    gpu::SplitHead* out_split = nullptr;
     // device scratch (B = 1)
     dptr emb = 0, S = 0, x = 0, xs = 0, f = 0, u = 0, u2 = 0, xn = 0, h = 0, logits = 0;
     dptr gd = 0, zg = 0, zc = 0, z = 0, zn = 0, routed = 0, ftmp = 0;
@@ -499,8 +500,15 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         t.reset();
         memcpy(m.r_out, hh.r_out, sizeof(m.r_out));
         m.g_out = upload_f32(hh.g_out, H, "norm.weight");
-        m.out = gpu::mat_upload(hh.out);
-        if (m.out.rows != c.vocab || m.out.cols != c.dim) die("engine: output.weight shape does not match the configuration");
+        if (opt_.head_split && gpu::linear_pack12() && hh.out.kind == MatKind::BF16)
+            m.out_split = gpu::split_head_upload(hh.out);
+        if (m.out_split) {
+            if (gpu::split_head_rows(m.out_split) != c.vocab || gpu::split_head_cols(m.out_split) != c.dim)
+                die("engine: output.weight shape does not match the configuration");
+        } else {
+            m.out = gpu::mat_upload(hh.out);
+            if (m.out.rows != c.vocab || m.out.cols != c.dim) die("engine: output.weight shape does not match the configuration");
+        }
         if (opt_.verbose)
             fprintf(stderr, "  head         host %6.2f s  upload %5.2f s  VRAM used %6.3f GB\n", t_host, t.sec(), (double)(free0 - gpu::mem_free()) / 1e9);
     }
@@ -650,6 +658,7 @@ Engine::~Engine() {
         if (k.att) gpu::attn_destroy(k.att);
     }
     if (m.g_out) gpu::release(m.g_out);
+    if (m.out_split) gpu::split_head_release(m.out_split);
     if (m.out.w) gpu::mat_release(m.out);
     for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
                    m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd})
@@ -782,6 +791,7 @@ const f32* Engine::fetch_logits() {
     if (logits_state_ == 0) return nullptr;
     if (logits_state_ == 2) {
         Timer t;
+        if (m_->out_split) gpu::split_head_mv(m_->out_split, m_->h, m_->logits);
         gpu::download(m_->h_logits.data(), m_->logits, (size_t)cfg_.vocab * sizeof(f32));
         stats_.sec[PH_LOGITS] += t.sec();
         stats_.cand_full++;
@@ -1209,8 +1219,13 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
                 write_read_g(m.routed, m.u2, kp.c_ffn.w, kp.c_ffn.rho, rp, nrp);
                 for (int bb = bp + 1; bb < n_run_; bb++) queue_non_moe(bb, p0d, want_logits);
                 if (want_logits) {
-                    gpu::mv(m.out, m.h, m.logits, B);
-                    if (cand_mode) gpu::logits_cand_dyn(m.logits, c.vocab, deltad, m.cand_scr, m.cand_out, opt_.cand_cap);
+                    if (m.out_split) {
+                        if (cand_mode) gpu::split_head_cands_dyn(m.out_split, m.h, deltad, m.cand_out, opt_.cand_cap);
+                        else gpu::split_head_mv(m.out_split, m.h, m.logits);
+                    } else {
+                        gpu::mv(m.out, m.h, m.logits, B);
+                        if (cand_mode) gpu::logits_cand_dyn(m.logits, c.vocab, deltad, m.cand_scr, m.cand_out, opt_.cand_cap);
+                    }
                 }
             });
         }
@@ -1398,10 +1413,16 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
     }
     const f32* result = nullptr;
     if (want_logits) {
-        gpu::mv(m.out, m.h, m.logits, B);
+        if (m.out_split) {
+            if (cand_mode && !trace) gpu::split_head_cands(m.out_split, m.h, cand_delta, m.cand_out, opt_.cand_cap);
+            else gpu::split_head_mv(m.out_split, m.h, m.logits);
+        } else {
+            gpu::mv(m.out, m.h, m.logits, B);
+            if (cand_mode && !trace)
+                gpu::logits_cand(m.logits, c.vocab, cand_delta, m.cand_scr, m.cand_out, opt_.cand_cap);
+        }
         if (cand_mode && !trace) {
             // candidate selection on the GPU; the header + the first candidates in one download
-            gpu::logits_cand(m.logits, c.vocab, cand_delta, m.cand_scr, m.cand_out, opt_.cand_cap);
             lap(PH_QUEUE);
             const int first = std::min(opt_.cand_cap, 254);       // 16 + 254 * 8 = 2048 bytes
             gpu::download(m.h_cand.data(), m.cand_out, gpu::cand_out_bytes(first));

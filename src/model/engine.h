@@ -114,6 +114,7 @@ struct EngineOptions {
     bool rank_sum = true;
     bool cpu_early = true;     // start CPU helper threads on RAM hits before queueing GPU experts / lookahead
     bool cuda_graph = true;    // segmented CUDA Graphs for B=1 schedule D + rank_sum
+    bool head_split = true;    // 2-pass exact Split-p12 output head (Phase 2.2)
     // reset() grows the expert slab back towards its initial size when VRAM is free again (regrow_slab)
     bool regrow = true;
 };

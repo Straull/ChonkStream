@@ -1122,4 +1122,637 @@ void axpy2(dptr a, dptr b, dptr y, int n) {
     launch1(g_add2, (u32)((n + 255) / 256), 256, a, b, y, n);
 }
 
+// ================================================================================================= Split-p12 output head
+static const char* SPLIT_HEAD_SRC = R"KS(
+typedef unsigned int u32;
+#define FULL 0xffffffffu
+#define SH_CH 2048
+#define SH_MAX_SURV 16384u
+
+__device__ __forceinline__ bool has_ex4(u32 w) {
+    const u32 t = w & (w << 1);
+    return ((t & (t << 2)) & 0x40404040u) != 0u;
+}
+__device__ __forceinline__ u32 byte_at(u32 w, int i) { return (w >> (8 * i)) & 0xFFu; }
+__device__ __forceinline__ float dec_c_fast(u32 c, u32 Eb) {
+    return __uint_as_float(((c & 0x80u) << 24) + Eb - ((c & 0x78u) << 20) + (((c & 0x07u) << 20) | 0x00080000u));
+}
+__device__ __forceinline__ float dec_c_safe(u32 c, u32 Eb) {
+    return (c & 0x78u) == 0x78u ? 0.0f : dec_c_fast(c, Eb);
+}
+__device__ __forceinline__ float dec_f_fast(u32 c, u32 fn, u32 Eb) {
+    return __uint_as_float(((c & 0x80u) << 24) + Eb - ((c & 0x78u) << 20) + ((c & 0x07u) << 20) + (fn << 16));
+}
+__device__ __forceinline__ float dec_f_safe(u32 c, u32 fn, u32 Eb) {
+    return (c & 0x78u) == 0x78u ? 0.0f : dec_f_fast(c, fn, Eb);
+}
+__device__ __forceinline__ float wsum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
+    return v;
+}
+__device__ __forceinline__ float wmax(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(FULL, v, o));
+    return v;
+}
+__device__ __forceinline__ unsigned wsumu(unsigned v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
+    return v;
+}
+
+#define SH_W4C(D, cw, col) { \
+    const float f0 = D(byte_at(cw, 0), Eb), f1 = D(byte_at(cw, 1), Eb), f2 = D(byte_at(cw, 2), Eb), f3 = D(byte_at(cw, 3), Eb); \
+    p0 = fmaf(f0, xr[(col)], p0); p1 = fmaf(f1, xr[(col)+1], p1); p2 = fmaf(f2, xr[(col)+2], p2); p3 = fmaf(f3, xr[(col)+3], p3); }
+#define SH_BLKC(D, a, b) { \
+    SH_W4C(D, a.x, 0) SH_W4C(D, a.y, 4) SH_W4C(D, a.z, 8) SH_W4C(D, a.w, 12) \
+    SH_W4C(D, b.x, 16) SH_W4C(D, b.y, 20) SH_W4C(D, b.z, 24) SH_W4C(D, b.w, 28) }
+
+#define SH_W4F(D, cw, nw, sft, col) { \
+    const float f0 = D(byte_at(cw, 0), ((nw) >> ((sft)     )) & 15u, Eb); \
+    const float f1 = D(byte_at(cw, 1), ((nw) >> ((sft) +  4)) & 15u, Eb); \
+    const float f2 = D(byte_at(cw, 2), ((nw) >> ((sft) +  8)) & 15u, Eb); \
+    const float f3 = D(byte_at(cw, 3), ((nw) >> ((sft) + 12)) & 15u, Eb); \
+    p0 = fmaf(f0, xr[(col)], p0); p1 = fmaf(f1, xr[(col)+1], p1); p2 = fmaf(f2, xr[(col)+2], p2); p3 = fmaf(f3, xr[(col)+3], p3); }
+#define SH_BLKF(D, a, b, n) { \
+    SH_W4F(D, a.x, n.x,  0, 0)  SH_W4F(D, a.y, n.x, 16, 4) \
+    SH_W4F(D, a.z, n.y,  0, 8)  SH_W4F(D, a.w, n.y, 16, 12) \
+    SH_W4F(D, b.x, n.z,  0, 16) SH_W4F(D, b.y, n.z, 16, 20) \
+    SH_W4F(D, b.z, n.w,  0, 24) SH_W4F(D, b.w, n.w, 16, 28) }
+
+extern "C" __global__ void sh_pass1(const unsigned char* __restrict__ A, const float* __restrict__ eps_row,
+                                    const float* __restrict__ x, float* __restrict__ hi_out, float* __restrict__ pmax,
+                                    int rows, int nb, int cols, int rb_a) {
+    extern __shared__ float smem[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    float* red = smem;            // [R * nw]
+    float* xred = smem + R1 * nw; // [nw]
+    const bool active = tid < nb;
+    float xr[32];
+    float ss = 0.0f;
+    if (active) {
+        const float4* xp = (const float4*)(x + 32 * tid);
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            xr[4 * i] = v.x; xr[4 * i + 1] = v.y; xr[4 * i + 2] = v.z; xr[4 * i + 3] = v.w;
+            ss = fmaf(v.x, v.x, ss); ss = fmaf(v.y, v.y, ss); ss = fmaf(v.z, v.z, ss); ss = fmaf(v.w, v.w, ss);
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) xr[i] = 0.0f;
+    }
+    ss = wsum(ss);
+    if (lane == 0) xred[warp] = ss;
+    __syncthreads();
+    float h2 = 0.0f;
+    for (int w = 0; w < nw; ++w) h2 += xred[w];
+    const float h_norm = sqrtf(h2);
+    const int r0 = blockIdx.x * R1;
+    const int rn = min(R1, rows - r0);
+    const unsigned char* Wa = A + 32 * tid;
+    const unsigned char* We = A + cols + tid;
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wa[RU1], wb[RU1]; u32 we[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t off = (size_t)(r0 + min(rl + u, rn - 1)) * (size_t)rb_a;
+                wa[u] = *(const uint4*)(Wa + off);
+                wb[u] = *(const uint4*)(Wa + off + 16);
+                we[u] = We[off];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float v = 0.0f;
+            if (active) {
+                float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+                const u32 Eb = we[u] << 23;
+                const bool hx = has_ex4(wa[u].x) || has_ex4(wa[u].y) || has_ex4(wa[u].z) || has_ex4(wa[u].w) ||
+                                has_ex4(wb[u].x) || has_ex4(wb[u].y) || has_ex4(wb[u].z) || has_ex4(wb[u].w);
+                if (hx) SH_BLKC(dec_c_safe, wa[u], wb[u])
+                else SH_BLKC(dec_c_fast, wa[u], wb[u])
+                v = (p0 + p1) + (p2 + p3);
+            }
+            v = wsum(v);
+            if (lane == 0 && rl + u < rn) red[(rl + u) * nw + warp] = v;
+        }
+    }
+    __syncthreads();
+    float mlo = -3.4028234663852886e38f;
+    if (tid < rn) {
+        float t = 0.0f;
+        for (int k = 0; k < nw; ++k) t += red[tid * nw + k];
+        const float eps = eps_row[r0 + tid];
+        const float err = eps * h_norm;
+        if (isfinite(h_norm) && isfinite(t) && isfinite(err)) {
+            hi_out[r0 + tid] = t + err;
+            mlo = t - err;
+        } else {
+            hi_out[r0 + tid] = __int_as_float(0x7f800000);
+            mlo = __int_as_float(0xff800000);
+        }
+    }
+    mlo = wmax(mlo);
+    if (lane == 0) xred[warp] = mlo;
+    __syncthreads();
+    if (tid == 0) {
+        float m = xred[0];
+        for (int w = 1; w < nw; ++w) m = fmaxf(m, xred[w]);
+        pmax[blockIdx.x] = m;
+    }
+}
+
+__device__ __forceinline__ void sh_filter_body(const float* __restrict__ hi, int rows, const float* __restrict__ pmax, int G1,
+                                               float delta, unsigned* __restrict__ cnt, unsigned* __restrict__ stage) {
+    __shared__ float red[8];
+    __shared__ unsigned wc[8];
+    __shared__ float sThr;
+    __shared__ unsigned run;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float m = __int_as_float(0xff800000);
+    for (int j = tid; j < G1; j += 256) m = fmaxf(m, pmax[j]);
+    m = wmax(m);
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    if (tid == 0) {
+        float M = red[0];
+        for (int w = 1; w < 8; ++w) M = fmaxf(M, red[w]);
+        sThr = isfinite(M) ? ((M + delta) - 1e-4f * (1.0f + fabsf(M) + fabsf(delta))) : __int_as_float(0xff800000);
+        run = 0;
+    }
+    __syncthreads();
+    const float thr = sThr;
+    const int base = blockIdx.x * SH_CH;
+    for (int k = 0; k < SH_CH / 256; ++k) {
+        const int i = base + k * 256 + tid;
+        bool p = false;
+        if (i < rows) p = !(hi[i] < thr);
+        const unsigned b = __ballot_sync(FULL, p);
+        if (lane == 0) wc[warp] = __popc(b);
+        __syncthreads();
+        unsigned off = run;
+        for (int w = 0; w < warp; ++w) off += wc[w];
+        if (p) stage[base + off + __popc(b & ((1u << lane) - 1u))] = (unsigned)i;
+        __syncthreads();
+        if (tid == 0) { unsigned t = 0; for (int w = 0; w < 8; ++w) t += wc[w]; run += t; }
+        __syncthreads();
+    }
+    if (tid == 0) cnt[blockIdx.x] = run;
+}
+extern "C" __global__ void __launch_bounds__(256) sh_filter(const float* __restrict__ hi, int rows, const float* __restrict__ pmax, int G1,
+                                                            float delta, unsigned* __restrict__ cnt, unsigned* __restrict__ stage) {
+    sh_filter_body(hi, rows, pmax, G1, delta, cnt, stage);
+}
+extern "C" __global__ void __launch_bounds__(256) sh_filter_dyn(const float* __restrict__ hi, int rows, const float* __restrict__ pmax, int G1,
+                                                                const float* __restrict__ delta_ptr, unsigned* __restrict__ cnt, unsigned* __restrict__ stage) {
+    sh_filter_body(hi, rows, pmax, G1, *delta_ptr, cnt, stage);
+}
+
+extern "C" __global__ void __launch_bounds__(256) sh_gather(const unsigned* __restrict__ cnt, int G, const unsigned* __restrict__ stage,
+                                                            unsigned* __restrict__ surv_ids, unsigned* __restrict__ surv_n) {
+    __shared__ unsigned s1[8], s2[8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, me = blockIdx.x;
+    unsigned before = 0, all = 0;
+    for (int j = tid; j < G; j += 256) { const unsigned c = cnt[j]; all += c; if (j < me) before += c; }
+    before = wsumu(before); all = wsumu(all);
+    if (lane == 0) { s1[warp] = before; s2[warp] = all; }
+    __syncthreads();
+    unsigned off = 0, tot = 0;
+    for (int w = 0; w < 8; ++w) { off += s1[w]; tot += s2[w]; }
+    if (me == 0 && tid == 0) surv_n[0] = tot;
+    if (tot > SH_MAX_SURV) return;
+    const unsigned my = cnt[me];
+    for (unsigned j = tid; j < my; j += 256) surv_ids[off + j] = stage[(size_t)me * SH_CH + j];
+}
+
+__device__ __forceinline__ float exact_row(const unsigned char* __restrict__ A, const unsigned char* __restrict__ B,
+                                           const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                           const float* __restrict__ x, const float* xr,
+                                           int r, int nb, int cols, int rb_a, int rb_b, float* red) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const bool active = tid < nb;
+    float v = 0.0f;
+    if (active) {
+        const size_t oa = (size_t)r * (size_t)rb_a;
+        const size_t ob = (size_t)r * (size_t)rb_b;
+        const uint4 wa = *(const uint4*)(A + oa + 32 * tid);
+        const uint4 wb = *(const uint4*)(A + oa + 32 * tid + 16);
+        const uint4 wn = *(const uint4*)(B + ob + 16 * tid);
+        const u32 Eb = (u32)A[oa + cols + tid] << 23;
+        const bool hx = has_ex4(wa.x) || has_ex4(wa.y) || has_ex4(wa.z) || has_ex4(wa.w) ||
+                        has_ex4(wb.x) || has_ex4(wb.y) || has_ex4(wb.z) || has_ex4(wb.w);
+        float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+        if (hx) SH_BLKF(dec_f_safe, wa, wb, wn)
+        else SH_BLKF(dec_f_fast, wa, wb, wn)
+        v = (p0 + p1) + (p2 + p3);
+    }
+    v = wsum(v);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    float t = 0.0f;
+    if (tid == 0) {
+        for (int k = 0; k < nw; ++k) t += red[k];
+        if (XP) {
+            for (u32 e = XP[r]; e < XP[r + 1]; ++e) {
+                const u32 en = XE[e];
+                t = fmaf(__uint_as_float(en << 16), x[en >> 16], t);
+            }
+        }
+    }
+    __syncthreads();
+    return t;
+}
+
+extern "C" __global__ void sh_pass2(const unsigned char* __restrict__ A, const unsigned char* __restrict__ B,
+                                    const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                    const float* __restrict__ x, const unsigned* __restrict__ surv_ids,
+                                    const unsigned* __restrict__ surv_n, float* __restrict__ surv_val,
+                                    int nb, int cols, int rb_a, int rb_b) {
+    extern __shared__ float red[];
+    const unsigned tot = surv_n[0];
+    if (tot == 0u || tot > SH_MAX_SURV) return;
+    const int tid = threadIdx.x;
+    float xr[32];
+    if (tid < nb) {
+        const float4* xp = (const float4*)(x + 32 * tid);
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            xr[4 * i] = v.x; xr[4 * i + 1] = v.y; xr[4 * i + 2] = v.z; xr[4 * i + 3] = v.w;
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) xr[i] = 0.0f;
+    }
+    for (unsigned idx = blockIdx.x; idx < tot; idx += gridDim.x) {
+        const int r = (int)surv_ids[idx];
+        const float t = exact_row(A, B, XP, XE, x, xr, r, nb, cols, rb_a, rb_b, red);
+        if (tid == 0) surv_val[idx] = t;
+    }
+}
+
+extern "C" __global__ void sh_mv(const unsigned char* __restrict__ A, const unsigned char* __restrict__ B,
+                                 const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                 const float* __restrict__ x, float* __restrict__ y,
+                                 int rows, int nb, int cols, int rb_a, int rb_b) {
+    extern __shared__ float red[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const bool active = tid < nb;
+    float xr[32];
+    if (active) {
+        const float4* xp = (const float4*)(x + 32 * tid);
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            xr[4 * i] = v.x; xr[4 * i + 1] = v.y; xr[4 * i + 2] = v.z; xr[4 * i + 3] = v.w;
+        }
+    } else {
+        for (int i = 0; i < 32; ++i) xr[i] = 0.0f;
+    }
+    const int r0 = blockIdx.x * R1;
+    const int rn = min(R1, rows - r0);
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wa[RU1], wb[RU1], wn[RU1]; u32 we[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t rr = (size_t)(r0 + min(rl + u, rn - 1));
+                const size_t oa = rr * (size_t)rb_a, ob = rr * (size_t)rb_b;
+                wa[u] = *(const uint4*)(A + oa + 32 * tid);
+                wb[u] = *(const uint4*)(A + oa + 32 * tid + 16);
+                wn[u] = *(const uint4*)(B + ob + 16 * tid);
+                we[u] = A[oa + cols + tid];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float v = 0.0f;
+            if (active) {
+                float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+                const u32 Eb = we[u] << 23;
+                const bool hx = has_ex4(wa[u].x) || has_ex4(wa[u].y) || has_ex4(wa[u].z) || has_ex4(wa[u].w) ||
+                                has_ex4(wb[u].x) || has_ex4(wb[u].y) || has_ex4(wb[u].z) || has_ex4(wb[u].w);
+                if (hx) SH_BLKF(dec_f_safe, wa[u], wb[u], wn[u])
+                else SH_BLKF(dec_f_fast, wa[u], wb[u], wn[u])
+                v = (p0 + p1) + (p2 + p3);
+            }
+            v = wsum(v);
+            if (lane == 0 && rl + u < rn) red[(rl + u) * nw + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < rn) {
+        float t = 0.0f;
+        for (int k = 0; k < nw; ++k) t += red[tid * nw + k];
+        if (XP) {
+            for (u32 e = XP[r0 + tid]; e < XP[r0 + tid + 1]; ++e) {
+                const u32 en = XE[e];
+                t = fmaf(__uint_as_float(en << 16), x[en >> 16], t);
+            }
+        }
+        y[r0 + tid] = t;
+    }
+}
+
+__device__ __forceinline__ void sh_finalize_body(const unsigned* __restrict__ surv_ids, const float* __restrict__ surv_val,
+                                                 const unsigned* __restrict__ surv_n, float delta, unsigned* __restrict__ out, int cap) {
+    __shared__ float red[8];
+    __shared__ unsigned wc[8];
+    __shared__ float sR;
+    __shared__ unsigned run;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const unsigned tot = surv_n[0];
+    if (tot == 0u || tot > SH_MAX_SURV) {
+        if (tid == 0) { out[0] = (unsigned)cap + 1u; out[1] = 0xff800000u; out[2] = 0u; out[3] = 0u; }
+        return;
+    }
+    float m = __int_as_float(0xff800000);
+    for (unsigned idx = (unsigned)tid; idx < tot; idx += 256u) m = fmaxf(m, surv_val[idx]);
+    m = wmax(m);
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    if (tid == 0) {
+        float M = red[0];
+        for (int w = 1; w < 8; ++w) M = fmaxf(M, red[w]);
+        sR = (M + delta) - 1e-4f * (1.0f + fabsf(M) + fabsf(delta));
+        out[1] = __float_as_uint(M);
+        out[2] = 0u;
+        out[3] = 0u;
+        run = 0u;
+    }
+    __syncthreads();
+    const float R = sR;
+    uint2* pairs = (uint2*)(out + 4);
+    for (unsigned base = 0u; base < tot; base += 256u) {
+        const unsigned idx = base + (unsigned)tid;
+        bool p = false;
+        float v = 0.0f;
+        unsigned id = 0u;
+        if (idx < tot) { v = surv_val[idx]; id = surv_ids[idx]; p = v >= R; }
+        const unsigned b = __ballot_sync(FULL, p);
+        if (lane == 0) wc[warp] = __popc(b);
+        __syncthreads();
+        unsigned off = run;
+        for (int w = 0; w < warp; ++w) off += wc[w];
+        if (p) {
+            const unsigned pos = off + (unsigned)__popc(b & ((1u << lane) - 1u));
+            if (pos < (unsigned)cap) pairs[pos] = make_uint2(id, __float_as_uint(v));
+        }
+        __syncthreads();
+        if (tid == 0) { unsigned t = 0u; for (int w = 0; w < 8; ++w) t += wc[w]; run += t; }
+        __syncthreads();
+    }
+    if (tid == 0) out[0] = run;
+}
+extern "C" __global__ void __launch_bounds__(256) sh_finalize(const unsigned* __restrict__ surv_ids, const float* __restrict__ surv_val,
+                                                              const unsigned* __restrict__ surv_n, float delta, unsigned* __restrict__ out, int cap) {
+    sh_finalize_body(surv_ids, surv_val, surv_n, delta, out, cap);
+}
+extern "C" __global__ void __launch_bounds__(256) sh_finalize_dyn(const unsigned* __restrict__ surv_ids, const float* __restrict__ surv_val,
+                                                                  const unsigned* __restrict__ surv_n, const float* __restrict__ delta_ptr,
+                                                                  unsigned* __restrict__ out, int cap) {
+    sh_finalize_body(surv_ids, surv_val, surv_n, *delta_ptr, out, cap);
+}
+)KS";
+
+static constexpr u32 kShMaxSurv = 16384u;
+static constexpr int kShChunk = 2048;
+static constexpr int kShR1 = 8, kShRU1 = 2;
+
+struct SplitHead {
+    int rows = 0, cols = 0, nb = 0, rb_a = 0, rb_b = 0;
+    u32 T = 0, grid1 = 0, gridf = 0;
+    size_t n_exc = 0;
+    dptr dA = 0, dB = 0, dTab = 0, dEnt = 0, dEps = 0;
+    dptr dHi = 0, dPmax = 0, dCnt = 0, dStage = 0, dSurvIds = 0, dSurvVal = 0, dSurvN = 0;
+    Fn f_p1 = nullptr, f_flt = nullptr, f_fltd = nullptr, f_gat = nullptr, f_p2 = nullptr, f_mv = nullptr, f_fin = nullptr, f_find = nullptr;
+};
+
+static SplitHead* g_sh_fns_holder = nullptr;
+static Fn g_sh_p1 = nullptr, g_sh_flt = nullptr, g_sh_fltd = nullptr, g_sh_gat = nullptr, g_sh_p2 = nullptr, g_sh_mv = nullptr, g_sh_fin = nullptr, g_sh_find = nullptr;
+static void sh_compile() {
+    if (g_sh_p1) return;
+    Module* m = compile("split_head", SPLIT_HEAD_SRC, {strf("R1=%d", kShR1), strf("RU1=%d", kShRU1)});
+    g_sh_p1 = function(m, "sh_pass1");
+    g_sh_flt = function(m, "sh_filter");
+    g_sh_fltd = function(m, "sh_filter_dyn");
+    g_sh_gat = function(m, "sh_gather");
+    g_sh_p2 = function(m, "sh_pass2");
+    g_sh_mv = function(m, "sh_mv");
+    g_sh_fin = function(m, "sh_finalize");
+    g_sh_find = function(m, "sh_finalize_dyn");
+    (void)g_sh_fns_holder;
+}
+
+SplitHead* split_head_upload(const HostMat& h) {
+    if (h.kind != MatKind::BF16 || h.rows < 1 || h.cols < 32 || (h.cols % 32) != 0) return nullptr;
+    const int rows = h.rows, cols = h.cols, nb = cols / 32;
+    if (nb > 1024) return nullptr;
+    const int rb_a = ((cols + nb) + 15) & ~15;
+    const int rb_b = ((cols / 2) + 15) & ~15;
+    const u16* w = (const u16*)h.w.data();
+    const double max_exc = linear_tune.p12_max_exc * (double)rows * (double)cols;
+    const int nt = host_threads();
+    std::vector<u8> A((size_t)rows * rb_a, 0), B((size_t)rows * rb_b, 0);
+    std::vector<f32> eps_row((size_t)rows, 0.0f);
+    std::vector<u32> cnt((size_t)rows, 0), rowptr((size_t)rows + 1, 0);
+    std::vector<std::vector<u32>> tent((size_t)nt);
+    std::vector<char> over((size_t)nt, 0);
+    par_ranges(rows, nt, [&](int ti, int r0, int r1) {
+        auto& ent_t = tent[(size_t)ti];
+        for (int r = r0; r < r1; r++) {
+            const u16* q = w + (size_t)r * cols;
+            u8* ra = A.data() + (size_t)r * rb_a;
+            u8* rb = B.data() + (size_t)r * rb_b;
+            u8* re = ra + cols;
+            u32 nx = 0;
+            double err2 = 0.0, w2 = 0.0;
+            bool nonfin = false;
+            for (int j = 0; j < nb; j++) {
+                int e[32], emax = 0;
+                for (int k = 0; k < 32; k++) {
+                    const u16 qk = q[32 * j + k];
+                    e[k] = (qk >> 7) & 0xFF;
+                    if (e[k] == 255) { e[k] = 0; nonfin = true; }
+                    if (e[k] > emax) emax = e[k];
+                }
+                int E = emax;
+                if (emax > 0) {
+                    bool narrow = true;
+                    for (int k = 0; k < 32; k++) narrow &= !(e[k] != 0 && e[k] < emax - 14);
+                    if (!narrow) {
+                        int best = -1;
+                        for (int i = 0; i < 32; i++) {
+                            if (!e[i]) continue;
+                            int n = 0;
+                            for (int k = 0; k < 32; k++) n += e[k] != 0 && e[k] <= e[i] && e[k] >= e[i] - 14;
+                            if (n > best || (n == best && e[i] > E)) { best = n; E = e[i]; }
+                        }
+                    }
+                }
+                re[j] = (u8)E;
+                const u32 Eb = (u32)E << 23;
+                for (int k = 0; k < 32; k++) {
+                    const int col = 32 * j + k;
+                    const u16 qk = q[col];
+                    const u32 tb = (u32)qk << 16;
+                    f32 wt;
+                    memcpy(&wt, &tb, 4);
+                    if (!std::isfinite(wt)) nonfin = true;
+                    else w2 += (double)wt * (double)wt;
+                    const int d = E - e[k];
+                    u8 cbyte = 0x78, fn = 0;
+                    f32 wc = 0.0f;
+                    if (e[k] != 0 && d >= 0 && d <= 14) {
+                        cbyte = (u8)(((qk >> 8) & 0x80) | ((d & 15) << 3) | ((qk >> 4) & 7));
+                        fn = (u8)(qk & 0x0F);
+                        const u32 cb = (((u32)cbyte & 0x80u) << 24) + Eb - (((u32)cbyte & 0x78u) << 20) + ((((u32)cbyte & 0x07u) << 20) | 0x00080000u);
+                        memcpy(&wc, &cb, 4);
+                    } else {
+                        ent_t.push_back(((u32)col << 16) | qk);
+                        nx++;
+                    }
+                    ra[col] = cbyte;
+                    if ((k & 1) == 0) rb[col >> 1] = fn;
+                    else rb[col >> 1] |= (u8)(fn << 4);
+                    if (!nonfin) {
+                        const double df = (double)wt - (double)wc;
+                        err2 += df * df;
+                    }
+                }
+            }
+            cnt[(size_t)r] = nx;
+            eps_row[(size_t)r] = nonfin ? INFINITY : (f32)(std::sqrt(err2) * 1.001 + 5e-4 * std::sqrt(w2) + 1e-6);
+        }
+        (void)over;
+    });
+    std::vector<u32> ent;
+    size_t total_exc = 0;
+    for (int r = 0; r < rows; r++) { rowptr[(size_t)r + 1] = rowptr[(size_t)r] + cnt[(size_t)r]; total_exc += cnt[(size_t)r]; }
+    if ((double)total_exc > max_exc || total_exc >= ((size_t)1 << 32)) return nullptr;
+    ent.reserve(total_exc);
+    for (auto& v : tent) ent.insert(ent.end(), v.begin(), v.end());
+    if (rowptr[(size_t)rows] != ent.size()) die("split_head_upload: exception count mismatch");
+    // Host bit-exact verification
+    std::vector<char> bad((size_t)nt, 0);
+    std::vector<std::string> msg((size_t)nt);
+    par_ranges(rows, nt, [&](int ti, int r0, int r1) {
+        for (int r = r0; r < r1; r++) {
+            const u16* q = w + (size_t)r * cols;
+            const u8* ra = A.data() + (size_t)r * rb_a;
+            const u8* rb = B.data() + (size_t)r * rb_b;
+            const u8* re = ra + cols;
+            u32 p = rowptr[(size_t)r], pe = rowptr[(size_t)r + 1];
+            for (int col = 0; col < cols; col++) {
+                const u32 cbyte = ra[col];
+                const u32 Eb = (u32)re[col >> 5] << 23;
+                if ((cbyte & 0x78u) == 0x78u) {
+                    if (p >= pe || (int)(ent[p] >> 16) != col || (u16)ent[p] != q[col]) {
+                        msg[(size_t)ti] = strf("row %d col %d exception mismatch", r, col);
+                        bad[(size_t)ti] = 1;
+                        return;
+                    }
+                    p++;
+                } else {
+                    const u32 fn = (rb[col >> 1] >> ((col & 1) * 4)) & 15u;
+                    const u32 bits = ((cbyte & 0x80u) << 24) + Eb - ((cbyte & 0x78u) << 20) + ((cbyte & 0x07u) << 20) + (fn << 16);
+                    if (bits != ((u32)q[col] << 16)) {
+                        msg[(size_t)ti] = strf("row %d col %d decode mismatch: 0x%08x vs 0x%04x", r, col, bits, q[col]);
+                        bad[(size_t)ti] = 1;
+                        return;
+                    }
+                }
+            }
+            if (p != pe) { msg[(size_t)ti] = strf("row %d leftover exceptions", r); bad[(size_t)ti] = 1; return; }
+        }
+    });
+    for (int ti = 0; ti < nt; ti++) if (bad[(size_t)ti]) die("split_head_upload: %s", msg[(size_t)ti].c_str());
+
+    sh_compile();
+    SplitHead* sh = new SplitHead;
+    sh->rows = rows; sh->cols = cols; sh->nb = nb; sh->rb_a = rb_a; sh->rb_b = rb_b;
+    sh->T = (u32)((nb + 31) / 32 * 32);
+    sh->grid1 = (u32)((rows + kShR1 - 1) / kShR1);
+    sh->gridf = (u32)((rows + kShChunk - 1) / kShChunk);
+    sh->n_exc = total_exc;
+    sh->dA = alloc(A.size() + 64);
+    sh->dB = alloc(B.size() + 64);
+    upload(sh->dA, A.data(), A.size());
+    upload(sh->dB, B.data(), B.size());
+    const size_t tbytes = 4 * ((size_t)rows + 1 + total_exc);
+    sh->dTab = alloc(tbytes + 64);
+    upload(sh->dTab, rowptr.data(), 4 * ((size_t)rows + 1));
+    if (!ent.empty()) {
+        sh->dEnt = sh->dTab + 4 * ((size_t)rows + 1);
+        upload(sh->dEnt, ent.data(), 4 * ent.size());
+    }
+    sh->dEps = alloc((size_t)rows * 4);
+    upload(sh->dEps, eps_row.data(), (size_t)rows * 4);
+    sh->dHi = alloc((size_t)rows * 4);
+    sh->dPmax = alloc((size_t)sh->grid1 * 4);
+    sh->dCnt = alloc((size_t)sh->gridf * 4);
+    sh->dStage = alloc((size_t)sh->gridf * kShChunk * 4);
+    sh->dSurvIds = alloc((size_t)kShMaxSurv * 4);
+    sh->dSurvVal = alloc((size_t)kShMaxSurv * 4);
+    sh->dSurvN = alloc(16);
+    sh->f_p1 = g_sh_p1; sh->f_flt = g_sh_flt; sh->f_fltd = g_sh_fltd; sh->f_gat = g_sh_gat;
+    sh->f_p2 = g_sh_p2; sh->f_mv = g_sh_mv; sh->f_fin = g_sh_fin; sh->f_find = g_sh_find;
+    return sh;
+}
+
+void split_head_release(SplitHead* sh) {
+    if (!sh) return;
+    for (dptr p : {sh->dA, sh->dB, sh->dTab, sh->dEps, sh->dHi, sh->dPmax, sh->dCnt, sh->dStage, sh->dSurvIds, sh->dSurvVal, sh->dSurvN})
+        if (p) release(p);
+    delete sh;
+}
+int split_head_rows(const SplitHead* sh) { return sh->rows; }
+int split_head_cols(const SplitHead* sh) { return sh->cols; }
+
+void split_head_mv(const SplitHead* sh, dptr x, dptr y) {
+    if (!sh || !x || !y) die("split_head_mv: null pointer");
+    if (x & 15) die("split_head_mv: x not 16-byte aligned");
+    dptr xp = sh->n_exc ? sh->dTab : 0;
+    const u32 nw = sh->T / 32;
+    const u32 shmem = 4u * (u32)kShR1 * nw;
+    void* args[] = {(void*)&sh->dA, (void*)&sh->dB, &xp, (void*)&sh->dEnt, &x, &y,
+                    (void*)&sh->rows, (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a, (void*)&sh->rb_b};
+    launch(sh->f_mv, sh->grid1, 1, 1, sh->T, 1, 1, shmem, args);
+}
+
+void split_head_cands(const SplitHead* sh, dptr x, f32 delta, dptr out, int cap) {
+    if (!sh || !x || !out) die("split_head_cands: null pointer");
+    if (x & 15) die("split_head_cands: x not 16-byte aligned");
+    const u32 nw = sh->T / 32;
+    const u32 shmem1 = 4u * ((u32)kShR1 + 1u) * nw;
+    const u32 shmem2 = 4u * nw;
+    int g1 = (int)sh->grid1, gf = (int)sh->gridf;
+    dptr xp = sh->n_exc ? sh->dTab : 0;
+    void* a1[] = {(void*)&sh->dA, (void*)&sh->dEps, &x, (void*)&sh->dHi, (void*)&sh->dPmax,
+                  (void*)&sh->rows, (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a};
+    launch(sh->f_p1, sh->grid1, 1, 1, sh->T, 1, 1, shmem1, a1);
+    void* af[] = {(void*)&sh->dHi, (void*)&sh->rows, (void*)&sh->dPmax, &g1, &delta, (void*)&sh->dCnt, (void*)&sh->dStage};
+    launch(sh->f_flt, sh->gridf, 1, 1, 256u, 1, 1, 0, af);
+    void* ag[] = {(void*)&sh->dCnt, &gf, (void*)&sh->dStage, (void*)&sh->dSurvIds, (void*)&sh->dSurvN};
+    launch(sh->f_gat, sh->gridf, 1, 1, 256u, 1, 1, 0, ag);
+    void* a2[] = {(void*)&sh->dA, (void*)&sh->dB, &xp, (void*)&sh->dEnt, &x, (void*)&sh->dSurvIds, (void*)&sh->dSurvN, (void*)&sh->dSurvVal,
+                  (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a, (void*)&sh->rb_b};
+    launch(sh->f_p2, 256u, 1, 1, sh->T, 1, 1, shmem2, a2);
+    void* a3[] = {(void*)&sh->dSurvIds, (void*)&sh->dSurvVal, (void*)&sh->dSurvN, &delta, &out, &cap};
+    launch(sh->f_fin, 1u, 1, 1, 256u, 1, 1, 0, a3);
+}
+
+void split_head_cands_dyn(const SplitHead* sh, dptr x, dptr delta_dev, dptr out, int cap) {
+    if (!sh || !x || !delta_dev || !out) die("split_head_cands_dyn: null pointer");
+    if (x & 15) die("split_head_cands_dyn: x not 16-byte aligned");
+    const u32 nw = sh->T / 32;
+    const u32 shmem1 = 4u * ((u32)kShR1 + 1u) * nw;
+    const u32 shmem2 = 4u * nw;
+    int g1 = (int)sh->grid1, gf = (int)sh->gridf;
+    dptr xp = sh->n_exc ? sh->dTab : 0;
+    void* a1[] = {(void*)&sh->dA, (void*)&sh->dEps, &x, (void*)&sh->dHi, (void*)&sh->dPmax,
+                  (void*)&sh->rows, (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a};
+    launch(sh->f_p1, sh->grid1, 1, 1, sh->T, 1, 1, shmem1, a1);
+    void* af[] = {(void*)&sh->dHi, (void*)&sh->rows, (void*)&sh->dPmax, &g1, &delta_dev, (void*)&sh->dCnt, (void*)&sh->dStage};
+    launch(sh->f_fltd, sh->gridf, 1, 1, 256u, 1, 1, 0, af);
+    void* ag[] = {(void*)&sh->dCnt, &gf, (void*)&sh->dStage, (void*)&sh->dSurvIds, (void*)&sh->dSurvN};
+    launch(sh->f_gat, sh->gridf, 1, 1, 256u, 1, 1, 0, ag);
+    void* a2[] = {(void*)&sh->dA, (void*)&sh->dB, &xp, (void*)&sh->dEnt, &x, (void*)&sh->dSurvIds, (void*)&sh->dSurvN, (void*)&sh->dSurvVal,
+                  (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a, (void*)&sh->rb_b};
+    launch(sh->f_p2, 256u, 1, 1, sh->T, 1, 1, shmem2, a2);
+    void* a3[] = {(void*)&sh->dSurvIds, (void*)&sh->dSurvVal, (void*)&sh->dSurvN, &delta_dev, &out, &cap};
+    launch(sh->f_find, 1u, 1, 1, 256u, 1, 1, 0, a3);
+}
+
 } // namespace nc::gpu
