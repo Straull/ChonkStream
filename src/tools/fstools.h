@@ -1,0 +1,42 @@
+// fstools.h - the folder tools (contract B2): fs_list, fs_read, fs_search, fs_write, confined to tools.json folders.
+//
+// A tool path is "<folder>/<relative path>", where <folder> is a folder NAME of tools.json: the model never sees an
+// absolute path. Confinement:
+//   * the relative part is split on '/' and '\'; empty, "." and ".." segments, a ':' (drive letters, alternate data
+//     streams), wildcard and control characters, and segments ending with a dot or a space are refused;
+//   * the object is opened (without FILE_SHARE_DELETE, so it cannot be renamed while in use) and its final path
+//     (GetFinalPathNameByHandle, which resolves junctions, symbolic links, mount points and 8.3 names) must be the
+//     folder's own final path or lie below it; the operation then uses that same handle;
+//   * a new file is created with CREATE_NEW inside a parent directory that passed the same check, so an existing link
+//     can never be followed; overwrite and append open the existing file first and check it before changing a byte;
+//   * fs_write needs "write": true on the folder.
+// A refusal is a tool error with code "path_not_allowed".
+#pragma once
+#include <string>
+#include <string_view>
+
+#include "settings.h"
+#include "tjson.h"
+#include "types.h"
+
+namespace nc::tools {
+
+ToolOut fs_list(const Settings& s, const tj::Value& args);
+ToolOut fs_read(const Settings& s, const tj::Value& args);
+ToolOut fs_search(const Settings& s, const tj::Value& args);
+ToolOut fs_write(const Settings& s, const tj::Value& args);
+
+// Checks a tool path without opening it for an operation (for the approval summary of fs_write). Returns "" when the
+// path is acceptable for `write`, else the refusal. display receives the normalised "<folder>/<rel>".
+std::string fs_check_path(const Settings& s, std::string_view path, bool write, std::string& display);
+
+// Resolves a tool path that names a folder ("<folder>" or "<folder>/<sub>") to its final path (junctions and links
+// resolved, inside the tools.json folder). root_final receives the final path of the tools.json folder itself.
+// Returns "" on success, else the refusal (starting with "path_not_allowed" when it is a confinement refusal).
+std::string fs_resolve_dir(const Settings& s, std::string_view path, std::wstring& dir_final, std::wstring& root_final,
+                           std::string& display);
+
+// Simple wildcard match on a file name (* and ?), case-insensitive (ASCII).
+bool glob_match(std::string_view pattern, std::string_view name);
+
+} // namespace nc::tools
