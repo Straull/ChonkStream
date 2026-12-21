@@ -1,0 +1,136 @@
+// register.cpp - the routes of the capabilities lane (contract B3, B4), registered through hooks.h.
+//
+//   GET  /api/tools                       the enabled tools as OpenAI tool objects (sorted by name) + meta
+//   GET  /api/tools/settings              tools.json
+//   PUT  /api/tools/settings              replace it (the whole object; folders must exist)
+//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id"} -> done | needs_approval
+//   GET  /api/tools/approvals             pending approvals
+//   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"deny"}
+//   GET  /api/tools/audit?limit=100       latest audit lines first
+#include "register.h"
+
+#include <cctype>
+#include <cstdlib>
+
+#include "../server/hooks.h"
+#include "settings.h"
+#include "tjson.h"
+#include "toolbox.h"
+
+namespace nc::caps {
+
+void set_data_dir(const std::string& dir) { tools::set_data_dir(dir); }
+void set_tools(bool on) { tools::set_tools_switch(on); }
+
+namespace {
+
+using hooks::HttpCall;
+using hooks::HttpReply;
+
+void json_reply(HttpReply& r, int status, std::string body) {
+    r.status = status;
+    r.content_type = "application/json";
+    r.body = std::move(body);
+    r.headers.push_back({"Cache-Control", "no-store"});
+}
+bool method_not_allowed(HttpReply& r, const char* allow) {
+    r = hooks::error_reply(405, std::string("method not allowed (allowed: ") + allow + ")");
+    r.headers.push_back({"Allow", allow});
+    return true;
+}
+bool is_get(const HttpCall& c) { return c.method == "GET" || c.method == "HEAD"; }
+std::string query_param(const std::string& q, const std::string& key) {
+    size_t p = 0;
+    while (p <= q.size()) {
+        size_t e = q.find('&', p);
+        if (e == std::string::npos) e = q.size();
+        std::string kv = q.substr(p, e - p);
+        size_t eq = kv.find('=');
+        if (kv.substr(0, eq) == key) return eq == std::string::npos ? "" : kv.substr(eq + 1);
+        p = e + 1;
+    }
+    return "";
+}
+bool valid_id(const std::string& s, size_t max) {
+    if (s.empty() || s.size() > max) return false;
+    for (char c : s) if (!(isalnum((unsigned char)c) || c == '_' || c == '-')) return false;
+    return true;
+}
+
+bool tools_route(const HttpCall& c, HttpReply& r) {
+    const std::string& p = c.path;
+    if (p == "/api/tools") {
+        if (!is_get(c)) return method_not_allowed(r, "GET");
+        json_reply(r, 200, tools::tools_list_json());
+        return true;
+    }
+    if (p == "/api/tools/settings") {
+        if (is_get(c)) {
+            std::string le = tools::load_error();
+            if (!le.empty()) { r = hooks::error_reply(500, le + " (store valid settings with PUT /api/tools/settings)", "invalid_settings"); return true; }
+            json_reply(r, 200, tools::settings_get().to_json().dump());
+            return true;
+        }
+        if (c.method != "PUT") return method_not_allowed(r, "GET, PUT");
+        tj::Value j;
+        std::string err;
+        if (!tj::parse(c.body, j, err)) { r = hooks::error_reply(400, "malformed JSON body: " + err, "invalid_json"); return true; }
+        tools::Settings st;
+        if (!tools::settings_put(j, st, err)) { r = hooks::error_reply(err == "cannot write tools.json" ? 500 : 400, err); return true; }
+        json_reply(r, 200, st.to_json().dump());
+        return true;
+    }
+    if (p == "/api/tools/call") {
+        if (c.method != "POST") return method_not_allowed(r, "POST");
+        tj::Value j;
+        std::string err;
+        if (!tj::parse(c.body, j, err) || !j.is_obj()) { r = hooks::error_reply(400, "the body must be a JSON object", "invalid_json"); return true; }
+        const tj::Value* name = j.get("name");
+        if (!name || !name->is_str() || name->s.empty() || name->s.size() > 128) {
+            r = hooks::error_reply(400, "\"name\" must be a tool name"); return true;
+        }
+        std::string args;
+        if (const tj::Value* a = j.get("arguments"); a && !a->is_null()) {
+            if (a->is_str()) args = a->s;
+            else if (a->is_obj()) args = a->dump();
+            else { r = hooks::error_reply(400, "\"arguments\" must be a JSON string"); return true; }
+        }
+        std::string call_id = j.str_or("call_id", "");
+        if (!call_id.empty() && !valid_id(call_id, 64)) { r = hooks::error_reply(400, "\"call_id\" must match ^[A-Za-z0-9_-]{1,64}$"); return true; }
+        std::string conv = j.str_or("conversation_id", "");
+        if (conv.size() > 128) { r = hooks::error_reply(400, "\"conversation_id\" is too long"); return true; }
+        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv));
+        return true;
+    }
+    if (p == "/api/tools/approvals") {
+        if (!is_get(c)) return method_not_allowed(r, "GET");
+        json_reply(r, 200, tools::approvals_json());
+        return true;
+    }
+    if (p.rfind("/api/tools/approvals/", 0) == 0) {
+        std::string id = p.substr(21);
+        if (c.method != "POST") return method_not_allowed(r, "POST");
+        if (!valid_id(id, 64)) { r = hooks::error_reply(404, "no pending approval with this id", "approval_not_found"); return true; }
+        tj::Value j;
+        std::string err;
+        if (!tj::parse(c.body, j, err) || !j.is_obj()) { r = hooks::error_reply(400, "the body must be a JSON object", "invalid_json"); return true; }
+        int status = 200;
+        std::string body = tools::approval_decide(id, j.str_or("decision", ""), status);
+        json_reply(r, status, body);
+        return true;
+    }
+    if (p == "/api/tools/audit") {
+        if (!is_get(c)) return method_not_allowed(r, "GET");
+        std::string l = query_param(c.query, "limit");
+        int limit = l.empty() ? 100 : atoi(l.c_str());
+        json_reply(r, 200, tools::audit_json(limit <= 0 ? 100 : limit));
+        return true;
+    }
+    return false;
+}
+
+const bool registered_tools = hooks::add_route("/api/tools", tools_route);
+const bool registered_feature = hooks::add_feature("tools", [] { return tools::tools_switch() && tools::settings_get().enabled; });
+
+} // namespace
+} // namespace nc::caps
