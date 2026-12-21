@@ -1,0 +1,98 @@
+# Contributing to ChonkStream
+
+Thank you for helping. ChonkStream is a small project with one promise above all others: **with the default options
+the engine generates exactly the tokens it generated before**. Most of this page is about keeping that promise.
+
+## Building
+
+You need Windows 10/11 x64 and PowerShell. Nothing is installed system-wide.
+
+```powershell
+# once: the toolchain (llvm-mingw, NVRTC and a Python venv with numpy) in a folder with a SHORT path
+powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc
+
+# every new PowerShell window
+Set-ExecutionPolicy -Scope Process Bypass
+$env:NC_TC = 'C:\nc-tc'
+. .\env.ps1
+
+& .\build.ps1 nc                 # build\nc.exe
+& .\build.ps1 nc t_tok t_server  # the named programs
+& .\build.ps1 list               # every target
+& .\build.ps1 check              # builds and runs every test that needs neither the model nor a generated file
+```
+
+`build.ps1` compiles each source once into `build\obj` and only recompiles what changed. `-Jobs N` sets how many
+compilations run at the same time (default 2). The default target is x86-64-v3 (AVX2) with AVX-512 chosen at run time;
+`$env:NC_MARCH = 'znver5'` or `'native'` before `. .\env.ps1` gives a host-tuned build.
+
+## Tests
+
+Every test program in `tests\` ends with a pass line (`ALL: PASS` or a count of failed checks that must be 0) and exit
+code 0. [docs/CORRECTNESS.md](docs/CORRECTNESS.md#test-programs) has the full table. In short:
+
+| Needs | Tests | Run by CI |
+|---|---|---|
+| Nothing but the toolchain (CPU only) | `t_tok`, `t_npzw` (+ `tests\t_npzw.py`), `t_server`, `t_vision`, `t_workspace`, `t_load --no-real`, `t_placement`, `t_avx2`, `t_compact --no-real`, `t_cpucheck`, `xf_expfile2 selftest`, `python ref\ncref.py --selftest`, `tests\test_relay.py` against `tests\mock_engine.py` | yes |
+| An NVIDIA GPU, no model | `t_base`, `t_stream`, `t_attnb`, `t_attn`, `t_gdp`, `t_gemm`, `t_ffn1`, `t_head2`, `t_engine` (tiny synthetic checkpoints against the numpy reference), `t_session`, `t_belladv`, `t_earlyadv` | no: run them yourself |
+| The real model and / or the expert files | `t_load` (all parts), `t_canon`, `t_tier`, `t_expfile`, `t_cxadv`, ... | no: run them yourself |
+| Generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest`, `t_mtp`, `t_kvadv`, ... | no |
+
+Run GPU tests one at a time: two of them at once can exhaust the VRAM of a card that also drives the display.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`, on GitHub-hosted Windows runners only.
+It has no GPU and no model weights, so it covers the first row of the table above, plus:
+
+- every `*.ps1` file must parse and every `*.py` file must compile;
+- every option printed by `nc help` must be described in [docs/USAGE.md](docs/USAGE.md). Options that were
+  undocumented when the check was introduced are listed in `.github/undocumented-options.txt`; that list may only
+  shrink. If you add an option, document it.
+
+A green CI run says nothing about the GPU path or about generated tokens. That part is on you, as below.
+
+## The exactness rule
+
+A change to anything that computes or samples tokens (kernels, the order of a sum, a rounding, the sampler, the
+tokenizer, the chat template, the default of an option) must:
+
+1. leave the tokens of the default options unchanged. Check it on the real model: generate 500 tokens of a fixed
+   prompt with a fixed seed (`nc run ... --seed N --effort high`) before and after your change and compare the token
+   ids (or their hash) - they must be identical. Do this for at least one code prompt and one maths prompt.
+2. put any NEW behaviour that changes tokens behind an explicit, opt-in option (default off).
+3. be described in [docs/CORRECTNESS.md](docs/CORRECTNESS.md): what changes, why the result is still correct, how it
+   was checked (against `ref\ncref.py`, a test program, or both).
+
+Pull requests that change generated tokens by default are not merged, however good the speed-up. If you cannot run the
+real model, say so in the pull request: a maintainer will run the reference check, and it may take a while.
+
+## Reporting a divergence
+
+A divergence is the engine producing different tokens than it should: different tokens for the same binary, prompt,
+options and seed (between runs, memory settings, placements or versions), or a clear disagreement with the numpy
+reference `ref\ncref.py`. Use the **Divergence report** issue form and include:
+
+- the exact command line (all options, the seed) and the prompt file, or the token ids;
+- the version: the name of the release zip, or the commit of your own build (`git rev-parse HEAD`) and its `NC_MARCH`;
+- the first position where the token ids differ, and the two id sequences;
+- the output of `doctor.ps1 -Quick` (processor, GPU, driver, RAM).
+
+## Pull requests
+
+- Keep a pull request to one subject. Describe what it changes and how you checked it.
+- Code comments and documents are in English.
+- Everything stays local: no telemetry, no network access the user did not ask for, servers bind to 127.0.0.1 by
+  default. Pull requests that add a third-party library need a very good reason; a small own implementation is
+  preferred.
+- The pull-request template asks whether your change alters any generated token. Answer it honestly.
+
+## A note on AI assistance
+
+ChonkStream is written with the help of AI coding assistants. Contributions made with such tools are welcome on the
+same terms as any other: you are the author, you have read the change, built it and tested it, and you can explain
+it. Please say in the pull request which checks you ran yourself.
+
+## Licence
+
+By contributing you agree that your contribution is released under the project's licence (see [LICENSE](LICENSE)).

@@ -1,0 +1,57 @@
+name: Hardware report
+description: Tell us how ChonkStream runs (or does not run) on your machine. Speed numbers on new hardware are welcome.
+labels: ["hardware"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Name of the release zip, or the commit of your own build and its NC_MARCH.
+    validations:
+      required: true
+  - type: input
+    id: cpu
+    attributes:
+      label: Processor
+      placeholder: e.g. 16 cores, AVX-512
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, VRAM and driver version
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: RAM (total) and the --ram-gb you used
+    validations:
+      required: true
+  - type: input
+    id: disk
+    attributes:
+      label: Disk holding the model and the expert files
+      placeholder: e.g. PCIe 4.0 NVMe SSD
+  - type: dropdown
+    id: works
+    attributes:
+      label: Does it work?
+      options:
+        - "Yes"
+        - "Yes, but slowly"
+        - "No (please also open a bug report)"
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Speed
+      description: Tokens per second of generation and of prompt ingestion, the prompt length, and the command line.
+      render: text
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor.ps1 -Quick
+      description: Output of "powershell -ExecutionPolicy Bypass -File doctor.ps1 -Quick".
+      render: text

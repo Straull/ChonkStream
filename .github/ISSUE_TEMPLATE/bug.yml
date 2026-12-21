@@ -1,0 +1,44 @@
+name: Bug report
+description: Something does not work (crash, error message, wrong behaviour of the server, the page or the installer).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Different tokens than expected (between runs, versions or settings, or against the numpy reference) is a
+        **Divergence report**, not a bug report. A security problem goes through private reporting (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Name of the release zip, or the commit of your own build (git rev-parse HEAD).
+      placeholder: ChonkStream-v1.1.0-win-x64.zip
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command line
+      description: The exact command (nc.exe and all its options, or start.ps1 / install.ps1 and their options).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Output
+      description: The last lines printed by the engine (or the installer), including any "fatal:" line. Remove anything private.
+      render: text
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor.ps1 -Quick
+      description: Output of "powershell -ExecutionPolicy Bypass -File doctor.ps1 -Quick" (processor, GPU, driver, RAM).
+      render: text
