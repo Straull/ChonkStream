@@ -931,6 +931,7 @@ bool ApiServer::Impl::read_json_body(http::Request& rq, http::Exchange& ex, Json
 
 // ---- hook routes (hooks.h): after the Host and key checks; the body of a POST / PUT is checked JSON ("{}" if empty)
 void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex) {
+    if (rq.method != "GET" && rq.method != "HEAD" && !same_origin(rq, ex)) return;      // tools, MCP, prompts: never from another web site
     hooks::HttpCall c;
     c.method = rq.method;
     c.path = rq.path;
@@ -954,8 +955,9 @@ void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, htt
     }
     if (!mine) return send_error(ex, 404, "unknown route " + api_utf8_sanitize(rq.path.substr(0, 200)), "", "not_found");
     std::vector<http::Header> hd;
-    for (auto& h : r.headers) hd.push_back({h.first, h.second});
-    if (r.content_type == "application/json") hd.push_back({"Cache-Control", "no-store"});
+    bool cc = false;
+    for (auto& h : r.headers) { hd.push_back({h.first, h.second}); cc = cc || http::iequals(h.first, "cache-control"); }
+    if (!cc && r.content_type == "application/json") hd.push_back({"Cache-Control", "no-store"});
     ex.respond(r.status, r.content_type, r.body, hd);
 }
 

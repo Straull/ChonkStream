@@ -93,6 +93,15 @@ static bool secure_random(void* p, size_t n) {
     return fn(nullptr, (unsigned char*)p, (ULONG)n, 0x00000002 /*BCRYPT_USE_SYSTEM_PREFERRED_RNG*/) == 0;
 }
 
+std::string random_hex(size_t bytes) {
+    std::vector<unsigned char> r(bytes);
+    if (!bytes || !secure_random(r.data(), bytes)) return {};
+    static const char* hx = "0123456789abcdef";
+    std::string o;
+    for (unsigned char c : r) { o += hx[c >> 4]; o += hx[c & 15]; }
+    return o;
+}
+
 // ================================================================================================ addresses
 bool IpAddr::operator==(const IpAddr& o) const { return v6 == o.v6 && memcmp(b, o.b, v6 ? 16 : 4) == 0; }
 
@@ -769,6 +778,8 @@ bool Egress::address_ok(const IpAddr& a, std::string& why) const {
     if (!cls) return true;
     for (const auto& t : policy_.test_allow_addresses)
         if (t == a) return true;
+    for (const auto& t : policy_.configured_addresses)
+        if (t == a) return true;
     why = std::string("address refused (") + cls + ")";
     return false;
 }
@@ -1076,6 +1087,10 @@ const char* kHopHeaders[] = {"proxy-connection", "proxy-authorization", "connect
 // ================================================================================================ proxy core
 // One engine for both uses: the PUBLIC proxy (token per client, policy decisions, ledger) and the PRIVATE tunnel of
 // one fetch (connections from this process only, exactly the host and port the fetch approved for the current hop).
+// WinHTTP never sends a request for 127.0.0.1 through a proxy, whatever its bypass list says, so it would leave the
+// tunnel. A fetch of a loopback address therefore names this host, which the tunnel reads as the approved address.
+static const char* const kLoopbackAlias = "loopback.nc-egress.invalid";
+
 struct ProxyCore {
     Egress& eg;
     bool internal = false;
@@ -1095,6 +1110,7 @@ struct ProxyCore {
     std::string exp_host;
     int exp_port = 0;
     bool exp_tunnel = false;
+    bool exp_alias = false;                // the request names kLoopbackAlias and means exp_host
     uint64_t deadline = 0;
     uint64_t cap_in = 0;
     std::atomic<uint64_t> wire_in{0}, wire_out{0};
@@ -1240,6 +1256,13 @@ struct ProxyCore {
             if (!starts_with_ci(h.target, "http://")) {
                 refuse(c, 400, starts_with_ci(h.target, "https://") ? "use CONNECT for https" : "absolute http:// URL or CONNECT required", dl_head);
                 return;
+            }
+            if (internal) {
+                std::lock_guard<std::mutex> lk(mu);
+                const std::string pre = std::string("http://") + kLoopbackAlias;
+                char next = h.target.size() > pre.size() ? h.target[pre.size()] : '/';
+                if (exp_alias && starts_with_ci(h.target, pre) && (next == ':' || next == '/'))
+                    h.target = "http://" + (exp_host.find(':') != std::string::npos ? "[" + exp_host + "]" : exp_host) + h.target.substr(pre.size());
             }
             if (!parse_url(h.target, u, why)) { log(cl, h.method, "http", "", 0, "", 0, 0, 0, false, why, "refused", {}); refuse(c, 403, why, dl_head); return; }
             host = u.host;
@@ -1449,9 +1472,28 @@ FetchResult Egress::fetch(const FetchRequest& req) {
     if (!W.ok) return fail("WinHTTP is not available");
     std::string method = req.method.empty() ? "GET" : req.method;
     for (auto& ch : method) ch = (char)std::toupper((unsigned char)ch);
-    if (method != "GET" && method != "HEAD" && method != "POST") return fail("method not allowed (GET, HEAD or POST)");
+    bool method_ok = method == "GET" || method == "HEAD" || method == "POST" || (req.configured_endpoint && method == "DELETE");
+    if (!method_ok) return fail("method not allowed (GET, HEAD or POST)");
     std::string body = method == "POST" ? req.body : std::string();
     if (body.size() > limits_.max_request_body) return fail("request body too large");
+    // extra headers: tokens only, no line breaks, nothing that changes the framing, the target or the credentials
+    std::wstring extra_hdrs;
+    std::string body_type = req.content_type;
+    bool have_accept = false;
+    for (const auto& [k, val] : req.headers) {
+        if (k.empty() || k.size() > 64 || val.size() > 8192) return fail("invalid request header");
+        for (char ch : k)
+            if (!(std::isalnum((unsigned char)ch) || ch == '-' || ch == '_')) return fail("invalid request header name");
+        for (unsigned char ch : val)
+            if (ch == '\r' || ch == '\n' || ch == 0) return fail("a request header contains a line break");
+        std::string lk = lower(k);
+        if (lk == "host" || lk == "content-length" || lk == "transfer-encoding" || lk == "connection" || lk == "cookie" ||
+            lk == "upgrade" || lk == "te" || lk.rfind("proxy-", 0) == 0)
+            return fail("request header not allowed: " + k);
+        if (lk == "content-type") { body_type = val; continue; }
+        if (lk == "accept") have_accept = true;
+        extra_hdrs += widen(k) + L": " + widen(val) + L"\r\n";
+    }
 
     Url url;
     std::string why;
@@ -1491,9 +1533,11 @@ FetchResult Egress::fetch(const FetchRequest& req) {
         ask.url = url.str();
         ask.host = url.host;
         ask.port = url.port;
-        ask.warnings = exfil_signals(percent_decode(url.target()) + "\n" + body, req.private_ctx);
-        auto hw = host_signals(url.host, req.private_ctx);
-        ask.warnings.insert(ask.warnings.end(), hw.begin(), hw.end());
+        if (!req.configured_endpoint) {
+            ask.warnings = exfil_signals(percent_decode(url.target()) + "\n" + body, req.private_ctx);
+            auto hw = host_signals(url.host, req.private_ctx);
+            ask.warnings.insert(ask.warnings.end(), hw.begin(), hw.end());
+        }
         Verdict vd;
         if (ask.warnings.empty() && approved_hosts.count(url.host)) vd = {true, "approved"};
         else vd = decide(ask);
@@ -1524,11 +1568,15 @@ FetchResult Egress::fetch(const FetchRequest& req) {
         approved_hosts.insert(url.host);
 
         bool https = url.scheme == "https";
+        const char* cls = url.host_is_ip ? refused_address_class(url.ip) : nullptr;
+        bool loop = cls && !strcmp(cls, "loopback");
+        if (loop && https) { finish("refused"); return fail("https to a loopback address is not supported: use http"); }
         {
             std::lock_guard<std::mutex> lk(tun.mu);
             tun.exp_host = url.host;
             tun.exp_port = url.port;
             tun.exp_tunnel = https;
+            tun.exp_alias = loop;
             tun.deadline = deadline;
             tun.cap_in = limits_.max_wire_bytes;
             tun.refused.clear();
@@ -1548,7 +1596,7 @@ FetchResult Egress::fetch(const FetchRequest& req) {
             return fail(e);
         };
 
-        std::wstring whost = widen(url.host);
+        std::wstring whost = widen(loop ? std::string(kLoopbackAlias) : url.host);
         HInet conn(W.Connect(session.h, whost.c_str(), (INTERNET_PORT)url.port, 0));
         if (!conn.h) return hop_fail("WinHTTP connect failed");
         std::wstring wtarget = widen(url.target()), wmethod = widen(method);
@@ -1566,8 +1614,9 @@ FetchResult Egress::fetch(const FetchRequest& req) {
         int ms = remaining(deadline);
         if (ms == 0) return hop_fail("time limit reached");
         W.SetTimeouts(rq.h, ms, ms, ms, ms);
-        std::wstring hdrs = L"Accept: text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.1\r\n";
-        if (!body.empty()) hdrs += L"Content-Type: " + widen(req.content_type.empty() ? "application/x-www-form-urlencoded" : req.content_type) + L"\r\n";
+        std::wstring hdrs = have_accept ? std::wstring() : L"Accept: text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.1\r\n";
+        hdrs += extra_hdrs;
+        if (!body.empty()) hdrs += L"Content-Type: " + widen(body_type.empty() ? "application/x-www-form-urlencoded" : body_type) + L"\r\n";
         if (!W.SendRequest(rq.h, hdrs.c_str(), (DWORD)-1, body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
                            (DWORD)body.size(), (DWORD)body.size(), 0)) {
             DWORD e = GetLastError();
@@ -1613,9 +1662,19 @@ FetchResult Egress::fetch(const FetchRequest& req) {
             bool known = res.content_encoding == "gzip" || res.content_encoding == "deflate" || res.content_encoding == "x-gzip";
             if (!known || !decompress) return hop_fail("unsupported content encoding: " + res.content_encoding);
         }
-        if (!res.content_type.empty() && !content_type_is_text(res.content_type))
+        if (!req.configured_endpoint && !res.content_type.empty() && !content_type_is_text(res.content_type))
             return hop_fail("content type not allowed: " + std::string(trim(res.content_type.substr(0, res.content_type.find(';')))));
         if (res.content_length > 0 && (uint64_t)res.content_length > limits_.max_wire_bytes) return hop_fail("response larger than the size cap");
+        for (const auto& name : req.want_headers) {
+            std::wstring wn = widen(name);
+            DWORD len = 0;
+            W.QueryHeaders(rq.h, WINHTTP_QUERY_CUSTOM, wn.c_str(), nullptr, &len, WINHTTP_NO_HEADER_INDEX);
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) continue;
+            std::wstring w(len / sizeof(wchar_t) + 1, L'\0');
+            if (!W.QueryHeaders(rq.h, WINHTTP_QUERY_CUSTOM, wn.c_str(), w.data(), &len, WINHTTP_NO_HEADER_INDEX)) continue;
+            res.headers.push_back({name, narrow(w.c_str(), (int)(len / sizeof(wchar_t)))});
+        }
+        if (req.on_head) req.on_head(res);
         if (method != "HEAD") {
             std::vector<char> buf(65536);
             while (true) {
@@ -1630,8 +1689,10 @@ FetchResult Egress::fetch(const FetchRequest& req) {
                 if (decoded_total > limits_.max_decoded_bytes) return hop_fail("decoded body larger than the cap (decompression bomb?)");
                 if (tun.wire_in.load() > limits_.max_wire_bytes) return hop_fail("response larger than the size cap");
                 res.body.append(buf.data(), got);
+                if (req.on_data && !req.on_data(std::string_view(buf.data(), got))) { res.body_truncated = true; break; }
             }
-            if (!tunnel_refusal().empty()) return hop_fail(tunnel_refusal() == "time cap" ? "time limit reached" : "response larger than the size cap");
+            if (!res.body_truncated && !tunnel_refusal().empty())
+                return hop_fail(tunnel_refusal() == "time cap" ? "time limit reached" : "response larger than the size cap");
         }
         if (res.content_type.empty()) {   // no type: accepted as text only without NUL bytes
             if (res.body.find('\0') != std::string::npos) return hop_fail("content type missing and the body is binary");
@@ -1644,6 +1705,28 @@ FetchResult Egress::fetch(const FetchRequest& req) {
         res.ok = true;
         return res;
     }
+}
+
+bool configured_endpoint(const std::string& url0, Policy& out, std::string& why, std::string* fixed_url) {
+    out = Policy();
+    std::string url = url0;
+    // "localhost" is a single-label name (refused by parse_url): read it as 127.0.0.1 for a configured service
+    for (const char* pre : {"http://localhost", "https://localhost"}) {
+        size_t n = strlen(pre);
+        if (url.size() >= n && lower(url.substr(0, n)) == pre && (url.size() == n || strchr(":/?#", url[n])))
+            url = std::string(pre).substr(0, n - 9) + "127.0.0.1" + url.substr(n);
+    }
+    Url u;
+    if (!parse_url(url, u, why)) return false;
+    if (fixed_url) *fixed_url = url;
+    std::vector<IpAddr> addrs;
+    if (u.host_is_ip) addrs.push_back(u.ip);
+    else if (!system_resolve(u.host, addrs, why) || addrs.empty()) { if (why.empty()) why = "cannot resolve " + u.host; return false; }
+    out.allowed_hosts = {u.host};
+    out.ask_other_hosts = false;
+    out.ports = {u.port};
+    for (const auto& a : addrs) if (refused_address_class(a)) out.configured_addresses.push_back(a);
+    return true;
 }
 
 }  // namespace nc::net

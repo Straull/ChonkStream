@@ -18,7 +18,8 @@ namespace nc::caps {
 
 void set_data_dir(const std::string& dir);
 void set_tools(bool on);
-// Starts the MCP servers of <data>\mcp.json when on (each on its own thread; returns at once). Call once.
+// Call once at server start, whatever the value of --mcp: removes the access entries a dead sandbox broker left, then
+// starts the MCP servers of <data>\mcp.json when on (each on its own thread; returns at once).
 void start_mcp(bool on);
 // Ends them (also done by the job objects when the process exits).
 void stop_mcp();

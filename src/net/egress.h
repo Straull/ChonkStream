@@ -37,6 +37,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace nc::net {
@@ -74,6 +75,7 @@ bool parse_url(std::string_view text, Url& out, std::string& why);
 bool resolve_location(const Url& base, std::string_view location, Url& out, std::string& why);
 bool redirect_allowed(const Url& from, const Url& to, std::string& why);   // https -> http refused
 std::string percent_decode(std::string_view s);
+std::string random_hex(size_t bytes);      // from the system's secure generator; "" when it is not available
 
 // ------------------------------------------------------------------------------------------------ resolution
 using ResolveFn = std::function<bool(const std::string& host, std::vector<IpAddr>& out, std::string& why)>;
@@ -146,6 +148,11 @@ struct Policy {
     ApproveFn approve;                        // empty: every question is answered "no"
     std::vector<int> ports = {80, 443};
     ResolveFn resolve;                        // empty: system_resolve
+    // Addresses the USER named in a configuration file (an MCP server URL in mcp.json, the web search provider in
+    // tools.json, nc serve for "nc mcp"), accepted although their class is refused (a service on 127.0.0.1 or on the
+    // LAN). Never filled from text the model wrote. Use with a one-host allow-list, ask_other_hosts = false and the
+    // one port of that service: see configured_endpoint().
+    std::vector<IpAddr> configured_addresses;
     // TEST ONLY. Addresses accepted although their class is refused (the negative tests use 127.0.0.1 servers).
     std::vector<IpAddr> test_allow_addresses;
 };
@@ -156,12 +163,26 @@ struct Limits {
     uint64_t max_request_body = 1ull << 20;
     int timeout_ms = 20000;                     // whole fetch, all hops
 };
+struct FetchResult;
 struct FetchRequest {
     std::string url;
-    std::string method = "GET";                 // GET, HEAD or POST
+    std::string method = "GET";                 // GET, HEAD or POST; DELETE only with configured_endpoint
     std::string body, content_type;             // POST only
     std::string client = "web_fetch", project, conversation;
     const PrivateContext* private_ctx = nullptr;
+    // extra request headers (names are tokens, no line breaks; Host, Content-Length, Transfer-Encoding, Connection,
+    // Cookie and Proxy-* are refused). An "Accept" here replaces the default one.
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::vector<std::string> want_headers;      // response headers to copy into FetchResult::headers
+    // sees each piece of the decoded body as it arrives (server-sent events); false stops reading (the fetch then
+    // ends with ok = true and the body read so far)
+    std::function<bool(std::string_view)> on_data;
+    // called once with the final answer's status, Content-Type and wanted headers, before on_data sees the body
+    std::function<void(const FetchResult&)> on_head;
+    // the request goes to a service the user configured (see Policy::configured_addresses): every content type is
+    // returned, DELETE is allowed, and the exfiltration signals are not checked (the user approved the call that
+    // sends this body, or trusted the tool)
+    bool configured_endpoint = false;
 };
 struct FetchResult {
     bool ok = false;
@@ -173,7 +194,15 @@ struct FetchResult {
     int redirects = 0;
     uint64_t bytes_out = 0, bytes_in = 0;       // wire bytes, all hops
     std::vector<std::string> warnings;          // signals the user approved
+    std::vector<std::pair<std::string, std::string>> headers;   // the wanted response headers that were present
+    bool body_truncated = false;                // on_data stopped the read, or the cap of a configured endpoint
 };
+
+// A policy for one service the user configured by URL (MCP server, search provider, nc serve): only that host and
+// port, no question to anyone, its resolved addresses accepted even when private or loopback ("localhost" is read as
+// 127.0.0.1, and fixed_url receives the URL to request). Returns false with why when the URL is invalid or cannot be
+// resolved.
+bool configured_endpoint(const std::string& url, Policy& out, std::string& why, std::string* fixed_url = nullptr);
 
 // TEST ONLY: called with the port of the private tunnel of each fetch when it starts (lets a test try to use the
 // tunnel from another process). Empty in normal use.

@@ -44,6 +44,7 @@ struct Request {
     std::string fallback = "no";                             // no | auto | only (see docs/next/sandbox.md)
     bool send_stdin = false;                                 // give stdin_data to the command (else it reads end of file)
     std::string stdin_data;
+    std::wstring stdin_file;                                 // when set, stdin_data becomes this file of the scratch folder instead
     bool keep_scratch = false;
     bool log_args = false;
 };
@@ -284,14 +285,15 @@ inline Result run(const Request& q) {
     a += L" --mem-mb " + std::to_wstring(q.mem_mb) + L" --cpu-s " + std::to_wstring(q.cpu_s) + L" --wall-s " +
          std::to_wstring(q.wall_s) + L" --procs " + std::to_wstring(q.procs) + L" --out-max " + std::to_wstring(q.out_max);
     a += L" --fallback " + std::wstring(q.fallback.begin(), q.fallback.end());
-    if (q.send_stdin) a += L" --stdin";
+    if (!q.stdin_file.empty()) a += L" --stdin-file " + quote(q.stdin_file);
+    else if (q.send_stdin) a += L" --stdin";
     if (q.keep_scratch) a += L" --keep-scratch";
     if (q.log_args) a += L" --log-args";
     a += L" -- " + quote(q.program);
     for (auto& x : q.args) a += L" " + quote(x);
     std::wstring broker = q.broker.empty() ? detail::broker_next_to_module() : q.broker;
     std::string out, err;
-    detail::run_broker(broker, a, q.send_stdin ? &q.stdin_data : nullptr, (q.wall_s + 60) * 1000, out, err);
+    detail::run_broker(broker, a, q.send_stdin || !q.stdin_file.empty() ? &q.stdin_data : nullptr, (q.wall_s + 60) * 1000, out, err);
     r.json = out;
     detail::Parser p(out);
     detail::J v = p.value();

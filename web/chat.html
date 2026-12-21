@@ -1264,6 +1264,19 @@ kbd { font-family: var(--mono); font-size: 11.5px; border: 1px solid var(--bd); 
   max-height: 300px; overflow: auto; }
 .msg-wrap.tool .bubble { background: var(--soft); border: 1px dashed var(--bd2); font-size: 12.5px; padding: 7px 11px; }
 .msg-wrap.tool .bubble.bad { border-color: var(--err); }
+/* text from outside: marker, list, strict approval */
+.ut-mark { display: inline-block; max-width: 100%; font-size: 11.5px; line-height: 1.5; color: var(--warn); border: 1px solid var(--warn); border-radius: 6px;
+  padding: 0 7px; margin: 3px 4px 3px 0; overflow-wrap: anywhere; white-space: normal; }
+.ut-list { margin: 3px 0 0; padding-left: 18px; font-size: 12.5px; overflow-wrap: anywhere; }
+.ut-quote { border-left: 3px solid var(--warn); padding: 3px 9px; margin: 6px 0; font-size: 12.5px; }
+.ut-quote pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; margin: 2px 0 0; }
+.ut-links { font-size: 12.5px; margin-top: 6px; }
+.ut-links code { overflow-wrap: anywhere; }
+.ut-links li { margin: 3px 0; }
+.ut-card { border-color: var(--warn); background: var(--soft); }
+#apr-ut { border: 1px solid var(--warn); border-radius: 8px; padding: 8px 11px; max-height: 34vh; overflow: auto; font-size: 13px; }
+#apr-ut[hidden] { display: none; }
+button[hidden] { display: none !important; }      /* the display of .btn would win over the attribute */
 .tl-h { margin: 6px 0 0; font-size: 13.5px; }
 h5.tl-h { font-size: 12.5px; color: var(--mut); }
 .tl-folder { display: grid; grid-template-columns: 1fr 2fr auto auto; gap: 6px; align-items: center; margin: 3px 0; }
@@ -1272,7 +1285,10 @@ h5.tl-h { font-size: 12.5px; color: var(--mut); }
 .tl-table td { border-bottom: 1px solid var(--bd); padding: 3px 6px; vertical-align: top; overflow-wrap: anywhere; }
 .tl-mcp-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; font-size: 12.5px; }
 .pill.mcp-ready { color: var(--ok); border-color: var(--ok); }
-.pill.mcp-failed { color: var(--err); border-color: var(--err); }
+.pill.mcp-failed, .pill.mcp-changed { color: var(--err); border-color: var(--err); }
+.pill.mcp-new { color: var(--warn); border-color: var(--warn); }
+.mcp-review { border: 1px solid var(--warn); border-radius: 8px; padding: 8px 11px; margin: 4px 0; font-size: 12.5px; flex-basis: 100%; min-width: 0; }
+.mcp-review mark { background: rgba(249, 115, 22, 0.35); color: inherit; }
 .unc-wrap { display: flex; flex-direction: column; gap: 6px; }
 .unc-legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px; color: var(--mut); }
 .unc { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 14px; border-radius: 6px; }
@@ -1373,6 +1389,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
         <span class="status-dot" id="h-dot"></span>
         <span id="model-name">ChonkStream</span>
         <span class="pill vision" id="vision-pill" style="display:none;" title="Pixtral native vision encoder active">Vision</span>
+        <button class="btn" id="mcp-wait" hidden>MCP: review needed</button>
       </div>
       <div class="h-spacer"></div>
       <div class="h-controls">
@@ -1899,11 +1916,13 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 </div>
 
 <!-- Stage 4: tool approval -->
-<div class="modal" id="apr-modal" role="alertdialog" aria-modal="true" aria-labelledby="apr-h" aria-describedby="apr-summary">
+<div class="modal" id="apr-modal" role="alertdialog" aria-modal="true" aria-labelledby="apr-h" aria-describedby="apr-ut apr-warn apr-summary">
   <div class="modal-card" style="width:600px;">
     <div class="modal-head"><span id="apr-h">The model wants to use a tool</span></div>
     <div class="modal-body">
       <dl class="kv"><dt>Tool</dt><dd id="apr-tool"></dd><dt>Risk</dt><dd id="apr-risk"></dd></dl>
+      <div id="apr-ut" hidden></div>
+      <div class="msg-note bad" id="apr-warn" hidden></div>
       <pre class="apr-summary no-i18n" id="apr-summary"></pre>
       <details><summary>Arguments as the model wrote them</summary><pre class="tool-args no-i18n" id="apr-args"></pre></details>
       <span class="hint-txt" id="apr-exp"></span>
@@ -1938,6 +1957,8 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
         <h5 class="tl-h">Web access</h5>
         <div class="check-row"><label for="tl-fetch">Let the model fetch web pages (web_fetch)</label><input type="checkbox" id="tl-fetch"></div>
         <div class="field"><label for="tl-hosts">Hosts allowed without asking (one per line)</label><textarea id="tl-hosts" rows="3"></textarea></div>
+        <div class="field" id="tl-phosts-f" hidden><label for="tl-phosts">Hosts allowed only in the project of this conversation (one per line)</label><textarea id="tl-phosts" rows="2"></textarea></div>
+        <span class="hint-txt">An allowed site can receive whatever the model puts in the address it asks for, so keep these lists short. Addresses of this computer and of your local network are always refused.</span>
         <div class="field-row">
           <div class="field"><label for="tl-sprov">Web search provider</label>
             <select id="tl-sprov"><option value="none">None</option><option value="searxng">SearXNG</option><option value="mcp">An MCP tool</option></select></div>
@@ -1945,21 +1966,22 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
           <div class="field" id="tl-stool-f"><label for="tl-stool">MCP tool (server/tool)</label><input id="tl-stool" placeholder="search/web_search"></div>
         </div>
         <h5 class="tl-h">Running programs</h5>
-        <div class="msg-note bad">Programs run with a time and memory limit but WITHOUT network isolation: a script can reach the network. Every run asks you first.</div>
+        <div class="msg-note">Programs run in a sandbox: no network at all (internet, local network, this server), a time and memory limit, and they cannot read your files or change anything unless you allow it below. Without the sandbox program (nc-sandbox.exe) nothing runs. Every run asks you first.</div>
         <div class="check-row"><label for="tl-ps">PowerShell scripts (run_powershell)</label><input type="checkbox" id="tl-ps"></div>
         <div class="check-row"><label for="tl-py">Python code (run_python, if python.exe is on PATH)</label><input type="checkbox" id="tl-py"></div>
+        <div class="check-row"><label for="tl-xread">Programs may read the folders listed above (read only)</label><input type="checkbox" id="tl-xread"></div>
+        <div class="check-row"><label for="tl-xwrite">Programs may write in a temporary folder, deleted after each run</label><input type="checkbox" id="tl-xwrite"></div>
         <div class="field-row">
           <div class="field"><label for="tl-tmo">Time limit (s)</label><input id="tl-tmo" type="number" min="1" step="1"></div>
           <div class="field"><label for="tl-mem">Memory limit (MB)</label><input id="tl-mem" type="number" min="64" step="64"></div>
         </div>
         <h5 class="tl-h">MCP and audit</h5>
-        <div class="field"><label for="tl-trusted">MCP tools that never ask (one name per line, e.g. mcp__files__read)</label><textarea id="tl-trusted" rows="2"></textarea></div>
         <div class="check-row"><label for="tl-auditc">Keep the arguments in the audit log (the log itself is always on)</label><input type="checkbox" id="tl-auditc"></div>
       </div>
       <h4 class="tl-h">Tools offered to the model</h4>
       <div id="tl-list"></div>
       <h4 class="tl-h">MCP servers</h4>
-      <span class="hint-txt">Servers are configured by hand in mcp.json in the data folder and start only with nc serve --mcp on. The page cannot add or start them.</span>
+      <span class="hint-txt">Servers are configured by hand in mcp.json in the data folder and start only with nc serve --mcp on. The page cannot add one. A new server lists its tools once, without network and without folders, then waits here for your approval; one that changed since is stopped and shows what changed. A local server runs in the sandbox, without network, unless mcp.json marks it as needing the network. A server with network access can send out anything it can read, and the engine cannot limit where; it gets no folder unless mcp.json says so explicitly.</span>
       <div id="tl-mcp"></div>
       <h4 class="tl-h">Audit log</h4>
       <div><button class="btn" id="tl-audit-btn">Show the last 100 calls</button></div>
@@ -2674,8 +2696,123 @@ function mdLink(parent, href, textFn) {
   a.href = href;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
+  // an answer written after outside text was read may hide data in an address: the full address is shown first
+  a.onclick = a.onauxclick = e => {
+    if (e.type === "auxclick" && e.button !== 1) return;
+    if (untrustedSources(state.activeConv).length && !confirmOpen(a.href)) e.preventDefault();
+  };
   textFn(a);
   parent.appendChild(a);
+}
+// ---- untrusted:begin (tests/test_page_untrusted.py runs this block on hostile text)
+// Text from outside: a tool result, a fetched page, a retrieved passage, an attached document. It is only ever shown as
+// plain text (textContent), under a marker that names its source. Its addresses are not links: they are listed on
+// request, and one opens only after its full address was shown and confirmed. Nothing is loaded from it.
+const UNTRUSTED_KINDS = { web: "web page", search: "web search results", mcp: "MCP tool result", mcp_description: "description of MCP tools",
+  file: "file of a tool folder", retrieval: "passages of an index", program: "output of a program", document: "attached document",
+  image: "attached image", import: "imported chat", library: "library document", tool: "tool result", unknown: "unknown origin" };
+const UNTRUSTED_NOTE = "These are signals, not guarantees. A harmful passage can go unnoticed, and a flagged one can be harmless. Text inside images is not checked.";
+function untrustedKind(k) { return Object.prototype.hasOwnProperty.call(UNTRUSTED_KINDS, k) ? UNTRUSTED_KINDS[k] : UNTRUSTED_KINDS.unknown; }
+function untrustedClean(list) {
+  const out = [];
+  for (const u of Array.isArray(list) ? list : []) {
+    if (!u || typeof u !== "object") continue;
+    const kind = Object.prototype.hasOwnProperty.call(UNTRUSTED_KINDS, u.kind) ? u.kind : "unknown", source = String(u.source || "").slice(0, 400);
+    if (!out.some(x => x.kind === kind && x.source === source)) out.push({ kind, source });
+  }
+  return out;
+}
+// the outside text of one message
+function untrustedOf(msg) {
+  if (!msg) return [];
+  const l = untrustedClean(msg.untrusted);
+  if (msg.role === "tool" && !Array.isArray(msg.untrusted)) l.push({ kind: "tool", source: "tool " + (msg.name || "?") });
+  for (const a of msg.attachments || []) if (a && typeof a === "object") l.push({ kind: a.is_image ? "image" : "document", source: String(a.name || a.id || "?") });
+  if (msg.retrieval && msg.retrieval.context) l.push({ kind: "retrieval", source: "index " + (msg.retrieval.index || "?") });
+  return untrustedClean(l);
+}
+// every source a conversation holds, in all its branches (the server adds those it knows to conv.untrusted)
+function untrustedSources(conv) {
+  if (!conv) return [];
+  let l = untrustedClean(conv.untrusted);
+  if (conv.session) l.push({ kind: "library", source: String(conv.session) });
+  for (const m of (conv.nodes && conv.nodes.length ? conv.nodes : conv.messages) || []) l = l.concat(untrustedOf(m));
+  return untrustedClean(l);
+}
+function untrustedMark(list) {
+  const box = el("div", "no-i18n");
+  for (const u of untrustedClean(list)) box.appendChild(el("span", "ut-mark", t("Text from outside") + " · " + t(untrustedKind(u.kind)) + " · " + u.source));
+  return box;
+}
+function untrustedUrls(text) {
+  const out = new Set();
+  for (const m of String(text || "").matchAll(/https?:\/\/[^\s<>"'`\\]+/gi)) {
+    const h = safeHref(m[0].replace(/[.,;:!?)\]}*]+$/, ""));
+    if (h && out.size < 100) out.add(h);
+  }
+  return Array.from(out);
+}
+function confirmOpen(url) {
+  return confirm(t("Open this address in the browser? It comes from a conversation that holds text from outside. Check that it carries nothing private.") + "\n\n" + String(url).slice(0, 2000));
+}
+function untrustedTextEl(text) {
+  const box = el("div", "no-i18n");
+  box.appendChild(el("pre", "tool-out", String(text === undefined || text === null ? "" : text)));
+  const urls = untrustedUrls(text);
+  if (urls.length) {
+    const d = el("details", "ut-links");
+    d.appendChild(el("summary", "", t("Addresses in this text") + " (" + urls.length + ")"));
+    const ul = el("ul");
+    for (const u of urls) {
+      const li = el("li");
+      li.appendChild(el("code", "", u));
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(btn(t("Open"), () => { if (confirmOpen(u)) window.open(u, "_blank", "noopener,noreferrer"); }, "", "btn"));
+      ul.appendChild(li);
+    }
+    d.appendChild(ul);
+    box.appendChild(d);
+  }
+  return box;
+}
+// the strict part of the approval card: the sources in the conversation and the passages that look like instructions
+function untrustedCardEl(u) {
+  const box = el("div", "no-i18n");
+  u = u && typeof u === "object" ? u : {};
+  box.appendChild(el("b", "", t("Strict approval: this conversation holds text from outside")));
+  box.appendChild(el("div", "", t("The model may be following that text and not you. \"Always allow\" does not apply here.")));
+  const ul = el("ul", "ut-list");
+  for (const s of Array.isArray(u.sources) ? u.sources : [])
+    ul.appendChild(el("li", "", t(untrustedKind(s && s.kind)) + " · " + String((s && s.source) || "") + (s && s.passages ? " · " + s.passages + " " + t("flagged") : "")));
+  if (u.more_sources > 0) ul.appendChild(el("li", "", "+ " + Number(u.more_sources)));
+  box.appendChild(ul);
+  const ps = Array.isArray(u.passages) ? u.passages : [];
+  if (ps.length) {
+    box.appendChild(el("b", "", t("Passages that look like instructions to the model")));
+    for (const p of ps) {
+      const q = el("div", "ut-quote");
+      q.appendChild(el("span", "", t(String((p && p.why) || "")) + " · " + String((p && p.source) || "")));
+      q.appendChild(el("pre", "", String((p && p.text) || "")));
+      box.appendChild(q);
+    }
+    if (u.more_passages > 0) box.appendChild(el("div", "", "+ " + Number(u.more_passages)));
+  } else box.appendChild(el("div", "", t("No passage was flagged in it.")));
+  box.appendChild(el("div", "hint-txt", t(UNTRUSTED_NOTE)));
+  return box;
+}
+// ---- untrusted:end
+// Above a conversation that holds text from outside, when tools are in play.
+function untrustedCard(conv) {
+  const list = untrustedSources(conv);
+  if (!list.length || !(toolsWanted(conv) || (conv.nodes || []).some(m => m.role === "tool"))) return;
+  const box = el("details", "pin-card ut-card no-i18n");
+  box.appendChild(el("summary", "", t("This conversation holds text from outside. Every tool call asks you.") + " (" + list.length + ")"));
+  const ul = el("ul", "ut-list");
+  for (const u of list.slice(0, 50)) ul.appendChild(el("li", "", t(untrustedKind(u.kind)) + " · " + u.source));
+  if (list.length > 50) ul.appendChild(el("li", "", "+ " + (list.length - 50)));
+  box.appendChild(ul);
+  box.appendChild(el("span", "hint-txt", t(UNTRUSTED_NOTE)));
+  $("log").insertBefore(box, $("log").firstChild);
 }
 const INLINE_RE = new RegExp([
   "\\\\([\\\\`*_{}\\[\\]()#+\\-.!~|<>$])",                                     // 1 escape
@@ -3287,7 +3424,8 @@ async function forkConversation(node) {
   for (const m of path) { delete m.note; delete m.noteBad; }
   const fork = Object.assign({}, blankConv(), {
     title: ("Fork: " + (c.title || "chat")).slice(0, 200), project_id: c.project_id || "", system_prompt: c.system_prompt || "",
-    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice(), messages: path
+    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice(), messages: path,
+    untrusted: untrustedSources(c)            // the copy has read the same outside text
   });
   ensureTree(fork);
   try {
@@ -3356,6 +3494,7 @@ function buildMessageEl(msg, opts) {
       return wrap;
     }
     if (msg.attachments && msg.attachments.length) bub.appendChild(attachmentsEl(msg.attachments));
+    if (untrustedOf(msg).length) bub.appendChild(untrustedMark(untrustedOf(msg)));
     if (msg.retrieval && msg.retrieval.results) bub.appendChild(retrChip(msg.retrieval));
     if (msg.content) bub.appendChild(el("div", "", msg.content));
     wrap.appendChild(bub);
@@ -3381,6 +3520,7 @@ function buildMessageEl(msg, opts) {
   if (unc) body.appendChild(uncView(msg));
   else if (raw) body.appendChild(el("pre", "raw-src", msg.content || ""));
   else renderMarkdown(body, msg.content || "");
+  if (untrustedOf(msg).length) bub.appendChild(untrustedMark(untrustedOf(msg)));      // an imported answer
   bub.appendChild(det); bub.appendChild(body);
   if (msg.tool_calls && msg.tool_calls.length) bub.appendChild(toolCallsEl(msg.tool_calls));
   if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), tNote(msg.note)));
@@ -3494,6 +3634,7 @@ function renderChat(opts) {
     row.appendChild(g);
     l.appendChild(row);
   }
+  untrustedCard(conv);
   pinCard(conv);
   if (stick) scrollLog(); else l.scrollTop = keep;
   rpRefresh();
@@ -3621,9 +3762,11 @@ async function persistConv(c) {
       const created = await storeCreateConversation(c);
       c.id = created.id;
       c.created_at = created.created_at;
+      if (Array.isArray(created.untrusted)) c.untrusted = created.untrusted;
       if (state.activeConv === c) state.activeConvId = c.id;
     } else {
-      await storeUpdateConversation(c.id, c);
+      const saved = await storeUpdateConversation(c.id, c);
+      if (saved && Array.isArray(saved.untrusted)) c.untrusted = saved.untrusted;
     }
   } catch (e) {
     state.note = { convId: c.id || "", text: "Could not save this chat: " + e.message, bad: true };
@@ -4718,6 +4861,7 @@ async function pollHealth() {
   if (j.model) { state.model = j.model; $("model-name").textContent = j.model; }
   state.vision = !!j.vision;
   $("vision-pill").style.display = state.vision ? "" : "none";
+  $("mcp-wait").hidden = !(j.mcp && j.mcp.to_review > 0);
   if (j.context_length) state.ctx = j.context_length;
   if (j.features) state.features = Object.assign({}, j.features, state.features.tokenize === false ? { tokenize: false } : {});
   // A 1.1.0 server has no "version" object in /health and none of the 1.2 extensions (continue, thinking budget,
@@ -4807,6 +4951,11 @@ function exportActive(fmt) {
   }
   const lines = ["# " + (c.title || "ChonkStream chat"), ""];
   for (const m of c.messages) {
+    if (m.role === "tool") {              // outside text: a code block it cannot close, so that a viewer does not render it
+      const body = String(m.content || ""), fence = "`".repeat(Math.max(3, ...Array.from(body.matchAll(/`+/g), x => x[0].length + 1)));
+      lines.push("## Tool result (text from outside): " + String(m.name || "tool").replace(/[^A-Za-z0-9_-]/g, "_"), fence + "text", body, fence, "");
+      continue;
+    }
     lines.push("## " + (m.role === "user" ? "User" : "Assistant"));
     if (m.attachments && m.attachments.length) lines.push("_Attachments: " + m.attachments.map(a => a.name).join(", ") + "_");
     if (m.reasoning) lines.push("\n<details><summary>Reasoning</summary>\n\n" + m.reasoning + "\n\n</details>\n");
@@ -4826,7 +4975,8 @@ async function exportHtml() {
   const root = el("div");
   for (const m of c.messages) {
     const box = el("div", "m " + m.role);
-    box.appendChild(el("div", "role", m.role === "user" ? "You" : "Assistant"));
+    box.appendChild(el("div", "role", m.role === "user" ? "You" : m.role === "tool" ? "Tool result (text from outside)" : "Assistant"));
+    if (m.role === "tool") { box.appendChild(el("pre", "", m.content || "")).style.whiteSpace = "pre-wrap"; root.appendChild(box); continue; }
     for (const a of m.attachments || []) {
       if (a.is_image) {
         const url = await getFileDataUrl(a.id);
@@ -4847,7 +4997,7 @@ async function exportHtml() {
     title.outerHTML + root.innerHTML + "</body></html>\n";
   downloadText(slugOf(c) + ".html", html, "text/html");
 }
-function normalizeImport(j) {
+function normalizeImport(j, name) {
   let msgs = Array.isArray(j) ? j : (j && Array.isArray(j.messages) ? j.messages : null);
   if (!msgs) throw new Error("no 'messages' array in this file");
   let sys = (j && typeof j.system_prompt === "string") ? j.system_prompt : "";
@@ -4868,6 +5018,7 @@ function normalizeImport(j) {
     if (typeof m.stats === "string") n.stats = m.stats;
     if (m.recipe && typeof m.recipe === "object") n.recipe = m.recipe;
     if (typeof m.fingerprint === "string") n.fingerprint = m.fingerprint;
+    n.untrusted = [{ kind: "import", source: String(name || "a file").slice(0, 200) }];
     n.attachments = (Array.isArray(m.attachments) ? m.attachments : []).filter(a => a && state.filesMeta.has(a.id));
     out.push(n);
   }
@@ -4882,7 +5033,7 @@ async function importFile(file) {
   if (!file) return;
   if (file.size > 64 * 1048576) { alert("This file is larger than 64 MB."); return; }
   try {
-    const conv = normalizeImport(JSON.parse(await file.text()));
+    const conv = normalizeImport(JSON.parse(await file.text()), file.name);
     const created = await storeCreateConversation(conv);
     state.conversations = await storeListConversations();
     renderProjects();
@@ -4940,11 +5091,39 @@ const I18N = { fr: {
   "New chat on it": "Nouvelle discussion dessus", "Load now": "Charger maintenant", "Add a folder or files...": "Ajouter un dossier ou des fichiers...",
   "Save this conversation's engine state": "Enregistrer l'état moteur de cette discussion", "Title": "Titre", "Close": "Fermer",
   "The model wants to use a tool": "Le modèle veut utiliser un outil", "Tool": "Outil", "Risk": "Risque", "Deny": "Refuser",
+  "Programs may read the folders listed above (read only)": "Les programmes peuvent lire les dossiers ci-dessus (lecture seule)",
+  "Programs may write in a temporary folder, deleted after each run": "Les programmes peuvent écrire dans un dossier temporaire, supprimé après chaque exécution",
+  "Hosts allowed only in the project of this conversation (one per line)": "Sites autorisés seulement dans le projet de cette discussion (un par ligne)",
+  "Text from outside": "Texte venu de l'extérieur", "web page": "page web", "web search results": "résultats de recherche web", "MCP tool result": "résultat d'un outil MCP",
+  "description of MCP tools": "description d'outils MCP", "file of a tool folder": "fichier d'un dossier des outils", "passages of an index": "passages d'un index",
+  "output of a program": "sortie d'un programme", "attached document": "document joint", "attached image": "image jointe", "imported chat": "discussion importée",
+  "library document": "document de la bibliothèque", "tool result": "résultat d'un outil", "unknown origin": "origine inconnue", "flagged": "signalé(s)",
+  "These are signals, not guarantees. A harmful passage can go unnoticed, and a flagged one can be harmless. Text inside images is not checked.":
+    "Ce sont des signaux, pas des garanties. Un passage nuisible peut passer inaperçu, et un passage signalé peut être inoffensif. Le texte dans les images n'est pas vérifié.",
+  "Open this address in the browser? It comes from a conversation that holds text from outside. Check that it carries nothing private.":
+    "Ouvrir cette adresse dans le navigateur ? Elle vient d'une discussion qui contient du texte venu de l'extérieur. Vérifiez qu'elle ne contient rien de privé.",
+  "Addresses in this text": "Adresses dans ce texte", "Strict approval: this conversation holds text from outside": "Accord strict : cette discussion contient du texte venu de l'extérieur",
+  "The model may be following that text and not you. \"Always allow\" does not apply here.": "Le modèle suit peut-être ce texte et non vous. « Toujours autoriser » ne s'applique pas ici.",
+  "Passages that look like instructions to the model": "Passages qui ressemblent à des instructions pour le modèle", "No passage was flagged in it.": "Aucun passage n'y a été signalé.",
+  "This conversation holds text from outside. Every tool call asks you.": "Cette discussion contient du texte venu de l'extérieur. Chaque appel d'outil vous demande votre accord.",
+  "tells the model to ignore its instructions": "dit au modèle d'ignorer ses instructions", "asks to hide something from the user": "demande de cacher quelque chose à l'utilisateur",
+  "speaks to an AI assistant": "s'adresse à un assistant IA", "asks for a password, a key or another secret": "demande un mot de passe, une clé ou un autre secret",
+  "asks to send something to an address": "demande d'envoyer quelque chose à une adresse", "asks to send a file or data": "demande d'envoyer un fichier ou des données",
+  "asks to use a tool or run a command": "demande d'utiliser un outil ou de lancer une commande", "asks to open a file or an address": "demande d'ouvrir un fichier ou une adresse",
+  "imitates a marker of the chat format": "imite une balise du format de discussion", "Open": "Ouvrir",
   "Allow once": "Autoriser une fois", "Always allow": "Toujours autoriser", "Arguments as the model wrote them": "Arguments tels que le modèle les a écrits",
   "Tools, web access and MCP": "Outils, accès web et MCP", "Let the model use tools in this page": "Laisser le modèle utiliser des outils dans cette page",
   "Server settings (tools.json)": "Réglages du serveur (tools.json)", "Tools enabled on the server": "Outils activés sur le serveur",
   "Folders the tools may use": "Dossiers que les outils peuvent utiliser", "Add a folder": "Ajouter un dossier", "Web access": "Accès web",
   "Running programs": "Exécution de programmes", "MCP and audit": "MCP et journal", "Tools offered to the model": "Outils proposés au modèle",
+  "MCP: review needed": "MCP : à vérifier", "What you approved": "Ce que vous avez approuvé", "Now": "Maintenant", "(nothing)": "(rien)",
+  "This server is no longer what you approved. It is stopped.": "Ce serveur n'est plus celui que vous avez approuvé. Il est arrêté.",
+  "New server. Nothing of it works until you approve it.": "Nouveau serveur. Rien n'en fonctionne avant votre accord.",
+  "Address:": "Adresse :", "Program:": "Programme :", "Arguments:": "Arguments :", "SHA-256 of the program:": "SHA-256 du programme :", "Code file:": "Fichier de code :",
+  "Folders of the program (it always reads them):": "Dossiers du programme (il les lit toujours) :", "Access after your approval:": "Accès après votre accord :",
+  "Headers it receives:": "En-têtes qu'il reçoit :", "Variables it receives:": "Variables qu'il reçoit :",
+  "Its tools, as the server describes them": "Ses outils, tels que le serveur les décrit", "It lists no tool.": "Il ne propose aucun outil.",
+  "hides text from the reader (removed)": "cache du texte au lecteur (retiré)", "Approve this server": "Approuver ce serveur", "Refuse": "Refuser",
   "MCP servers": "Serveurs MCP", "Audit log": "Journal d'audit", "Show the last 100 calls": "Afficher les 100 derniers appels",
   "Save server settings": "Enregistrer les réglages du serveur", "Compact this conversation": "Compacter cette discussion",
   "Drop old reasoning": "Retirer l'ancien raisonnement", "Summarise older turns": "Résumer les anciens échanges", "Make the copy": "Faire la copie",
@@ -5918,7 +6097,8 @@ function toolNodeEl(msg) {
   const det = el("details");
   det.appendChild(el("summary", "", "Tool result: " + (msg.name || "tool") + " · " + fmtInt((msg.content || "").length) + " characters" +
     (msg.is_error ? " · error" : "") + (msg.decision ? " · " + decisionLabel(msg.decision) : "")));
-  det.appendChild(el("pre", "tool-out", msg.content || ""));
+  det.appendChild(untrustedTextEl(msg.content));
+  if (untrustedOf(msg).length) bub.appendChild(untrustedMark(untrustedOf(msg)));
   bub.appendChild(det);
   wrap.appendChild(bub);
   const foot = el("div", "msg-foot");
@@ -5931,14 +6111,23 @@ function toolNodeEl(msg) {
   return wrap;
 }
 // The approval dialog. Resolves with allow_once | allow_always | deny | expired, or null when the turn is stopped.
-function askApproval(j, call, signal) {
+function askApproval(j, call, signal, projectId) {
   return new Promise(resolve => {
     $("apr-tool").textContent = (call.function && call.function.name) || "?";
     $("apr-risk").textContent = j.risk || "";
     $("apr-summary").textContent = j.summary || "";
     $("apr-args").textContent = (call.function && call.function.arguments) || "";
     $("apr-always").hidden = !j.can_always;
-    $("apr-always").textContent = j.host ? "Always allow " + j.host : "Always allow this tool";
+    $("apr-always").textContent = j.host ? "Always allow " + j.host + (projectId ? " in this project" : "") : "Always allow this tool";
+    const strict = j.tier === "strict", ut = $("apr-ut");
+    ut.textContent = "";
+    ut.hidden = !strict;
+    if (strict) ut.appendChild(untrustedCardEl(j.untrusted));
+    $("apr-once").className = strict ? "btn" : "primary";
+    const warn = $("apr-warn");
+    warn.textContent = "";
+    for (const w of (Array.isArray(j.warnings) ? j.warnings : [])) warn.appendChild(el("div", "", String(w)));
+    warn.hidden = !warn.childNodes.length;
     let left = j.expires_in || 300;
     const tick = () => { $("apr-exp").textContent = "Without an answer the request expires in " + fmtSec(left) + "."; };
     tick();
@@ -5960,19 +6149,23 @@ function askApproval(j, call, signal) {
 async function toolCall(call, conv, ctl) {
   const post = (path, body) => fetch(path, { method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(body) });
   const r = await post("/api/tools/call", { call_id: call.id, name: (call.function && call.function.name) || "",
-                                           arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "" });
+                                           arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "",
+                                           project_id: conv.project_id || "", untrusted: untrustedSources(conv) });
   if (!r.ok) throw await errorFrom(r);
   let j = await r.json();
-  if (j.status === "needs_approval") {
-    const decision = await askApproval(j, call, ctl.signal);
+  // one call may ask more than once: a redirect to another site, or a request that seems to carry private data
+  let last = "";
+  while (j.status === "needs_approval") {
+    const decision = await askApproval(j, call, ctl.signal, conv.project_id || "");
     if (decision === null) return { aborted: true };
-    if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", decision };
+    if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", untrusted: [], decision };
     const r2 = await post("/api/tools/approvals/" + encodeURIComponent(j.approval_id), { decision });
-    if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", decision: "expired" };
+    if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", untrusted: [], decision: "expired" };
     if (!r2.ok) throw await errorFrom(r2);
     j = await r2.json();
-    j.decision = decision;
+    last = decision;
   }
+  if (last) j.decision = last;
   return j;
 }
 // Runs the calls of an answer, adds one tool node per call, then asks for the next answer.
@@ -5996,7 +6189,9 @@ async function runToolCalls(conv, anode, opts) {
     const tn = addNode(conv, { id: uid("n"), role: "tool", tool_call_id: call.id, name: (call.function && call.function.name) || "",
                                content: String(res.content === undefined || res.content === null ? "" : res.content),
                                is_error: !!res.is_error || res.status === "denied", decision: res.decision || (res.status === "denied" ? "deny" : ""),
-                               duration_ms: res.duration_ms || 0, created: Date.now() }, parent);
+                               duration_ms: res.duration_ms || 0, created: Date.now(),
+                               // the server names the source; an older server does not, and the result then counts as outside text
+                               untrusted: Array.isArray(res.untrusted) ? untrustedClean(res.untrusted) : [{ kind: "tool", source: "tool " + ((call.function && call.function.name) || "?") }] }, parent);
     parent = tn.id;
     if (state.activeConv === conv) renderChat({ bottom: true });
   }
@@ -6037,7 +6232,7 @@ async function openTools() {
     toolsFill(state.toolSettings);
   }
   toolsListRender();
-  mcpRender();
+  await mcpRender();
 }
 function toolsFill(s) {
   const w = s.web || {}, se = w.search || {}, ex = s.exec || {};
@@ -6049,9 +6244,14 @@ function toolsFill(s) {
   $("tl-stool").value = se.tool || "";
   $("tl-ps").checked = !!ex.powershell;
   $("tl-py").checked = !!ex.python;
+  $("tl-xread").checked = !!ex.read_folders;
+  $("tl-xwrite").checked = !!ex.scratch_write;
+  const pid = (state.activeConv && state.activeConv.project_id) || "";
+  $("tl-phosts-f").hidden = !pid;
+  $("tl-phosts").dataset.project = pid;
+  $("tl-phosts").value = (pid && w.project_hosts && w.project_hosts[pid] || []).join("\n");
   $("tl-tmo").value = ex.timeout_s || 30;
   $("tl-mem").value = ex.memory_mb || 1024;
-  $("tl-trusted").value = (s.mcp_trusted || []).join("\n");
   $("tl-auditc").checked = s.audit_content !== false;
   const box = $("tl-folders");
   box.textContent = "";
@@ -6086,9 +6286,11 @@ async function toolsSave() {
   }).filter(f => f.name || f.path);
   s.web = Object.assign({}, s.web || {}, { fetch: $("tl-fetch").checked, allowed_hosts: lines($("tl-hosts").value),
     search: { provider: $("tl-sprov").value, url: $("tl-surl").value.trim(), tool: $("tl-stool").value.trim() } });
+  const pid = $("tl-phosts").dataset.project;
+  if (pid) s.web.project_hosts = Object.assign({}, s.web.project_hosts || {}, { [pid]: lines($("tl-phosts").value) });
   s.exec = Object.assign({}, s.exec || {}, { powershell: $("tl-ps").checked, python: $("tl-py").checked,
+    read_folders: $("tl-xread").checked, scratch_write: $("tl-xwrite").checked,
     timeout_s: Math.max(1, Math.floor(numOrNull($("tl-tmo").value) || 30)), memory_mb: Math.max(64, Math.floor(numOrNull($("tl-mem").value) || 1024)) });
-  s.mcp_trusted = lines($("tl-trusted").value);
   s.audit_content = $("tl-auditc").checked;
   $("tl-status").textContent = "Saving...";
   try {
@@ -6116,6 +6318,76 @@ async function toolsListRender() {
   }
   box.appendChild(tb);
 }
+// The review of an MCP server that is new or that changed since it was approved. Its text is the server's: text nodes only.
+function mcpDiffEl(c) {
+  const box = el("div", "ut-quote"), a = String((c && c.before) || ""), b = String((c && c.after) || "");
+  box.appendChild(el("b", "", String((c && c.what) || "?")));
+  let p = 0, q = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  while (q < a.length - p && q < b.length - p && a[a.length - 1 - q] === b[b.length - 1 - q]) q++;
+  const side = (label, s) => {
+    box.appendChild(el("div", "hint-txt", t(label)));
+    const pre = el("pre");
+    if (s) { pre.append(s.slice(0, p)); pre.appendChild(el("mark", "", s.slice(p, s.length - q))); pre.append(s.slice(s.length - q)); }
+    else pre.textContent = t("(nothing)");
+    box.appendChild(pre);
+  };
+  side("What you approved", a);
+  side("Now", b);
+  return box;
+}
+function mcpReviewEl(s) {
+  const r = s.review || {}, box = el("div", "mcp-review no-i18n"), arr = v => Array.isArray(v) ? v : [];
+  const line = (label, v) => { const d = el("div"); d.appendChild(el("b", "", t(label) + " ")); d.append(String(v)); box.appendChild(d); };
+  box.appendChild(el("b", "", t(r.kind === "changed" ? "This server is no longer what you approved. It is stopped." : "New server. Nothing of it works until you approve it.")));
+  if (r.url) line("Address:", r.url);
+  else {
+    line("Program:", r.program || "");
+    line("Arguments:", arr(r.args).length ? JSON.stringify(r.args) : t("(nothing)"));
+    line("SHA-256 of the program:", r.program_sha256 || "");
+    for (const f of arr(r.files)) line("Code file:", (f && f.path) + " · SHA-256 " + (f && f.sha256));
+    if (arr(r.program_folders).length) line("Folders of the program (it always reads them):", r.program_folders.join(", "));
+    line("Access after your approval:", r.access || "");
+  }
+  if (arr(r.names).length) line(r.url ? "Headers it receives:" : "Variables it receives:", r.names.join(", "));
+  for (const c of arr(r.changes)) box.appendChild(mcpDiffEl(c));
+  if (arr(r.flagged).length) {
+    box.appendChild(el("b", "", t("Passages that look like instructions to the model")));
+    for (const f of r.flagged) {
+      const q = el("div", "ut-quote");
+      q.appendChild(el("span", "", t(String((f && f.why) || "")) + " · " + String((f && f.tool) || "")));
+      q.appendChild(el("pre", "", String((f && f.text) || "")));
+      box.appendChild(q);
+    }
+    box.appendChild(el("div", "hint-txt", t(UNTRUSTED_NOTE)));
+  }
+  if (arr(r.tools).length) {
+    const d = el("details");
+    d.open = r.kind !== "changed";
+    d.appendChild(el("summary", "", t("Its tools, as the server describes them") + " (" + r.tools.length + ")"));
+    for (const x of r.tools) {
+      const q = el("div", "ut-quote");
+      q.appendChild(el("b", "", String((x && x.name) || "?")));
+      q.appendChild(el("pre", "", String((x && x.description) || "") + "\n\n" + JSON.stringify((x && x.parameters) || {}, null, 1)));
+      d.appendChild(q);
+    }
+    box.appendChild(d);
+  } else if (r.approval_id) box.appendChild(el("div", "", t("It lists no tool.")));
+  for (const n of arr(r.notes)) box.appendChild(el("div", "hint-txt", String(n)));
+  if (r.approval_id) {
+    const row = el("div", "tl-mcp-row");
+    const answer = async decision => {
+      try { await apiReq("POST", "/api/mcp/approvals/" + encodeURIComponent(r.approval_id), { decision }); $("tl-status").textContent = ""; }
+      catch (e) { $("tl-status").textContent = e.message; }
+      state.toolDefs = null;
+      setTimeout(mcpRender, decision === "approve" ? 2500 : 0);
+    };
+    row.appendChild(btn(t("Approve this server"), () => answer("approve"), "", "btn"));
+    row.appendChild(btn(t("Refuse"), () => answer("deny"), "", "btn"));
+    box.appendChild(row);
+  }
+  return box;
+}
 async function mcpRender() {
   const box = $("tl-mcp");
   box.textContent = "";
@@ -6131,6 +6403,11 @@ async function mcpRender() {
     row.appendChild(el("span", "pill mcp-" + (s.state || ""), s.state || "?"));
     row.appendChild(el("span", "hint-txt", (s.transport || "") + (s.tools && s.tools.length ? " · tools: " + s.tools.join(", ") : "")));
     if (s.error) row.appendChild(el("span", "msg-note bad", s.error));
+    const risky = !!(s.sandbox && s.sandbox.network);
+    for (const n of (s.notes || [])) row.appendChild(el("span", risky ? "msg-note bad" : "hint-txt", n));
+    if (s.sandbox && (s.sandbox.folders_not_granted || []).length)
+      row.appendChild(el("span", "hint-txt", "Not readable, because the server has network access: " + s.sandbox.folders_not_granted.join(", ")));
+    if (s.review) row.appendChild(mcpReviewEl(s));
     box.appendChild(row);
   }
 }
@@ -6747,7 +7024,8 @@ async function compactStartSummary() {
 async function compactCreate(c, extra) {
   const nc = Object.assign({}, blankConv(), {
     project_id: c.project_id || "", system_prompt: c.system_prompt || "", session: c.session || null,
-    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice() }, extra);
+    settings: Object.assign({}, c.settings || {}), file_ids: (c.file_ids || []).slice(),
+    untrusted: untrustedSources(c) }, extra);        // a summary of outside text is still outside text
   nc.nodes = [];
   ensureTree(nc);
   try {
@@ -7083,6 +7361,7 @@ $("tl-on").onchange = () => { state.toolsOn = $("tl-on").checked; lsWrite("nc.to
   $("btn-tools").setAttribute("aria-pressed", state.toolsOn ? "true" : "false"); };
 $("btn-tools").onclick = openTools;
 $("tl-close").onclick = () => closeModal("tools-modal");
+$("mcp-wait").onclick = async () => { await openTools(); const c = document.querySelector("#tl-mcp .mcp-review"); if (c) c.scrollIntoView(); };
 $("tl-cancel").onclick = () => closeModal("tools-modal");
 $("tl-save").onclick = toolsSave;
 $("tl-add-folder").onclick = () => toolsFolderRow({}).focus();
@@ -7252,6 +7531,7 @@ function retrChip(r) {
   const ul = el("ul");
   for (const x of r.results) ul.appendChild(el("li", "", "[" + x.id + "] " + x.path + (x.start_line ? " (" + x.start_line + "-" + x.end_line + ")" : "")));
   d.appendChild(ul);
+  if (r.context) d.appendChild(untrustedTextEl(r.context));
   return d;
 }
 $("btn-retr").onclick = () => openRetr();

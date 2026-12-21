@@ -2542,6 +2542,8 @@ static void test_night_api() {
     CHECK(r.status == 200 && r.body == "{\"method\":\"POST\",\"ready\":true,\"body\":{\"a\":1}}", "hook POST: %d %s", r.status, r.body.c_str());
     r = roundtrip(P, req(P, "POST", "/api/testhook/x", "a=1", "", "text/plain"));
     CHECK(r.status == 415, "hook POST text/plain: %d", r.status);
+    r = roundtrip(P, strf("POST /api/testhook/x HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nOrigin: https://other.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", P));
+    CHECK(r.status == 403, "hook POST from another site: %d", r.status);
     r = roundtrip(P, req(P, "GET", "/api/testhook/no"));
     CHECK(r.status == 404, "hook declines: %d", r.status);
     r = roundtrip(P, req(P, "GET", "/api/testhookx"));

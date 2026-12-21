@@ -251,7 +251,11 @@ nc::sandbox::Result r = nc::sandbox::run(q);   // r.ran, r.refused, r.out, r.err
 - **Suggested levels.** `run_powershell` and `run_python`: level 0, or level 1 when the tool writes files. Local MCP
   servers: level 0 or 1, with their own folder granted. Level 2 only for an MCP server that must reach the web, and
   with the user's explicit approval.
-- **Text to change.** With the broker in place, the settings page text "exec tools have no network isolation"
-  (contract B2) becomes "exec tools have no network access at levels 0 and 1; level 2 allows the internet".
+- **Options for the engine.** `--stream` connects the command to the broker's own standard handles (MCP servers; the JSON
+  result goes to stderr). `--stdin-file NAME` puts standard input in a file of the scratch folder. `--env-pass NAME` and
+  `--proxy-pass` take a value from the broker's own environment (`NC_SBX_ENV_<NAME>`, `NC_SBX_PROXY`), so that a key or
+  a token is not on a command line.
+- **PowerShell at level 0** gives a `-Command` line only its constrained language, because nothing is writable. A script
+  file (`-File`) runs normally.
 - **What stays registered** after normal use: nothing per call. Each profile is deleted at the end of its call, or by
   the next cleanup after a crash. Runtime grants stay until they are revoked.

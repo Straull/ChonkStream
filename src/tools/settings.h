@@ -4,6 +4,7 @@
 // tool is off by default: no folder, no web, no program runner. A file that cannot be parsed turns the tools off
 // (load_error() says why) until a valid object is stored with PUT /api/tools/settings.
 #pragma once
+#include <map>
 #include <string>
 #include <vector>
 
@@ -22,10 +23,15 @@ struct Settings {
     bool enabled = true;
     std::vector<Folder> folders;
     bool web_fetch = false;
-    std::vector<std::string> allowed_hosts;   // lower-case host names
+    std::vector<std::string> allowed_hosts;   // lower-case host names, allowed in every conversation
+    std::map<std::string, std::vector<std::string>> project_hosts;   // project id -> hosts allowed only there
     std::string search_provider = "none";     // none | searxng | mcp
     std::string search_url, search_tool;
     bool exec_powershell = false, exec_python = false;
+    // sandbox of the program runners (nc-sandbox): level 0 by default (no network, writes nowhere); scratch_write
+    // gives level 1 (writes in the call's own scratch folder, deleted after the run); read_folders lets the program
+    // read the folders above (read-only, even the writable ones)
+    bool exec_scratch_write = false, exec_read_folders = false;
     int timeout_s = 30, memory_mb = 1024;
     std::vector<std::string> mcp_trusted;
     bool audit_content = true;
@@ -33,7 +39,9 @@ struct Settings {
     tj::Value to_json() const;
     const Folder* folder(const std::string& name) const;
     bool host_allowed(const std::string& host) const;
+    Settings for_project(const std::string& project) const;   // a copy whose allowed_hosts include that project's
 };
+bool valid_project_id(const std::string& p);                  // ^[A-Za-z0-9_-]{1,64}$
 
 // Reads a settings object. check_folders: every folder path must be an existing directory. Unknown members are
 // ignored (and dropped). Returns false with a message on the first invalid member.
@@ -54,8 +62,9 @@ Settings settings_get();
 std::string load_error();
 // Validates (folders must exist) and stores. Returns false with a message (nothing is written then).
 bool settings_put(const tj::Value& j, Settings& stored, std::string& err);
-// Adds a host to web.allowed_hosts or a tool to mcp_trusted and stores the file ("allow always").
-bool settings_allow_host(const std::string& host, std::string& err);
+// Adds a host to web.allowed_hosts (to web.project_hosts of the project when one is given) or a tool to mcp_trusted, and
+// stores the file ("allow always").
+bool settings_allow_host(const std::string& host, const std::string& project, std::string& err);
 bool settings_trust_tool(const std::string& tool, std::string& err);
 // Drops the cached copy (the next settings_get() reads the file again). For tests.
 void settings_reset_cache();
@@ -68,7 +77,7 @@ bool make_dirs(const std::string& path);
 bool is_directory(const std::string& path);
 std::string hex64(unsigned long long v);
 unsigned long long fnv1a64(const void* p, size_t n);
-// "<prefix><24 hex>" (the generator api.cpp uses for chat ids: splitmix64 over the clock and a counter)
+// "<prefix><24 hex>" from the system's cryptographic random generator
 std::string random_id(const char* prefix);
 
 } // namespace nc::tools

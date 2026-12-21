@@ -1,12 +1,20 @@
 // exec.h - the optional program runners run_powershell and run_python (contract B2). Off by default.
 //
-// The script is written to <data>\tools\run\<call id>\ and run there, in a job object: wall-clock limit
-// (exec.timeout_s, default 30 s), job memory limit (exec.memory_mb, default 1 GB), at most 32 processes, kill on
-// close, every UI restriction (no desktop switch, no clipboard, no global atoms, no system settings), no window, stdin
-// from NUL. stdout and stderr are read together, at most 1 MB is kept. THERE IS NO NETWORK OR FILE ISOLATION: the
-// program runs with the user's rights. Each call is approved by the user first ("always allow" is not offered).
+// Every run goes through the tool sandbox broker (nc-sandbox.exe next to the executable, src/tools/sandbox_client.h):
+//   * a new AppContainer identity per run, in a job object (exec.timeout_s wall and CPU time, exec.memory_mb, at most
+//     16 processes, kill on close, every UI restriction), a minimal environment, only the three standard pipes;
+//   * level 0 by default: no network (loopback, LAN and internet blocked), nothing writable; exec.scratch_write gives
+//     level 1: the run may write in its own scratch folder <data>\tools\run\<call id>, deleted after the run;
+//   * readable: what Windows lets every application package read (Windows, Program Files), the interpreter's own
+//     folder, and the tools.json folders only when exec.read_folders is on (read-only, even the writable ones);
+//   * never granted: the engine folder, the data folder, the user profile, credential folders (the broker's rules);
+//   * the fallback token is never used: if the AppContainer cannot be set up, the run is refused (fail closed);
+//   * a Python script is given on standard input; a PowerShell script is put by the broker in the run's own scratch
+//     folder (read-only at level 0) and deleted with it.
+// Each run is approved by the user first ("always allow" is not offered).
 #pragma once
 #include <string>
+#include <vector>
 
 #include "settings.h"
 #include "tjson.h"
@@ -21,8 +29,18 @@ std::string powershell_path();
 ToolOut run_powershell(const Settings& s, const tj::Value& args, const std::string& call_id);
 ToolOut run_python(const Settings& s, const tj::Value& args, const std::string& call_id);
 
-// Runs a command line in dir under the limits above. Returns false with err if it could not start.
-struct RunResult { std::string output; unsigned long exit_code = 0; bool timed_out = false, truncated = false, memory_hit = false; double ms = 0; };
-bool run_limited(const std::wstring& cmdline, const std::wstring& dir, int timeout_s, int memory_mb, RunResult& r, std::string& err);
+// What the sandbox of the program runners allows, in one line for the approval card and the tool description.
+std::string exec_sandbox_text(const Settings& s);
+
+// Shared with the MCP client: the folders never granted to a sandboxed program (the engine folder, its root when the
+// engine runs from <root>\build, and the data folder), and the stale-grant cleanup of the broker, run once per
+// process before the first sandboxed program (and by nc::caps::start_mcp at serve start).
+std::vector<std::wstring> sandbox_deny_roots();
+void sandbox_cleanup_once();
+// true when the folder needs no grant to be read from an AppContainer (inside Windows or Program Files)
+bool readable_by_app_packages(const std::wstring& dir);
+// true for the user profile itself, Desktop, Documents, Downloads, Pictures ... : a program lying directly in one of
+// them must not make the whole folder readable to its sandbox (a sub-folder of its own is fine)
+bool personal_folder(const std::wstring& dir);
 
 } // namespace nc::tools

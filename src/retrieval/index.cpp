@@ -21,6 +21,7 @@
 #include <unordered_map>
 
 #include "../server/hooks.h"
+#include "../net/egress_text.h"
 #include "../tools/fstools.h"
 
 namespace nc::retrieval {
@@ -496,6 +497,8 @@ std::string body_text(std::string_view s) {
     return t;
 }
 
+const char* const kCite = "Cite the sources you use as [1], [2].";      // the engine's words, after the untrusted block
+
 struct QueryOut {
     std::string error, code;
     int status = 200;
@@ -559,8 +562,9 @@ QueryOut run_query(const std::string& name, const std::string& query, int k, siz
     std::sort(ranked.begin(), ranked.end(), [](auto& a, auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
     if ((int)ranked.size() > k) ranked.resize((size_t)k);
 
-    const std::string head = "<sources>\n", tail = "</sources>\nCite the sources you use as [1], [2].";
-    size_t used = count_tokens(head) + count_tokens(tail);
+    // the passages are text from files: marked as untrusted, with the engine's own line after the closing marker
+    const std::string head = "<sources>\n", tail = "</sources>\n";
+    size_t used = count_tokens(net::wrap_untrusted("index " + name, head + tail)) + count_tokens(kCite);
     std::string blocks, results = "[";
     int id = 0;
     std::map<uint32_t, std::string> cache;     // file index -> its text (read once per query)
@@ -784,7 +788,8 @@ std::string query_index(const std::string& name, const tj::Value& b, int& status
     QueryOut q = run_query(name, query, k, mt);
     if (!q.error.empty()) return err_body(q.status, status, q.error, q.code);
     status = 200;
-    std::string o = "{\"results\":" + q.results + ",\"context\":" + tj::quoted(q.context) + ",\"tokens\":" + std::to_string(q.tokens) +
+    std::string o = "{\"results\":" + q.results + ",\"context\":" +
+                    tj::quoted(q.context.empty() ? q.context : net::wrap_untrusted("index " + name, q.context) + kCite) + ",\"tokens\":" + std::to_string(q.tokens) +
                     ",\"snapshot\":" + tj::quoted(q.snapshot);
     if (q.omitted) o += ",\"omitted\":" + std::to_string(q.omitted);
     if (q.stale) o += ",\"stale\":" + std::to_string(q.stale);
@@ -805,11 +810,17 @@ tools::ToolOut search_tool(const tools::Settings&, const tj::Value& a) {
     int k = (int)std::clamp<int64_t>(a.int_or("k", 8), 1, 50);
     QueryOut q = run_query(name, query, k, 24000);
     if (!q.error.empty()) return tools::ToolOut::error(q.error, q.code == "path_not_allowed" ? "path_not_allowed" : "");
-    if (q.context.empty()) return tools::ToolOut::ok("No passage of the index \"" + name + "\" matches this query." +
-                                                    (q.stale ? " Some files changed since the index was built: rebuild it." : ""));
-    std::string out = q.context;
-    if (q.stale) out += "\n(" + std::to_string(q.stale) + " passage(s) skipped: their files changed since the index was built.)";
-    return tools::ToolOut::ok(out);
+    if (q.context.empty()) {
+        tools::ToolOut o = tools::ToolOut::ok("No passage of the index \"" + name + "\" matches this query." +
+                                              (q.stale ? " Some files changed since the index was built: rebuild it." : ""));
+        o.own_text = true;
+        return o;
+    }
+    tools::ToolOut o = tools::ToolOut::ok(q.context);        // marked as untrusted by toolbox.cpp
+    o.source = "index " + name;
+    o.after = kCite;
+    if (q.stale) o.after += "\n(" + std::to_string(q.stale) + " passage(s) skipped: their files changed since the index was built.)";
+    return o;
 }
 
 std::vector<std::string> ready_names() {

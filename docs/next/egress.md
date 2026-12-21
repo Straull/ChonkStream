@@ -48,8 +48,8 @@ On every hop and every connection:
   RSS and Atom. Other types are refused. A response with no type is accepted only if it holds no NUL byte.
   Content encodings: gzip and deflate only.
 - **Text extraction** (`page_text`):
-  - Fetched text comes back as `URL:` and `Title:` lines, a warning line, and the text inside
-    `<untrusted_content source="...">...</untrusted_content>`.
+  - Fetched text comes back as a warning line, then `URL:` and `Title:` lines and the text inside
+    `<untrusted_content id="<random>" source="...">...</untrusted_content id="<random>">`.
   - If the fetched text contains that marker itself, the marker is defaced, so a page cannot close the block early.
   - These are dropped: script, style, template, svg, iframe and similar elements, elements marked hidden (the
     `hidden` attribute, `aria-hidden="true"`, and inline `display:none`, `visibility:hidden`, `font-size:0`,
@@ -92,7 +92,7 @@ the user's own question goes in, a search query that repeats it will ask every t
   passes on what it receives (search engines, pastebins, URL shorteners, open redirectors on an allowed host).
   Keep the allow-list short.
 - **The proxy only covers clients that use it.** Programs that ignore the proxy settings can still open sockets
-  directly, unless the sandbox blocks direct network access (the exec tools of 1.2 have no network isolation).
+  directly, unless the sandbox blocks direct network access (it does at levels 0 and 1, not at level 2).
   The proxy is an exit for well-behaved clients plus a ledger. It is not a firewall.
 - **The proxy token can be read by other local processes.** Any local process that learns a token can use the proxy
   under that client's name, with the same rules. The private tunnel of a fetch does not have this weakness because
@@ -113,7 +113,7 @@ the user's own question goes in, a search query that repeats it will ask every t
 - Headers: `src/net/egress.h` (rules, `Egress`, `Proxy`, `Ledger`, `PrivateContext`), `src/net/egress_text.h`
   (`page_text`), and `src/net/egress_cli.h` (`egress_command`, meant to be registered as `nc egress`).
 - The web_fetch tool builds `Policy{allowed_hosts = tools.json web.allowed_hosts, approve = <the approval flow>}`,
-  calls `fetch()`, then `page_text()`, and returns `PageText::text`. An "always allow" answer becomes
+  calls `fetch()`, then `page_text()`, and returns `PageText::inner` (toolbox.cpp adds the markers). An "always allow" answer becomes
   `set_allowed_hosts()`.
 - Sandboxed tools and level-2 MCP servers: start one `Proxy` per server, `add_client(label, project, conversation)`,
   and pass `HTTP_PROXY` / `HTTPS_PROXY` = `proxy_url(token)` to the child. Call `stop()` at shutdown.

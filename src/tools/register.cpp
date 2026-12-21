@@ -3,12 +3,14 @@
 //   GET  /api/tools                       the enabled tools as OpenAI tool objects (sorted by name) + meta
 //   GET  /api/tools/settings              tools.json
 //   PUT  /api/tools/settings              replace it (the whole object; folders must exist)
-//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id"} -> done | needs_approval
+//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id","project_id","untrusted"} -> done | needs_approval
+//   GET  /api/tools/untrusted/{conversation}   the text from outside a conversation holds: tier, sources, flagged passages
 //   GET  /api/tools/approvals             pending approvals
 //   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"deny"}
 //   GET  /api/tools/audit?limit=100       latest audit lines first
-//   GET  /api/mcp/servers                 the MCP servers of mcp.json and their state (read only: no route starts,
-//                                         stops or edits a server)
+//   GET  /api/mcp/servers                 the MCP servers of mcp.json, their state, and the review of a server that waits
+//   POST /api/mcp/approvals/{id}          {"decision":"approve"|"deny"}: the answer to such a review. It can only confirm
+//                                         exactly what the review shows; no route adds or edits a server
 //   GET  /api/retrieval/indexes           local retrieval indexes (B6); POST builds one (202)
 //   GET  /api/retrieval/indexes/{name}    one index; DELETE removes it
 //   POST /api/retrieval/indexes/{name}/query   {"query","k","max_tokens"} -> results + <sources> context
@@ -18,12 +20,15 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <thread>
 
 #include "../mcp/client.h"
 #include "../mcp/server.h"
 #include "../retrieval/index.h"
 #include "../server/hooks.h"
+#include "exec.h"
 #include "settings.h"
+#include "taint.h"
 #include "tjson.h"
 #include "toolbox.h"
 
@@ -31,7 +36,12 @@ namespace nc::caps {
 
 void set_data_dir(const std::string& dir) { tools::set_data_dir(dir); }
 void set_tools(bool on) { tools::set_tools_switch(on); }
-void start_mcp(bool on) { mcp::start(on); }
+void start_mcp(bool on) {
+    // access entries left by a sandbox broker that died (crash, power loss) are removed at every server start, on a
+    // thread of its own; the first sandboxed program waits for it (sandbox_cleanup_once)
+    std::thread([] { tools::sandbox_cleanup_once(); }).detach();
+    mcp::start(on);
+}
 void stop_mcp() { mcp::stop(); }
 
 namespace {
@@ -111,7 +121,16 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         if (!call_id.empty() && !valid_id(call_id, 64)) { r = hooks::error_reply(400, "\"call_id\" must match ^[A-Za-z0-9_-]{1,64}$"); return true; }
         std::string conv = j.str_or("conversation_id", "");
         if (conv.size() > 128) { r = hooks::error_reply(400, "\"conversation_id\" is too long"); return true; }
-        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv));
+        std::string project = j.str_or("project_id", "");
+        if (!project.empty() && !tools::valid_project_id(project)) { r = hooks::error_reply(400, "\"project_id\" must match ^[A-Za-z0-9_-]{1,64}$"); return true; }
+        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv, project, j.get("untrusted")));
+        return true;
+    }
+    if (p.rfind("/api/tools/untrusted/", 0) == 0) {
+        if (!is_get(c)) return method_not_allowed(r, "GET");
+        std::string conv = p.substr(21);
+        if (!valid_id(conv, 64)) { r = hooks::error_reply(400, "invalid conversation id"); return true; }
+        json_reply(r, 200, std::string("{\"tier\":\"") + (taint::tainted(conv) ? "strict" : "normal") + "\",\"untrusted\":" + taint::card_json(conv) + "}");
         return true;
     }
     if (p == "/api/tools/approvals") {
@@ -142,6 +161,19 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
 }
 
 bool mcp_route(const HttpCall& c, HttpReply& r) {
+    if (c.path.rfind("/api/mcp/approvals/", 0) == 0) {
+        if (c.method != "POST") return method_not_allowed(r, "POST");
+        std::string id = c.path.substr(19), err;
+        if (!valid_id(id, 64)) { r = hooks::error_reply(404, "no MCP server waits for this approval", "approval_not_found"); return true; }
+        tj::Value j;
+        if (!tj::parse(c.body, j, err) || !j.is_obj()) { r = hooks::error_reply(400, "the body must be a JSON object", "invalid_json"); return true; }
+        std::string d = j.str_or("decision", "");
+        if (d != "approve" && d != "deny") { r = hooks::error_reply(400, "decision must be approve or deny"); return true; }
+        int st = mcp::review_decide(id, d == "approve", err);
+        if (st != 200) { r = hooks::error_reply(st, err, st == 404 ? "approval_not_found" : ""); return true; }
+        json_reply(r, 200, "{\"status\":\"" + std::string(d == "approve" ? "approved" : "denied") + "\"}");
+        return true;
+    }
     if (c.path != "/api/mcp/servers") {
         if (c.path == "/api/mcp") { r = hooks::error_reply(404, "unknown route (see /api/mcp/servers)", "not_found"); return true; }
         return false;

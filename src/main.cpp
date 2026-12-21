@@ -4403,6 +4403,12 @@ static int cmd_serve(const Args& a) {
     o.log = [](const std::string& l) { fprintf(stderr, "%s\n", l.c_str()); };
     if (!http::is_loopback_address(o.http.bind) && o.api_key.empty())
         fprintf(stderr, "warning: %s is reachable from the network and no --api-key is set\n", o.http.bind.c_str());
+    // the model's tools (src/tools/register.h): settings and logs in --data-dir, the sandbox clean-up, the MCP servers
+    for (const char* k : {"tools", "mcp"})
+        if (a.has(k) && a.str(k) != "on" && a.str(k) != "off") die("serve: --%s must be on or off", k);
+    caps::set_data_dir(a.str("data-dir"));
+    caps::set_tools(a.str("tools", "on") == "on");
+    caps::start_mcp(a.str("mcp", "off") == "on");
     ApiServer srv(gen, o);
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
     {
@@ -4459,6 +4465,7 @@ static int cmd_serve(const Args& a) {
     // complete (I/O threads joined), so that the request cancelled by the stop is in the statistics below (it was
     // missing: "27 chat requests: 18 completed, 2 cancelled, 6 errors")
     srv.stop();
+    caps::stop_mcp();
     SetConsoleCtrlHandler(on_ctrl, FALSE);
     {
         std::lock_guard<std::mutex> g(g_srv_mu);
