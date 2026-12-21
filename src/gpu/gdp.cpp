@@ -258,11 +258,189 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, int qstr, co
         }
     }
 }
+
+extern "C" __global__ void gdp_step_verify(const float* __restrict__ qkvg, int qstr, const float* __restrict__ db, int dstr, float* __restrict__ y,
+                                           float* __restrict__ S_ring, size_t nS, int cur_s, float* __restrict__ hist_ring, int h_head,
+                                           const float* __restrict__ conv, const float* __restrict__ negA, const float* __restrict__ dtb,
+                                           const float* __restrict__ onorm, int B, float eps)
+{
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0 = t % GTPR;
+    const int r0 = t / GTPR;
+    __shared__ float sM[NCH];
+    __shared__ float sGate[NG];
+    __shared__ float sN[NG];
+    __shared__ float sC[NG * NG];
+    __shared__ float sZ[GDV];
+    float* const sG = sM;
+    float* const sV = sM + NG * GDK;
+    const float* const Sh_in = S_ring + (size_t)cur_s * nS + (size_t)h * GDV * GDK;
+
+#if SREG
+    float sr[NPASS * GCPT];
+    for (int pass = 0; pass < NPASS; pass++)
+        for (int jj = 0; jj < GCPT; jj++) {
+            const int i = pass * RPP + r0, j = c0 + GTPR * jj;
+            sr[pass * GCPT + jj] = (i < GDV && INB(j)) ? Sh_in[(size_t)i * GDK + j] : 0.0f;
+        }
+#endif
+    float on[NZ];
+    for (int k = 0; k < NZ; k++) on[k] = (warp == 0 && lane + 32 * k < GDV) ? onorm[h * GDV + lane + 32 * k] : 0.0f;
+
+    for (int b = 0; b < B; b++) {
+        const float* xin = qkvg + (size_t)b * (size_t)qstr;
+        const float* din = db + (size_t)b * (size_t)dstr;
+        const int dst_slot = (cur_s + 1 + b) % 5;
+        float* const Sh_out = S_ring + (size_t)dst_slot * nS + (size_t)h * GDV * GDK;
+        const float* const Sh_prev = (b == 0) ? Sh_in : (S_ring + (size_t)((cur_s + b) % 5) * nS + (size_t)h * GDV * GDK);
+
+        for (int lc = t; lc < NCH; lc += GT) {
+            int c, si;
+            if (lc < GDK)                 { c = h * GDK + lc;                                        si = GR * GDK + lc; }
+            else if (lc < GDK + GR * GDK) { c = GH * GDK + h * GR * GDK + (lc - GDK);                si = lc - GDK; }
+            else                          { c = GH * GDK + GH * GR * GDK + h * GR * GDV + (lc - GDK - GR * GDK); si = lc; }
+            const float* w = conv + (size_t)c * GW;
+            float a = 0.0f;
+            for (int tap = 0; tap < GW; tap++) {
+                const int fb = b - (GW - 1) + tap;
+                const float f = fb >= 0 ? qkvg[(size_t)fb * (size_t)qstr + c]
+                                        : hist_ring[(size_t)((h_head + fb + 16) & 7) * CTOT + c];
+                a = tap == 0 ? f * w[0] : a + f * w[tap];
+            }
+            sM[si] = silu(a);
+        }
+        for (int i = t; i < NG; i += GT) {
+            if (i < GR) {
+                sGate[i] = 1.0f / (1.0f + expf(-din[GH + h * GR + i]));
+            } else {
+                const float z = din[h] + dtb[h];
+                const float sp = z > 20.0f ? z : log1pf(expf(z));
+                const float g = negA[h] * sp;
+                float a;
+                if (fabsf(g) < 0.03125f) {
+                    const double x = (double)g;
+                    a = (float)(1.0 + x * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x * (1.0 / 720.0)))))));
+                } else {
+                    a = expf(g);
+                }
+                sGate[GR] = a;
+            }
+        }
+#if GPRE
+        float sg[NPASS];
+        for (int pass = 0; pass < NPASS; pass++) {
+            const int i = pass * RPP + r0;
+            sg[pass] = (c0 == 0 && i < GDV) ? silu(xin[CTOT + h * GDV + i]) : 0.0f;
+        }
+#endif
+        __syncthreads();
+
+        {
+            int cnt = 0;
+            for (int u = 0; u < NG; u++)
+                for (int g = u; g < NG; g++, cnt++)
+                    if (cnt % NWARP == warp) {
+                        float s = 0.0f;
+                        for (int j = lane; j < GDK; j += 32) s += sG[u * GDK + j] * sG[g * GDK + j];
+                        s = wsum(s);
+                        if (lane == 0) { if (u == g) sN[u] = s; else sC[u * NG + g] = s; }
+                    }
+        }
+        __syncthreads();
+
+        const float alpha = sGate[GR];
+        float rn[NG];
+        for (int g = 0; g < NG; g++) rn[g] = 1.0f / sqrtf(sN[g] + 1e-6f);
+        for (int pass = 0; pass < NPASS; pass++) {
+            const int i = pass * RPP + r0;
+            const bool act = i < GDV;
+#if SREG
+            float* const s = sr + pass * GCPT;
+#else
+            float s[GCPT];
+            for (int jj = 0; jj < GCPT; jj++) {
+                const int j = c0 + GTPR * jj;
+                s[jj] = (act && INB(j)) ? Sh_prev[(size_t)i * GDK + j] : 0.0f;
+            }
+#endif
+            float P[NG];
+            for (int g = 0; g < NG; g++) P[g] = 0.0f;
+            for (int jj = 0; jj < GCPT; jj++) {
+                const int j = c0 + GTPR * jj;
+                if (INB(j))
+                    for (int g = 0; g < NG; g++) P[g] += s[jj] * sG[g * GDK + j];
+            }
+            for (int g = 0; g < NG; g++)
+                for (int o = 1; o < GTPR; o <<= 1) P[g] += __shfl_xor_sync(0xffffffffu, P[g], o);
+            if (act) {
+                float e[GR];
+                for (int u = 0; u < GR; u++) {
+                    float acc = sV[u * GDV + i] - alpha * (rn[u] * P[u]);
+                    for (int m = 0; m < u; m++) acc -= (sC[m * NG + u] * rn[u]) * e[m];
+                    e[u] = sGate[u] * acc * rn[u];
+                }
+                if (c0 == 0) {
+                    float o = alpha * P[GR];
+                    for (int u = 0; u < GR; u++) o += sC[u * NG + GR] * e[u];
+                    o *= rn[GR] * (1.0f / sqrtf((float)GDK));
+#if GPRE
+                    sZ[i] = o * sg[pass];
+#else
+                    sZ[i] = o * silu(xin[CTOT + h * GDV + i]);
+#endif
+                }
+                for (int jj = 0; jj < GCPT; jj++) {
+                    const int j = c0 + GTPR * jj;
+                    if (INB(j)) {
+                        float v = alpha * s[jj];
+                        for (int u = 0; u < GR; u++) v += e[u] * sG[u * GDK + j];
+#if SREG
+                        s[jj] = v;
+#endif
+                        Sh_out[(size_t)i * GDK + j] = v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float s = 0.0f;
+            for (int i = lane; i < GDV; i += 32) s += sZ[i] * sZ[i];
+            s = wsum(s);
+            const float r = 1.0f / sqrtf(s / (float)GDV + eps);
+            float* yo = y + (size_t)b * (GH * GDV) + h * GDV;
+            for (int k = 0; k < NZ; k++)
+                if (lane + 32 * k < GDV) yo[lane + 32 * k] = sZ[lane + 32 * k] * r * on[k];
+        }
+    }
+    for (int lc = t; lc < NCH; lc += GT) {
+        int c;
+        if (lc < GDK)                 c = h * GDK + lc;
+        else if (lc < GDK + GR * GDK) c = GH * GDK + h * GR * GDK + (lc - GDK);
+        else                          c = GH * GDK + GH * GR * GDK + h * GR * GDV + (lc - GDK - GR * GDK);
+        for (int b = 0; b < B; b++)
+            hist_ring[(size_t)((h_head + b) & 7) * CTOT + c] = qkvg[(size_t)b * (size_t)qstr + c];
+    }
+}
+
+extern "C" __global__ void gdp_hist_unpack(const float* __restrict__ hist, float* __restrict__ hist_ring, int C, int wm1, int h_head) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    for (int tap = 0; tap < wm1; tap++)
+        hist_ring[(size_t)((h_head - wm1 + tap + 16) & 7) * C + c] = hist[(size_t)c * wm1 + tap];
+}
+extern "C" __global__ void gdp_hist_pack(const float* __restrict__ hist_ring, float* __restrict__ hist, int C, int wm1, int h_head) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    for (int tap = 0; tap < wm1; tap++)
+        hist[(size_t)c * wm1 + tap] = hist_ring[(size_t)((h_head - wm1 + tap + 16) & 7) * C + c];
+}
 )CUDA";
 
 struct GdpCore {
     GdpDims d;
-    Fn fn = nullptr;
+    Fn fn = nullptr, fn_verify = nullptr, fn_hunpack = nullptr, fn_hpack = nullptr;
     int threads = 0;
     int tpr = 0, cpt = 0;                    // row split of gdp_step (prefill reuses it: same summation order)
     Fn pf_prep = nullptr, pf_scan = nullptr, pf_norm = nullptr, pf_hist = nullptr;   // compiled on first prefill
@@ -270,6 +448,9 @@ struct GdpCore {
     int pf_variant = 0, pf_tb = 0;           // 1 = L2 scan, 2 = shared-memory staged scan (tokens per batch pf_tb)
     u32 pf_smem = 0;                         // dynamic shared memory of the staged scan
     dptr S = 0, hist = 0, conv = 0, negA = 0, dtb = 0, onorm = 0;
+    dptr S_ring = 0, hist_ring = 0;
+    bool rb_on = false;
+    int cur_s = 0, h_head = 0;
     size_t nS = 0, nHist = 0;
 };
 
@@ -345,7 +526,11 @@ GdpCore* gdp_create_geo(const GdpDims& d, const std::vector<f32>& conv, const st
     g->threads = T;
     g->tpr = tpr;
     g->cpt = cpt;
-    g->fn =function(gdp_module(d, T, tpr, cpt), "gdp_step");
+    Module* mod = gdp_module(d, T, tpr, cpt);
+    g->fn = function(mod, "gdp_step");
+    g->fn_verify = function(mod, "gdp_step_verify");
+    g->fn_hunpack = function(mod, "gdp_hist_unpack");
+    g->fn_hpack = function(mod, "gdp_hist_pack");
     g->nS = (size_t)d.heads * d.dv * d.dk;
     g->nHist = C * (size_t)(d.conv - 1);
     g->S = alloc_n<f32>(g->nS);
@@ -358,7 +543,59 @@ GdpCore* gdp_create_geo(const GdpDims& d, const std::vector<f32>& conv, const st
     return g;
 }
 
+static void rb_pack(GdpCore* g) {
+    if (!g->rb_on) return;
+    copy(g->S, g->S_ring + (dptr)((size_t)g->cur_s * g->nS * sizeof(f32)), g->nS * sizeof(f32));
+    if (g->d.conv > 1) {
+        const int C = g->d.channels(), wm1 = g->d.conv - 1;
+        launch1(g->fn_hpack, (u32)((C + 255) / 256), 256, g->hist_ring, g->hist, C, wm1, g->h_head);
+    }
+}
+static void rb_unpack(GdpCore* g) {
+    if (!g->rb_on) return;
+    copy(g->S_ring + (dptr)((size_t)g->cur_s * g->nS * sizeof(f32)), g->S, g->nS * sizeof(f32));
+    if (g->d.conv > 1) {
+        const int C = g->d.channels(), wm1 = g->d.conv - 1;
+        launch1(g->fn_hunpack, (u32)((C + 255) / 256), 256, g->hist, g->hist_ring, C, wm1, g->h_head);
+    }
+}
+
+void gdp_enable_rollback(GdpCore* g) {
+    if (g->rb_on) return;
+    if (g->d.conv > 5) die("gdp_enable_rollback: conv=%d > 5 unsupported by 8-frame history ring", g->d.conv);
+    g->S_ring = alloc_n<f32>(5 * g->nS);
+    g->hist_ring = alloc_n<f32>(8 * (size_t)g->d.channels());
+    fill8(g->S_ring, 0, 5 * g->nS * sizeof(f32));
+    fill8(g->hist_ring, 0, 8 * (size_t)g->d.channels() * sizeof(f32));
+    g->cur_s = 0;
+    g->h_head = 0;
+    g->rb_on = true;
+    rb_unpack(g);
+}
+bool gdp_rollback_enabled(const GdpCore* g) { return g->rb_on; }
+
+void gdp_step_verify(GdpCore* g, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B) {
+    if (!g->rb_on) die("gdp_step_verify: rollback ring not enabled");
+    if (B < 1 || B > NC_MAX_B) die("gdp_step_verify: B=%d outside 1..%d", B, NC_MAX_B);
+    if (!qkvg || !db || !y) die("gdp_step_verify: null device pointer");
+    if (qstr < g->d.qkvg_cols() || dstr < g->d.db_cols())
+        die("gdp_step_verify: invalid strides qstr=%d dstr=%d", qstr, dstr);
+    f32 eps = g->d.norm_eps;
+    launch1(g->fn_verify, (u32)g->d.heads, (u32)g->threads, qkvg, qstr, db, dstr, y, g->S_ring, g->nS, g->cur_s,
+            g->hist_ring, g->h_head, g->conv, g->negA, g->dtb, g->onorm, B, eps);
+    g->cur_s = (g->cur_s + B) % 5;
+    g->h_head = (g->h_head + B) & 7;
+}
+
+void gdp_rollback(GdpCore* g, int drop) {
+    if (!g->rb_on) die("gdp_rollback: rollback ring not enabled");
+    if (drop < 0 || drop > 4) die("gdp_rollback: drop=%d outside 0..4", drop);
+    g->cur_s = (g->cur_s + 5 - drop) % 5;
+    g->h_head = (g->h_head + 8 - drop) & 7;
+}
+
 void gdp_step_strided(GdpCore* g, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B) {
+    if (g->rb_on) { gdp_step_verify(g, qkvg, qstr, db, dstr, y, B); return; }
     if (B < 1 || B > NC_MAX_B) die("gdp_step_strided: B=%d outside 1..%d", B, NC_MAX_B);
     if (!qkvg || !db || !y) die("gdp_step_strided: null device pointer");
     if (qstr < g->d.qkvg_cols() || dstr < g->d.db_cols())
@@ -374,26 +611,36 @@ void gdp_step(GdpCore* g, dptr qkvg, dptr db, dptr y, int B) {
 void gdp_reset(GdpCore* g) {
     fill8(g->S, 0, g->nS * sizeof(f32));
     fill8(g->hist, 0, g->nHist * sizeof(f32));
+    if (g->rb_on) {
+        fill8(g->S_ring, 0, 5 * g->nS * sizeof(f32));
+        fill8(g->hist_ring, 0, 8 * (size_t)g->d.channels() * sizeof(f32));
+        g->cur_s = 0;
+        g->h_head = 0;
+    }
 }
 
 void gdp_destroy(GdpCore* g) {
     if (!g) return;
     sync();
+    if (g->S_ring) release(g->S_ring);
+    if (g->hist_ring) release(g->hist_ring);
     release(g->S); release(g->hist); release(g->conv); release(g->negA); release(g->dtb); release(g->onorm);
     delete g;
 }
 
 const GdpDims& gdp_dims(const GdpCore* g) { return g->d; }
-dptr gdp_S(GdpCore* g) { return g->S; }
+dptr gdp_S(GdpCore* g) { return g->rb_on ? (g->S_ring + (dptr)((size_t)g->cur_s * g->nS * sizeof(f32))) : g->S; }
 dptr gdp_hist(GdpCore* g) { return g->hist; }
 size_t gdp_state_floats(const GdpCore* g) { return g->nS + g->nHist; }
 void gdp_save(GdpCore* g, dptr dst) {
+    rb_pack(g);
     copy(dst, g->S, g->nS * sizeof(f32));
     copy(dst + g->nS * sizeof(f32), g->hist, g->nHist * sizeof(f32));
 }
 void gdp_load(GdpCore* g, dptr src) {
     copy(g->S, src, g->nS * sizeof(f32));
     copy(g->hist, src + g->nS * sizeof(f32), g->nHist * sizeof(f32));
+    rb_unpack(g);
 }
 
 // =====================================================================================================================
@@ -933,6 +1180,7 @@ void gdp_prefill(GdpCore* g, dptr qkvg, dptr db, dptr y, int M, dptr scratch, si
     if (scratch & 15) die("gdp_prefill: scratch must be 16-byte aligned");
     const size_t per = gdp_prefill_bytes_per_token(g);
     if (scratch_bytes < per) die("gdp_prefill: scratch of %zu bytes < %zu bytes per token", scratch_bytes, per);
+    rb_pack(g);
     pf_compile(g);
     const GdpDims& d = g->d;
     // Kernel-duration bound (the GPU also drives the display: no launch may run for long). The scan launch iterates
@@ -971,6 +1219,7 @@ void gdp_prefill(GdpCore* g, dptr qkvg, dptr db, dptr y, int M, dptr scratch, si
         const u32 C = (u32)d.channels();
         launch(g->pf_hist, (C + 255) / 256, 1, 1, 256, 1, 1, 0, a);
     }
+    rb_unpack(g);
 }
 
 static dptr g_pf_scratch = 0;

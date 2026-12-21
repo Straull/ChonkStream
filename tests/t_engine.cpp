@@ -1934,6 +1934,30 @@ static void test_step_batch(const std::string& root) {
             e0.set_provider(nullptr); e1.set_provider(nullptr);
             check(bad == 0 && rows > 0, "step_batch %s B=%d: %d of %d rows differ bit-for-bit", model, B, bad, rows);
         }
+        // Rollback test: step_batch(B=4) + rollback(pos0 + 1 + a) + follow-up steps
+        for (int a = 0; a <= 3; a++) {
+            auto ropts = opts(false);
+            ropts.enable_rollback = true;
+            Engine e0(ck, opts(false)), e1(ck, ropts);
+            DirectOptions d; d.rule = GpuRule::EVEN;
+            DirectProvider p0(ck, d, e0.slab()), p1(ck, d, e1.slab());
+            e0.set_provider(&p0); e1.set_provider(&p1);
+            for (int t = 0; t < 4; t++) { e0.step(ids[t], false); e1.step(ids[t], false); }
+            const f32* lout[4] = {};
+            e1.step_batch(ids.data() + 4, 4, true, false, 0.0f, nullptr, lout);
+            const int keep = 1 + a;
+            e1.rollback(4 + keep);
+            int bad = 0;
+            for (int t = 0; t < keep; t++) e0.step(ids[4 + t], false);
+            for (int t = 0; t < 3; t++) {
+                const int tok = ids[(size_t)(4 + keep + t) % ids.size()];
+                const f32* l0 = e0.step(tok, true);
+                const f32* l1 = e1.step(tok, true);
+                if (!l0 || !l1 || memcmp(l0, l1, (size_t)c.vocab * 4) != 0) bad++;
+            }
+            e0.set_provider(nullptr); e1.set_provider(nullptr);
+            check(bad == 0, "rollback %s a=%d: %d of 3 follow-up rows differ bit-for-bit", model, a, bad);
+        }
     }
 }
 

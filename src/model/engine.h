@@ -118,6 +118,7 @@ struct EngineOptions {
     bool cuda_graph = true;    // segmented CUDA Graphs for B=1 schedule D + rank_sum
     bool head_split = true;    // 2-pass exact Split-p12 output head (Phase 2.2)
     bool l3_warm = false;      // 3D V-Cache L3 pre-warming of predicted RAM experts during sync_a (Phase 2.3; opt-in)
+    bool enable_rollback = false; // Phase 3.3: allocate O(1) GDP rollback ring before slab_create
     // reset() grows the expert slab back towards its initial size when VRAM is free again (regrow_slab)
     bool regrow = true;
 };
@@ -315,6 +316,9 @@ class Engine {
     void step_batch(const int* tokens, int B, bool want_logits, bool cand_mode, f32 cand_delta,
                     LogitCands* cands_out = nullptr, const f32** logits_out = nullptr);
     const f32* fetch_logits_row(int b);
+    // Phase 3.3: O(1) rollback of up to 4 verified tokens (GDP ring + KV truncate).
+    void enable_rollback();
+    void rollback(int new_pos);
     const gpu::Mat& output_mat() const;
     const gpu::SplitHead* output_split() const;
     gpu::dptr hidden_dev(int b = 0) const;

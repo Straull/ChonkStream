@@ -71,6 +71,11 @@ inline GdpCore* gdp_create(const Cfg& c, const std::vector<f32>& conv, const std
 // (spec 03 §4.2-4.6); updates the conv history and the state S. 1 <= B <= NC_MAX_B. Asynchronous (one launch).
 void gdp_step(GdpCore*, dptr qkvg, dptr db, dptr y, int B);
 void gdp_step_strided(GdpCore*, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B);
+// Phase 3.3: O(1) state rollback ring (opt-in; 0 extra VRAM when disabled).
+void gdp_enable_rollback(GdpCore*);
+bool gdp_rollback_enabled(const GdpCore*);
+void gdp_step_verify(GdpCore*, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B);
+void gdp_rollback(GdpCore*, int drop);
 void gdp_reset(GdpCore*);                                     // zero state and history (asynchronous)
 void gdp_destroy(GdpCore*);
 

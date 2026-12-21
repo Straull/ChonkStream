@@ -441,6 +441,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             }
             k.wo = gpu::mat_upload(hb.gdp.wo);
             k.gdp = gpu::gdp_create(c, hb.gdp.conv, hb.gdp.negA, hb.gdp.dt_bias, hb.gdp.onorm);
+            if (opt_.enable_rollback) gpu::gdp_enable_rollback(k.gdp);
             const gpu::GdpDims& d = gpu::gdp_dims(k.gdp);
             const bool shp = k.db_fused ? k.wqkvg.rows == d.qkvg_cols() + d.db_cols()
                                         : k.wqkvg.rows == d.qkvg_cols() && k.wdb.rows == d.db_cols() && k.wdb.cols == c.dim;
@@ -831,6 +832,24 @@ const f32* Engine::fetch_logits_row(int b) {
 const gpu::Mat& Engine::output_mat() const { return m_->out; }
 const gpu::SplitHead* Engine::output_split() const { return m_->out_split; }
 gpu::dptr Engine::hidden_dev(int b) const { return m_->h + (dptr)((size_t)b * (size_t)cfg_.dim * sizeof(f32)); }
+
+void Engine::enable_rollback() {
+    for (Blk& k : m_->blk)
+        if (k.gdp) gpu::gdp_enable_rollback(k.gdp);
+    opt_.enable_rollback = true;
+}
+
+void Engine::rollback(int new_pos) {
+    const int drop = pos_ - new_pos;
+    if (drop < 0 || drop > 4 || new_pos < 0)
+        die("engine: rollback(%d) from pos %d out of range [pos-4, pos]", new_pos, pos_);
+    for (Blk& k : m_->blk) {
+        if (k.gdp) gpu::gdp_rollback(k.gdp, drop);
+        if (k.att) gpu::attn_truncate(k.att, new_pos);
+    }
+    pos_ = new_pos;
+    logits_state_ = 0;
+}
 
 void Engine::step_batch(const int* tokens, int B, bool want_logits, bool cand_mode, f32 cand_delta,
                         LogitCands* cands_out, const f32** logits_out) {

@@ -1113,6 +1113,46 @@ static void test_strided() {
     printf("gdp_step_strided (B=1..4 interleaved [qkvg|db] bit-exact) : %s\n", fails == f0 ? "PASS" : "FAIL");
 }
 
+static void test_rollback() {
+    const int f0 = fails;
+    const gpu::GdpDims d{24, 128, 64, 3, 4, 1e-5f};
+    const int T = 16, QC = d.qkvg_cols(), DC = d.db_cols(), OC = d.out_cols();
+    Rng r(9001);
+    adv::Seq s = adv::base_seq(d, T, r);
+    for (int drop : {0, 1, 2, 3, 4}) {
+        gpu::GdpCore* gref = gpu::gdp_create(d, s.conv, s.negA, s.dtb, s.onorm);
+        gpu::GdpCore* grb = gpu::gdp_create(d, s.conv, s.negA, s.dtb, s.onorm);
+        gpu::gdp_enable_rollback(grb);
+        gpu::dptr dx = gpu::upload_new(s.x), ddb = gpu::upload_new(s.db);
+        gpu::dptr dy0 = gpu::alloc_n<f32>((size_t)T * OC), dy1 = gpu::alloc_n<f32>((size_t)T * OC);
+        // Warmup 5 tokens
+        for (int t = 0; t < 5; t++) {
+            gpu::gdp_step(gref, dx + (size_t)t * QC * 4, ddb + (size_t)t * DC * 4, dy0 + (size_t)t * OC * 4, 1);
+            gpu::gdp_step(grb, dx + (size_t)t * QC * 4, ddb + (size_t)t * DC * 4, dy1 + (size_t)t * OC * 4, 1);
+        }
+        // Speculative verify of B=4, rollback `drop`, then continue 4 more tokens
+        gpu::gdp_step_verify(grb, dx + 5 * QC * 4, QC, ddb + 5 * DC * 4, DC, dy1 + 5 * OC * 4, 4);
+        gpu::gdp_rollback(grb, drop);
+        const int keep = 4 - drop;
+        for (int t = 5; t < 5 + keep; t++)
+            gpu::gdp_step(gref, dx + (size_t)t * QC * 4, ddb + (size_t)t * DC * 4, dy0 + (size_t)t * OC * 4, 1);
+        const int pos = 5 + keep;
+        for (int t = 0; t < 4; t++) {
+            gpu::gdp_step(gref, dx + (size_t)(pos + t) * QC * 4, ddb + (size_t)(pos + t) * DC * 4, dy0 + (size_t)(pos + t) * OC * 4, 1);
+            gpu::gdp_step(grb, dx + (size_t)(pos + t) * QC * 4, ddb + (size_t)(pos + t) * DC * 4, dy1 + (size_t)(pos + t) * OC * 4, 1);
+        }
+        auto y0 = gpu::download_vec<f32>(dy0 + (size_t)pos * OC * 4, (size_t)4 * OC);
+        auto y1 = gpu::download_vec<f32>(dy1 + (size_t)pos * OC * 4, (size_t)4 * OC);
+        auto S0 = gpu::download_vec<f32>(gpu::gdp_S(gref), (size_t)d.heads * d.dv * d.dk);
+        auto S1 = gpu::download_vec<f32>(gpu::gdp_S(grb), (size_t)d.heads * d.dv * d.dk);
+        EXPECT(memcmp(y0.data(), y1.data(), y0.size() * 4) == 0);
+        EXPECT(memcmp(S0.data(), S1.data(), S0.size() * 4) == 0);
+        gpu::release(dx); gpu::release(ddb); gpu::release(dy0); gpu::release(dy1);
+        gpu::gdp_destroy(gref); gpu::gdp_destroy(grb);
+    }
+    printf("gdp_rollback (drop=0..4 O(1) ring bit-exact) : %s\n", fails == f0 ? "PASS" : "FAIL");
+}
+
 int main_existing_entry_placeholder(void); // unused
 static int main_existing(int argc, char** argv);
 
@@ -1946,6 +1986,7 @@ static int main_existing(int argc, char** argv) {
     if (adv_only) { adv::run_all(); printf("ALL: %s (adversarial tests only, the rest NOT run)\n", fails ? "FAIL" : "PASS"); return fails ? 1 : 0; }
     test_design_signature();
     test_strided();
+    test_rollback();
     test_fatal_inputs(argv[0]);
     check_algebra();
     run_config("tiny", {2, 32, 16, 3, 4, 1e-5f}, 64, 1);
