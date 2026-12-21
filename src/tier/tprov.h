@@ -243,7 +243,7 @@ class TierProvider : public ExpertProvider {
         if (t_.promote_outstanding() > 0) t_.promote_drain();
         Timer t;
         const int n = t_.refill_ram();
-        if (n > 0 && o_.verbose) fprintf(stderr, "tiers: after the ingestion: %d RAM slots lent to it filled with the hottest experts again in %.1f ms\n", n, t.ms());
+        if (n > 0 && o_.verbose) fprintf(stderr, "tiers: after the ingestion: %d RAM slots lent to it filled again in %.1f ms\n", n, t.ms());
     }
     // IngestHeat exact / mix: the prompt's routing weighted by token, accumulated during the pass (the pass's thread)
     void ingest_routes(int n, int moe_ord, int t0, int nt, const i32* ids, int k) override {

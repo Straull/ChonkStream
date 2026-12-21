@@ -187,6 +187,7 @@ struct Tiers::Impl {
     // ---- asynchronous promotions (engine thread)
     std::vector<std::unique_ptr<Promo>> promos;
     int lent_from = -1, lent_refill = 0; // borrow_ram: first slot lent (-1 none); slots refill_ram() may fill
+    std::vector<int> lent_g;             // ... the experts that lived there
     std::vector<u8> ram_prot;            // per RAM slot: 1 = holds a promoted expert being prepared (never evicted)
     int promo_busy = 0;                  // RAM slots held by promotions (preparing, or demoting into them)
 
@@ -2428,6 +2429,7 @@ u8* Tiers::borrow_ram(size_t bytes) {
     const size_t k = (bytes + I.stride - 1) / I.stride;
     if (k == 0 || k > (size_t)I.n_ram / 2 || (size_t)I.n_ram - k < (size_t)I.top_k + 2) return nullptr;
     const int first = I.n_ram - (int)k;
+    I.lent_g.clear();
     for (int s = first; s < I.n_ram; s++) {
         const i32 g = I.ram_owner[(size_t)s];
         if (g < 0) continue;
@@ -2437,6 +2439,7 @@ u8* Tiers::borrow_ram(size_t bytes) {
         I.tier[(size_t)g] = SSD;
         I.slot[(size_t)g] = -1;
         I.ram_owner[(size_t)s] = -1;
+        I.lent_g.push_back((int)g);
     }
     I.ram_free.erase(std::remove_if(I.ram_free.begin(), I.ram_free.end(), [first](i32 s) { return s >= first; }), I.ram_free.end());
     I.lent_from = first;
@@ -2458,9 +2461,15 @@ int Tiers::refill_ram() {
     I.lent_refill = 0;
     if (want <= 0) return 0;
     if (!quiescent()) die("Tiers::refill_ram: the tier manager is not quiescent");
+    // the experts that were there (the pass changes nothing else in the RAM tier), then, for those that have gone to the
+    // VRAM meanwhile, the hottest others
     std::vector<int> gs;
-    for (int g = 0; g < I.n; g++) if (I.tier[(size_t)g] == SSD && I.heat[(size_t)g] > 0) gs.push_back(g);
-    std::stable_sort(gs.begin(), gs.end(), [&](int a, int b) { return I.heat[(size_t)a] > I.heat[(size_t)b]; });
+    std::vector<u8> was((size_t)I.n, 0);
+    for (int g : I.lent_g) was[(size_t)g] = 1;
+    for (int g = 0; g < I.n; g++) if (I.tier[(size_t)g] == SSD && (was[(size_t)g] || I.heat[(size_t)g] > 0)) gs.push_back(g);
+    std::stable_sort(gs.begin(), gs.end(), [&](int a, int b) {
+        return was[(size_t)a] != was[(size_t)b] ? was[(size_t)a] > was[(size_t)b] : I.heat[(size_t)a] > I.heat[(size_t)b];
+    });
     if ((int)gs.size() > want) gs.resize((size_t)want);
     std::sort(gs.begin(), gs.end());                                          // file order
     I.in_load = true;                                                         // not counted as run statistics

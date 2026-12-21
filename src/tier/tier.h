@@ -528,8 +528,9 @@ class Tiers {
     void ram_canonical(int g, u8* dst) const;
     //   borrow_ram(bytes): lends the last slots of the arena as one contiguous range of at least `bytes` bytes (page-locked
     //   when the arena is): their experts become SSD experts. nullptr when it would take more than half of the arena.
-    //   Quiescent only; one loan at a time; return_ram() before the next step. refill_ram(): reads the hottest SSD
-    //   experts (heat > 0) into as many free slots as the last loan took (load_initial's sources); returns their number.
+    //   Quiescent only; one loan at a time; return_ram() before the next step. refill_ram(): reads the experts
+    //   that were there back (those now in VRAM: the hottest SSD experts instead) into free slots, at most as many as the
+    //   loan took (load_initial's sources); returns their number.
     u8*  borrow_ram(size_t bytes);
     void return_ram();
     int  refill_ram();
