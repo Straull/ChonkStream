@@ -3769,6 +3769,14 @@ async function buildApiMessages(conv) {
     let sc = null;
     try { sc = await sessionSidecar(conv.session); } catch (e) { throw new Error("The library document " + conv.session + " is not available: " + e.message); }
     for (const m of (sc && sc.messages) || []) out.push(JSON.parse(JSON.stringify(m)));
+    // a snapshot saved from a conversation also holds the answer after those messages
+    const la = sc && sc.last;
+    if (la && (la.content || la.reasoning || (la.tool_calls && la.tool_calls.length))) {
+      const am = { role: "assistant", content: la.content || "" };
+      if (la.reasoning) am.reasoning_content = la.reasoning;
+      if (la.tool_calls && la.tool_calls.length) { am.tool_calls = la.tool_calls; if (!am.content) am.content = null; }
+      out.push(am);
+    }
   }
   if (proj) {
     if (proj.system_prompt && proj.system_prompt.trim()) sysParts.push(proj.system_prompt.trim());
@@ -5868,6 +5876,9 @@ async function decorateRequest(b, conv, opts) {
     b.session = conv.session;
     const sc = await sessionSidecar(conv.session).catch(() => null);
     if (sc && sc.effort) b.reasoning_effort = sc.effort;     // the snapshot's header fixes the effort
+    if (sc && sc.tools_json) {                               // and its tool list; new calls stay off
+      try { b.tools = JSON.parse(sc.tools_json); b.tool_choice = "none"; } catch (_) {}
+    }
   }
   return b;
 }

@@ -260,6 +260,7 @@ static const char* const USAGE =
 // ------------------------------------------------------------------------------------------------ arguments
 struct Args {
     std::string cmd;
+    bool serving = false;            // open_session for nc serve (cmd is then "run": serve uses the run defaults)
     std::map<std::string, std::string> kv;
     bool has(const char* k) const { return kv.count(k) != 0; }
     std::string str(const char* k, const std::string& def = "") const { auto it = kv.find(k); return it == kv.end() ? def : it->second; }
@@ -934,14 +935,14 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         s.la_min = la_min;
         s.slab_start = s.eng->slab_slots();
         // game mode (src/tier/vmode.h): the server's engine thread calls the slot between jobs
-        if (a.cmd == "serve" && s.eng->slab()) {
+        if (a.serving && s.eng->slab()) {
             hooks::vram_ctl() = [sp](const std::string& mode, double gb) { return vmode::set_vram_mode(*sp->eng, sp->tiers.get(), mode, gb); };
             vmode::attach(*s.eng, s.tiers.get(), a.str("game-mode", "off") == "auto", a.num("game-vram-gb", 2.0));
         }
         hooks::set_load("kernels", -1);
         return;
     }
-    if (a.cmd == "serve" && a.str("game-mode", "off") == "auto")
+    if (a.serving && a.str("game-mode", "off") == "auto")
         fprintf(stderr, "warning: --game-mode auto needs the tier provider (--provider tier); game mode is off\n");
     hooks::set_load("kernels", -1);
     s.eo = eo;
@@ -4416,6 +4417,7 @@ static int cmd_serve(const Args& a) {
     hooks::tokenize() = [&tok](std::string_view t) { return tok.encode(t); };      // const Tekken: thread-safe
     Args aa = a;
     aa.cmd = "run";              // the run defaults (FP8 caches, lookahead, 12-bit packing)
+    aa.serving = true;           // game mode
     open_session(aa, s, false, -1, "tier");
     hooks::set_load("warmup", -1);
     warm_up(s, tok.bos, g_gpu_sample);
