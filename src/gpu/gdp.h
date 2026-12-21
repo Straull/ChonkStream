@@ -70,6 +70,7 @@ inline GdpCore* gdp_create(const Cfg& c, const std::vector<f32>& conv, const std
 // Applies conv+SiLU, gates, L2 norms, the R delta-rule updates and the read for B consecutive tokens, in order
 // (spec 03 §4.2-4.6); updates the conv history and the state S. 1 <= B <= NC_MAX_B. Asynchronous (one launch).
 void gdp_step(GdpCore*, dptr qkvg, dptr db, dptr y, int B);
+void gdp_step_strided(GdpCore*, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B);
 void gdp_reset(GdpCore*);                                     // zero state and history (asynchronous)
 void gdp_destroy(GdpCore*);
 

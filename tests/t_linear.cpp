@@ -3495,10 +3495,48 @@ static void run_case(int rows, int cols, u64 seed, bool nonfin) {
     gpu::split_head_release(sh);
     gpu::mat_release(wm);
 }
+static void run_batch_case(int rows, int cols, u64 seed) {
+    HostMat m = p12t::gauss_bf16(rows, cols, seed);
+    gpu::SplitHead* sh = gpu::split_head_upload(m);
+    if (!sh) { printf("split_head_batch %dx%d: upload returned null\n", rows, cols); fails++; return; }
+    Rng r(seed ^ 0xB47C4);
+    std::vector<f32> x((size_t)4 * cols);
+    for (auto& v : x) v = (f32)(r.uni() * 2.0 - 1.0);
+    const int cap = 4096;
+    gpu::dptr dx = gpu::upload_new(x);
+    gpu::dptr dy0 = gpu::alloc_n<f32>((size_t)4 * rows), dy1 = gpu::alloc_n<f32>((size_t)4 * rows);
+    gpu::dptr o0[4], o1[4];
+    for (int b = 0; b < 4; b++) { o0[b] = gpu::alloc(gpu::cand_out_bytes(cap)); o1[b] = gpu::alloc(gpu::cand_out_bytes(cap)); }
+    for (int B : {2, 3, 4}) {
+        gpu::split_head_mv_batch(sh, dx, B, dy1);
+        for (int b = 0; b < B; b++) gpu::split_head_mv(sh, dx + (gpu::dptr)((size_t)b * cols * 4), dy0 + (gpu::dptr)((size_t)b * rows * 4));
+        auto y0 = gpu::download_vec<f32>(dy0, (size_t)B * rows), y1 = gpu::download_vec<f32>(dy1, (size_t)B * rows);
+        int mv_bad = 0;
+        for (size_t i = 0; i < y0.size(); i++) if (memcmp(&y0[i], &y1[i], 4) != 0) mv_bad++;
+        EXPECT(mv_bad == 0);
+        const f32 delta = -5.3f;
+        gpu::split_head_cands_batch(sh, dx, B, delta, o1, cap);
+        int c_bad = 0;
+        for (int b = 0; b < B; b++) {
+            gpu::split_head_cands(sh, dx + (gpu::dptr)((size_t)b * cols * 4), delta, o0[b], cap);
+            auto c0 = gpu::download_vec<u32>(o0[b], gpu::cand_out_bytes(cap) / 4);
+            auto c1 = gpu::download_vec<u32>(o1[b], gpu::cand_out_bytes(cap) / 4);
+            const bool eq = (c0[0] == c1[0]) && (c0[1] == c1[1]) && (memcmp(c0.data() + 4, c1.data() + 4, 2 * std::min<size_t>(c0[0], cap) * 4) == 0);
+            if (!eq) c_bad++;
+        }
+        EXPECT(c_bad == 0);
+        printf("split_head_batch %dx%d B=%d: mv_bad=%d cand_bad=%d : %s\n", rows, cols, B, mv_bad, c_bad, (mv_bad == 0 && c_bad == 0) ? "PASS" : "FAIL");
+    }
+    gpu::sync();
+    for (int b = 0; b < 4; b++) { gpu::release(o0[b]); gpu::release(o1[b]); }
+    gpu::release(dx); gpu::release(dy0); gpu::release(dy1);
+    gpu::split_head_release(sh);
+}
 static void run_all() {
     run_case(12288, 96, 101, false);
     run_case(8192, 3072, 202, false);
     run_case(12288, 96, 303, true);
+    run_batch_case(8192, 3072, 404);
 }
 } // namespace sh_test
 

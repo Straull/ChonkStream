@@ -1960,14 +1960,15 @@ int Tiers::grow_vram(int n) {
     return n - before;
 }
 
-void Tiers::add_counts(const u32* counts, int tokens, bool conversation) {
+void Tiers::add_counts(const u32* counts, int tokens, bool conversation, int count_n) {
     Impl& I = *im;
     if (tokens < 0) die("Tiers::add_counts: tokens = %d", tokens);
     // the decay clock advances as if `tokens` tokens had been routed by begin() (one call per managed ordinal and token)
     I.inc *= std::pow(I.growth, (double)tokens * (double)I.n_ord);
     if (I.inc > 1e12) I.renorm();
     const f32 finc = (f32)I.inc;
-    for (int g = 0; g < I.n; g++) {
+    const int lim = count_n < 0 ? I.n : std::min(I.n, count_n);
+    for (int g = 0; g < lim; g++) {
         const u32 c = counts[g];
         if (!c) continue;
         I.total[(size_t)g] += c;
@@ -1975,6 +1976,8 @@ void Tiers::add_counts(const u32* counts, int tokens, bool conversation) {
         if (conversation) I.conv_use((size_t)g);      // part of the CURRENT conversation, like begin()
     }
 }
+
+int Tiers::n_trunk() const { return im->cfg.n_moe * im->n_exp; }
 
 void Tiers::conversation_end() {
     Impl& I = *im;

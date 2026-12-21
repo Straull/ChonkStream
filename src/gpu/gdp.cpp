@@ -65,7 +65,7 @@ __device__ __forceinline__ float wsum(float v) {
 }
 __device__ __forceinline__ float silu(float a) { return a / (1.0f + expf(-a)); }
 
-extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float* __restrict__ db, float* __restrict__ y,
+extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, int qstr, const float* __restrict__ db, int dstr, float* __restrict__ y,
                                     float* __restrict__ S, float* __restrict__ hist, const float* __restrict__ conv,
                                     const float* __restrict__ negA, const float* __restrict__ dtb,
                                     const float* __restrict__ onorm, int B, float eps)
@@ -95,8 +95,8 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
     for (int k = 0; k < NZ; k++) on[k] = (warp == 0 && lane + 32 * k < GDV) ? onorm[h * GDV + lane + 32 * k] : 0.0f;
 
     for (int b = 0; b < B; b++) {
-        const float* xin = qkvg + (size_t)b * QSTR;
-        const float* din = db + (size_t)b * DSTR;
+        const float* xin = qkvg + (size_t)b * (size_t)qstr;
+        const float* din = db + (size_t)b * (size_t)dstr;
 
         // ---- 1. conv + SiLU (taps 0..W-2 = history, oldest first; tap W-1 = current token), fp32 in tap order
         for (int lc = t; lc < NCH; lc += GT) {
@@ -108,7 +108,7 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
             float a = 0.0f;
             for (int tap = 0; tap < GW; tap++) {
                 const int fb = b - (GW - 1) + tap;            // frame index relative to the first token of this call
-                const float f = fb >= 0 ? qkvg[(size_t)fb * QSTR + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
+                const float f = fb >= 0 ? qkvg[(size_t)fb * (size_t)qstr + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
                 a = tap == 0 ? f * w[0] : a + f * w[tap];
             }
             sM[si] = silu(a);
@@ -253,7 +253,7 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
         else                          c = GH * GDK + GH * GR * GDK + h * GR * GDV + (lc - GDK - GR * GDK);
         for (int j = 0; j < GW - 1; j++) {
             const int fb = B - (GW - 1) + j;
-            const float f = fb >= 0 ? qkvg[(size_t)fb * QSTR + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
+            const float f = fb >= 0 ? qkvg[(size_t)fb * (size_t)qstr + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
             hist[(size_t)c * (GW - 1) + j] = f;
         }
     }
@@ -358,11 +358,17 @@ GdpCore* gdp_create_geo(const GdpDims& d, const std::vector<f32>& conv, const st
     return g;
 }
 
-void gdp_step(GdpCore* g, dptr qkvg, dptr db, dptr y, int B) {
-    if (B < 1 || B > NC_MAX_B) die("gdp_step: B=%d outside 1..%d", B, NC_MAX_B);
-    if (!qkvg || !db || !y) die("gdp_step: null device pointer");
+void gdp_step_strided(GdpCore* g, dptr qkvg, int qstr, dptr db, int dstr, dptr y, int B) {
+    if (B < 1 || B > NC_MAX_B) die("gdp_step_strided: B=%d outside 1..%d", B, NC_MAX_B);
+    if (!qkvg || !db || !y) die("gdp_step_strided: null device pointer");
+    if (qstr < g->d.qkvg_cols() || dstr < g->d.db_cols())
+        die("gdp_step_strided: invalid strides qstr=%d (min %d) dstr=%d (min %d)", qstr, g->d.qkvg_cols(), dstr, g->d.db_cols());
     f32 eps = g->d.norm_eps;
-    launch1(g->fn, (u32)g->d.heads, (u32)g->threads, qkvg, db, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps);
+    launch1(g->fn, (u32)g->d.heads, (u32)g->threads, qkvg, qstr, db, dstr, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps);
+}
+
+void gdp_step(GdpCore* g, dptr qkvg, dptr db, dptr y, int B) {
+    gdp_step_strided(g, qkvg, g->d.qkvg_cols(), db, g->d.db_cols(), y, B);
 }
 
 void gdp_reset(GdpCore* g) {

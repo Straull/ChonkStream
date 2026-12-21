@@ -1504,6 +1504,196 @@ extern "C" __global__ void __launch_bounds__(256) sh_finalize_dyn(const unsigned
                                                                   unsigned* __restrict__ out, int cap) {
     sh_finalize_body(surv_ids, surv_val, surv_n, *delta_ptr, out, cap);
 }
+
+#define SH_W4C_B(D, cw, col) { \
+    const float f0 = D(byte_at(cw, 0), Eb), f1 = D(byte_at(cw, 1), Eb), f2 = D(byte_at(cw, 2), Eb), f3 = D(byte_at(cw, 3), Eb); \
+    for (int b = 0; b < BX; ++b) { \
+        const float* xb = x + (size_t)b * cols + 32 * tid + (col); \
+        p[b][0] = fmaf(f0, xb[0], p[b][0]); p[b][1] = fmaf(f1, xb[1], p[b][1]); \
+        p[b][2] = fmaf(f2, xb[2], p[b][2]); p[b][3] = fmaf(f3, xb[3], p[b][3]); \
+    } }
+#define SH_BLKC_B(D, a, b) { \
+    SH_W4C_B(D, a.x, 0) SH_W4C_B(D, a.y, 4) SH_W4C_B(D, a.z, 8) SH_W4C_B(D, a.w, 12) \
+    SH_W4C_B(D, b.x, 16) SH_W4C_B(D, b.y, 20) SH_W4C_B(D, b.z, 24) SH_W4C_B(D, b.w, 28) }
+
+#define SH_W4F_B(D, cw, nw, sft, col) { \
+    const float f0 = D(byte_at(cw, 0), ((nw) >> ((sft)     )) & 15u, Eb); \
+    const float f1 = D(byte_at(cw, 1), ((nw) >> ((sft) +  4)) & 15u, Eb); \
+    const float f2 = D(byte_at(cw, 2), ((nw) >> ((sft) +  8)) & 15u, Eb); \
+    const float f3 = D(byte_at(cw, 3), ((nw) >> ((sft) + 12)) & 15u, Eb); \
+    for (int b = 0; b < BX; ++b) { \
+        const float* xb = x + (size_t)b * cols + 32 * tid + (col); \
+        p[b][0] = fmaf(f0, xb[0], p[b][0]); p[b][1] = fmaf(f1, xb[1], p[b][1]); \
+        p[b][2] = fmaf(f2, xb[2], p[b][2]); p[b][3] = fmaf(f3, xb[3], p[b][3]); \
+    } }
+#define SH_BLKF_B(D, a, b, n) { \
+    SH_W4F_B(D, a.x, n.x,  0, 0)  SH_W4F_B(D, a.y, n.x, 16, 4) \
+    SH_W4F_B(D, a.z, n.y,  0, 8)  SH_W4F_B(D, a.w, n.y, 16, 12) \
+    SH_W4F_B(D, b.x, n.z,  0, 16) SH_W4F_B(D, b.y, n.z, 16, 20) \
+    SH_W4F_B(D, b.z, n.w,  0, 24) SH_W4F_B(D, b.w, n.w, 16, 28) }
+
+template <int BX>
+__device__ __forceinline__ void sh_pass1_b_impl(const unsigned char* __restrict__ A, const float* __restrict__ eps_row,
+                                                const float* __restrict__ x, float* __restrict__ hi_out, float* __restrict__ pmax,
+                                                int rows, int nb, int cols, int rb_a) {
+    extern __shared__ float smem[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    float* red = smem;                     // [BX * R1 * nw]
+    float* xred = smem + BX * R1 * nw;     // [nw]
+    const bool active = tid < nb;
+    float h_norm[BX];
+    for (int b = 0; b < BX; ++b) {
+        float ss = 0.0f;
+        if (active) {
+            const float4* xp = (const float4*)(x + (size_t)b * cols + 32 * tid);
+            for (int i = 0; i < 8; ++i) {
+                const float4 v = xp[i];
+                ss = fmaf(v.x, v.x, ss); ss = fmaf(v.y, v.y, ss); ss = fmaf(v.z, v.z, ss); ss = fmaf(v.w, v.w, ss);
+            }
+        }
+        ss = wsum(ss);
+        if (lane == 0) xred[warp] = ss;
+        __syncthreads();
+        float h2 = 0.0f;
+        for (int w = 0; w < nw; ++w) h2 += xred[w];
+        h_norm[b] = sqrtf(h2);
+        __syncthreads();
+    }
+    const int r0 = blockIdx.x * R1;
+    const int rn = min(R1, rows - r0);
+    const unsigned char* Wa = A + 32 * tid;
+    const unsigned char* We = A + cols + tid;
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wa[RU1], wb[RU1]; u32 we[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t off = (size_t)(r0 + min(rl + u, rn - 1)) * (size_t)rb_a;
+                wa[u] = *(const uint4*)(Wa + off);
+                wb[u] = *(const uint4*)(Wa + off + 16);
+                we[u] = We[off];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float p[BX][4];
+            for (int b = 0; b < BX; ++b) { p[b][0] = 0.f; p[b][1] = 0.f; p[b][2] = 0.f; p[b][3] = 0.f; }
+            if (active) {
+                const u32 Eb = we[u] << 23;
+                const bool hx = has_ex4(wa[u].x) || has_ex4(wa[u].y) || has_ex4(wa[u].z) || has_ex4(wa[u].w) ||
+                                has_ex4(wb[u].x) || has_ex4(wb[u].y) || has_ex4(wb[u].z) || has_ex4(wb[u].w);
+                if (hx) SH_BLKC_B(dec_c_safe, wa[u], wb[u])
+                else SH_BLKC_B(dec_c_fast, wa[u], wb[u])
+            }
+            for (int b = 0; b < BX; ++b) {
+                float v = active ? ((p[b][0] + p[b][1]) + (p[b][2] + p[b][3])) : 0.0f;
+                v = wsum(v);
+                if (lane == 0 && rl + u < rn) red[(b * R1 + rl + u) * nw + warp] = v;
+            }
+        }
+    }
+    __syncthreads();
+    const float eps = (tid < rn) ? eps_row[r0 + tid] : 0.0f;
+    for (int b = 0; b < BX; ++b) {
+        float mlo = -3.4028234663852886e38f;
+        if (tid < rn) {
+            float t = 0.0f;
+            for (int k = 0; k < nw; ++k) t += red[(b * R1 + tid) * nw + k];
+            const float err = eps * h_norm[b];
+            if (isfinite(h_norm[b]) && isfinite(t) && isfinite(err)) {
+                hi_out[(size_t)b * rows + r0 + tid] = t + err;
+                mlo = t - err;
+            } else {
+                hi_out[(size_t)b * rows + r0 + tid] = __int_as_float(0x7f800000);
+                mlo = __int_as_float(0xff800000);
+            }
+        }
+        mlo = wmax(mlo);
+        if (lane == 0) xred[warp] = mlo;
+        __syncthreads();
+        if (tid == 0) {
+            float m = xred[0];
+            for (int w = 1; w < nw; ++w) m = fmaxf(m, xred[w]);
+            pmax[(size_t)b * gridDim.x + blockIdx.x] = m;
+        }
+        __syncthreads();
+    }
+}
+extern "C" __global__ void sh_pass1_b2(const unsigned char* __restrict__ A, const float* __restrict__ eps_row,
+                                       const float* __restrict__ x, float* __restrict__ hi_out, float* __restrict__ pmax,
+                                       int rows, int nb, int cols, int rb_a) { sh_pass1_b_impl<2>(A, eps_row, x, hi_out, pmax, rows, nb, cols, rb_a); }
+extern "C" __global__ void sh_pass1_b3(const unsigned char* __restrict__ A, const float* __restrict__ eps_row,
+                                       const float* __restrict__ x, float* __restrict__ hi_out, float* __restrict__ pmax,
+                                       int rows, int nb, int cols, int rb_a) { sh_pass1_b_impl<3>(A, eps_row, x, hi_out, pmax, rows, nb, cols, rb_a); }
+extern "C" __global__ void sh_pass1_b4(const unsigned char* __restrict__ A, const float* __restrict__ eps_row,
+                                       const float* __restrict__ x, float* __restrict__ hi_out, float* __restrict__ pmax,
+                                       int rows, int nb, int cols, int rb_a) { sh_pass1_b_impl<4>(A, eps_row, x, hi_out, pmax, rows, nb, cols, rb_a); }
+
+template <int BX>
+__device__ __forceinline__ void sh_mv_b_impl(const unsigned char* __restrict__ A, const unsigned char* __restrict__ B,
+                                             const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                             const float* __restrict__ x, float* __restrict__ y,
+                                             int rows, int nb, int cols, int rb_a, int rb_b) {
+    extern __shared__ float red[];         // [BX * R1 * nw]
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const bool active = tid < nb;
+    const int r0 = blockIdx.x * R1;
+    const int rn = min(R1, rows - r0);
+    for (int rl = 0; rl < rn; rl += RU1) {
+        uint4 wa[RU1], wb[RU1], wn[RU1]; u32 we[RU1];
+        if (active) {
+            for (int u = 0; u < RU1; ++u) {
+                const size_t rr = (size_t)(r0 + min(rl + u, rn - 1));
+                const size_t oa = rr * (size_t)rb_a, ob = rr * (size_t)rb_b;
+                wa[u] = *(const uint4*)(A + oa + 32 * tid);
+                wb[u] = *(const uint4*)(A + oa + 32 * tid + 16);
+                wn[u] = *(const uint4*)(B + ob + 16 * tid);
+                we[u] = A[oa + cols + tid];
+            }
+        }
+        for (int u = 0; u < RU1; ++u) {
+            float p[BX][4];
+            for (int b = 0; b < BX; ++b) { p[b][0] = 0.f; p[b][1] = 0.f; p[b][2] = 0.f; p[b][3] = 0.f; }
+            if (active) {
+                const u32 Eb = we[u] << 23;
+                const bool hx = has_ex4(wa[u].x) || has_ex4(wa[u].y) || has_ex4(wa[u].z) || has_ex4(wa[u].w) ||
+                                has_ex4(wb[u].x) || has_ex4(wb[u].y) || has_ex4(wb[u].z) || has_ex4(wb[u].w);
+                if (hx) SH_BLKF_B(dec_f_safe, wa[u], wb[u], wn[u])
+                else SH_BLKF_B(dec_f_fast, wa[u], wb[u], wn[u])
+            }
+            for (int b = 0; b < BX; ++b) {
+                float v = active ? ((p[b][0] + p[b][1]) + (p[b][2] + p[b][3])) : 0.0f;
+                v = wsum(v);
+                if (lane == 0 && rl + u < rn) red[(b * R1 + rl + u) * nw + warp] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < rn) {
+        for (int b = 0; b < BX; ++b) {
+            float t = 0.0f;
+            for (int k = 0; k < nw; ++k) t += red[(b * R1 + tid) * nw + k];
+            if (XP) {
+                const float* xb = x + (size_t)b * cols;
+                for (u32 e = XP[r0 + tid]; e < XP[r0 + tid + 1]; ++e) {
+                    const u32 en = XE[e];
+                    t = fmaf(__uint_as_float(en << 16), xb[en >> 16], t);
+                }
+            }
+            y[(size_t)b * rows + r0 + tid] = t;
+        }
+    }
+}
+extern "C" __global__ void sh_mv_b2(const unsigned char* __restrict__ A, const unsigned char* __restrict__ B,
+                                    const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                    const float* __restrict__ x, float* __restrict__ y,
+                                    int rows, int nb, int cols, int rb_a, int rb_b) { sh_mv_b_impl<2>(A, B, XP, XE, x, y, rows, nb, cols, rb_a, rb_b); }
+extern "C" __global__ void sh_mv_b3(const unsigned char* __restrict__ A, const unsigned char* __restrict__ B,
+                                    const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                    const float* __restrict__ x, float* __restrict__ y,
+                                    int rows, int nb, int cols, int rb_a, int rb_b) { sh_mv_b_impl<3>(A, B, XP, XE, x, y, rows, nb, cols, rb_a, rb_b); }
+extern "C" __global__ void sh_mv_b4(const unsigned char* __restrict__ A, const unsigned char* __restrict__ B,
+                                    const u32* __restrict__ XP, const u32* __restrict__ XE,
+                                    const float* __restrict__ x, float* __restrict__ y,
+                                    int rows, int nb, int cols, int rb_a, int rb_b) { sh_mv_b_impl<4>(A, B, XP, XE, x, y, rows, nb, cols, rb_a, rb_b); }
 )KS";
 
 static constexpr u32 kShMaxSurv = 16384u;
@@ -1516,11 +1706,14 @@ struct SplitHead {
     size_t n_exc = 0;
     dptr dA = 0, dB = 0, dTab = 0, dEnt = 0, dEps = 0;
     dptr dHi = 0, dPmax = 0, dCnt = 0, dStage = 0, dSurvIds = 0, dSurvVal = 0, dSurvN = 0;
+    mutable dptr dHiB = 0, dPmaxB = 0;
     Fn f_p1 = nullptr, f_flt = nullptr, f_fltd = nullptr, f_gat = nullptr, f_p2 = nullptr, f_mv = nullptr, f_fin = nullptr, f_find = nullptr;
+    Fn f_p1b[3] = {}, f_mvb[3] = {};
 };
 
 static SplitHead* g_sh_fns_holder = nullptr;
 static Fn g_sh_p1 = nullptr, g_sh_flt = nullptr, g_sh_fltd = nullptr, g_sh_gat = nullptr, g_sh_p2 = nullptr, g_sh_mv = nullptr, g_sh_fin = nullptr, g_sh_find = nullptr;
+static Fn g_sh_p1b[3] = {}, g_sh_mvb[3] = {};
 static void sh_compile() {
     if (g_sh_p1) return;
     Module* m = compile("split_head", SPLIT_HEAD_SRC, {strf("R1=%d", kShR1), strf("RU1=%d", kShRU1)});
@@ -1532,6 +1725,8 @@ static void sh_compile() {
     g_sh_mv = function(m, "sh_mv");
     g_sh_fin = function(m, "sh_finalize");
     g_sh_find = function(m, "sh_finalize_dyn");
+    g_sh_p1b[0] = function(m, "sh_pass1_b2"); g_sh_p1b[1] = function(m, "sh_pass1_b3"); g_sh_p1b[2] = function(m, "sh_pass1_b4");
+    g_sh_mvb[0] = function(m, "sh_mv_b2");    g_sh_mvb[1] = function(m, "sh_mv_b3");    g_sh_mvb[2] = function(m, "sh_mv_b4");
     (void)g_sh_fns_holder;
 }
 
@@ -1688,12 +1883,13 @@ SplitHead* split_head_upload(const HostMat& h) {
     sh->dSurvN = alloc(16);
     sh->f_p1 = g_sh_p1; sh->f_flt = g_sh_flt; sh->f_fltd = g_sh_fltd; sh->f_gat = g_sh_gat;
     sh->f_p2 = g_sh_p2; sh->f_mv = g_sh_mv; sh->f_fin = g_sh_fin; sh->f_find = g_sh_find;
+    for (int i = 0; i < 3; i++) { sh->f_p1b[i] = g_sh_p1b[i]; sh->f_mvb[i] = g_sh_mvb[i]; }
     return sh;
 }
 
 void split_head_release(SplitHead* sh) {
     if (!sh) return;
-    for (dptr p : {sh->dA, sh->dB, sh->dTab, sh->dEps, sh->dHi, sh->dPmax, sh->dCnt, sh->dStage, sh->dSurvIds, sh->dSurvVal, sh->dSurvN})
+    for (dptr p : {sh->dA, sh->dB, sh->dTab, sh->dEps, sh->dHi, sh->dPmax, sh->dHiB, sh->dPmaxB, sh->dCnt, sh->dStage, sh->dSurvIds, sh->dSurvVal, sh->dSurvN})
         if (p) release(p);
     delete sh;
 }
@@ -1753,6 +1949,54 @@ void split_head_cands_dyn(const SplitHead* sh, dptr x, dptr delta_dev, dptr out,
     launch(sh->f_p2, 256u, 1, 1, sh->T, 1, 1, shmem2, a2);
     void* a3[] = {(void*)&sh->dSurvIds, (void*)&sh->dSurvVal, (void*)&sh->dSurvN, &delta_dev, &out, &cap};
     launch(sh->f_find, 1u, 1, 1, 256u, 1, 1, 0, a3);
+}
+
+void split_head_mv_batch(const SplitHead* sh, dptr x, int B, dptr y) {
+    if (!sh || !x || !y) die("split_head_mv_batch: null pointer");
+    if (B < 1 || B > 4) die("split_head_mv_batch: B = %d outside 1..4", B);
+    if (x & 15) die("split_head_mv_batch: x not 16-byte aligned");
+    if (B == 1) { split_head_mv(sh, x, y); return; }
+    dptr xp = sh->n_exc ? sh->dTab : 0;
+    const u32 nw = sh->T / 32;
+    const u32 shmem = 4u * (u32)B * (u32)kShR1 * nw;
+    void* args[] = {(void*)&sh->dA, (void*)&sh->dB, &xp, (void*)&sh->dEnt, &x, &y,
+                    (void*)&sh->rows, (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a, (void*)&sh->rb_b};
+    launch(sh->f_mvb[B - 2], sh->grid1, 1, 1, sh->T, 1, 1, shmem, args);
+}
+
+void split_head_cands_batch(const SplitHead* sh, dptr x, int B, f32 delta, const dptr* outs, int cap) {
+    if (!sh || !x || !outs) die("split_head_cands_batch: null pointer");
+    if (B < 1 || B > 4) die("split_head_cands_batch: B = %d outside 1..4", B);
+    if (x & 15) die("split_head_cands_batch: x not 16-byte aligned");
+    if (B == 1) { split_head_cands(sh, x, delta, outs[0], cap); return; }
+    if (!sh->dHiB) {
+        sh->dHiB = alloc((size_t)4 * (size_t)sh->rows * 4);
+        sh->dPmaxB = alloc((size_t)4 * (size_t)sh->grid1 * 4);
+    }
+    const u32 nw = sh->T / 32;
+    const u32 shmem1 = 4u * ((u32)B * (u32)kShR1 + 1u) * nw;
+    const u32 shmem2 = 4u * nw;
+    int g1 = (int)sh->grid1, gf = (int)sh->gridf;
+    dptr xp = sh->n_exc ? sh->dTab : 0;
+    void* a1[] = {(void*)&sh->dA, (void*)&sh->dEps, &x, (void*)&sh->dHiB, (void*)&sh->dPmaxB,
+                  (void*)&sh->rows, (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a};
+    launch(sh->f_p1b[B - 2], sh->grid1, 1, 1, sh->T, 1, 1, shmem1, a1);
+    for (int b = 0; b < B; b++) {
+        if (!outs[b]) die("split_head_cands_batch: null outs[%d]", b);
+        dptr hi_b = sh->dHiB + (dptr)((size_t)b * (size_t)sh->rows * 4);
+        dptr pm_b = sh->dPmaxB + (dptr)((size_t)b * (size_t)sh->grid1 * 4);
+        dptr x_b = x + (dptr)((size_t)b * (size_t)sh->cols * 4);
+        dptr out_b = outs[b];
+        void* af[] = {&hi_b, (void*)&sh->rows, &pm_b, &g1, &delta, (void*)&sh->dCnt, (void*)&sh->dStage};
+        launch(sh->f_flt, sh->gridf, 1, 1, 256u, 1, 1, 0, af);
+        void* ag[] = {(void*)&sh->dCnt, &gf, (void*)&sh->dStage, (void*)&sh->dSurvIds, (void*)&sh->dSurvN};
+        launch(sh->f_gat, sh->gridf, 1, 1, 256u, 1, 1, 0, ag);
+        void* a2[] = {(void*)&sh->dA, (void*)&sh->dB, &xp, (void*)&sh->dEnt, &x_b, (void*)&sh->dSurvIds, (void*)&sh->dSurvN, (void*)&sh->dSurvVal,
+                      (void*)&sh->nb, (void*)&sh->cols, (void*)&sh->rb_a, (void*)&sh->rb_b};
+        launch(sh->f_p2, 256u, 1, 1, sh->T, 1, 1, shmem2, a2);
+        void* a3[] = {(void*)&sh->dSurvIds, (void*)&sh->dSurvVal, (void*)&sh->dSurvN, &delta, &out_b, &cap};
+        launch(sh->f_fin, 1u, 1, 1, 256u, 1, 1, 0, a3);
+    }
 }
 
 } // namespace nc::gpu

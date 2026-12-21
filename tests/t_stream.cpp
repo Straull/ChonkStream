@@ -815,6 +815,32 @@ int main(int argc, char** argv) {
         free_pinned(hm); free_pinned(hf);
         release(d);
     }
+    {   // moe_sum_rmsnorm_batch (B = 2, 4) bit-exact vs B calls to moe_sum_rmsnorm
+        const int K = 10, n = 768;
+        const f32 eps = 1e-5f;
+        std::vector<f32> gain = rnd((size_t)n);
+        dptr dgain = upload_new(gain);
+        for (int B : {2, 4}) {
+            std::vector<f32> yg = rnd((size_t)B * K * n), yc = rnd((size_t)B * K * n);
+            std::vector<f32> w = rnd((size_t)B * K);
+            u32 masks[4] = {0x155u, 0x2AAu, 0x3FFu, 0x000u};
+            dptr dyg = upload_new(yg), dyc = upload_new(yc);
+            dptr dy0 = alloc_n<f32>((size_t)B * n), dy1 = alloc_n<f32>((size_t)B * n);
+            dptr dz0 = alloc_n<f32>((size_t)B * n), dz1 = alloc_n<f32>((size_t)B * n);
+            for (int b = 0; b < B; b++)
+                moe_sum_rmsnorm(dyg + (dptr)((size_t)b * K * n * 4), dyc + (dptr)((size_t)b * K * n * 4),
+                                masks[b], w.data() + (size_t)b * K, K, dgain,
+                                dz0 + (dptr)((size_t)b * n * 4), dy0 + (dptr)((size_t)b * n * 4), n, eps);
+            moe_sum_rmsnorm_batch(dyg, dyc, masks, w.data(), B, K, dgain, dz1, dy1, n, eps);
+            sync();
+            auto y0 = download_vec<f32>(dy0, (size_t)B * n), y1 = download_vec<f32>(dy1, (size_t)B * n);
+            auto z0 = download_vec<f32>(dz0, (size_t)B * n), z1 = download_vec<f32>(dz1, (size_t)B * n);
+            CHECK(ndiff_bits(y0, y1) == 0 && ndiff_bits(z0, z1) == 0, "moe_sum_rmsnorm_batch B=%d differs from single-row", B);
+            release(dyg); release(dyc); release(dy0); release(dy1); release(dz0); release(dz1);
+        }
+        release(dgain);
+        printf("[small: moe_sum_rmsnorm_batch] OK\n");
+    }
     sync();
     stream_destroy(s);
     printf("%d checks, %d failed\n", g_checks, g_fail);

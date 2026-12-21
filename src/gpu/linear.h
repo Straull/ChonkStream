@@ -173,7 +173,9 @@ void       split_head_release(SplitHead* sh);
 int        split_head_rows(const SplitHead* sh);
 int        split_head_cols(const SplitHead* sh);
 void       split_head_mv(const SplitHead* sh, dptr x, dptr y);
+void       split_head_mv_batch(const SplitHead* sh, dptr x, int B, dptr y);
 void       split_head_cands(const SplitHead* sh, dptr x, f32 delta, dptr out, int cap);
 void       split_head_cands_dyn(const SplitHead* sh, dptr x, dptr delta_dev, dptr out, int cap);
+void       split_head_cands_batch(const SplitHead* sh, dptr x, int B, f32 delta, const dptr* outs, int cap);
 
 } // namespace nc::gpu

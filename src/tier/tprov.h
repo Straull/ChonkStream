@@ -213,8 +213,8 @@ class TierProvider : public ExpertProvider {
     void ingest_end(const u32* counts_old, int n_old, const u32* counts_recent, int n_recent) override {
         // the prompt's routing: earlier tokens first (their heat decays by the recent part's length), then the recent ones,
         // both in the CURRENT conversation (counted once with what begin() routes afterwards)
-        if (counts_old && n_old > 0) t_.add_counts(counts_old, n_old, true);
-        if (counts_recent && n_recent > 0) t_.add_counts(counts_recent, n_recent, true);
+        if (counts_old && n_old > 0) t_.add_counts(counts_old, n_old, true, t_.n_trunk());
+        if (counts_recent && n_recent > 0) t_.add_counts(counts_recent, n_recent, true, t_.n_trunk());
         refill_due_ = true;
         last_ingest_fills_ = 0;
         last_ingest_refill_ms_ = 0;

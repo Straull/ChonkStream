@@ -1080,7 +1080,42 @@ static void run_all() {
 // PREFILL (gdp_prefill): must reproduce M successive gdp_step(.., 1) calls BIT FOR BIT (outputs, S and history), for
 // any split into prefill calls, mixed with gdp_step, any chunk length (scratch size), any shape / thread geometry.
 // =====================================================================================================================
+static void test_strided() {
+    const int f0 = fails;
+    const gpu::GdpDims d{24, 128, 64, 3, 4, 1e-5f};
+    const int T = 16, QC = d.qkvg_cols(), DC = d.db_cols(), STR = QC + DC;
+    Rng r(3131);
+    adv::Seq s = adv::base_seq(d, T, r);
+    std::vector<f32> interleaved((size_t)T * STR, 0.0f);
+    for (int t = 0; t < T; t++) {
+        memcpy(interleaved.data() + (size_t)t * STR, s.x.data() + (size_t)t * QC, (size_t)QC * 4);
+        memcpy(interleaved.data() + (size_t)t * STR + QC, s.db.data() + (size_t)t * DC, (size_t)DC * 4);
+    }
+    for (int B : {1, 2, 3, 4}) {
+        gpu::GdpCore* g0 = gpu::gdp_create(d, s.conv, s.negA, s.dtb, s.onorm);
+        gpu::GdpCore* g1 = gpu::gdp_create(d, s.conv, s.negA, s.dtb, s.onorm);
+        gpu::dptr dx = gpu::upload_new(s.x), ddb = gpu::upload_new(s.db), di = gpu::upload_new(interleaved);
+        gpu::dptr dy0 = gpu::alloc_n<f32>((size_t)T * d.out_cols()), dy1 = gpu::alloc_n<f32>((size_t)T * d.out_cols());
+        for (int pos = 0; pos < T; pos += B) {
+            const int n = std::min(B, T - pos);
+            gpu::gdp_step(g0, dx + (size_t)pos * QC * 4, ddb + (size_t)pos * DC * 4, dy0 + (size_t)pos * d.out_cols() * 4, n);
+            gpu::gdp_step_strided(g1, di + (size_t)pos * STR * 4, STR, di + ((size_t)pos * STR + QC) * 4, STR, dy1 + (size_t)pos * d.out_cols() * 4, n);
+        }
+        std::vector<f32> y0 = gpu::download_vec<f32>(dy0, (size_t)T * d.out_cols());
+        std::vector<f32> y1 = gpu::download_vec<f32>(dy1, (size_t)T * d.out_cols());
+        std::vector<f32> S0 = gpu::download_vec<f32>(gpu::gdp_S(g0), (size_t)d.heads * d.dv * d.dk);
+        std::vector<f32> S1 = gpu::download_vec<f32>(gpu::gdp_S(g1), (size_t)d.heads * d.dv * d.dk);
+        EXPECT(memcmp(y0.data(), y1.data(), y0.size() * 4) == 0);
+        EXPECT(memcmp(S0.data(), S1.data(), S0.size() * 4) == 0);
+        gpu::release(dx); gpu::release(ddb); gpu::release(di); gpu::release(dy0); gpu::release(dy1);
+        gpu::gdp_destroy(g0); gpu::gdp_destroy(g1);
+    }
+    printf("gdp_step_strided (B=1..4 interleaved [qkvg|db] bit-exact) : %s\n", fails == f0 ? "PASS" : "FAIL");
+}
+
+int main_existing_entry_placeholder(void); // unused
 static int main_existing(int argc, char** argv);
+
 
 namespace pf {
 
@@ -1910,6 +1945,7 @@ static int main_existing(int argc, char** argv) {
     if (perf_only) { perf(gt, gtpr); printf("ALL: %s (performance only, correctness NOT run)\n", fails ? "FAIL" : "PASS"); return fails ? 1 : 0; }
     if (adv_only) { adv::run_all(); printf("ALL: %s (adversarial tests only, the rest NOT run)\n", fails ? "FAIL" : "PASS"); return fails ? 1 : 0; }
     test_design_signature();
+    test_strided();
     test_fatal_inputs(argv[0]);
     check_algebra();
     run_config("tiny", {2, 32, 16, 3, 4, 1e-5f}, 64, 1);

@@ -458,7 +458,8 @@ class Tiers {
     // already, and the conversation stays open until conversation_end() (so a prompt fed here and continued through
     // begin() counts once; `nc usage` closes each recorded file with conversation_end()). conversation = false: uses and heat only.
     // Never touches the tiers (refill_vram / promote_async act on the new heat). Between steps.
-    void add_counts(const u32* counts, int tokens, bool conversation);
+    void add_counts(const u32* counts, int tokens, bool conversation, int count_n = -1);
+    int  n_trunk() const;
     // The current conversation is over (Engine::reset -> ExpertProvider::sequence_reset): the next routing starts a new
     // one for the conversation counts.
     void conversation_end();
