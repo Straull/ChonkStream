@@ -31,6 +31,11 @@ param(
     # Expert-record file: auto (the engine's own rule: NC_EXPFILE, else data\experts.ncx beside the engine's folder),
     # off (read the experts from the checkpoint shards), or the path of an experts.ncx file.
     [string]$ExpertFile = 'auto',
+    # Second expert file (compact records in the RAM arena, engines from 1.1.0): auto (the engine's own rule: NC_EXPFILE2,
+    # else data\experts2.ncx beside the engine's folder; also asked for when -ExpertFile is a path, which alone would turn
+    # it off), off (raw records in RAM, the engine before compact records), or the path of an experts2.ncx file.
+    # Ignored by an engine without the --expfile2 option.
+    [string]$ExpertFile2 = 'auto',
     # Output folder. Default: bench\results\<date-time>. Must be new or empty.
     [string]$OutDir = '',
     # quick (about 6 to 7 min), standard (30 to 40 min), full (about 2 hours): see bench\README.md.
@@ -332,6 +337,19 @@ $Features = [ordered]@{
 }
 if (-not $Features.json) { Stop-Bench 'this engine binary has no --json run report; the suite needs it' }
 if ($ExpArgs.Count -gt 0 -and -not $Features.expfile) { Stop-Bench 'this engine binary has no --expfile option: use -ExpertFile auto' }
+# the second expert file: --expfile2 is passed only to an engine that has it (older engines have no compact records)
+$Features.expfile2 = [bool]($Help.Out -match '--expfile2')
+$Exp2Args = @()
+$Exp2Path = ''
+if ($ExpertFile2 -eq 'off') { if ($Features.expfile2) { $Exp2Args = @('--expfile2', 'off') } }
+elseif ($ExpertFile2 -eq 'auto') { if ($Features.expfile2 -and $ExpPath) { $Exp2Args = @('--expfile2', 'auto') } }
+else {
+    if (-not $Features.expfile2) { Stop-Bench 'this engine binary has no --expfile2 option: use -ExpertFile2 auto' }
+    if ($ExpertFile -eq 'off') { Stop-Bench '-ExpertFile off with -ExpertFile2 PATH: give -ExpertFile auto or a path (the second file is checked against the first)' }
+    if (-not (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf)) { Stop-Bench "second expert file not found: $ExpertFile2 (pass -ExpertFile2 auto or off)" }
+    $Exp2Path = Resolve-Full $ExpertFile2
+    $Exp2Args = @('--expfile2', $Exp2Path)
+}
 if ($Scenarios -contains 'session' -and -not $Features.session) { Write-Host 'run_bench: this binary has no session options: the session scenario is skipped'; $Scenarios = @($Scenarios | Where-Object { $_ -ne 'session' }) }
 
 # Python (long-context prompts, summary)
@@ -646,6 +664,7 @@ Write-Host ("nc benchmark: profile {0}, {1} repeat(s), scenarios {2}; {3} runs, 
 Write-Host ("  engine {0}; RAM arena {1} (memory sweep: {2}); {3} generated tokens per run; ingestion option in this binary: {4}" -f [IO.Path]::GetFileName($Engine), $(if ($RamDefault) { "the engine's default" } else { "$MainRam GB" }), (($RamSweep) -join ', '), $Tokens, $(if ($Features.ingest) { 'yes' } else { 'no (token steps)' }))
 Write-Host ("  usage statistics: main start = {0}; fresh start = none" -f $(if ($usageSrc) { 'a copy of ' + [IO.Path]::GetFileName($usageSrc) } else { 'none' }))
 Write-Host ([string]::Format($Inv, "  extra engine options: {0}; RAM margin beyond the arena: {1} GB", $(if ($EngineArgList.Count) { $EngineArgList -join ' ' } else { 'none' }), $RamMarginGb))
+Write-Host ("  expert files: {0}; second (compact records): {1}" -f $(if ($ExpPath) { [IO.Path]::GetFileName($ExpPath) } else { $ExpertFile }), $(if (-not $Features.expfile2) { 'not in this binary' } elseif ($Exp2Path) { [IO.Path]::GetFileName($Exp2Path) } else { $ExpertFile2 }))
 foreach ($s in $Skipped) { Write-Host ("  skipped: {0} {1} tokens: {2}" -f $s.scenario, $s.ctx_target, $s.reason) }
 if ($DryRun) {
     foreach ($x in $Plan) { Write-Host ("  [{0,3}] {1,-50} {2,-11} prompt {3,-15} ram {4,-7} tokens {5,4} start {6,-5} ingest {7}" -f $x.job, $x.id, $x.scenario, $x.prompt, $x.ram, $x.tokens, $x.start, $(if ($x.ingest) { $x.ingest } else { 'default' })) }
@@ -776,6 +795,7 @@ $EnvRec = [ordered]@{
     sample_s    = $SampleSec
     tokenizer   = $Specials
     expert_file_option = $(if ($ExpPath) { 'path: ' + [IO.Path]::GetFileName($ExpPath) } else { $ExpertFile })
+    expert_file2_option = $(if (-not $Features.expfile2) { 'none (engine without --expfile2)' } elseif ($Exp2Path) { 'path: ' + [IO.Path]::GetFileName($Exp2Path) } else { $ExpertFile2 })
     engine      = [ordered]@{ file = [IO.Path]::GetFileName($Engine); bytes = (Get-Item -LiteralPath $Engine).Length; sha256 = $engHash; features = $Features }
     gpu         = $gpuInfo
     cpu         = [ordered]@{ model = ([string]$cpu.Name).Trim(); cores = $cpu.NumberOfCores; threads = $cpu.NumberOfLogicalProcessors }
@@ -783,6 +803,7 @@ $EnvRec = [ordered]@{
     os          = [ordered]@{ name = [string]$os.Caption; version = [string]$os.Version; build = [string]$os.BuildNumber; power_plan = $power }
     disk_model  = Get-DiskInfo $Checkpoint
     disk_expert_file = $(if ($ExpPath) { Get-DiskInfo $ExpPath } else { $null })
+    disk_expert_file2 = $(if ($Exp2Path) { Get-DiskInfo $Exp2Path } else { $null })
     vram_free_at_start_gb = $(if ($Gpu0) { $Gpu0.vram_free_gb } else { $null })
     prompts     = $promptInfo
     skipped     = $Skipped
@@ -925,6 +946,7 @@ function Invoke-Run($x) {
     }
     if ($x.ram -ne 'default') { $argv += @('--ram-gb', $x.ram) }
     $argv += $ExpArgs
+    $argv += $Exp2Args
     $argv += $EngineArgList
     $argv += Get-IngestArgs $x.ingest
     $ses = Join-Path $Work ($x.session_pair + '.ses')

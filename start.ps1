@@ -11,8 +11,8 @@
 #   .\start.ps1 -SelfTest                start, send one short request and a cancelled one, stop: checks the install
 #   .\start.ps1 -Rebuild                 build the engine again (after an update of the sources)
 #   .\start.ps1 -Forget                  forget the remembered folders (start.settings.json)
-#   Other options: -ExpertFile PATH, -ToolchainDir DIR, -NoBrowser, -ShowLog (the engine's own log in this window),
-#                  -EnginePath EXE and -UsageFile FILE (advanced).
+#   Other options: -ExpertFile PATH, -ExpertFile2 PATH (the second expert file, data\experts2.ncx), -ToolchainDir DIR,
+#                  -NoBrowser, -ShowLog (the engine's own log in this window), -EnginePath EXE and -UsageFile FILE (advanced).
 #
 # Stop: Ctrl+C in this window, or close the window. The engine saves its usage statistics and exits.
 # Remembered settings: start.settings.json next to this script (local, not part of the repository).
@@ -21,6 +21,7 @@
 param(
     [string]$ModelDir = '',
     [string]$ExpertFile = '',
+    [string]$ExpertFile2 = '',
     [string]$ToolchainDir = '',
     [int]$Port = 8080,
     [double]$RamGB = 0,
@@ -61,15 +62,17 @@ if ($Forget) {
     else { Write-Say 'Nothing remembered yet.' }
     exit 0
 }
-$saved = [ordered]@{ ModelDir = ''; ExpertFile = ''; ToolchainDir = '' }
+$saved = [ordered]@{ ModelDir = ''; ExpertFile = ''; ExpertFile2 = ''; ToolchainDir = ''; SkipExpertFile2 = $false }
 if (Test-Path -LiteralPath $SettingsFile) {
     try {
         $j = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
-        foreach ($k in @('ModelDir', 'ExpertFile', 'ToolchainDir')) { if ($j.$k) { $saved[$k] = [string]$j.$k } }
+        foreach ($k in @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir')) { if ($j.$k) { $saved[$k] = [string]$j.$k } }
+        if ($j.SkipExpertFile2 -eq $true) { $saved.SkipExpertFile2 = $true }      # install.ps1's choice, kept as it is
     } catch { Write-Say "warning: $SettingsFile is not valid JSON; it is ignored (use -Forget to remove it)." 'Yellow' }
 }
 function Save-Settings {
-    $o = [ordered]@{ ModelDir = $script:ModelDir; ExpertFile = $script:ExpertFileSaved; ToolchainDir = $script:ToolchainDirSaved }
+    $o = [ordered]@{ ModelDir = $script:ModelDir; ExpertFile = $script:ExpertFileSaved; ExpertFile2 = $script:ExpertFile2Saved
+                     ToolchainDir = $script:ToolchainDirSaved; SkipExpertFile2 = [bool]$saved.SkipExpertFile2 }
     try { ($o | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { Write-Say "warning: cannot write $SettingsFile ($($_.Exception.Message))" 'Yellow' }
 }
 
@@ -98,6 +101,7 @@ while ($why) {
 $ModelDir = (Resolve-Path -LiteralPath $ModelDir).Path
 # remember the model folder at once (the other folders are remembered once they are known to work)
 $ExpertFileSaved = if ($ExpertFile) { $ExpertFile } else { $saved.ExpertFile }
+$ExpertFile2Saved = if ($ExpertFile2) { $ExpertFile2 } else { $saved.ExpertFile2 }
 $ToolchainDirSaved = $saved.ToolchainDir
 if (-not $PrintOnly -and -not $SelfTest) { Save-Settings }
 
@@ -179,6 +183,18 @@ if ($ExpertFile) {
     }
 }
 
+# ---------------------------------------------------------------------------------------------- second expert file
+# The engine finds data\experts2.ncx beside the folder of nc.exe by itself (dist\ or build\: the installed layout), or
+# takes NC_EXPFILE2. A file in another place is handed to it through NC_EXPFILE2 (child process only), so that the
+# engine's own conditions for using it (enough CPU expert threads, the rank-order sum) still apply.
+if (-not $ExpertFile2) { $ExpertFile2 = $saved.ExpertFile2 }
+$ExpertFile2Saved = $ExpertFile2
+$x2Env = ''
+if ($ExpertFile2) {
+    if (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf) { $x2Env = (Resolve-Path -LiteralPath $ExpertFile2).Path }
+    else { Write-Say "warning: the second expert file $ExpertFile2 does not exist; the engine looks in its default place instead." 'Yellow' }
+}
+
 if (-not $PrintOnly -and -not $SelfTest) { Save-Settings }
 
 # ---------------------------------------------------------------------------------------------- quick health checks
@@ -187,6 +203,7 @@ if (-not $PrintOnly) {
     if (Test-Path -LiteralPath $doc) {
         $docArgs = @{ ModelDir = $ModelDir; EnginePath = $engine; Quick = $true }
         if ($expArg) { $docArgs.ExpertFile = $expArg }
+        if ($x2Env) { $docArgs.ExpertFile2 = $x2Env }
         if ($tc) { $docArgs.ToolchainDir = $tc }
         & $doc @docArgs
         if ($LASTEXITCODE -eq 2) { Stop-WithHint 'This PC cannot start the engine (see the MISSING lines above).' 'Run .\doctor.ps1 for the full checklist.' }
@@ -276,6 +293,11 @@ $common = @('--ckpt', $ModelDir)
 if ($RamGB -gt 0) { $common += @('--ram-gb', ([string]$RamGB).Replace(',', '.')) }
 if ($expArg) { $common += @('--expfile', $expArg) }
 if ($UsageFile) { $common += @('--usage', $UsageFile) }
+# An explicit --expfile PATH turns the engine's compact records (--expfile2) off unless --expfile2 is given: ask for the
+# engine's own rule (auto) so that the second expert file is used with a remembered first one too. Not added when the
+# binary has no --expfile2 option, or when -EngineArgs chooses the expert files itself.
+$userExpOpt = [bool]($EngineArgs -match '(^|\s)--expfile2?(\s|$)')
+if (($expArg -or $x2Env) -and -not $userExpOpt -and $helpText -match '--expfile2') { $common += @('--expfile2', 'auto') }
 # -EngineArgs: further engine options in one string, split at spaces (a value with a space cannot be passed this way)
 if ($EngineArgs.Trim()) { $common += @($EngineArgs.Trim() -split '\s+') }
 $serveArgs = @('serve') + $common + @('--host', '127.0.0.1', '--port', [string]$enginePort, '--quit-on-stdin')
@@ -293,6 +315,7 @@ if ($mode -eq 'relay') {
 if ($PrintOnly) {
     Write-Say 'Commands start.ps1 would run:' 'Cyan'
     if ($nvrtcEnv) { Write-Say ("  `$env:NC_NVRTC = '{0}'" -f $nvrtcEnv) }
+    if ($x2Env) { Write-Say ("  `$env:NC_EXPFILE2 = '{0}'" -f $x2Env) }
     if ($Console) { Write-Say ('  & "{0}" {1}' -f $engine, (Join-Args $runArgs)); exit 0 }
     Write-Say ('  & "{0}" {1}' -f $engine, (Join-Args $serveArgs))
     if ($mode -eq 'relay') { Write-Say ('  & "{0}" {1}' -f $py[0], (Join-Args ($relayArgs -replace '\{ENGINE_PID\}', '<engine process id>'))) }
@@ -306,8 +329,12 @@ if ($nvrtcEnv) { $env:NC_NVRTC = $nvrtcEnv }
 if ($Console) {
     Write-Say 'Loading the model (usually under a minute); then type your message and press Enter.' 'Cyan'
     Write-Say '  /reset = new conversation   /save FILE, /load FILE = keep a conversation   /exit or an empty line = quit' 'DarkGray'
+    $x2Before = $env:NC_EXPFILE2
+    if ($x2Env) { $env:NC_EXPFILE2 = $x2Env }
     & $engine @runArgs
-    exit $LASTEXITCODE
+    $runCode = $LASTEXITCODE
+    $env:NC_EXPFILE2 = $x2Before
+    exit $runCode
 }
 
 # ---------------------------------------------------------------------------------------------- processes
@@ -326,6 +353,7 @@ function Start-Child([string]$Exe, [string[]]$ArgList, [string]$Log) {
     $psi.RedirectStandardError = $true
     $psi.WorkingDirectory = $Root
     if ($nvrtcEnv) { $psi.EnvironmentVariables['NC_NVRTC'] = $nvrtcEnv }
+    if ($x2Env) { $psi.EnvironmentVariables['NC_EXPFILE2'] = $x2Env }
     $p = [Diagnostics.Process]::Start($psi)
     return [pscustomobject]@{ P = $p; Log = $Log; Err = $p.StandardError.ReadLineAsync(); Out = $p.StandardOutput.ReadLineAsync(); Lines = New-Object System.Collections.Generic.List[string] }
 }
@@ -371,6 +399,10 @@ function Show-EngineLine([string]$l) {
     elseif ($l -match '^tiers: expert file .* in use') { $say = '  using the expert file (faster SSD reads).' }
     elseif ($l -match '^tiers: expert file: none found') { $say = "  no expert file found: the engine reads the model files instead (a little slower; $Install, step 5)."; $color = 'DarkYellow' }
     elseif ($l -match 'expert file (.+) not used: (.+?);') { $say = "  the expert file is not used: $($Matches[2]). The engine reads the model files instead (a little slower)."; $color = 'Yellow' }
+    elseif ($l -match '^tiers: compact file .* in use') { $say = '  using the second expert file (compact records: more experts fit in RAM).' }
+    elseif ($l -match 'compact file (.+) not used: (.+?);') { $say = "  the second expert file is not used: $($Matches[2]). The engine runs without it (a little slower)."; $color = 'Yellow' }
+    elseif ($l -match 'compact file .*no longer used') { $say = '  the second expert file failed a read and is no longer used for this run (re-verify or rebuild it).'; $color = 'Yellow' }
+    elseif ($l -match '^tiers: compact records: not used \((.+)\);') { $say = "  second expert file not used: $($Matches[1])."; $color = 'DarkGray' }
     elseif ($l -match 'expert file .*no longer used') { $say = '  the expert file failed a read and is no longer used for this run (rebuild or re-verify it).'; $color = 'Yellow' }
     elseif ($l -match '^tiers: loading experts (\d+)/(\d+)') { $pct = [int](100 * [double]$Matches[1] / [double]$Matches[2]); Write-Host ("`r  experts loaded: {0,3} %" -f $pct) -NoNewline; return }
     elseif ($l -match '^tiers: (\d+) experts in VRAM, (\d+) in RAM.*?, (\d+) on SSD') { Write-Host ''; $say = "  experts placed: $($Matches[1]) in VRAM, $($Matches[2]) in RAM, $($Matches[3]) read from the SSD when needed." }

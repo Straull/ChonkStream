@@ -1,17 +1,18 @@
 # doctor.ps1 - ChonkStream: tells you whether this PC can run Mistral 5 Nano with ChonkStream (nc.exe) and what to do
-# next. It changes NOTHING on the machine: it only reads system information, file sizes and the first 4 KB of the expert
-# file.
+# next. It changes NOTHING on the machine: it only reads system information, file sizes and the first 4 KB of the two
+# expert files, and (full check only) asks the engine binary, if one is present, which CPU kernel it selects (nc help).
 #
 #   powershell -ExecutionPolicy Bypass -File .\doctor.ps1
 #   powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir D:\models\nano -ToolchainDir C:\nc-tc
 #
 # Paths not given are taken from start.settings.json (written by start.ps1), then from the environment variables
-# NC_CKPT / NC_EXPFILE / NC_TC, then from the default places of the project. Every line is OK, WARNING or MISSING,
+# NC_CKPT / NC_EXPFILE / NC_EXPFILE2 / NC_TC, then from the default places of the project. Every line is OK, WARNING or MISSING,
 # with the reason and the fix. The last line is the single command to run next.
 # -Quick: only the checks start.ps1 needs before a start, and only the lines that are not OK (used by start.ps1).
 param(
     [string]$ModelDir = '',
     [string]$ExpertFile = '',
+    [string]$ExpertFile2 = '',
     [string]$ToolchainDir = '',
     [string]$EnginePath = '',
     [switch]$Quick
@@ -36,6 +37,10 @@ $CkptFiles = [ordered]@{
 $CkptBytes = [double]0; foreach ($v in $CkptFiles.Values) { $CkptBytes += $v }
 $ExpBytes = [double]49628053504                           # docs/EXPFILE.md: 1 MiB head + 14,848 records of 3,342,336 bytes
 $ExpBuildFree = $ExpBytes + 60e9                          # the builder refuses to start with less free space
+$Exp2Bytes = [double]46511308800                          # the second expert file (compact records), complete
+$Exp2Records = 14848
+$Exp2Reserve = [double]49688870912                        # its builder reserves 1 MiB + 14,848 x 3,346,432 bytes while it works
+$Exp2BuildFree = $Exp2Reserve + 60e9                      # and refuses to start with less free space than that + 60 GB
 $ToolchainBytes = [double]1.0e9                           # llvm-mingw + Python environment, about 0.95 GB unpacked
 $BuildBytes = [double]0.3e9                               # build\ objects and programs (estimate)
 
@@ -57,6 +62,10 @@ $ToolchainDir = Select-First @($ToolchainDir, $(if ($saved) { $saved.ToolchainDi
 $expFromEnv = ''
 if ($env:NC_EXPFILE -and $env:NC_EXPFILE -ne 'off') { $expFromEnv = $env:NC_EXPFILE }
 $ExpertFile = Select-First @($ExpertFile, $(if ($saved) { $saved.ExpertFile }), $expFromEnv, (Join-Path $Root 'data\experts.ncx'))
+$exp2FromEnv = ''
+if ($env:NC_EXPFILE2 -and $env:NC_EXPFILE2 -ne 'off') { $exp2FromEnv = $env:NC_EXPFILE2 }
+$ExpertFile2 = Select-First @($ExpertFile2, $(if ($saved) { $saved.ExpertFile2 }), $exp2FromEnv, (Join-Path $Root 'data\experts2.ncx'))
+$exp2Skipped = [bool]($saved -and $saved.SkipExpertFile2 -eq $true)
 
 # ---------------------------------------------------------------------------------------------- Windows
 if (-not $Quick) {
@@ -119,11 +128,40 @@ try {
     $avx512 = [NcDoctor.Cpu]::IsProcessorFeaturePresent(41)      # PF_AVX512F_INSTRUCTIONS_AVAILABLE
 } catch { $avx2 = $null; $avx512 = $null }
 $cores = if ($cpu) { "$($cpu.NumberOfCores) cores" } else { '' }
+# Does the engine run the AVX-512 CPU kernel here (AVX-512 F, BW, VL, VBMI and VNNI)? Only then does it use the compact
+# records of the second expert file. $true / $false / $null (unknown). Windows reports AVX-512 F only; when an engine
+# binary is present (full check only), its own start-up CPU check names the kernel it selects (`nc help` with
+# NC_CPUCHECK_TEST=report, set for that child process only).
+$compactKernel = $null
+if ($avx512 -eq $false) { $compactKernel = $false }
+elseif (-not $Quick) {
+    foreach ($p in @($EnginePath, (Join-Path $Root 'dist\nc.exe'), (Join-Path $Root 'build\nc.exe'))) {
+        if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        try {
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = $p; $psi.Arguments = 'help'; $psi.WorkingDirectory = $Root
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $psi.EnvironmentVariables['NC_CPUCHECK_TEST'] = 'report'
+            $proc = [Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $err = $proc.StandardError.ReadToEnd()
+            if (-not $proc.WaitForExit(20000)) { try { $proc.Kill() } catch { }; continue }
+            [void]$outTask.Wait(2000)
+            if ($err -match 'CPU kernel: AVX-512' -or $err -match 'CPU kernel: AVX2 \(forced') { $compactKernel = $true; break }
+            if ($err -match 'CPU kernel: AVX2') { $compactKernel = $false; break }
+        } catch { }
+    }
+}
 if ($avx2 -eq $false) {
     Add-Check 'MISSING' 'CPU' "$cpuName ($cores): no AVX2" 'ChonkStream requires an x86-64-v3 processor (AVX2, FMA, BMI2). This PC cannot run ChonkStream.' 0
 } elseif ($avx512 -eq $false) {
     if (-not $Quick) {
         Add-Check 'OK' 'CPU' "$cpuName ($cores, AVX2 present; no AVX-512: will use the AVX2 fallback kernel, slower for experts in RAM)"
+    }
+} elseif ($compactKernel -eq $false) {
+    if (-not $Quick) {
+        Add-Check 'OK' 'CPU' "$cpuName ($cores, AVX-512 present but not all the sets the AVX-512 kernel needs (F, BW, VL, VBMI, VNNI): the engine uses the AVX2 fallback kernel, slower for experts in RAM)"
     }
 } else {
     $avxTxt = if ($avx512) { 'AVX-512 present' } else { 'AVX2/AVX-512 not checked' }
@@ -239,6 +277,50 @@ if (-not (Test-Path -LiteralPath $ExpertFile -PathType Leaf)) {
     }
 }
 
+# ---------------------------------------------------------------------------------------------- second expert file
+# Optional: the same experts as compact records (built from the first file by xf_expfile2). Never blocking: the engine
+# checks it again at start-up and runs without it (raw records in RAM, slower) when it is missing or refused.
+$exp2Ok = $false
+$exp2PresentBytes = [double]0
+if (-not (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf)) {
+    if ($compactKernel -eq $false) {
+        if (-not $Quick) { Add-Check 'OK' 'Second expert file' "not needed on this processor: the engine uses its compact records only with the AVX-512 CPU kernel ($ExpertFile2 not built)" }
+    } elseif ($exp2Skipped) {
+        if (-not $Quick) { Add-Check 'OK' 'Second expert file' "not built (skipped at installation: $ExpertFile2)" }
+    } elseif (-not $Quick) {
+        Add-Check 'WARNING' 'Second expert file' "not built yet ($ExpertFile2)" 'Optional: compact records, so more experts fit in RAM and generation is faster; 46.5 GB more, built from the first expert file.' 5
+    }
+} else {
+    $len = (Get-Item -LiteralPath $ExpertFile2).Length
+    $exp2PresentBytes = $len
+    $why = ''
+    try {
+        $fs = New-Object IO.FileStream($ExpertFile2, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $h = New-Object byte[] 4096
+            $n = $fs.Read($h, 0, 4096)
+            if ($n -lt 4096) { $why = 'shorter than its header' }
+            elseif ([Text.Encoding]::ASCII.GetString($h, 0, 8) -ne 'NCEXPRC2') { $why = 'not a ChonkStream second expert file (wrong magic)' }
+            elseif ([BitConverter]::ToUInt32($h, 8) -ne 2) { $why = "format version $([BitConverter]::ToUInt32($h, 8)), this engine reads version 2" }
+            elseif ([BitConverter]::ToUInt32($h, 20) -ne 1) { $why = 'a partial test file, not a full one' }
+            elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -eq 'BUIL') { $why = 'the build did not finish (run the build command again: it resumes)' }
+            elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -ne 'COMP') { $why = 'unknown build state' }
+            elseif ([BitConverter]::ToUInt64($h, 88) -ne [uint64]$Exp2Records) { $why = ('{0} records, this engine expects {1}' -f [BitConverter]::ToUInt64($h, 88), $Exp2Records) }
+            elseif ([BitConverter]::ToUInt64($h, 120) -ne [uint64]$len) { $why = ('the file has {0} bytes, its header says {1} (truncated copy?)' -f $len, [BitConverter]::ToUInt64($h, 120)) }
+        } finally { $fs.Dispose() }
+    } catch { $why = "cannot be read ($($_.Exception.Message))" }
+    if ($why -and $compactKernel -eq $false) {
+        if (-not $Quick) { Add-Check 'WARNING' 'Second expert file' "$ExpertFile2 : $why" 'The engine never uses this file on this processor (no AVX-512 CPU kernel): you may delete it to free its space.' }
+    }
+    elseif ($why) { Add-Check 'MISSING' 'Second expert file' "$ExpertFile2 : $why" 'The engine runs without it (slower). Build it again: the build resumes an unfinished file; delete a foreign or damaged one first.' 5 }
+    else {
+        $note = if ([math]::Abs($len - $Exp2Bytes) -gt 0.01 * $Exp2Bytes) { (', {0} expected' -f (Format-GB $Exp2Bytes)) } else { '' }
+        if ($compactKernel -eq $false) { $note += '; not used on this processor: the engine uses compact records only with the AVX-512 CPU kernel' }
+        if (-not $Quick) { Add-Check 'OK' 'Second expert file' "$ExpertFile2 (complete, $(Format-GB $len)$note; the engine checks its identity and a few records at start-up)" }
+        $exp2Ok = $true
+    }
+}
+
 # ---------------------------------------------------------------------------------------------- engine and toolchain
 $engine = ''
 foreach ($p in @($EnginePath, (Join-Path $Root 'dist\nc.exe'), (Join-Path $Root 'build\nc.exe'))) { if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { $engine = $p; break } }
@@ -288,6 +370,13 @@ if (-not $Quick) {
     $mdPath = if ($ModelDir) { $ModelDir } else { $Root }
     if (-not $ckptOk) { Add-Need $mdPath $ckptMissingBytes 'model files' }
     if (-not $expOk) { Add-Need $ExpertFile ($ExpBuildFree - $expPresentBytes) 'expert file (49.6 GB + the builder''s 60 GB margin)' }
+    if (-not $exp2Ok -and -not $exp2Skipped -and $exp2PresentBytes -eq 0 -and $compactKernel -ne $false) {
+        # an unfinished build already holds its reservation; the 60 GB margin is counted once per drive
+        $sameDrive = $false
+        try { $sameDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile2)) -ieq [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile)) } catch {}
+        if ($sameDrive -and -not $expOk) { Add-Need $ExpertFile2 $Exp2Reserve 'second expert file (49.7 GB while building, 46.5 GB when complete)' }
+        else { Add-Need $ExpertFile2 $Exp2BuildFree 'second expert file (49.7 GB while building, 46.5 GB when complete, + the builder''s 60 GB margin)' }
+    }
     if (-not $haveClang -and -not $engine) { Add-Need $ToolchainDir $ToolchainBytes 'toolchain' }
     if (-not $engine) { Add-Need $Root $BuildBytes 'engine build' }
     if ($need.Count -eq 0) {
@@ -332,7 +421,7 @@ switch ($firstStep) {
     2 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun      (single-command setup; $Install)" }
     3 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or tools\setup_toolchain.ps1 -Dir $tcArg)" }
     4 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or .\start.ps1)" }
-    5 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (builds data\experts.ncx; or run .\start.ps1 to skip it)" }
+    5 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (builds data\experts.ncx and data\experts2.ncx; or run .\start.ps1 to skip them)" }
     default { $next = '.\start.ps1      (or double-click start.bat)' }
 }
 Write-Host "Next step: $next" -ForegroundColor Cyan

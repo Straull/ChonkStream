@@ -693,8 +693,9 @@ def env_lines(env):
         "- Model disk: %s (%s%s)" % (dk.get("model"), dk.get("bus"), (", " + dk["media"]) if dk.get("media") else ""),
         "- OS: %s, version %s%s" % (o.get("name"), o.get("version"), (", power plan " + o["power_plan"]) if o.get("power_plan") else ""),
         "- Engine: `%s`, SHA-256 `%s`, options found: %s" % (e.get("file"), (e.get("sha256") or "")[:16], feats),
-        "- Settings: profile %s, %s repeat(s), RAM arena %s, %s generated tokens per run, usage statistics (main start): %s, expert file option: %s" % (
-            env.get("profile"), env.get("repeats"), arena_text(env), env.get("tokens"), env.get("usage_start"), env.get("expert_file_option")),
+        "- Settings: profile %s, %s repeat(s), RAM arena %s, %s generated tokens per run, usage statistics (main start): %s, expert file option: %s%s" % (
+            env.get("profile"), env.get("repeats"), arena_text(env), env.get("tokens"), env.get("usage_start"), env.get("expert_file_option"),
+            (", second expert file option: %s" % env["expert_file2_option"]) if env.get("expert_file2_option") is not None else ""),
         "- Engine options added to every run: %s; RAM that had to be free beyond the arena before a run: %s" % (
             engine_args_text(env), ("%s GB" % env["ram_margin_gb"]) if env.get("ram_margin_gb") is not None else "4.5 GB (not recorded: suite before 1.0.1)"),
         "- Date (UTC): %s" % env.get("started_utc"),
@@ -728,8 +729,13 @@ def build(d, busy_cores):
     md += ["Machine and settings:", ""] + env_lines(env) + [""]
     xf = [get(r, "run", "effective", "expfile_in_use") for r in runs if r["run"] is not None]
     uc = sorted({get(r, "run", "effective", "usage_conversations") for r in runs if r["run"] is not None and get(r, "run", "effective", "usage_loaded")} - {None})
-    md += ["- Expert file in use in %d of %d runs with a report; usage statistics loaded in %d of them%s" % (
-        sum(1 for x in xf if x), len(xf), sum(1 for r in runs if get(r, "run", "effective", "usage_loaded")),
+    # the second expert file (compact records in the RAM arena): reported by engines from 1.1.0 only
+    x2 = [get(r, "run", "effective", "expfile2_in_use") for r in runs if r["run"] is not None]
+    x2_known = [x for x in x2 if x is not None]
+    md += ["- Expert file in use in %d of %d runs with a report%s; usage statistics loaded in %d of them%s" % (
+        sum(1 for x in xf if x), len(xf),
+        (", second expert file (compact records) in %d of them" % sum(1 for x in x2_known if x)) if x2_known else "",
+        sum(1 for r in runs if get(r, "run", "effective", "usage_loaded")),
         (" (%s conversations)" % ", ".join(str(u) for u in uc)) if uc else ""), ""]
     md += ["%d runs, %d used in the statistics, %d flagged (listed at the end). Values: median [min-max] over the repeats; "
            "\"*\" = computed from flagged runs only." % (len(runs), used, len(flagged)), ""]

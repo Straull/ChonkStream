@@ -1,5 +1,6 @@
 # Builds and packages a prebuilt Windows x64 release zip of ChonkStream:
-#   - dist\nc.exe and dist\xf_expfile.exe compiled with the dynamic x86-64-v3 (AVX2 + runtime AVX-512) target
+#   - dist\nc.exe, dist\xf_expfile.exe and dist\xf_expfile2.exe (builders of the two optional expert files) compiled
+#     with the dynamic x86-64-v3 (AVX2 + runtime AVX-512) target
 #   - install.ps1, start.bat, start.ps1, doctor.ps1, tools\get_nvrtc.ps1, web\chat.html, docs
 #   - LICENSE, NOTICE, and static-runtime third-party notices (MinGW-w64 runtime, winpthreads, LLVM)
 #
@@ -61,11 +62,11 @@ jobs:
             throw 'Dynamic AVX2/AVX-512 dispatch (src\common\cpudispatch.cpp) is required to build the portable x86-64-v3 release binary.'
           }
 
-      - name: Build nc.exe, xf_expfile.exe, and CPU-only tests (x86-64-v3 dynamic dispatch)
+      - name: Build nc.exe, xf_expfile.exe, xf_expfile2.exe, and CPU-only tests (x86-64-v3 dynamic dispatch)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $targets = @('nc', 'xf_expfile', 't_cpucheck', 't_tok', 't_server')
+          $targets = @('nc', 'xf_expfile', 'xf_expfile2', 't_cpucheck', 't_tok', 't_server')
           if (Test-Path 'tests\t_avx2.cpp') { $targets += 't_avx2' }
           & .\build.ps1 @targets -Jobs 4
 
@@ -86,6 +87,9 @@ jobs:
 
           # xf_expfile selftest is not run here: it opens the model folder named by NC_CKPT, which the runner does
           # not have. install.ps1 runs it on the user's PC before building the expert file.
+          # xf_expfile2 selftest needs no model folder (encoder probe and size-class programme only).
+          & build\xf_expfile2.exe selftest
+          if ($LASTEXITCODE -ne 0) { throw "xf_expfile2 selftest failed ($LASTEXITCODE)" }
 
           if (Test-Path 'build\t_avx2.exe') {
             & build\t_avx2.exe
@@ -115,6 +119,7 @@ jobs:
           # Prebuilt binaries (statically linked; NO nvrtc*.dll)
           Copy-Item 'build\nc.exe' (Join-Path $stage 'dist\nc.exe')
           Copy-Item 'build\xf_expfile.exe' (Join-Path $stage 'dist\xf_expfile.exe')
+          Copy-Item 'build\xf_expfile2.exe' (Join-Path $stage 'dist\xf_expfile2.exe')
 
           # Scripts, web UI, documentation
           foreach ($f in @('install.ps1', 'start.bat', 'start.ps1', 'doctor.ps1', 'README.md', 'LICENSE', 'NOTICE', 'CHANGELOG.md')) {
@@ -122,7 +127,7 @@ jobs:
           }
           Copy-Item 'tools\get_nvrtc.ps1' (Join-Path $stage 'tools\get_nvrtc.ps1')
           Copy-Item 'web\chat.html' (Join-Path $stage 'web\chat.html')
-          foreach ($d in @('INSTALL.md', 'USAGE.md', 'TROUBLESHOOTING.md', 'HOW-IT-WORKS.md', 'CORRECTNESS.md')) {
+          foreach ($d in @('INSTALL.md', 'USAGE.md', 'TROUBLESHOOTING.md', 'HOW-IT-WORKS.md', 'CORRECTNESS.md', 'EXPFILE.md')) {
             if (Test-Path "docs\$d") { Copy-Item "docs\$d" (Join-Path $stage "docs\$d") }
           }
 

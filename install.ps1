@@ -13,8 +13,14 @@
 #   -ToolchainDir DIR    Where to install llvm-mingw if building from source (default C:\nc-tc). Not downloaded
 #                        when prebuilt dist\nc.exe is already present.
 #   -ExpertFile PATH     Where to build data\experts.ncx (49.6 GB, optional; default .\data\experts.ncx).
-#   -SkipExpertFile      Skip building the optional 49.6 GB expert file.
-#   -NoStart             Finish after installation without launching start.ps1 / the browser.
+#   -SkipExpertFile      Skip building the optional 49.6 GB expert file (also skips the second one, built from it).
+#   -ExpertFile2 PATH    Where to build data\experts2.ncx (46.5 GB more, optional; default .\data\experts2.ncx): the
+#                        same experts as compact records, built from the first file. The engine runs without it, slower.
+#                        Compact records need the AVX-512 CPU kernel: on a processor without it the engine never uses
+#                        this file, so it is skipped by default there; give -ExpertFile2 PATH to build it anyway.
+#   -SkipExpertFile2     Skip building the optional 46.5 GB second expert file. Remembered in start.settings.json;
+#                        run again with -ExpertFile2 PATH to build it later.
+#   -NoStart            Finish after installation without launching start.ps1 / the browser.
 #   -DryRun              Print the complete plan (URLs, sizes, SHA-256 digests, disk space, actions) without
 #                        downloading or modifying anything.
 #   -Yes                 Accept the upfront confirmation prompt non-interactively (after reviewing -DryRun).
@@ -26,6 +32,8 @@ param(
     [string]$ToolchainDir = '',
     [string]$ExpertFile = '',
     [switch]$SkipExpertFile,
+    [string]$ExpertFile2 = '',
+    [switch]$SkipExpertFile2,
     [switch]$NoStart,
     [switch]$DryRun,
     [switch]$Yes,
@@ -72,6 +80,11 @@ $LlvmSha256   = '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a279
 
 $ExpBytes     = [double]49628053504
 $ExpNeedFree  = $ExpBytes + 60e9
+# Second expert file (compact records): 46.5 GB when complete. Its builder reserves the largest possible size while it
+# works (1 MiB head + 14,848 slots of 3,346,432 bytes = 49.69 GB) and refuses to start with less than that + 60 GB free.
+$Exp2Bytes    = [double]46511308800
+$Exp2Reserve  = [double]49688870912
+$Exp2NeedFree = $Exp2Reserve + 60e9
 
 # ---------------------------------------------------------------------------------------------- helpers
 function Format-Size([double]$b) {
@@ -115,6 +128,73 @@ function Test-ExpertFileComplete([string]$Path) {
             return $true
         } finally { $fs.Dispose() }
     } catch { return $false }
+}
+
+# Second expert file (format version 2): 'COMPLETE', 'BUILDING' (an unfinished build the builder resumes), 'NONE' (no
+# file) or 'OTHER' (not a complete version-2 file and not resumable as far as the header shows).
+function Get-ExpertFile2State([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'NONE' }
+    try {
+        $len = (Get-Item -LiteralPath $Path).Length
+        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $h = New-Object byte[] 4096
+            if ($fs.Read($h, 0, 4096) -lt 4096) { return 'OTHER' }
+            if ([Text.Encoding]::ASCII.GetString($h, 0, 8) -ne 'NCEXPRC2') { return 'OTHER' }
+            if ([BitConverter]::ToUInt32($h, 8) -ne 2) { return 'OTHER' }
+            if ([BitConverter]::ToUInt32($h, 20) -ne 1) { return 'OTHER' }                 # kind FULL
+            $st = [Text.Encoding]::ASCII.GetString($h, 24, 4)
+            if ($st -eq 'BUIL') { return 'BUILDING' }
+            if ($st -ne 'COMP') { return 'OTHER' }
+            if ([BitConverter]::ToUInt64($h, 120) -ne [uint64]$len) { return 'OTHER' }      # file_bytes
+            return 'COMPLETE'
+        } finally { $fs.Dispose() }
+    } catch { return 'OTHER' }
+}
+
+# Can the engine use the compact records of the second expert file on this processor? They need the AVX-512 CPU
+# kernel (AVX-512 F, BW, VL, VBMI and VNNI, with AVX-512 registers saved by the operating system); with the AVX2
+# fallback kernel the engine never opens the second file. Returns @{ State = 'yes' | 'no' | 'unknown'; Why = text }.
+#  1. Windows' own flag for AVX-512 F, read exactly as doctor.ps1 does: no AVX-512 F means no AVX-512 kernel.
+#  2. If an engine binary is present, its own start-up CPU check (NC_CPUCHECK_TEST=report, set for that child process
+#     only; `nc help` does nothing else) names the CPU kernel it selects. That covers the other four sets, which
+#     Windows does not report.
+function Get-CompactKernelSupport([string[]]$Engines) {
+    $avx512f = $null
+    try {
+        if (-not ('NcDoctor.Cpu' -as [type])) {
+            Add-Type -Namespace NcDoctor -Name Cpu -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint f);' -ErrorAction Stop
+        }
+        $avx512f = [NcDoctor.Cpu]::IsProcessorFeaturePresent(41)      # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+    } catch { $avx512f = $null }
+    if ($avx512f -eq $false) { return @{ State = 'no'; Why = 'this processor has no AVX-512' } }
+    foreach ($eng in $Engines) {
+        if (-not $eng -or -not (Test-Path -LiteralPath $eng -PathType Leaf)) { continue }
+        try {
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = $eng
+            $psi.Arguments = 'help'
+            $psi.WorkingDirectory = $Root
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.EnvironmentVariables['NC_CPUCHECK_TEST'] = 'report'
+            $p = [Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $err = $p.StandardError.ReadToEnd()
+            if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch { }; continue }
+            [void]$outTask.Wait(2000)
+            if ($err -match 'CPU kernel: AVX-512' -or $err -match 'CPU kernel: AVX2 \(forced') {
+                return @{ State = 'yes'; Why = 'the engine selects the AVX-512 CPU kernel on this processor' }
+            }
+            if ($err -match 'CPU kernel: AVX2') {
+                return @{ State = 'no'; Why = 'this processor lacks part of the AVX-512 set the CPU kernel needs (F, BW, VL, VBMI, VNNI)' }
+            }
+        } catch { }
+    }
+    if ($avx512f -eq $true) { return @{ State = 'unknown'; Why = 'AVX-512 present; the engine checks VBMI and VNNI when it starts' } }
+    return @{ State = 'unknown'; Why = 'the processor features could not be read' }
 }
 
 function Test-NvrtcIn([string]$Dir) {
@@ -199,6 +279,16 @@ $saved = Read-JsonFile $SettingsFile
 $ModelDir     = Select-First @($ModelDir, $(if ($saved) { $saved.ModelDir }), $env:NC_CKPT, (Join-Path $Root 'models\nano'))
 $ToolchainDir = Select-First @($ToolchainDir, $(if ($saved) { $saved.ToolchainDir }), $env:NC_TC, 'C:\nc-tc')
 $ExpertFile   = Select-First @($ExpertFile, $(if ($saved) { $saved.ExpertFile }), $(if ($env:NC_EXPFILE -and $env:NC_EXPFILE -ne 'off') { $env:NC_EXPFILE }), (Join-Path $Root 'data\experts.ncx'))
+$ExpertFile2  = Select-First @($ExpertFile2, $(if ($saved) { $saved.ExpertFile2 }), $(if ($env:NC_EXPFILE2 -and $env:NC_EXPFILE2 -ne 'off') { $env:NC_EXPFILE2 }), (Join-Path $Root 'data\experts2.ncx'))
+# -SkipExpertFile2 is remembered in start.settings.json; giving -ExpertFile2 on the command line asks for the file again
+$SkipFromSaved = $false
+$SkipAsked2 = [bool]$SkipExpertFile2
+$Exp2Explicit = $PSBoundParameters.ContainsKey('ExpertFile2')
+if (-not $SkipExpertFile2 -and -not $PSBoundParameters.ContainsKey('ExpertFile2') -and $saved -and $saved.SkipExpertFile2 -eq $true) {
+    $SkipExpertFile2 = $true; $SkipFromSaved = $true
+}
+if ($SkipExpertFile) { $SkipExpertFile2 = $true }      # the second file is built from the first one
+$Skip2Why = if ($SkipExpertFile) { '-SkipExpertFile: it is built from the first expert file' } elseif ($SkipFromSaved) { 'remembered from an earlier -SkipExpertFile2; give -ExpertFile2 PATH to build it' } else { '-SkipExpertFile2' }
 if (-not $HfToken -and $env:HF_TOKEN) { $HfToken = $env:HF_TOKEN }
 
 # ---------------------------------------------------------------------------------------------- inspect current state
@@ -215,7 +305,19 @@ $needBuildNc = (-not $haveNc) -and (-not (Test-Path -LiteralPath $buildNc -PathT
 $haveXf      = (Test-Path -LiteralPath $distXf -PathType Leaf) -or (Test-Path -LiteralPath $buildXf -PathType Leaf)
 $expDone     = Test-ExpertFileComplete $ExpertFile
 $needBuildXf = $hasSrc -and (-not $SkipExpertFile) -and (-not $expDone) -and (-not $haveXf)
-$needCompiler = ($needBuildNc -or $needBuildXf) -and (-not (Test-Path -LiteralPath $clangExe -PathType Leaf))
+# second expert file: builder dist\xf_expfile2.exe (prebuilt zip) or build\xf_expfile2.exe (built here if build.ps1 knows it)
+$distXf2  = Join-Path $DistDir 'xf_expfile2.exe'
+$buildXf2 = Join-Path $BuildDir 'xf_expfile2.exe'
+$haveXf2  = (Test-Path -LiteralPath $distXf2 -PathType Leaf) -or (Test-Path -LiteralPath $buildXf2 -PathType Leaf)
+$canBuildXf2 = $hasSrc -and ((Get-Content -LiteralPath (Join-Path $Root 'build.ps1') -Raw) -match "'xf_expfile2'")
+$exp2State = Get-ExpertFile2State $ExpertFile2
+$exp2Done  = $exp2State -eq 'COMPLETE'
+# Without the AVX-512 CPU kernel the engine never uses the second file: skip it by default (an explicit -ExpertFile2
+# still builds it, for example for another PC). A file that is already complete is kept and reported as such.
+$cxSupport = Get-CompactKernelSupport @($distNc, $buildNc)
+$Skip2Cpu  = (-not $SkipExpertFile2) -and (-not $exp2Done) -and (-not $Exp2Explicit) -and ($cxSupport.State -eq 'no')
+$needBuildXf2 = $canBuildXf2 -and (-not $SkipExpertFile2) -and (-not $Skip2Cpu) -and (-not $exp2Done) -and (-not $haveXf2)
+$needCompiler = ($needBuildNc -or $needBuildXf -or $needBuildXf2) -and (-not (Test-Path -LiteralPath $clangExe -PathType Leaf))
 
 $haveNvrtc = (Test-NvrtcIn $DistDir)
 $tcNvrtcDir = ''
@@ -263,7 +365,8 @@ Write-Host ('  Mode         : {0}' -f $(if ($DryRun) { 'DRY RUN (no downloads, n
 Write-Host ('  Project root : {0}' -f $Root)
 Write-Host ('  Model folder : {0}' -f $ModelDir)
 Write-Host ('  Expert file  : {0}{1}' -f $ExpertFile, $(if ($SkipExpertFile) { ' (skipped by -SkipExpertFile)' } elseif ($expDone) { ' (already complete)' } else { ' (49.6 GB, optional)' }))
-if ($needBuildNc -or $needBuildXf) {
+Write-Host ('  Expert file 2: {0}{1}' -f $ExpertFile2, $(if ($SkipExpertFile2) { " (skipped: $Skip2Why)" } elseif ($Skip2Cpu) { ' (skipped: no AVX-512 CPU kernel on this processor)' } elseif ($exp2Done) { ' (already complete)' } elseif ($exp2State -eq 'BUILDING') { ' (unfinished build: will resume)' } elseif ($exp2State -eq 'OTHER') { ' (not a complete or resumable second expert file: left as it is)' } else { ' (46.5 GB more, optional)' }))
+if ($needBuildNc -or $needBuildXf -or $needBuildXf2) {
     Write-Host ('  Toolchain    : {0}' -f $ToolchainDir)
 } else {
     Write-Host '  Engine       : prebuilt dist\nc.exe found (no compiler needed)' -ForegroundColor Green
@@ -294,12 +397,15 @@ if ($haveNvrtc) {
 Write-Host ''
 
 Write-Host '  3. Engine binary (dist\nc.exe)'
-if ($haveNc -and -not $needBuildXf) {
+if ($haveNc -and -not $needBuildXf -and -not $needBuildXf2) {
     Write-Host ("     - Prebuilt {0} already present [OK]" -f $distNc) -ForegroundColor Green
-} elseif (-not $needBuildNc -and -not $needBuildXf) {
+} elseif (-not $needBuildNc -and -not $needBuildXf -and -not $needBuildXf2) {
     Write-Host ("     - {0} already built; will copy to dist\ [COPY]" -f $buildNc)
 } else {
-    if (-not $needBuildNc) { Write-Host '     - nc.exe already present; only xf_expfile.exe (expert-file builder) is built' }
+    if (-not $needBuildNc) {
+        $xfList = @(); if ($needBuildXf) { $xfList += 'xf_expfile.exe' }; if ($needBuildXf2) { $xfList += 'xf_expfile2.exe' }
+        Write-Host ('     - nc.exe already present; only the expert-file builder(s) {0} are built' -f ($xfList -join ', '))
+    }
     if (-not $hasSrc) {
         Write-Host '     - ERROR: neither dist\nc.exe nor build.ps1 found in this folder.' -ForegroundColor Red
     } elseif ($needCompiler) {
@@ -330,7 +436,55 @@ if ($SkipExpertFile) {
 }
 Write-Host ''
 
-Write-Host '  5. Start ChonkStream'
+# Will the first expert file exist when step 5 starts? (the second one is built from it)
+$exp1Planned = $expDone
+if (-not $expDone -and -not $SkipExpertFile -and ($haveXf -or $needBuildXf)) {
+    $f1 = Get-DriveFree ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ExpertFile)))
+    $exp1Planned = -not ($f1 -ge 0 -and $f1 -lt $ExpNeedFree)
+}
+# The free space the second file needs, as it will be when its step starts: a first file still to be built on the same
+# drive takes its 49.6 GB first.
+function Get-Exp2FreeAtStart {
+    $f2 = Get-DriveFree ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ExpertFile2)))
+    if ($f2 -lt 0) { return $f2 }
+    $sameDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile2)) -ieq [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile))
+    if ($sameDrive -and -not $expDone -and -not $SkipExpertFile) { $f2 -= $ExpBytes }
+    return $f2
+}
+Write-Host '  5. Second expert file (data\experts2.ncx, optional, 46.5 GB; built from the first file, then every record verified)'
+Write-Host '     The same experts as compact records: more of them fit in the RAM given to the engine, so fewer are read from' -ForegroundColor DarkGray
+Write-Host '     the disk while generating and generation is faster. Used only with the AVX-512 CPU kernel.' -ForegroundColor DarkGray
+Write-Host '     It costs 46.5 GB more on top of the 49.6 GB first file and the 63 GB of model files; the engine runs without it, slower.' -ForegroundColor DarkGray
+if ($cxSupport.State -eq 'no') {
+    Write-Host ("     CPU check: {0}." -f $cxSupport.Why) -ForegroundColor DarkGray
+}
+if ($SkipExpertFile2) {
+    Write-Host "     - Skipped ($Skip2Why)." -ForegroundColor DarkGray
+} elseif ($Skip2Cpu) {
+    Write-Host '     - Skipped: the engine uses compact records only with the AVX-512 CPU kernel, which this processor cannot run, so' -ForegroundColor Yellow
+    Write-Host '       it would never read this file (46.5 GB saved). Give -ExpertFile2 PATH to build it anyway, for example for another PC.' -ForegroundColor Yellow
+    if ($exp2State -eq 'BUILDING') { Write-Host ("       The unfinished build {0} is left as it is; delete it to free its space." -f $ExpertFile2) -ForegroundColor Yellow }
+} elseif ($exp2Done) {
+    Write-Host ("     - Already complete: {0} [OK]" -f $ExpertFile2) -ForegroundColor Green
+} elseif (-not $haveXf2 -and -not $needBuildXf2) {
+    Write-Host '     - xf_expfile2.exe not found and no source to build it: skipped (the engine runs without this file).' -ForegroundColor Yellow
+} elseif (-not $exp1Planned) {
+    Write-Host '     - Skipped: it is built from the first expert file, which this plan does not produce (see step 4).' -ForegroundColor Yellow
+} elseif ($exp2State -eq 'OTHER') {
+    Write-Host ("     - {0} exists but is not a complete or resumable second expert file: skipped (delete it to build it again)." -f $ExpertFile2) -ForegroundColor Yellow
+} elseif ($exp2State -eq 'BUILDING') {
+    Write-Host ("     - Resume the unfinished build of {0} (its space is already reserved) and verify every record." -f $ExpertFile2)
+} else {
+    $e2Free = Get-Exp2FreeAtStart
+    if ($e2Free -ge 0 -and $e2Free -lt $Exp2NeedFree) {
+        Write-Host ("     - Insufficient free space ({0} free when this step starts, needs {1} while building): will skip (the engine runs without it)." -f (Format-Size $e2Free), (Format-Size $Exp2NeedFree)) -ForegroundColor Yellow
+    } else {
+        Write-Host ("     - Build {0} from the first expert file (resumable; needs {1} free while building) and verify every record." -f $ExpertFile2, (Format-Size $Exp2NeedFree))
+    }
+}
+Write-Host ''
+
+Write-Host '  6. Start ChonkStream'
 if ($NoStart) {
     Write-Host '     - Save start.settings.json and exit (-NoStart).' -ForegroundColor DarkGray
 } else {
@@ -365,7 +519,7 @@ $docScript = Join-Path $Root 'doctor.ps1'
 if (Test-Path -LiteralPath $docScript -PathType Leaf) {
     Write-Host ''
     Write-Host 'Checking hardware (GPU, CPU, RAM)...' -ForegroundColor Cyan
-    & $docScript -ModelDir $ModelDir -ToolchainDir $ToolchainDir -ExpertFile $ExpertFile
+    & $docScript -ModelDir $ModelDir -ToolchainDir $ToolchainDir -ExpertFile $ExpertFile -ExpertFile2 $ExpertFile2
     if ($LASTEXITCODE -eq 2) {
         throw 'This PC does not meet the hardware requirements shown above (doctor.ps1 exited with code 2).'
     }
@@ -448,7 +602,7 @@ if ($haveNvrtc) {
 # ---------------------------------------------------------------------------------------------- step 3: engine binary
 Write-Host ''
 Write-Host '=== Step 3: ChonkStream engine ===' -ForegroundColor Cyan
-if (-not $needBuildNc -and -not $needBuildXf) {
+if (-not $needBuildNc -and -not $needBuildXf -and -not $needBuildXf2) {
     if (-not $haveNc) {
         Copy-Item -LiteralPath $buildNc -Destination $distNc -Force
         Write-Host ("  copied {0} to {1}" -f $buildNc, $distNc) -ForegroundColor Green
@@ -487,6 +641,7 @@ if (-not $needBuildNc -and -not $needBuildXf) {
     $targets = @()
     if ($needBuildNc) { $targets += 'nc' }
     if ($needBuildXf) { $targets += 'xf_expfile' }
+    if ($needBuildXf2) { $targets += 'xf_expfile2' }
     if ($targets.Count -gt 0) {
         Write-Host ("  building {0} ..." -f ($targets -join ', '))
         $env:NC_TC = $ToolchainDir
@@ -538,10 +693,79 @@ if ($SkipExpertFile) {
     }
 }
 
-# ---------------------------------------------------------------------------------------------- step 5: save settings & launch
+# ---------------------------------------------------------------------------------------------- step 5: second expert file
+Write-Host ''
+Write-Host '=== Step 5: Second expert file (optional) ===' -ForegroundColor Cyan
+$exp2Used = ''
+$exp2State = Get-ExpertFile2State $ExpertFile2
+# Check the processor again now that the engine binary of step 3 exists (its own CPU check is the authority).
+$Skip2CpuNow = $false
+if (-not $SkipExpertFile2 -and $exp2State -ne 'COMPLETE' -and -not $Exp2Explicit) {
+    $cxSupport = Get-CompactKernelSupport @($distNc, $buildNc)
+    $Skip2CpuNow = $cxSupport.State -eq 'no'
+}
+if ($SkipExpertFile2) {
+    Write-Host "  skipped ($Skip2Why)." -ForegroundColor DarkGray
+} elseif ($Skip2CpuNow) {
+    Write-Host ("  skipped: {0}. The engine uses compact records only with the AVX-512 CPU kernel, so it would never read" -f $cxSupport.Why) -ForegroundColor Yellow
+    Write-Host '  this file (46.5 GB saved). Run install.ps1 again with -ExpertFile2 PATH to build it anyway, for example for another PC.' -ForegroundColor Yellow
+} elseif ($exp2State -eq 'COMPLETE') {
+    Write-Host ("  [OK] {0} already complete" -f $ExpertFile2) -ForegroundColor Green
+    $exp2Used = $ExpertFile2
+} else {
+    $xf2Exe = if (Test-Path -LiteralPath $distXf2 -PathType Leaf) { $distXf2 } elseif (Test-Path -LiteralPath $buildXf2 -PathType Leaf) { $buildXf2 } else { '' }
+    $e2Parent = Split-Path -Parent $ExpertFile2
+    if (-not $e2Parent) { $e2Parent = $Root }
+    if (-not $expUsed) {
+        Write-Host '  the first expert file is not available, and the second one is built from it: skipping (the engine runs without it).' -ForegroundColor Yellow
+    } elseif (-not $xf2Exe) {
+        Write-Host '  xf_expfile2.exe not found; skipping the second expert file (the engine runs without it, slower).' -ForegroundColor Yellow
+    } elseif ($exp2State -eq 'OTHER') {
+        Write-Host ("  {0} exists but is not a complete or resumable second expert file; skipping. Delete it and run install.ps1 again to build it." -f $ExpertFile2) -ForegroundColor Yellow
+    } else {
+        New-Item -ItemType Directory -Force $e2Parent | Out-Null
+        $e2Free = Get-DriveFree $e2Parent
+        if ($exp2State -eq 'NONE' -and $e2Free -ge 0 -and $e2Free -lt $Exp2NeedFree) {
+            Write-Host ("  not enough free space for the second expert file ({0} free, needs {1} while building); skipping (the engine runs without it, slower)." -f (Format-Size $e2Free), (Format-Size $Exp2NeedFree)) -ForegroundColor Yellow
+        } else {
+            # xf_expfile2 reads the model folder from NC_CKPT only (it checks the first file against the checkpoint)
+            $env:NC_CKPT = (Resolve-Path -LiteralPath $ModelDir).Path
+            $srcFull = (Resolve-Path -LiteralPath $expUsed).Path
+            Write-Host '  running xf_expfile2 selftest ...'
+            & $xf2Exe selftest
+            if ($LASTEXITCODE -ne 0) { throw "xf_expfile2 selftest failed (exit $LASTEXITCODE)" }
+            Write-Host ("  building {0} from {1} (46.5 GB, resumable) ..." -f $ExpertFile2, $srcFull)
+            # xf_expfile2 exit codes: 0 = complete, 3 = time budget reached, run again (resume until complete),
+            # 4 = a difference was found or the file was refused, anything else = an error.
+            $pass = 0
+            while ($true) {
+                $pass++
+                & $xf2Exe build --out $ExpertFile2 --src $srcFull
+                $code = $LASTEXITCODE
+                if ($code -eq 0) { break }
+                if ($code -eq 3 -and $pass -lt 50) { continue }
+                if ($code -eq 3) { throw "xf_expfile2 build is still not complete after $pass passes: run install.ps1 again to resume" }
+                if ($code -eq 4) { throw "xf_expfile2 build refused $ExpertFile2 or found a difference (exit 4, see the lines above): delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
+                throw "xf_expfile2 build failed (exit $code, see the lines above); run install.ps1 again to resume, or run with -SkipExpertFile2"
+            }
+            Write-Host '  verifying every record of the second expert file against the first one ...'
+            & $xf2Exe verify --file $ExpertFile2 --src $srcFull
+            $code = $LASTEXITCODE
+            if ($code -eq 3) { throw "xf_expfile2 verify: $ExpertFile2 is not complete (exit 3): run install.ps1 again to finish the build" }
+            if ($code -eq 4) { throw "xf_expfile2 verify FAILED: $ExpertFile2 differs from the first expert file or was refused (exit 4, see the lines above). Do not use it: delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
+            if ($code -ne 0) { throw "xf_expfile2 verify failed (exit $code, see the lines above): delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
+            $exp2Used = $ExpertFile2
+            Write-Host ("  [OK] {0} built and verified" -f $ExpertFile2) -ForegroundColor Green
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------- step 6: save settings & launch
 $settingsObj = [ordered]@{
     ModelDir     = (Resolve-Path -LiteralPath $ModelDir).Path
     ExpertFile   = $(if ($expUsed) { (Resolve-Path -LiteralPath $expUsed).Path } else { '' })
+    ExpertFile2  = $(if ($exp2Used) { (Resolve-Path -LiteralPath $exp2Used).Path } else { '' })
+    SkipExpertFile2 = [bool]($SkipFromSaved -or $SkipAsked2)
     ToolchainDir = $(if (Test-Path -LiteralPath $clangExe -PathType Leaf) { (Resolve-Path -LiteralPath $ToolchainDir).Path } else { '' })
 }
 ($settingsObj | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
