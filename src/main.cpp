@@ -27,6 +27,7 @@
 #include "cpu/cpuexp.h"
 #include "tier/tier.h"
 #include "tier/tprov.h"
+#include "vision/vision.h"
 
 using namespace nc;
 
@@ -50,10 +51,12 @@ static const char* const USAGE =
     "                      is refused then leaves a running conversation, chat /load, as it was)\n"
     "  nc serve  [--port N (8080)] [--host 127.0.0.1] [--allow-remote] [--api-key K | env NC_API_KEY] [--queue N (4)]\n"
     "            [--model-name ID (mistral-5-nano)] [--max-tokens N (2048: a request without max_tokens)] [--page FILE]\n"
-    "            [--quit-on-stdin]\n"
+    "            [--workspace-dir DIR|off] [--quit-on-stdin]\n"
     "            local server: GET / serves a chat page; http://HOST:PORT/v1 is the OpenAI-compatible base URL\n"
-    "            (POST /v1/chat/completions, GET /v1/models); GET /health: state and engine statistics. Tier options as for\n"
-    "            run. --queue: requests that may wait behind the running one. A non-loopback --host needs --allow-remote.\n"
+    "            (POST /v1/chat/completions with text + image_url vision inputs, GET /v1/models); /api/* stores\n"
+    "            projects, conversations and attached files on disk under --workspace-dir (default data\\workspace);\n"
+    "            GET /health: state and engine statistics. Tier options as for run. --queue: requests that may wait\n"
+    "            behind the running one. A non-loopback --host needs --allow-remote.\n"
     "            --page FILE: serve FILE at GET / instead of the built-in chat page (for example web\\chat.html; read once\n"
     "            at start, at most 4 MB, UTF-8; same headers and content security policy as the built-in page)\n"
     "            --quit-on-stdin: a line \"quit\" or the end of stdin stops the server cleanly (the usage file is saved): the\n"
@@ -271,7 +274,7 @@ static Args parse_args() {
                                                  "thread-placement", "page", "early-flush", "gap-probe", "head2", "ffn1", "configs", "order", "convs",
                                                  "bell", "bell-limit-us", "bell-sleep-ns", "bell-fault", "miss-delay-ms", "bell-submit", "bell-blocks",
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
-                                                 "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot"};
+                                                 "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
                                                 "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify"};
@@ -3103,11 +3106,20 @@ struct LiveStats {
 };
 
 struct EngineGenerator : Generator {
+    struct CachedImage {
+        u64 hash = 0;
+        vision::EncodedImage enc;
+        u64 last_used = 0;
+    };
     Session& s;
     LiveStats* live = nullptr;    // /health statistics (may be null)
     const Tekken& tok;
     std::string id;
+    std::unique_ptr<vision::VisionEncoder> vision;
+    std::vector<CachedImage> img_cache;   // LRU cache of encoded images (up to 16)
+    u64 img_clock = 0;
     std::vector<int> held;        // exactly the ids the engine has consumed since its last reset
+    std::vector<u64> held_sig;    // parallel to held: 0 for text tokens, image-patch signature for [IMG] tokens
     std::vector<ChatMessage> last_msgs;
     std::string last_effort, last_content, last_reasoning;
     bool last_eos = false;
@@ -3119,15 +3131,127 @@ struct EngineGenerator : Generator {
         g.context_length = s.eng->options().max_ctx;
         g.default_max_tokens = default_max;
         g.default_min_p = 0.005f;
+        g.vision = vision != nullptr;
         return g;
     }
     std::string check(const ChatRequest& r) const override { return chat_error(r.messages, r.reasoning_effort); }
-    static bool same(const ChatMessage& a, const ChatMessage& b) { return a.role == b.role && a.content == b.content && a.reasoning == b.reasoning; }
+    static bool same_parts(const std::vector<ContentPart>& a, const std::vector<ContentPart>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++) {
+            if (a[i].kind != b[i].kind) return false;
+            if (a[i].kind == ContentPart::TEXT) { if (a[i].text != b[i].text) return false; }
+            else {
+                const size_t sa = a[i].image.empty() ? (size_t)strtoull(a[i].text.c_str(), nullptr, 10) : a[i].image.size();
+                const size_t sb = b[i].image.empty() ? (size_t)strtoull(b[i].text.c_str(), nullptr, 10) : b[i].image.size();
+                if (a[i].hash != b[i].hash || a[i].mime != b[i].mime || sa != sb) return false;
+            }
+        }
+        return true;
+    }
+    static bool same(const ChatMessage& a, const ChatMessage& b) {
+        return a.role == b.role && a.content == b.content && a.reasoning == b.reasoning && same_parts(a.parts, b.parts);
+    }
+    const vision::EncodedImage* find_cached_image(u64 hash) {
+        for (auto& c : img_cache) {
+            if (c.hash == hash) { c.last_used = ++img_clock; return &c.enc; }
+        }
+        return nullptr;
+    }
+    const vision::EncodedImage* put_cached_image(u64 hash, vision::EncodedImage&& enc) {
+        for (auto& c : img_cache) {
+            if (c.hash == hash) { c.enc = std::move(enc); c.last_used = ++img_clock; return &c.enc; }
+        }
+        if (img_cache.size() >= 16) {
+            auto it = std::min_element(img_cache.begin(), img_cache.end(),
+                                       [](const CachedImage& a, const CachedImage& b) { return a.last_used < b.last_used; });
+            *it = CachedImage{hash, std::move(enc), ++img_clock};
+            return &it->enc;
+        }
+        img_cache.push_back(CachedImage{hash, std::move(enc), ++img_clock});
+        return &img_cache.back().enc;
+    }
+    static u64 patch_sig(u64 img_hash, int patch_idx) {
+        u64 v = img_hash ^ ((u64)(patch_idx + 1) * 0x9E3779B97F4A7C15ull);
+        return v ? v : 1ull;
+    }
     void chat(const ChatRequest& r, TokenSink& sink) override {
         Engine& eng = *s.eng;
         const int ctx = eng.options().max_ctx;
         Timer t_all;
+
+        // ---- 1. Multimodal image preparation & encoding (if any image parts are present)
+        const bool has_img = chat_has_images(r.messages);
+        std::vector<const ContentPart*> img_parts;
+        std::vector<const vision::EncodedImage*> encoded_imgs;
+        std::vector<ImageLayout> img_layouts;
+        double vision_ms = 0;
+        int vision_encoded_count = 0;
+        if (has_img) {
+            if (!vision) return sink.error(400, "this model does not have a vision encoder", "vision_unsupported");
+            for (const ChatMessage& m : r.messages)
+                for (const ContentPart& p : m.parts)
+                    if (p.kind == ContentPart::IMAGE) img_parts.push_back(&p);
+            encoded_imgs.assign(img_parts.size(), nullptr);
+            // Decode & preprocess uncached images on CPU first (fast; validates images before borrowing VRAM)
+            struct PendingImg {
+                size_t ordinal;
+                u64 hash;
+                vision::PreprocessedImage pre;
+            };
+            std::vector<PendingImg> pending;
+            std::vector<u64> seen_pending;
+            for (size_t i = 0; i < img_parts.size(); i++) {
+                const u64 h = img_parts[i]->hash;
+                if (const auto* hit = find_cached_image(h)) {
+                    encoded_imgs[i] = hit;
+                    continue;
+                }
+                if (std::find(seen_pending.begin(), seen_pending.end(), h) != seen_pending.end()) continue;
+                vision::RgbImage rgb;
+                std::string derr;
+                if (!vision::decode_image_bytes(img_parts[i]->image.data(), img_parts[i]->image.size(), rgb, &derr))
+                    return sink.error(400, strf("image %zu: %s", i, derr.c_str()), "invalid_image");
+                pending.push_back({i, h, vision::preprocess_pixtral(rgb, vision->config())});
+                seen_pending.push_back(h);
+            }
+            if (!pending.empty()) {
+                size_t max_vram = 0;
+                for (const auto& pi : pending) max_vram = std::max(max_vram, vision->vram_needed(pi.pre));
+                Timer tv;
+                const bool vram_ok = eng.borrow_vram_begin(max_vram);
+                struct BorrowGuard { Engine& e; ~BorrowGuard() { e.borrow_vram_end(); } } bg{eng};
+                if (!vram_ok)       // never allocate into the reserve: the GPU also drives the display
+                    return sink.error(503, strf("not enough free VRAM for the vision encoder: %.0f MB needed besides the reserve, %.0f MB free",
+                                                max_vram / 1048576.0, gpu::mem_free() / 1048576.0), "vision_vram_unavailable");
+                for (const auto& pi : pending) {
+                    if (sink.cancelled()) return;
+                    vision::EncodedImage enc = vision->encode(pi.pre, [&sink] { return sink.cancelled(); });
+                    if (sink.cancelled() || enc.embeds.empty()) return;
+                    put_cached_image(pi.hash, std::move(enc));
+                    vision_encoded_count++;
+                }
+                vision_ms = tv.ms();
+                if (s.eng->options().verbose)
+                    fprintf(stderr, "serve: %s: encoded %d image(s) on GPU in %.1f ms (slab %d slots)\n",
+                            r.id.c_str(), vision_encoded_count, vision_ms, eng.slab_slots());
+            }
+            // Resolve all pointers from cache (put_cached_image may have reallocated vector before all inserts finished)
+            img_layouts.resize(img_parts.size());
+            for (size_t i = 0; i < img_parts.size(); i++) {
+                encoded_imgs[i] = find_cached_image(img_parts[i]->hash);
+                if (!encoded_imgs[i]) return sink.error(500, "internal vision cache miss", "vision_error");
+                img_layouts[i] = {encoded_imgs[i]->merged_h, encoded_imgs[i]->merged_w};
+            }
+        }
+
+        // ---- 2. Render prompt token ids + embedding override pointers + prefix signatures
+        const int img_id = vision ? (tok.find_special("[IMG]") >= 0 ? tok.find_special("[IMG]") : vision->config().image_token_id) : 10;
+        const int img_brk = vision ? (tok.find_special("[IMG_BREAK]") >= 0 ? tok.find_special("[IMG_BREAK]") : vision->config().image_break_token_id) : 12;
+        const int img_end = vision ? (tok.find_special("[IMG_END]") >= 0 ? tok.find_special("[IMG_END]") : vision->config().image_end_token_id) : 13;
+
         std::vector<int> ids;
+        std::vector<u64> cur_sig;
+        std::vector<PromptEmbedRef> embed_refs;
         size_t from = 0;
         const size_t n = last_msgs.size();
         const bool extends = last_eos && !held.empty() && r.reasoning_effort == last_effort && r.messages.size() == n + 2 &&
@@ -3136,21 +3260,56 @@ struct EngineGenerator : Generator {
         const char* how = "reset";
         if (extends) {
             ids = held;
+            cur_sig = held_sig;
             ids.push_back(tok.eos);
-            chat_user(tok, r.messages[n + 1].content, ids);
+            cur_sig.push_back(0);
+            if (r.messages[n + 1].parts.empty()) {
+                chat_user(tok, r.messages[n + 1].content, ids);
+                cur_sig.resize(ids.size(), 0);
+            } else {
+                // Count how many images appeared in earlier messages so img_cursor starts at the new turn's first image
+                int img_cursor = 0;
+                for (size_t i = 0; i <= n; i++)
+                    for (const ContentPart& p : r.messages[i].parts)
+                        if (p.kind == ContentPart::IMAGE) img_cursor++;
+                chat_user_mm(tok, r.messages[n + 1], img_id, img_brk, img_end, img_layouts, img_cursor, ids, embed_refs);
+                cur_sig.resize(ids.size(), 0);
+                for (const PromptEmbedRef& rf : embed_refs)
+                    cur_sig[rf.token_index] = patch_sig(img_parts[(size_t)rf.image_ordinal]->hash, rf.patch_index);
+            }
             from = held.size();
             how = "message-level";
         } else {
-            ids = build_prompt(tok, r.messages, r.reasoning_effort);
-            if (!held.empty() && held.size() < ids.size() && std::equal(held.begin(), held.end(), ids.begin())) {
+            if (!has_img) {
+                ids = build_prompt(tok, r.messages, r.reasoning_effort);
+                cur_sig.assign(ids.size(), 0);
+            } else {
+                ids = build_prompt_mm(tok, r.messages, r.reasoning_effort, img_id, img_brk, img_end, img_layouts, embed_refs);
+                cur_sig.assign(ids.size(), 0);
+                for (const PromptEmbedRef& rf : embed_refs)
+                    cur_sig[rf.token_index] = patch_sig(img_parts[(size_t)rf.image_ordinal]->hash, rf.patch_index);
+            }
+            if (!held.empty() && held.size() < ids.size() &&
+                std::equal(held.begin(), held.end(), ids.begin()) &&
+                held_sig.size() == held.size() &&
+                std::equal(held_sig.begin(), held_sig.end(), cur_sig.begin())) {
                 from = held.size();
                 how = "token-level";
+            }
+        }
+        std::vector<const f32*> overrides;
+        if (!embed_refs.empty()) {
+            overrides.assign(ids.size(), nullptr);
+            const int dim = eng.cfg().dim;
+            for (const PromptEmbedRef& rf : embed_refs) {
+                const vision::EncodedImage* ei = encoded_imgs[(size_t)rf.image_ordinal];
+                overrides[rf.token_index] = ei->embeds.data() + (size_t)rf.patch_index * (size_t)dim;
             }
         }
         last_eos = false;
         if ((int)ids.size() >= ctx)
             return sink.error(400, strf("the prompt has %zu tokens, the context %d", ids.size(), ctx), "context_length_exceeded");
-        if (from == 0) { eng.reset(); held.clear(); }
+        if (from == 0) { eng.reset(); held.clear(); held_sig.clear(); }
         Usage u;
         u.prompt_tokens = (int)ids.size();
         u.cached_tokens = (int)from;
@@ -3165,9 +3324,14 @@ struct EngineGenerator : Generator {
         const bool gs = g_gpu_sample && smp.cand_delta(&delta);
         const f32* logits = nullptr;
         const LogitCands* cd = nullptr;
-        auto step_logits = [&](int tk) {
-            if (gs) { cd = eng.step_cands(tk, delta); logits = nullptr; }
-            else { cd = nullptr; logits = eng.step(tk, true); }
+        auto step_logits = [&](int tk, const f32* emb = nullptr) {
+            if (emb) {
+                if (gs) { cd = eng.step_embed_cands(emb, delta); logits = nullptr; }
+                else { cd = nullptr; logits = eng.step_embed(emb, true); }
+            } else {
+                if (gs) { cd = eng.step_cands(tk, delta); logits = nullptr; }
+                else { cd = nullptr; logits = eng.step(tk, true); }
+            }
         };
         Timer t_pf;
         // the new part of the prompt but its last token through the layer-major pass when the policy says so; the
@@ -3181,9 +3345,11 @@ struct EngineGenerator : Generator {
                 IngestOptions io = g_ing.io;
                 io.cancel = [&sink] { return sink.cancelled(); };
                 IngestStats ist;
-                const int got = eng.ingest(ids.data() + from, n_pass, io, &ist);
+                const f32* const* ov = overrides.empty() ? nullptr : overrides.data() + from;
+                const int got = eng.ingest(ids.data() + from, n_pass, io, &ist, ov);
                 if (got < 0) {
                     held.clear();
+                    held_sig.clear();
                     if (s.eng->options().verbose)
                         fprintf(stderr, "serve: %s cancelled during the ingestion pass (%d new tokens, %.2f s; the engine was free %.0f ms after the cancel)\n",
                                 r.id.c_str(), n_pass, ist.sec, ist.sec_cancel * 1e3);
@@ -3192,6 +3358,7 @@ struct EngineGenerator : Generator {
                 if (s.eng->options().verbose) fprintf(stderr, "serve: %s: %s\n", r.id.c_str(), ingest_line(ist).c_str());
                 if (got == n_pass) {
                     held.insert(held.end(), ids.begin() + (long long)from, ids.begin() + (long long)from + n_pass);
+                    held_sig.insert(held_sig.end(), cur_sig.begin() + (long long)from, cur_sig.begin() + (long long)from + n_pass);
                     from += (size_t)n_pass;
                     ing_how = "layer-major pass";
                     ing_result = "pass";
@@ -3207,9 +3374,12 @@ struct EngineGenerator : Generator {
                 if (s.eng->options().verbose) fprintf(stderr, "serve: %s cancelled during the prompt (%zu of %zu new tokens fed)\n", r.id.c_str(), i - from, ids.size() - from);
                 return;                                            // held stays equal to what was fed
             }
-            if (i + 1 == ids.size()) step_logits(ids[i]);
+            const f32* ov = overrides.empty() ? nullptr : overrides[i];
+            if (i + 1 == ids.size()) step_logits(ids[i], ov);
+            else if (ov) eng.step_embed(ov, false);
             else eng.step(ids[i], false);
             held.push_back(ids[i]);
+            held_sig.push_back(cur_sig[i]);
         }
         const double s_pf = t_pf.sec();
         OutputParser p(tok);
@@ -3252,6 +3422,7 @@ struct EngineGenerator : Generator {
             if (k + 1 == r.max_tokens || eng.pos() >= ctx) break;     // the last token is not fed either
             step_logits(t);
             held.push_back(t);
+            held_sig.push_back(0);
         }
         const double s_gen = t_gen.sec();
         u64 st1[5] = {};
@@ -3267,6 +3438,8 @@ struct EngineGenerator : Generator {
         // usage.engine: exact figures of this answer (fields absent when not available: --provider direct has no tiers)
         u.engine_json = strf("{\"prompt_ms\":%.1f,\"generation_ms\":%.1f,\"tokens_per_second\":%.2f", s_pf * 1e3, s_gen * 1e3,
                              u.completion_tokens > 1 && s_gen > 0 ? (u.completion_tokens - 1) / s_gen : 0.0);
+        if (vision_encoded_count > 0)
+            u.engine_json += strf(",\"vision_ms\":%.1f,\"vision_images\":%d", vision_ms, vision_encoded_count);
         u.engine_json += ",\"ingest\":";
         json_quote(u.engine_json, ing_result);
         if (!ing_note.empty()) { u.engine_json += ",\"ingest_note\":"; json_quote(u.engine_json, ing_note); }
@@ -3287,7 +3460,16 @@ struct EngineGenerator : Generator {
         p.finish(&d);
         emit();
         if (why == FinishReason::Stop && !other_channel && !sink.cancelled()) {
+            // Strip raw encoded image bytes from last_msgs (only keep hash + size so RAM isn't wasted)
             last_msgs = r.messages;
+            for (ChatMessage& lm : last_msgs)
+                for (ContentPart& lp : lm.parts)
+                    if (lp.kind == ContentPart::IMAGE) {
+                        const size_t sz = lp.image.size();
+                        lp.image.clear();
+                        lp.image.shrink_to_fit();
+                        lp.text = std::to_string(sz);   // keep length info out of raw bytes
+                    }
             last_effort = r.reasoning_effort;
             last_content = content;
             last_reasoning = reasoning;
@@ -3351,6 +3533,9 @@ static int cmd_serve(const Args& a) {
     warm_up(s, tok.bos, g_gpu_sample);
     EngineGenerator gen(s, tok, a.str("model-name", "mistral-5-nano"));
     gen.default_max = default_max;
+    if (vision::VisionEncoder::available(s.ck)) {
+        gen.vision.reset(new vision::VisionEncoder(s.ck));
+    }
     LiveStats live;                               // /health "engine"
     live.tiers = s.tiers != nullptr;
     live.sample_vram();
@@ -3361,6 +3546,19 @@ static int cmd_serve(const Args& a) {
     o.health_extra = [&live] { return live.json(); };
     o.http.bind = host;
     o.http.port = port;
+    o.http.max_body_bytes = (size_t)64 << 20;     // 64 MiB for multi-image base64 chat payloads and file uploads
+    {
+        std::string wd = a.str("workspace-dir");
+        if (wd.empty()) {
+            const std::string d = exe_dir();
+            const size_t cut = d.find_last_of("\\/");
+            const std::string leaf = cut == std::string::npos ? d : d.substr(cut + 1);
+            const std::string parent = cut == std::string::npos ? std::string(".") : d.substr(0, cut);
+            const bool in_build = http::iequals(leaf, "build");
+            wd = (in_build ? parent : d) + "\\data\\workspace";
+        }
+        if (!http::iequals(wd, "off") && !http::iequals(wd, "none")) o.workspace_dir = wd;
+    }
     o.api_key = a.str("api-key", "");
     if (o.api_key.empty())
         if (const char* k = getenv("NC_API_KEY")) o.api_key = k;
@@ -3376,8 +3574,9 @@ static int cmd_serve(const Args& a) {
     }
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     // the line starts with "serve: http" (scripts wait for it); the product names itself after the address
-    fprintf(stderr, "serve: http://%s:%d/ (ChonkStream; model %s, context %d, queue %d%s%s)\n", host.c_str(), srv.port(), gen.id.c_str(),
-            s.eng->options().max_ctx, o.max_queue, o.api_key.empty() ? "" : ", API key required", o.page_html.empty() ? "" : ", page from --page");
+    fprintf(stderr, "serve: http://%s:%d/ (ChonkStream; model %s, context %d, queue %d%s%s%s)\n", host.c_str(), srv.port(), gen.id.c_str(),
+            s.eng->options().max_ctx, o.max_queue, gen.vision ? ", vision" : "",
+            o.api_key.empty() ? "" : ", API key required", o.page_html.empty() ? "" : ", page from --page");
     fflush(stderr);
     std::thread quit;
     if (a.has("quit-on-stdin")) {       // tests / scripts: "quit" or the end of stdin stops the server cleanly

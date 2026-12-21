@@ -10,6 +10,8 @@
 #include <mutex>
 
 #include "../load/json.h"
+#include "../vision/img_decode.h"
+#include "store.h"
 
 namespace nc {
 
@@ -499,6 +501,7 @@ struct ApiServer::Impl {
     ApiOptions opt;
     GeneratorInfo info;
     std::unique_ptr<http::Server> http;
+    std::unique_ptr<WorkspaceStore> store;
     bool host_check = false;
 
     std::mutex qm;
@@ -519,6 +522,7 @@ struct ApiServer::Impl {
     }
     bool parse_chat(const Json& j, ChatRequest& r, bool& include_usage, BadParam& bad);
     void chat(http::Request& rq, http::Exchange& ex);
+    void handle_workspace(http::Request& rq, http::Exchange& ex);
     std::string new_id();
     std::string model_json() const;
 };
@@ -539,7 +543,7 @@ std::string ApiServer::Impl::new_id() {
 
 std::string ApiServer::Impl::model_json() const {
     return "{\"id\":" + jq(info.model_id) + ",\"object\":\"model\",\"created\":0,\"owned_by\":\"nc\",\"context_length\":" +
-           std::to_string(info.context_length) + "}";
+           std::to_string(info.context_length) + ",\"vision\":" + (info.vision ? "true" : "false") + "}";
 }
 
 // `bind` is the (loopback) address the server listens on: a Host naming it literally is local too.
@@ -579,18 +583,32 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     const std::string& path = rq.path;
     const bool get = rq.method == "GET" || rq.method == "HEAD";
     const bool v1 = path.compare(0, 4, "/v1/") == 0 || path == "/v1";
+    const bool is_api = store && (path.compare(0, 5, "/api/") == 0);
     // ---- route table: path -> allowed methods
     std::string allow;
     if (path == "/" && opt.serve_page) allow = "GET, HEAD, OPTIONS";
     else if (path == "/health" || path == "/v1/models" || path.compare(0, 11, "/v1/models/") == 0) allow = "GET, HEAD, OPTIONS";
     else if (path == "/v1/chat/completions") allow = "POST, OPTIONS";
-    else if (path == "*" && rq.method == "OPTIONS") allow = "GET, HEAD, POST, OPTIONS";
+    else if (is_api) {
+        if (path == "/api/projects" || path == "/api/conversations" || path == "/api/files")
+            allow = "GET, HEAD, POST, OPTIONS";
+        else if (path.compare(0, 14, "/api/projects/") == 0 || path.compare(0, 19, "/api/conversations/") == 0)
+            allow = "GET, HEAD, PUT, DELETE, OPTIONS";
+        else if (path.compare(0, 11, "/api/files/") == 0) {
+            if (path.size() > 16 && path.compare(path.size() - 5, 5, "/meta") == 0) allow = "GET, HEAD, OPTIONS";
+            else allow = "GET, HEAD, DELETE, OPTIONS";
+        }
+    }
+    else if (path == "*" && rq.method == "OPTIONS") allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
     if (allow.empty()) return send_error(ex, 404, "unknown route " + api_utf8_sanitize(path.substr(0, 200)), "", "not_found");
     if (rq.method == "OPTIONS") { ex.respond(204, "", "", {{"Allow", allow}}); return; }
-    bool ok_method = (allow.find("GET") != std::string::npos && get) || (allow.find("POST") != std::string::npos && rq.method == "POST");
+    bool ok_method = (allow.find("GET") != std::string::npos && get) ||
+                     (allow.find("POST") != std::string::npos && rq.method == "POST") ||
+                     (allow.find("PUT") != std::string::npos && rq.method == "PUT") ||
+                     (allow.find("DELETE") != std::string::npos && rq.method == "DELETE");
     if (!ok_method) return send_error(ex, 405, "method " + rq.method + " not allowed on " + path, "", "method_not_allowed", {{"Allow", allow}});
-    // ---- authentication (/v1/* only)
-    if (v1 && !opt.api_key.empty()) {
+    // ---- authentication (/v1/* and /api/*)
+    if ((v1 || is_api) && !opt.api_key.empty()) {
         const std::string* a = rq.header("authorization");
         bool ok = false;
         if (a && a->size() > 7 && http::iequals(std::string_view(*a).substr(0, 7), "bearer ")) {
@@ -608,7 +626,8 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
                     {"X-Frame-Options", "DENY"},
                     {"Referrer-Policy", "no-referrer"},
                     {"Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                                                "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}});
+                                                "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; "
+                                                "form-action 'none'; frame-ancestors 'none'"}});
         return;
     }
     if (path == "/health") {
@@ -620,11 +639,16 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
             q = queue.size();
         }
         std::string extra = opt.health_extra ? opt.health_extra() : std::string();
-        ex.respond(200, "application/json", "{\"status\":\"ok\",\"model\":" + jq(info.model_id) + ",\"busy\":" + (busy ? "true" : "false") +
-                                                ",\"queued\":" + std::to_string(q) + (extra.empty() ? std::string() : ",\"engine\":" + extra) + "}",
-                   {{"Cache-Control", "no-store"}});
+        std::string hb = "{\"status\":\"ok\",\"model\":" + jq(info.model_id) + ",\"busy\":" + (busy ? "true" : "false") +
+                         ",\"queued\":" + std::to_string(q);
+        if (info.vision) hb += ",\"vision\":true";
+        if (store) hb += ",\"workspace\":true";
+        if (!extra.empty()) hb += ",\"engine\":" + extra;
+        hb += "}";
+        ex.respond(200, "application/json", hb, {{"Cache-Control", "no-store"}});
         return;
     }
+    if (is_api) { handle_workspace(rq, ex); return; }
     if (path == "/v1/models") {
         ex.respond(200, "application/json", "{\"object\":\"list\",\"data\":[" + model_json() + "]}");
         return;
@@ -665,16 +689,58 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         } else if (c->is_string()) {
             cm.content = c->as_string();
         } else if (c->is_array()) {
+            bool has_img = false;
+            int n_imgs = 0;
+            std::vector<ContentPart> parts;
+            parts.reserve(c->size());
+            bool any_text = false;
             for (size_t k = 0; k < c->size(); k++) {
                 const Json& part = c->at(k);
                 std::string pp = p + ".content[" + std::to_string(k) + "]";
                 const Json* ty = part.is_object() ? part.find("type") : nullptr;
-                const Json* tx = part.is_object() ? part.find("text") : nullptr;
-                if (!ty || !ty->is_string() || ty->as_string() != "text" || !tx || !tx->is_string())
-                    return B(pp + " must be {\"type\":\"text\",\"text\":...} (only text is supported)", pp);
-                if (k) cm.content += "\n";
-                cm.content += tx->as_string();
+                if (!ty || !ty->is_string())
+                    return B(pp + " must be an object with a string 'type' (only text" + (info.vision ? " and image_url" : "") + ")", pp);
+                const std::string& ts = ty->as_string();
+                if (ts == "text") {
+                    const Json* tx = part.find("text");
+                    if (!tx || !tx->is_string()) return B(pp + " must have a string 'text'", pp);
+                    if (any_text) cm.content += "\n";
+                    cm.content += tx->as_string();
+                    any_text = true;
+                    ContentPart cp;
+                    cp.kind = ContentPart::TEXT;
+                    cp.text = tx->as_string();
+                    parts.push_back(std::move(cp));
+                } else if (ts == "image_url") {
+                    if (!info.vision)
+                        return B(pp + " must be {\"type\":\"text\",\"text\":...} (only text is supported by this model)", pp);
+                    if (cm.role != "user")
+                        return B(pp + ": image_url parts are only allowed in user messages", pp);
+                    if (++n_imgs > 16)
+                        return B(pp + ": at most 16 images per message are supported", pp);
+                    const Json* iu = part.find("image_url");
+                    const Json* url = (iu && iu->is_object()) ? iu->find("url") : (iu && iu->is_string() ? iu : nullptr);
+                    if (!url || !url->is_string())
+                        return B(pp + ".image_url must be {\"url\":\"data:image/...;base64,...\"}", pp);
+                    std::string mime, derr;
+                    std::vector<u8> bytes;
+                    if (!vision::parse_data_url(url->as_string(), mime, bytes, &derr))
+                        return B(pp + ".image_url.url: " + derr, pp);
+                    if (bytes.size() > ((size_t)24 << 20))
+                        return B(pp + ": image exceeds 24 MB limit", pp);
+                    ContentPart cp;
+                    cp.kind = ContentPart::IMAGE;
+                    cp.mime = std::move(mime);
+                    cp.hash = vision::content_hash64(bytes.data(), bytes.size());
+                    cp.image = std::move(bytes);
+                    parts.push_back(std::move(cp));
+                    has_img = true;
+                } else {
+                    return B(pp + " must be {\"type\":\"text\",\"text\":...}" +
+                             (info.vision ? " or {\"type\":\"image_url\",\"image_url\":{\"url\":...}}" : " (only text is supported)"), pp);
+                }
             }
+            if (has_img) cm.parts = std::move(parts);
         } else {
             return B(p + ".content must be a string, an array of text parts or null", p + ".content");
         }
@@ -936,9 +1002,87 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     }
 }
 
+// ================================================================================================ Workspace /api/*
+static std::string query_param(std::string_view query, std::string_view key) {
+    size_t p = 0;
+    while (p < query.size()) {
+        size_t amp = query.find('&', p);
+        std::string_view part = query.substr(p, amp == std::string_view::npos ? std::string_view::npos : amp - p);
+        size_t eq = part.find('=');
+        if (eq != std::string_view::npos && part.substr(0, eq) == key)
+            return std::string(part.substr(eq + 1));
+        if (amp == std::string_view::npos) break;
+        p = amp + 1;
+    }
+    return "";
+}
+
+void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
+    const std::string& path = rq.path;
+    const bool is_get = rq.method == "GET" || rq.method == "HEAD";
+    auto parse_body = [&](Json& out) -> bool {
+        std::string verr = json_validate(rq.body);
+        if (!verr.empty()) { send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json"); return false; }
+        out = Json::parse(rq.body.data(), rq.body.size());
+        return true;
+    };
+    auto finish = [&](const StoreResult& sr) {
+        std::vector<http::Header> hdrs = {{"X-Content-Type-Options", "nosniff"}};
+        if (sr.content_type == "application/json") hdrs.push_back({"Cache-Control", "no-store"});
+        else hdrs.push_back({"Cache-Control", "private, max-age=3600"});
+        if (!sr.content_disposition.empty()) hdrs.push_back({"Content-Disposition", sr.content_disposition});
+        ex.respond(sr.status, sr.content_type, sr.body, hdrs);
+    };
+
+    if (path == "/api/projects") {
+        if (is_get) return finish(store->list_projects());
+        Json body;
+        if (!parse_body(body)) return;
+        return finish(store->create_project(body));
+    }
+    if (path.compare(0, 14, "/api/projects/") == 0) {
+        std::string_view id(path.data() + 14, path.size() - 14);
+        if (is_get) return finish(store->get_project(id));
+        if (rq.method == "DELETE") return finish(store->delete_project(id));
+        Json body;
+        if (!parse_body(body)) return;
+        return finish(store->update_project(id, body));
+    }
+    if (path == "/api/conversations") {
+        if (is_get) return finish(store->list_conversations(query_param(rq.query, "project_id")));
+        Json body;
+        if (!parse_body(body)) return;
+        return finish(store->create_conversation(body));
+    }
+    if (path.compare(0, 19, "/api/conversations/") == 0) {
+        std::string_view id(path.data() + 19, path.size() - 19);
+        if (is_get) return finish(store->get_conversation(id));
+        if (rq.method == "DELETE") return finish(store->delete_conversation(id));
+        Json body;
+        if (!parse_body(body)) return;
+        return finish(store->update_conversation(id, body));
+    }
+    if (path == "/api/files") {
+        if (is_get) return finish(store->list_files());
+        Json body;
+        if (!parse_body(body)) return;
+        return finish(store->upload_file(body));
+    }
+    if (path.compare(0, 11, "/api/files/") == 0) {
+        std::string_view rest(path.data() + 11, path.size() - 11);
+        if (rest.size() > 5 && rest.substr(rest.size() - 5) == "/meta") {
+            return finish(store->get_file_meta(rest.substr(0, rest.size() - 5)));
+        }
+        if (is_get) return finish(store->get_file_data(rest));
+        if (rq.method == "DELETE") return finish(store->delete_file(rest));
+    }
+    send_error(ex, 404, "unknown workspace route", "", "not_found");
+}
+
 // ================================================================================================ ApiServer
 ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, opt)) {
     m_->info = gen.info();
+    if (!opt.workspace_dir.empty()) m_->store.reset(new WorkspaceStore(opt.workspace_dir));
     m_->host_check = opt.check_host && http::is_loopback_address(opt.http.bind);
     // every running or queued chat request holds an I/O thread while it waits: keep 3 more for /health, 503s, etc.
     http::Options ho = opt.http;

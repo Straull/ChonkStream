@@ -419,6 +419,9 @@ class Engine {
     // Runs one token through the trunk at position pos(), then pos() += 1. Returns the host logits [vocab]
     // (valid until the next step) or nullptr when want_logits is false.
     const f32* step(int token, bool want_logits);
+    // Same as step() / step_cands(), but feeds a precomputed [cfg.dim] fp32 embedding vector instead of a token id.
+    const f32* step_embed(const f32* embed, bool want_logits);
+    const LogitCands* step_embed_cands(const f32* embed, f32 delta);
     // step(token, true) whose logits stay on the GPU: the candidate selection gpu::logits_cand(delta)
     // runs there and only the candidates are downloaded (a few KB instead of vocab floats). Returns nullptr when they
     // do not fit EngineOptions::cand_cap (or in trace mode): then fetch_logits() gives the whole row. Valid until the
@@ -452,8 +455,15 @@ class Engine {
     // during the pass dies (it would move records the pass reads by address). Returns n (ingested), 0 (not run) or -1
     // (cancelled through IngestOptions::cancel: the sequence was reset, pos() = 0). The route hook, when set, is called
     // after the pass in token-major order with the pass's routing (logits and weights null; it cannot change it).
-    int ingest(const int* ids, int n, const IngestOptions& o, IngestStats* st = nullptr);
+    int ingest(const int* ids, int n, const IngestOptions& o, IngestStats* st = nullptr,
+               const f32* const* embed_override = nullptr);
     bool ingesting() const { return in_ingest_; }
+    // Temporarily borrows VRAM from the expert slab (pauses background tier prefetch and shrinks the slab so at least
+    // `bytes + vram_reserve` is free) and returns it afterwards. Used by the vision encoder between prefill passes.
+    // borrow_vram_begin returns false when that much is NOT free afterwards (no slab, a provider that cannot vacate,
+    // slab already empty): the caller must then allocate nothing and call borrow_vram_end().
+    bool borrow_vram_begin(size_t bytes);
+    void borrow_vram_end();
 
     const ModelConfig& cfg() const { return cfg_; }
     const EngineOptions& options() const { return opt_; }
@@ -521,7 +531,7 @@ class Engine {
     struct Blk;
     struct Impl;
     int next_reads(int b, bool want_logits, void* reads);    // up to 4 reads (2 + folded lookahead reads)
-    const f32* step_impl(int token, bool want_logits, bool cands, f32 delta);
+    const f32* step_impl(int token, const f32* embed_override, bool want_logits, bool cands, f32 delta);
     void head_full_();                  // the logits row of the current hidden state into the device logits buffer
     void h2_verify_(f32 delta);         // EngineOptions::head2_verify
     void tr(const std::string& key, unsigned long long src, size_t n);

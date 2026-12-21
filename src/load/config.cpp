@@ -264,6 +264,30 @@ ModelConfig ModelConfig::from_params(const Json& P) {
         c.has_mtp = true;
     }
 
+    // ---- vision encoder (optional Pixtral ViT + patch merger + multimodal adapter)
+    if (const Json* v = P.find("vision_encoder"); v && v->is_object() && v->size() > 0) {
+        VisionConfig& vc = c.vision;
+        vc.hidden_size = (int)v->i64_or("hidden_size", 2048);
+        vc.intermediate_size = (int)v->i64_or("intermediate_size", 6144);
+        vc.num_layers = (int)v->i64_or("num_hidden_layers", 30);
+        vc.num_heads = (int)v->i64_or("num_attention_heads", 16);
+        vc.head_dim = vc.num_heads > 0 ? vc.hidden_size / vc.num_heads : 0;
+        vc.num_channels = (int)v->i64_or("num_channels", 3);
+        vc.patch_size = (int)v->i64_or("patch_size", 14);
+        vc.spatial_merge_size = (int)v->i64_or("spatial_merge_size", 2);
+        vc.max_image_size = (int)v->i64_or("max_image_size", v->i64_or("image_size", 1540));
+        vc.rope_theta = (f32)v->double_or("rope_theta", 10000.0);
+        vc.norm_eps = (f32)v->double_or("norm_eps", 1e-5);
+        vc.pre_mm_projector_norm = v->bool_or("add_pre_mm_projector_layer_norm", true);
+        vc.gelu_tanh = v->bool_or("projector_gelu_tanh_approximate", true);
+        vc.image_token_id = (int)v->i64_or("image_token_id", 10);
+        vc.image_break_token_id = (int)v->i64_or("image_break_token_id", 12);
+        vc.image_end_token_id = (int)v->i64_or("image_end_token_id", 13);
+        if (vc.hidden_size > 0 && vc.num_heads > 0 && vc.hidden_size % vc.num_heads == 0 && vc.patch_size > 0 &&
+            vc.spatial_merge_size > 0 && vc.num_layers > 0 && vc.num_channels == 3)
+            c.has_vision = true;
+    }
+
     // ---- cross-field sanity
     if (c.dim % 32) die("params: dim = %d must be a multiple of 32 (FP8 scale blocks)", c.dim);
     return c;

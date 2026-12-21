@@ -68,10 +68,69 @@ void chat_begin(const Tekken& tok, const std::string* system, const std::string&
     ids.push_back(tok.special("[/MODEL_SETTINGS]"));
 }
 
+bool chat_has_images(const std::vector<ChatMessage>& messages) {
+    for (const ChatMessage& m : messages)
+        for (const ContentPart& p : m.parts)
+            if (p.kind == ContentPart::IMAGE) return true;
+    return false;
+}
+
 void chat_user(const Tekken& tok, std::string_view content, std::vector<int>& ids) {
     ids.push_back(tok.special("[INST]"));
     tok.encode(content, ids);
     ids.push_back(tok.special("[/INST]"));
+}
+
+void chat_user_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_break_id, int img_end_id,
+                  const std::vector<ImageLayout>& layouts, int& img_cursor,
+                  std::vector<int>& ids, std::vector<PromptEmbedRef>& refs) {
+    if (m.parts.empty()) {
+        chat_user(tok, m.content, ids);
+        return;
+    }
+    ids.push_back(tok.special("[INST]"));
+    for (const ContentPart& part : m.parts) {
+        if (part.kind == ContentPart::TEXT) {
+            if (!part.text.empty()) tok.encode(part.text, ids);
+        } else {
+            if (img_cursor < 0 || img_cursor >= (int)layouts.size())
+                die("chat_user_mm: image layout %d missing (have %zu)", img_cursor, layouts.size());
+            const ImageLayout& ly = layouts[(size_t)img_cursor];
+            int patch = 0;
+            for (int r = 0; r < ly.merged_h; r++) {
+                for (int c = 0; c < ly.merged_w; c++) {
+                    refs.push_back({ids.size(), img_cursor, patch++});
+                    ids.push_back(img_id);
+                }
+                ids.push_back(r + 1 < ly.merged_h ? img_break_id : img_end_id);
+            }
+            img_cursor++;
+        }
+    }
+    ids.push_back(tok.special("[/INST]"));
+}
+
+std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
+                                 int img_id, int img_break_id, int img_end_id,
+                                 const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
+                                 const std::string& tools_json) {
+    std::string err = chat_error(messages, effort);
+    if (!err.empty()) die("chat: %s", err.c_str());
+    refs.clear();
+    std::vector<int> ids;
+    size_t first = 0;
+    if (!messages.empty() && messages[0].role == "system") {
+        chat_begin(tok, &messages[0].content, effort, tools_json, ids);
+        first = 1;
+    } else chat_begin(tok, nullptr, effort, tools_json, ids);
+    int img_cursor = 0;
+    for (size_t i = first; i < messages.size(); i++) {
+        const ChatMessage& m = messages[i];
+        if (m.role == "user") chat_user_mm(tok, m, img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
+        else if (m.role == "assistant") chat_assistant(tok, m, ids);
+        else chat_tool_result(tok, m.content, ids);
+    }
+    return ids;
 }
 
 void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids) {

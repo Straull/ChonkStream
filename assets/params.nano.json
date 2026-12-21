@@ -104,5 +104,24 @@
     "quantize_attn_projections": true,
     "quantize_indexer_q_projection": true
   },
+  "vision_encoder": {
+    "hidden_size": 2048,
+    "num_channels": 3,
+    "image_size": 1540,
+    "patch_size": 14,
+    "rope_theta": 10000.0,
+    "intermediate_size": 6144,
+    "num_hidden_layers": 30,
+    "num_attention_heads": 16,
+    "image_token_id": 10,
+    "image_break_token_id": 12,
+    "image_end_token_id": 13,
+    "max_image_size": 1540,
+    "spatial_merge_size": 2,
+    "add_pre_mm_projector_layer_norm": true,
+    "mm_projector_id": "patch_merge",
+    "adapter_bias": false,
+    "projector_gelu_tanh_approximate": true
+  },
   "converted": { "PackMxfp4RoutedExperts": true }
 }

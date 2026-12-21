@@ -925,12 +925,39 @@ void Engine::tr(const std::string& key, unsigned long long src, size_t n) {
     gpu::download(v.data(), (dptr)src, n * sizeof(f32));
 }
 
-const f32* Engine::step(int token, bool want_logits) { return step_impl(token, want_logits, false, 0.0f); }
+const f32* Engine::step(int token, bool want_logits) { return step_impl(token, nullptr, want_logits, false, 0.0f); }
+
+const f32* Engine::step_embed(const f32* embed, bool want_logits) {
+    if (!embed) die("engine: step_embed called with null embedding");
+    return step_impl(0, embed, want_logits, false, 0.0f);
+}
+
+const LogitCands* Engine::step_embed_cands(const f32* embed, f32 delta) {
+    if (!embed) die("engine: step_embed_cands called with null embedding");
+    if (!(delta <= 0.0f)) die("engine: step_embed_cands delta = %g must be <= 0", (double)delta);
+    step_impl(0, embed, true, true, delta);
+    return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
+}
 
 const LogitCands* Engine::step_cands(int token, f32 delta) {
     if (!(delta <= 0.0f)) die("engine: step_cands delta = %g must be <= 0", (double)delta);
-    step_impl(token, true, true, delta);
+    step_impl(token, nullptr, true, true, delta);
     return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
+}
+
+bool Engine::borrow_vram_begin(size_t bytes) {
+    gpu::sync();
+    if (prov_) prov_->ingest_begin();
+    ensure_free(bytes + opt_.vram_reserve);
+    // ensure_free gives what the slab can give: without a slab, with a provider that cannot vacate, or with the slab
+    // already empty, the memory is NOT there, and gpu::alloc would then take it from the reserve (the desktop's)
+    return gpu::mem_free() >= bytes + opt_.vram_reserve;
+}
+
+void Engine::borrow_vram_end() {
+    gpu::sync();
+    regrow_slab();
+    if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
 }
 
 const f32* Engine::fetch_logits() {
@@ -999,14 +1026,14 @@ void Engine::h2_verify_(f32 delta) {
 //   content (same stream, FIFO): the next MoE block's spin for the router buffer and for z_cpu (rows per ordinal, the
 //   same row is rewritten one token later), the first MoE block's spin of the step for the embedding (used only when
 //   a MoE block is run: Impl::has_moe).
-const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 cand_delta) {
+const f32* Engine::step_impl(int token, const f32* embed_override, bool want_logits, bool cand_mode, f32 cand_delta) {
     const ModelConfig& c = cfg_;
     Impl& m = *m_;
     const int B = 1;
     const int H = c.dim;
     const f32 eps = c.norm_eps;
     const bool trace = opt_.trace;
-    if (token < 0 || token >= c.vocab) die("engine: token id %d out of range (vocabulary %d)", token, c.vocab);
+    if (!embed_override && (token < 0 || token >= c.vocab)) die("engine: token id %d out of range (vocabulary %d)", token, c.vocab);
     if (pos_ >= opt_.max_ctx) die("engine: context full (%d tokens, max_ctx = %d)", pos_, opt_.max_ctx);
     if (trace) { trace_.f.clear(); trace_.i.clear(); }
     const u64 launches0 = gpu::launch_count();
@@ -1077,7 +1104,8 @@ const f32* Engine::step_impl(int token, bool want_logits, bool cand_mode, f32 ca
 
     // embedding row -> the three streams -> entry reads of block 0
     const bool emb_mapped = sD && m.has_moe;
-    read_embedding(ck_, token, emb_mapped ? m.emb_h : m.h_emb.data());
+    if (embed_override) memcpy(emb_mapped ? m.emb_h : m.h_emb.data(), embed_override, (size_t)H * sizeof(f32));
+    else read_embedding(ck_, token, emb_mapped ? m.emb_h : m.h_emb.data());
     if (!emb_mapped) gpu::upload(m.emb, m.h_emb.data(), (size_t)H * sizeof(f32));
     const dptr emb = emb_mapped ? m.emb_d : m.emb;
     lap(PH_EMBED);
@@ -1780,7 +1808,7 @@ double commit_margin_gb() {
 }
 }
 
-int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* st_out) {
+int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* st_out, const f32* const* embed_override) {
     IngestStats local;
     IngestStats& st = st_out ? *st_out : local;
     st = IngestStats();
@@ -2017,6 +2045,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     rq.ids = ids;
     rq.n = n;
     rq.pos0 = pos_;
+    rq.embed_override = embed_override;
     rq.on_route = [&](int block, int t0, int nt, const i32* rid) {
         const int K = c.top_k, E = c.n_experts;
         if (prov_) prov_->ingest_routes(n, m.blk[(size_t)block].spec.moe_ord, t0, nt, rid, K);

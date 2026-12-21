@@ -28,12 +28,35 @@ struct ToolCall {
     std::string arguments;      // JSON text, used verbatim ("" is rendered as {})
 };
 
+struct ContentPart {
+    enum Kind { TEXT = 0, IMAGE = 1 };
+    Kind kind = TEXT;
+    std::string text;           // TEXT: UTF-8 text chunk
+    std::string mime;           // IMAGE: MIME type (e.g. "image/png")
+    std::vector<u8> image;      // IMAGE: raw encoded image bytes
+    u64 hash = 0;               // IMAGE: 64-bit content hash (for embedding & prefix cache keys)
+};
+
 struct ChatMessage {
     std::string role;           // "system" (first message only), "user", "assistant", "tool"
     std::string content;
     std::string reasoning;      // assistant only: replayed as [THINK]..[/THINK] before the content
     std::vector<ToolCall> tool_calls;   // assistant only
+    std::vector<ContentPart> parts;     // optional multimodal parts (user only; empty => plain `content`)
 };
+
+struct ImageLayout {
+    int merged_h = 0;
+    int merged_w = 0;
+};
+
+struct PromptEmbedRef {
+    size_t token_index = 0;     // index in the rendered prompt token vector
+    int image_ordinal = 0;      // 0-based index among all IMAGE parts across the conversation
+    int patch_index = 0;        // 0 .. merged_h * merged_w - 1
+};
+
+bool chat_has_images(const std::vector<ChatMessage>& messages);
 
 // Validation of spec section 4 (roles, alternation, effort). Returns "" if the conversation can be rendered,
 // otherwise the reason.
@@ -53,6 +76,13 @@ std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>&
 void chat_begin(const Tekken& tok, const std::string* system, const std::string& reasoning_effort,
                 const std::string& tools_json, std::vector<int>& ids);       // BOS [system] [tools] settings
 void chat_user(const Tekken& tok, std::string_view content, std::vector<int>& ids);
+void chat_user_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_break_id, int img_end_id,
+                  const std::vector<ImageLayout>& layouts, int& img_cursor,
+                  std::vector<int>& ids, std::vector<PromptEmbedRef>& refs);
+std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages,
+                                 const std::string& reasoning_effort, int img_id, int img_break_id, int img_end_id,
+                                 const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
+                                 const std::string& tools_json = "");
 void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids);     // ends with EOS
 void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<int>& ids);
 
