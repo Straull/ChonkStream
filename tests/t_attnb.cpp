@@ -11,9 +11,11 @@
 // Prints "ALL: PASS" and returns 0 on success.
 //
 // Build:  . .\env.ps1; Invoke-NcBuild ab_t_attnb.exe tests\t_attnb.cpp src\gpu\attnb.cpp src\gpu\attn.cpp src\gpu\cuda.cpp src\gpu\gemm.cpp src\gpu\linear.cpp
-// Usage:  ab_t_attnb.exe [--tiny | --nano | --ref | --reftiny | --refnano | --refbig | --bench [fp8|fp32|both] | --all]
+// Usage:  ab_t_attnb.exe [--tiny | --nano | --ref | --reftiny | --refnano | --refbig | --refhuge | --bench [fp8|fp32|both] | --all]
 //   default --all = tiny + nano + ref (independent CPU reference, tiny and Nano shapes) + refbig (contexts 262,144 and
-//   65,536 against attn_step and the CPU reference), no bench.
+//   65,536 against attn_step and the CPU reference), no bench. --refhuge (not in --all): windows of 1,048,576 and
+//   524,288 tokens, against attn_step and the CPU reference (~3 GB of VRAM, ~5 GB of host memory).
+//   --bench: env AB_LMAX (multiple of 16384, default 262144) extends the table to 524,288 / 1,048,576.
 //   Nano cases and the benchmark use up to ~1.5 GB of VRAM: run them inside the GPU lock (tools/gpu_lock.ps1).
 #include "../src/gpu/attnb.h"
 #include "../src/gpu/gemm.h"
@@ -309,7 +311,9 @@ static double median(std::vector<double> v) { std::sort(v.begin(), v.end()); ret
 static void bench(bool fp8) {
     const gpu::AttDims d = NANO;
     const int qc = d.qkv_cols(), ic = d.ikw_cols(), iqc = d.iq_cols(), oc = d.out_cols();
-    const int LMAX = 262144;
+    // AB_LMAX: window of the benchmark core (default 262,144; contexts of the table up to it, e.g. 1048576)
+    const int LMAX = getenv("AB_LMAX") ? atoi(getenv("AB_LMAX")) : 262144;
+    if (LMAX < 16384 || LMAX % 16384) die("AB_LMAX=%d: a multiple of 16384", LMAX);
     printf("== BENCH %s caches%s, Nano dimensions, one '*' layer, progressive reservation, RTX 5070 Ti\n", fp8 ? "FP8" : "fp32", fp8 ? " + FP8 indexer query" : "");
     gpu::AttOpts o = mkopt(fp8, fp8, true);
     Stream s = make_stream(d, 2048, 777, 0);
@@ -372,12 +376,13 @@ static void bench(bool fp8) {
     if (const char* e = getenv("AB_SCORE_MB")) bo.score_bytes = (size_t)atoi(e) << 20;
     if (const char* e = getenv("AB_PART")) bo.part_rows = atoi(e);
     printf("   sel_blocks %d\n", bo.sel_blocks);
-    printf("   attnb scratch (default AttbOpts: score %zu MB, part_rows %d, max_pass_rows %d): %.1f MB\n", bo.score_bytes >> 20, bo.part_rows,
+    printf("   attnb scratch (default AttbOpts: score %zu MB, part_rows %d, max_pass_rows %d): %.1f MB\n", gpu::attnb_score_budget(a, bo) >> 20, bo.part_rows,
            bo.max_pass_rows, gpu::attnb_scratch_bytes(a, bo) / 1048576.0);
     printf("   VRAM used by this benchmark core: caches %.0f MB (mem_free %.0f MB before reserve)\n", gpu::attn_bytes_committed(a) / 1048576.0, free0 / 1048576.0);
     printf("   %-9s %5s | %9s | %9s %9s %9s %9s | %9s | %s\n", "context", "M", "proj", "append", "indexer", "select", "attend", "attn tot", "attnb launches/passes");
     const int REPS = 5;
-    for (int C : {2048, 16384, 65536, 262144}) {
+    for (int C : {2048, 16384, 65536, 262144, 524288, 1048576}) {
+        if (C > LMAX) continue;
         for (int M : {512, 2048}) {
             const int pos0 = C - M;                      // the batch ends at context C (C = 2048: dense rows only)
             // projections (independent of the context)
@@ -1011,7 +1016,15 @@ static void ref_big(bool fp8, int C, int M, u64 seed, bool cpu) {
     gpu::dptr oA = gpu::alloc_n<f32>((size_t)M * oc), oB = gpu::alloc_n<f32>((size_t)M * oc), dsel = gpu::alloc_n<i32>((size_t)M * K), dsc = gpu::alloc_n<f32>(cpu ? (size_t)M * C : 4);
     gpu::attnb_dbg_capture_sel(dsel);
     gpu::attnb_dbg_capture_scores(cpu ? dsc : 0, C);
+    gpu::AttbProfile prof;
+    gpu::attnb_set_profile(&prof);                       // counts the sparse passes (timing only: same results)
     gpu::attn_prefill(B, g.qkv, g.ikw, g.iq, oB, M, P0);
+    gpu::attnb_set_profile(nullptr);
+    // the automatic score budget holds 32 query rows over the whole window (attnb.h), so the batch takes
+    // ceil(M / 32) passes at most (more only if max_pass_rows were below 32)
+    const size_t budget = gpu::attnb_score_budget(B);
+    EXPECT(budget >= (size_t)128 * C);
+    EXPECT(prof.passes <= (M + 31) / 32);
     gpu::attnb_dbg_capture_sel(0);
     gpu::attnb_dbg_capture_scores(0, 0);
     rv::Got G;
@@ -1044,8 +1057,9 @@ static void ref_big(bool fp8, int C, int M, u64 seed, bool cpu) {
         EXPECT(st.sparse == M);
     } else rv::check_appended(c, P0, M, s, 0, st);       // the appended cache rows only
     EXPECT(st.ok());
-    printf("%s REF long context %d, M=%d %s%s (%.1f s)\n", fails == f0 ? "PASS" : "FAIL", C, M, fp8 ? "fp8+q8+grow" : "f32+grow",
-           cpu ? "" : " (against attn_step only; CPU reference for the appended cache rows)", tm.sec());
+    printf("%s REF long context %d, M=%d %s%s; score budget %zu MB, %lld sparse passes (%.1f s)\n", fails == f0 ? "PASS" : "FAIL", C, M,
+           fp8 ? "fp8+q8+grow" : "f32+grow", cpu ? "" : " (against attn_step only; CPU reference for the appended cache rows)", budget >> 20,
+           prof.passes, tm.sec());
     if (cpu) rv::print_stats(st);
     else printf("    appended cache rows: K/V wrong %lld, indexer keys wrong %lld\n", st.kv_bad, st.ik_bad);
     printf("    vs attn_step B=1 (%d rows): rows with fp32 scores not bit-identical %s, lists %lld, outputs %lld, caches %s\n", M,
@@ -1070,6 +1084,12 @@ int main(int argc, char** argv) {
         ref_big(false, 65536, 40, 402, true);
         ref_big(true, 262144, 2048, 403, false);          // the benchmark's largest case: 64 passes of 32 rows
         ref_big(false, 131072, 700, 404, false);
+    }
+    // beyond the default window (not in --all: several GB of host memory, about a minute of CPU reference)
+    if (mode == "--refhuge") {
+        ref_big(true, 1 << 20, 36, 405, true);            // the model's full window: CPU reference on every row
+        ref_big(false, 1 << 19, 40, 406, true);           // fp32 caches at 524,288
+        ref_big(true, 1 << 19, 300, 407, false);          // 10 passes of 32 rows against attn_step
     }
     if (mode == "--bench") {
         const std::string w = argc > 2 ? argv[2] : "both";

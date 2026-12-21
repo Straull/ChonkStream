@@ -33,10 +33,12 @@ namespace nc::gpu {
 
 struct AttbOpts {
     // fp32 score scratch of one pass: nq * L * 4 bytes <= this. A pass should hold at least one score tile of 32 query
-    // rows, i.e. score_bytes >= 128 * context: the default covers 262,144 tokens. Below that a tile is paid in full for
-    // the few rows it scores (measured at 262,144 with 8 MB = 8 rows per pass: indexer 74 us per token instead of 21),
-    // so raise it in proportion for longer contexts (128 MB at 1,048,576).
-    size_t score_bytes = 32u << 20;
+    // rows, i.e. score_bytes >= 128 * context. Below that a tile is paid in full for the few rows it scores (measured at
+    // 262,144 with 8 MB = 8 rows per pass: indexer 74 us per token instead of 21).
+    // 0 (default) = automatic: max(32 MB, 128 bytes x the core's max_ctx), i.e. 32 MB up to a context window of
+    // 262,144 tokens (the value used before the automatic rule existed), 64 MB at 524,288, 128 MB at 1,048,576.
+    // The pass size never changes the results (attnb_score_budget gives the value in effect).
+    size_t score_bytes = 0;
     int part_rows = 32;               // rows per attention launch (scratch: part_rows * NBLKMAX * (2*heads + heads*hd) floats)
     int max_pass_rows = 256;          // most query rows of one sparse pass
     int sel_blocks = 1024;            // target thread blocks of one selection launch (all rows of a pass together)
@@ -49,6 +51,8 @@ void attn_prefill(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int pos0
 // Device bytes of the scratch attn_prefill allocates for this core's shape with these options (allocated on first use,
 // kept and shared by every core of the same shape; grown if a later call asks for more).
 size_t attnb_scratch_bytes(const AttCore*, const AttbOpts& opts = {});
+// The score budget in effect for this core with these options (AttbOpts::score_bytes, or the automatic value for 0).
+size_t attnb_score_budget(const AttCore*, const AttbOpts& opts = {});
 void attnb_release_scratch();     // frees the scratch of every shape (waits for queued kernels)
 
 // Profiling (benchmarks): while set, attn_prefill records GPU timing events around its phases, synchronises at its end
