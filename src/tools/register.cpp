@@ -7,11 +7,15 @@
 //   GET  /api/tools/approvals             pending approvals
 //   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"deny"}
 //   GET  /api/tools/audit?limit=100       latest audit lines first
+//   GET  /api/mcp/servers                 the MCP servers of mcp.json and their state (read only: no route starts,
+//                                         stops or edits a server)
 #include "register.h"
 
 #include <cctype>
 #include <cstdlib>
 
+#include "../mcp/client.h"
+#include "../mcp/server.h"
 #include "../server/hooks.h"
 #include "settings.h"
 #include "tjson.h"
@@ -21,6 +25,8 @@ namespace nc::caps {
 
 void set_data_dir(const std::string& dir) { tools::set_data_dir(dir); }
 void set_tools(bool on) { tools::set_tools_switch(on); }
+void start_mcp(bool on) { mcp::start(on); }
+void stop_mcp() { mcp::stop(); }
 
 namespace {
 
@@ -129,7 +135,20 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
     return false;
 }
 
+bool mcp_route(const HttpCall& c, HttpReply& r) {
+    if (c.path != "/api/mcp/servers") {
+        if (c.path == "/api/mcp") { r = hooks::error_reply(404, "unknown route (see /api/mcp/servers)", "not_found"); return true; }
+        return false;
+    }
+    if (!is_get(c)) return method_not_allowed(r, "GET");
+    json_reply(r, 200, mcp::servers_json());
+    return true;
+}
+
 const bool registered_tools = hooks::add_route("/api/tools", tools_route);
+const bool registered_mcp = hooks::add_route("/api/mcp", mcp_route);
+const bool registered_mcp_feature = hooks::add_feature("mcp", [] { return mcp::switch_on(); });
+const bool registered_mcp_health = hooks::add_health([] { return mcp::health_json(); });
 const bool registered_feature = hooks::add_feature("tools", [] { return tools::tools_switch() && tools::settings_get().enabled; });
 
 } // namespace

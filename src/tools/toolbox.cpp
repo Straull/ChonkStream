@@ -16,6 +16,7 @@
 #include "exec.h"
 #include "fstools.h"
 #include "web.h"
+#include "../mcp/client.h"
 
 namespace nc::tools {
 
@@ -79,7 +80,7 @@ void audit(const Settings& s, const CallCtx& c, const std::string& tool, const s
 
 // ------------------------------------------------------------------------------------------------ approvals
 struct Pending {
-    std::string id, name, risk, arguments, summary, host;
+    std::string id, name, risk, arguments, summary, host, trust;
     CallCtx ctx;
     bool can_always = false;
     std::chrono::steady_clock::time_point created;
@@ -188,11 +189,11 @@ std::string tools_list_json() {
         first = false;
         tools += "{\"type\":\"function\",\"function\":{\"name\":" + tj::quoted(d.name) + ",\"description\":" +
                  tj::quoted(d.description ? d.description(s) : "") + ",\"parameters\":" + pv.dump() + "}}";
-        Check probe = d.check ? Check() : default_check(d, s);
+        bool trusted = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), d.name) != s.mcp_trusted.end();
         std::string asks = d.risk == "none" || d.risk == "read" ? "never"
                          : d.risk == "write" || d.risk == "exec" ? "always"
                          : d.risk == "network" ? "unless_allowed"
-                         : probe.ask ? "always" : "never";
+                         : trusted ? "never" : "always";
         meta += tj::quoted(d.name) + ":{\"risk\":" + tj::quoted(d.risk) + ",\"asks\":" + tj::quoted(asks) + ",\"source\":" + tj::quoted(d.source) + "}";
     }
     return "{\"tools\":" + tools + "],\"meta\":" + meta + "}}";
@@ -242,6 +243,7 @@ std::string tool_call(const std::string& call_id0, const std::string& name, cons
     p.arguments = arguments;
     p.summary = ck.summary;
     p.host = ck.host;
+    p.trust = ck.trust;
     p.can_always = ck.can_always && d.risk != "write" && d.risk != "exec";
     p.ctx = c;
     p.created = std::chrono::steady_clock::now();
@@ -295,7 +297,7 @@ std::string approval_decide(const std::string& id, const std::string& decision, 
     }
     if (decision == "allow_always") {
         std::string e;
-        bool ok = p.risk == "network" ? settings_allow_host(p.host, e) : settings_trust_tool(p.name, e);
+        bool ok = p.risk == "network" && p.trust.empty() ? settings_allow_host(p.host, e) : settings_trust_tool(p.trust.empty() ? p.name : p.trust, e);
         (void)ok;     // the call still runs once even if the settings could not be written
         s = settings_get();
     }
@@ -379,6 +381,31 @@ std::string folders_text(const Settings& s, bool writable_only) {
     return t;
 }
 bool has_folder(const Settings& s) { return !s.folders.empty(); }
+
+// web_search through an MCP tool: the query goes to its "query" (or "q", or first required string) argument, the
+// count to "count" / "max_results" / "num_results" / "limit" when the tool's schema has one. The text comes back as is.
+ToolOut web_search_mcp(const Settings& s, const tj::Value& a) {
+    size_t sl = s.search_tool.find('/');
+    std::string srv = s.search_tool.substr(0, sl), tool = s.search_tool.substr(sl + 1);
+    tj::Value schema;
+    if (!mcp::tool_ready(srv, tool, &schema)) return ToolOut::error("The search tool " + s.search_tool + " is not available now.");
+    const tj::Value* props = schema.get("properties");
+    auto has = [&](const char* k) { return props && props->is_obj() && props->get(k); };
+    std::string qk = has("query") ? "query" : has("q") ? "q" : "";
+    if (qk.empty()) {
+        if (const tj::Value* req = schema.get("required"); req && req->is_arr())
+            for (auto& r : req->a)
+                if (r.is_str() && props && props->is_obj())
+                    if (const tj::Value* pv = props->get(r.s); pv && pv->str_or("type", "") == "string") { qk = r.s; break; }
+    }
+    if (qk.empty()) qk = "query";
+    tj::Value args = tj::Value::object();
+    args.set(qk, tj::Value::string(a.str_or("query", "")));
+    int64_t n = std::clamp<int64_t>(a.int_or("count", 8), 1, 20);
+    for (const char* ck : {"count", "max_results", "num_results", "limit"})
+        if (has(ck)) { args.set(ck, tj::Value::integer(n)); break; }
+    return mcp::call_tool(srv, tool, args);
+}
 bool has_writable(const Settings& s) { for (auto& f : s.folders) if (f.write) return true; return false; }
 
 void register_builtins() {
@@ -489,7 +516,12 @@ void register_builtins() {
 
     d = ToolDef();
     d.name = "web_search"; d.risk = "network";
-    d.offered = [](const Settings& s) { return s.search_provider == "searxng" && !s.search_url.empty(); };
+    d.offered = [](const Settings& s) {
+        if (s.search_provider == "searxng") return !s.search_url.empty();
+        if (s.search_provider != "mcp") return false;
+        size_t sl = s.search_tool.find('/');
+        return sl != std::string::npos && mcp::tool_ready(s.search_tool.substr(0, sl), s.search_tool.substr(sl + 1));
+    };
     d.description = [](const Settings&) {
         return std::string("Search the web. Returns numbered results: title, URL and snippet. Use web_fetch to read a result.");
     };
@@ -502,6 +534,15 @@ void register_builtins() {
         std::string e;
         std::string q = a.str_or("query", "");
         if (q.empty()) { c.refuse = "missing \"query\""; return c; }
+        if (s.search_provider == "mcp") {
+            size_t sl = s.search_tool.find('/');
+            std::string srv = s.search_tool.substr(0, sl), tool = s.search_tool.substr(sl + 1);
+            c.trust = mcp::exposed_name(srv, tool);
+            c.ask = std::find(s.mcp_trusted.begin(), s.mcp_trusted.end(), c.trust) == s.mcp_trusted.end();
+            c.can_always = true;
+            c.summary = "Search the web for " + tj::quoted(q) + " through the tool \"" + tool + "\" of the MCP server \"" + srv + "\" (network)";
+            return c;
+        }
         if (!parse_url(s.search_url, u, e)) { c.refuse = "the search provider URL is invalid: " + e; return c; }
         c.host = u.host;
         c.ask = !s.host_allowed(u.host);
@@ -509,7 +550,10 @@ void register_builtins() {
         c.summary = "Search the web for " + tj::quoted(q) + " through " + u.str() + " (network)";
         return c;
     };
-    d.run = [](const Settings& s, const tj::Value& a, const CallCtx&) { return web_search(s, a); };
+    d.run = [](const Settings& s, const tj::Value& a, const CallCtx&) {
+        if (s.search_provider == "mcp") return web_search_mcp(s, a);
+        return web_search(s, a);
+    };
     add_tool(d);
 
     d = ToolDef();

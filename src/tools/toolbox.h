@@ -31,6 +31,8 @@ struct Check {
     std::string summary;                // what the user approves (full URL, path, script, server/tool/arguments)
     std::string host;                   // network: the host; "" otherwise
     bool can_always = false;
+    std::string trust;                  // "always allow" puts this tool name in mcp_trusted (default: the tool itself;
+                                        // network tools with a host allow the host instead)
 };
 
 struct ToolDef {

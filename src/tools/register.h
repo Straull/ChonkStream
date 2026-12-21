@@ -7,7 +7,10 @@
 // The two calls below are for cmd_serve (whoever owns it), before the server raises its ready flag:
 //   nc::caps::set_data_dir(<--data-dir, or "" for the default <root>\data>);
 //   nc::caps::set_tools(<--tools on|off, default on>);
-// Without them the lane uses <root>\data and "on" (the tools themselves stay off until tools.json enables them).
+//   nc::caps::start_mcp(<--mcp on|off, default off>);     (after set_data_dir: reads <data>\mcp.json)
+// Without them the lane uses <root>\data and "on" (the tools themselves stay off until tools.json enables them), and
+// no MCP server is started (GET /api/mcp/servers then lists nothing).
+// "nc mcp" (the MCP server mode) registers itself through hooks::add_command("mcp", ...).
 #pragma once
 #include <string>
 
@@ -15,5 +18,9 @@ namespace nc::caps {
 
 void set_data_dir(const std::string& dir);
 void set_tools(bool on);
+// Starts the MCP servers of <data>\mcp.json when on (each on its own thread; returns at once). Call once.
+void start_mcp(bool on);
+// Ends them (also done by the job objects when the process exits).
+void stop_mcp();
 
 } // namespace nc::caps

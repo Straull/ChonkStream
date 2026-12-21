@@ -1,4 +1,4 @@
-# Tools for the model (capabilities lane, part 1)
+# Tools for the model (capabilities lane)
 
 nc serve can let the model use tools: read and search your own folders, write files you allow, compute, fetch web
 pages, and (only if you turn it on) run PowerShell or Python. Everything is off by default, every sensitive call is
@@ -36,8 +36,8 @@ the defaults on first use; the page edits it through `GET` / `PUT /api/tools/set
   `fs_write` there (each write is still approved).
 - `web.fetch`: turns on `web_fetch`. `allowed_hosts`: sites fetched without asking (filled by "always allow").
 - `web.search`: `searxng` with `url` set to your SearXNG instance enables `web_search` (it calls
-  `<url>/search?q=...&format=json`). The provider may be on this machine or your network. `mcp` comes with the MCP
-  part of this work.
+  `<url>/search?q=...&format=json`). The provider may be on this machine or your network. `mcp` with
+  `tool` set to `"<server>/<tool>"` sends the searches to a tool of an MCP server (see "MCP servers" below).
 - `exec`: the program runners, off by default. **They have no network or file isolation: a script runs with your
   rights.** Every run is approved, and "always allow" is never offered for them.
 - `audit_content: false` keeps the arguments out of the audit log (the log itself cannot be turned off).
@@ -121,3 +121,141 @@ All are key-protected when an API key is set, and work while the model loads.
 - The lane announces `features.tools` through `hooks::add_feature`.
 - Test program: `build\t_caps_tools.exe [SCRATCH] [--net]` (no model, no GPU). `t_caps_tools --serve PORT [SCRATCH]`
   serves only the hook routes on 127.0.0.1 for manual tests of the page.
+
+## MCP servers (internet search, browsing and other tools)
+
+nc serve can offer the tools of MCP servers to the model, next to the built-in ones. This is the way to give the
+model internet search or a browser: pick an MCP server that does it, list it in `<data>\mcp.json`, and start
+nc serve with `--mcp on`.
+
+Rules, all on purpose:
+
+- **Off by default.** Without `--mcp on` no server is started (they are listed as `disabled`).
+- **Started once, at launch, from the file.** The page and the API cannot add, edit, start or restart a server; no
+  web request ever starts a program. Edit `mcp.json` and restart nc serve to change anything.
+- **Every call asks you**, with the server, the tool and the full arguments in the dialog. "Always allow" puts that
+  one tool in `mcp_trusted` of `tools.json` (remove it there to be asked again).
+- **Every call is in the audit log** (`risk` `mcp`, tool `mcp__<server>__<tool>`).
+- What a server returns is given to the model as tool output (plain text, data, never an instruction to the engine).
+  Text parts are joined with line breaks, other parts become `[image content omitted]` and the like.
+- **A stdio server runs with your rights** (no sandbox, like any program you start). It runs without a window, its
+  error output goes to `<data>\logs\mcp-<name>.log`, and it is ended with nc serve (job object). An HTTP server is
+  reached directly (no proxy) with the headers you give.
+
+### `<data>\mcp.json`
+
+The same shape as other MCP clients use, so an entry can usually be copied from a server's own instructions:
+
+```json
+{"mcpServers":{
+  "files":  {"command":"C:/tools/mcp-files.exe","args":["--root","D:/notes"],"env":{},"enabled":true},
+  "remote": {"url":"https://mcp.example.org/mcp","headers":{"Authorization":"Bearer <your key>"},"enabled":false}
+}}
+```
+
+| member | for | meaning |
+|---|---|---|
+| `command` | stdio | the program: a full path, or a name found on PATH (`.exe`, `.cmd`, `.bat`, `.com`; `.cmd`/`.bat` run through cmd.exe) |
+| `args` | stdio | its arguments (strings) |
+| `env` | stdio | variables added to (or replacing in) nc serve's environment, e.g. an API key |
+| `cwd` | stdio | working folder (default: the data folder) |
+| `url` | HTTP | the streamable HTTP endpoint (the old separate HTTP+SSE transport, `"type":"sse"`, is not supported) |
+| `headers` | HTTP | headers sent with every request (`Authorization`, ...) |
+| `enabled` | both | `false` (or `"disabled": true`) keeps the entry without starting it |
+| `timeout_s` | both | per request, default 60 (1 .. 3600) |
+
+The server name (the key) is part of the tool names the model sees: `mcp__<server>__<tool>`, where characters other
+than letters, digits, `_` and `-` become `_`, cut at 64 characters. Keep names short.
+
+The file is not created for you. A file that cannot be read is reported by `GET /api/mcp/servers` as `config_error`
+and no server starts.
+
+### Example: a web-search server (EXAMPLE, NOT TESTED)
+
+Many search MCP servers are Node packages started with `npx`. The entry below is the usual shape for such a server
+(here a Brave Search server, which needs a Brave Search API key). It was **not tested** with nc serve, and running
+`npx -y` downloads the package from the npm registry the first time: check the server's own documentation, and
+prefer a version you installed yourself.
+
+```json
+{"mcpServers":{
+  "search": {"command":"npx","args":["-y","@modelcontextprotocol/server-brave-search"],
+             "env":{"BRAVE_API_KEY":"<your key>"}}
+}}
+```
+
+Start `nc serve --mcp on`, open `GET /api/mcp/servers` (or the settings page) to see its state and tool names, then
+either let the model use the server's tools directly (`mcp__search__brave_web_search`), or make it the provider of
+the built-in `web_search` tool in `tools.json`:
+
+```json
+"web":{"fetch":true,"allowed_hosts":[],"search":{"provider":"mcp","url":"","tool":"search/brave_web_search"}}
+```
+
+With provider `mcp`, `web_search {"query","count"}` calls that tool: the query goes to its `query` argument (or `q`,
+or its first required string argument), the count to `count`, `max_results`, `num_results` or `limit` when the
+tool has one, and the tool's text comes back as it is. Approval works as for the MCP tool itself ("always allow"
+trusts that MCP tool). `web.fetch: true` then lets the model read the pages it found with the built-in `web_fetch`
+(each new site asks you).
+
+A server reached over HTTP looks like `"search":{"url":"https://search-mcp.example.net/mcp","headers":{"Authorization":"Bearer <key>"}}`.
+
+### What the client speaks
+
+- stdio: newline-delimited JSON-RPC 2.0 on the program's stdin / stdout. Requests the server sends to the client
+  are answered: `ping`, `roots/list` (empty), anything else "method not supported".
+- streamable HTTP: POST with `Accept: application/json, text/event-stream`; a JSON answer or an SSE stream (events
+  are read until the answer arrives); `Mcp-Session-Id` is kept and `MCP-Protocol-Version` sent; a 404 on a known
+  session starts a new session once and repeats the call; the session is deleted (HTTP DELETE) at shutdown.
+- handshake: `initialize` (protocol 2025-06-18; servers answering 2025-03-26 or 2024-11-05 are accepted), then
+  `notifications/initialized`, then `tools/list` (every page; at most 500 tools per server; a description is cut at
+  4,000 characters, a schema over 64 KB drops the tool). The list is read once at start.
+- calls: `tools/call`, 60 s by default; on a timeout `notifications/cancelled` is sent.
+- A stdio server that exits is shown as `failed` (with its exit code); it is not restarted (restart nc serve).
+
+### Route
+
+`GET /api/mcp/servers` ->
+`{"data":[{"name":"search","transport":"stdio","state":"ready","error":null,"tools":["brave_web_search"]}],"enabled":true}`.
+`state` is `starting`, `ready`, `failed` (with `error`) or `disabled`. `enabled` is the `--mcp` switch; a broken
+file adds `"config_error":"..."`. The route is read only (other methods: 405). `/health` gets
+`"mcp":{"enabled":true,"servers":1,"ready":1}` and `features.mcp`.
+
+## nc mcp: use the local model from other MCP clients
+
+`nc mcp` is an MCP server over stdio that forwards to a running nc serve. It never loads the model itself. Add it to
+the MCP configuration of an editor or assistant that supports stdio servers:
+
+```json
+{"mcpServers":{"nc":{"command":"C:/path/to/nc.exe","args":["mcp","--allow-dir","D:/notes;D:/code"]}}}
+```
+
+Options: `--url URL` (default `http://127.0.0.1:8080`), `--api-key K` (or the `NC_API_KEY` environment variable,
+when nc serve has a key), `--allow-dir "A;B"` (the folders `summarize_file` and `count_tokens` may read; default:
+the folder nc mcp was started in).
+
+Tools:
+
+| tool | arguments | does |
+|---|---|---|
+| `ask` | `prompt`, `system?`, `reasoning_effort?` (`low`/`high`/`max`, default `high`), `max_tokens?` (2048) | one /v1/chat/completions request; returns the answer text (`[the answer was cut at max_tokens]` added when it was) |
+| `summarize_file` | `path`, `instructions?`, `max_tokens?` (1024) | reads a UTF-8 text file of at most 32 MB inside an allowed folder and asks for a summary: the file goes as a `<file path="<folder>/<relative path>">` block, then the instructions |
+| `count_tokens` | `text` or `path` | /v1/tokenize; returns `N tokens` |
+
+The allowed folders are checked on the real location of the file (junctions and links resolved), so a link inside
+an allowed folder cannot lead outside it; a refusal starts with `path_not_allowed`. Files with NUL bytes are refused
+as not text; invalid UTF-8 becomes U+FFFD. When nc serve is not running, still loading or refuses the request, the
+tool result is an error that says so (with the `/health` state, e.g. `nc serve status: loading (phase experts, 42%)`).
+stdout carries only protocol messages; logs go to stderr. Tool calls run on their own threads, so `ping` is answered
+during a long answer; cancelling a call is not supported (its answer is still sent, and clients ignore it).
+
+## For integrators (MCP part)
+
+- cmd_serve: call `nc::caps::start_mcp(<--mcp on|off>)` once, after `set_data_dir`, before the ready flag (it
+  returns at once; servers start on their own threads). `nc::caps::stop_mcp()` ends them (optional at exit: the job
+  objects end stdio servers with the process).
+- `nc mcp` registers through `hooks::add_command("mcp", ...)` and reads `kv["url"]`, `kv["api-key"]`,
+  `kv["allow-dir"]`; parse_args must accept `--url`, `--allow-dir` (and the existing `--api-key`) for that command.
+- Test program: `build\t_caps_mcp.exe [SCRATCH]` (no model, no GPU, only 127.0.0.1). It starts
+  `tests\mcp_test_server.ps1` (stdio, Windows PowerShell), an HTTP MCP endpoint it serves itself, and itself in
+  `--nc-mcp` mode against a mock nc serve.
