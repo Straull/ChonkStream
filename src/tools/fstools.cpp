@@ -226,6 +226,19 @@ std::string fs_check_path(const Settings& s, std::string_view path, bool write, 
     return "";
 }
 
+std::string fs_resolve_dir(const Settings& s, std::string_view path, std::wstring& dir_final, std::wstring& root_final,
+                           std::string& display) {
+    Target t;
+    std::string err;
+    if (!split_path(s, path, t, err)) return err.find("not an allowed folder") != std::string::npos ? "path_not_allowed: " + err : err;
+    display = t.display;
+    root_final = t.root;
+    Handle h = open_checked(t, FILE_READ_ATTRIBUTES, err, &dir_final);
+    if (!h.ok()) return err;
+    if (!is_dir_handle(h.h)) return t.display + " is a file, not a folder";
+    return "";
+}
+
 // ------------------------------------------------------------------------------------------------ fs_list
 ToolOut fs_list(const Settings& s, const tj::Value& args) {
     std::string path = args.str_or("path", "");

@@ -9,6 +9,11 @@
 //   GET  /api/tools/audit?limit=100       latest audit lines first
 //   GET  /api/mcp/servers                 the MCP servers of mcp.json and their state (read only: no route starts,
 //                                         stops or edits a server)
+//   GET  /api/retrieval/indexes           local retrieval indexes (B6); POST builds one (202)
+//   GET  /api/retrieval/indexes/{name}    one index; DELETE removes it
+//   POST /api/retrieval/indexes/{name}/query   {"query","k","max_tokens"} -> results + <sources> context
+//   POST /api/pdf/render                  PDF pages for the vision path (B7): 501 not_implemented in this build (the
+//                                         toolchain has no Windows.Data.Pdf headers)
 #include "register.h"
 
 #include <cctype>
@@ -16,6 +21,7 @@
 
 #include "../mcp/client.h"
 #include "../mcp/server.h"
+#include "../retrieval/index.h"
 #include "../server/hooks.h"
 #include "settings.h"
 #include "tjson.h"
@@ -145,10 +151,90 @@ bool mcp_route(const HttpCall& c, HttpReply& r) {
     return true;
 }
 
+bool retrieval_route(const HttpCall& c, HttpReply& r) {
+    const std::string base = "/api/retrieval/indexes";
+    const std::string& p = c.path;
+    if (p == "/api/retrieval") { r = hooks::error_reply(404, "unknown route (see /api/retrieval/indexes)", "not_found"); return true; }
+    if (p.rfind(base, 0) != 0 || (p.size() > base.size() && p[base.size()] != '/')) return false;
+    int status = 200;
+    auto body_obj = [&](tj::Value& j) {
+        std::string err;
+        if (!tj::parse(c.body, j, err) || !j.is_obj()) { r = hooks::error_reply(400, "the body must be a JSON object", "invalid_json"); return false; }
+        return true;
+    };
+    if (p == base || p == base + "/") {
+        if (is_get(c)) { json_reply(r, 200, retrieval::list_indexes()); return true; }
+        if (c.method != "POST") return method_not_allowed(r, "GET, POST");
+        tj::Value j;
+        if (!body_obj(j)) return true;
+        std::string b = retrieval::create_index(j, status);
+        json_reply(r, status, b);
+        return true;
+    }
+    std::string rest = p.substr(base.size() + 1);
+    size_t sl = rest.find('/');
+    std::string name = rest.substr(0, sl);
+    std::string tail = sl == std::string::npos ? "" : rest.substr(sl);
+    if (tail.empty()) {
+        if (is_get(c)) { std::string b = retrieval::get_index(name, status); json_reply(r, status, b); return true; }
+        if (c.method != "DELETE") return method_not_allowed(r, "GET, DELETE");
+        std::string b = retrieval::delete_index(name, status);
+        json_reply(r, status, b);
+        return true;
+    }
+    if (tail == "/query") {
+        if (c.method != "POST") return method_not_allowed(r, "POST");
+        tj::Value j;
+        if (!body_obj(j)) return true;
+        std::string b = retrieval::query_index(name, j, status);
+        json_reply(r, status, b);
+        return true;
+    }
+    r = hooks::error_reply(404, "unknown route", "not_found");
+    return true;
+}
+
+// B7: Windows.Data.Pdf through the raw WinRT ABI needs the windows.data.pdf.h interface header, which the toolchain
+// of this build does not have; the route therefore answers the documented 501 (the page hides its PDF control).
+bool pdf_route(const HttpCall& c, HttpReply& r) {
+    if (c.path != "/api/pdf/render") {
+        if (c.path == "/api/pdf") { r = hooks::error_reply(404, "unknown route (see /api/pdf/render)", "not_found"); return true; }
+        return false;
+    }
+    if (c.method != "POST") return method_not_allowed(r, "POST");
+    r = hooks::error_reply(501, "PDF rendering is not available in this build (no Windows.Data.Pdf interface headers in its toolchain)",
+                           "not_implemented");
+    return true;
+}
+
+bool register_retrieval_tool() {
+    tools::ToolDef d;
+    d.name = "retrieval_search";
+    d.risk = "read";
+    d.offered = [](const tools::Settings& s) { return !s.folders.empty() && !retrieval::ready_names().empty(); };
+    d.description = [](const tools::Settings&) {
+        std::string names;
+        for (auto& n : retrieval::ready_names()) { if (!names.empty()) names += ", "; names += n; }
+        return "Search a local index of the user's files (lexical, BM25) and return the best passages as numbered "
+               "<source> blocks. Cite the sources you use as [1], [2]. Indexes: " + names + ".";
+    };
+    d.parameters = [](const tools::Settings&) {
+        return std::string(R"({"type":"object","properties":{"index":{"type":"string"},"query":{"type":"string"},"k":{"type":"integer","minimum":1,"maximum":50,"default":8}},"required":["query"]})");
+    };
+    d.run = [](const tools::Settings& s, const tj::Value& a, const tools::CallCtx&) { return retrieval::search_tool(s, a); };
+    tools::add_tool(std::move(d));
+    return true;
+}
+
 const bool registered_tools = hooks::add_route("/api/tools", tools_route);
 const bool registered_mcp = hooks::add_route("/api/mcp", mcp_route);
 const bool registered_mcp_feature = hooks::add_feature("mcp", [] { return mcp::switch_on(); });
 const bool registered_mcp_health = hooks::add_health([] { return mcp::health_json(); });
+const bool registered_retrieval = hooks::add_route("/api/retrieval", retrieval_route);
+const bool registered_pdf = hooks::add_route("/api/pdf", pdf_route);
+const bool registered_retrieval_tool = register_retrieval_tool();
+const bool registered_retrieval_feature = hooks::add_feature("retrieval", [] { return tools::tools_switch() && tools::settings_get().enabled; });
+const bool registered_pdf_feature = hooks::add_feature("pdf", [] { return false; });
 const bool registered_feature = hooks::add_feature("tools", [] { return tools::tools_switch() && tools::settings_get().enabled; });
 
 } // namespace

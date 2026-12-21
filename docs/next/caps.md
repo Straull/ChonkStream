@@ -259,3 +259,90 @@ during a long answer; cancelling a call is not supported (its answer is still se
 - Test program: `build\t_caps_mcp.exe [SCRATCH]` (no model, no GPU, only 127.0.0.1). It starts
   `tests\mcp_test_server.ps1` (stdio, Windows PowerShell), an HTTP MCP endpoint it serves itself, and itself in
   `--nc-mcp` mode against a mock nc serve.
+
+## Local retrieval: ask questions about a folder larger than the context
+
+A retrieval index lets the model search a folder that does not fit in the context. It is a simple lexical index:
+no embedding model, nothing leaves the machine, and the folder must be one of the tools.json folders (the same
+confinement as the folder tools: junctions and links are never followed, and every file is checked again on its
+real location when it is read).
+
+- **Build:** `POST /api/retrieval/indexes` `{"name":"thesis","folder":"notes","sub":"thesis/","globs":["*.md","*.tex"]}`
+  answers 202 `{"name":"thesis","state":"building"}`. `sub` (optional) is a sub-folder; `globs` (optional, at most
+  32) filter file names (`*.md`), or relative paths when a pattern holds a `/`. Only text files are indexed (the
+  workspace store's list of text extensions, plus `Makefile`, `Dockerfile`, `README`, `LICENSE`); files with NUL
+  bytes and files over 64 MB are skipped (`skipped` counts them). An index holds at most 200,000 files and 2 GB of
+  text: past that the build fails and says to narrow `sub` or `globs`. Builds run one at a time on one
+  below-normal-priority thread. Posting an existing name rebuilds it (409 `index_busy` while it is being built).
+- **State:** `GET /api/retrieval/indexes` (`{"data":[...]}`) and `GET /api/retrieval/indexes/{name}` give
+  `{"name","folder","sub","globs","state":"building|ready|failed","files","chunks","bytes","skipped","built_at","snapshot","progress","error"}`.
+  `snapshot` is a hash of the indexed paths, sizes and modification times. `DELETE /api/retrieval/indexes/{name}`
+  stops a running build and removes the stored files.
+- **Query:** `POST /api/retrieval/indexes/{name}/query` `{"query":"...","k":8,"max_tokens":24000}` ->
+  `{"results":[{"id":1,"path":"notes/thesis/ch2.md","start_line":10,"end_line":80,"score":12.3}],"context":"<sources>\n<source id=\"1\" path=\"notes/thesis/ch2.md\" lines=\"10-80\">\n...\n</source>\n</sources>\nCite the sources you use as [1], [2].","tokens":18234,"snapshot":".."}`.
+  `k` is 1..50, `max_tokens` 200..1,000,000. The budget is counted with the server's tokenizer when nc serve
+  provides it, else as bytes / 3.5. Passages that do not fit are left out and counted in `omitted`; passages whose
+  file changed since the build are left out and counted in `stale` (rebuild the index). Errors: 404 `not_found`,
+  409 `index_building` / `index_failed`, 403 `path_not_allowed` when the folder is no longer allowed, 403
+  `tools_disabled` when the tools are off.
+- **Tool:** `retrieval_search` `{"index","query","k":8}` (risk read, never asks) returns the same `<sources>` block.
+  It is offered once at least one index is ready; `index` may be left out when only one index exists.
+- **How it ranks:** chunks are a whole file when it is at most 6,000 bytes, else pieces of about 6,000 bytes cut at
+  line ends with one line of overlap (a single longer line is cut hard). Terms are lower-cased runs of letters,
+  digits, `_` and non-ASCII characters; `snake_case`, `camelCase`, `HTTPServer` and letter/digit changes also give
+  their parts (`parseHttpRequest_v2` -> `parsehttprequest_v2`, `parse`, `http`, `request`, `v`, `2`). Only ASCII is
+  lower-cased. Ranking is BM25 (k1 1.2, b 0.75).
+- **Storage:** `<data>\retrieval\<name>\index.bin` (own binary format, `NCRX0001`) and `meta.json`. Indexes are
+  listed at the first retrieval call after start; `index.bin` is loaded into memory at the first query. The text
+  itself is not stored: passages are read again from the files at query time. Memory: roughly 8 bytes per
+  (term, chunk) pair, so a folder of a few hundred MB of text needs a few hundred MB of RAM while it is loaded.
+- **Safety:** the text of a source is data for the model. A file cannot close its block early: `</source` inside a
+  file is written `<\/source`. Paths in the `path` attribute are escaped (`&quot;`, `&lt;`, ...).
+
+How the page uses it (interface lane): it inserts `context` at the top of the user message, shows it as an
+"N sources" chip, and keeps `snapshot` on the message.
+
+## PDF pages (`/api/pdf/render`)
+
+Not available in this build. Rendering through Windows.Data.Pdf needs the WinRT interface header
+`windows.data.pdf.h`, which the build toolchain does not ship, and no header can be downloaded. Declaring the
+interfaces by hand would need interface ids that could not be verified offline, so `POST /api/pdf/render` answers
+the documented 501 `not_implemented`, and `/health` `features.pdf` is false (the page hides its PDF control).
+A later build with that header can implement the route in `register.cpp` without any other change.
+
+## Compaction and self-review
+
+These are page actions (interface lane) built from ordinary chat requests; the server needs no code. The fixed
+prompts are in the contract (section B9): "Drop old reasoning" (copy into a new conversation without `reasoning`
+on every assistant message except the last two), "Summarise older turns" (effort `low`, `max_tokens` 2048, user
+message `Summarise the conversation above for a fresh start: keep facts, decisions, open questions, code and file
+names. Use at most 800 words.`; the new conversation's system is the old one plus `\n\nSummary of the earlier
+conversation:\n` and the edited summary), and "Check this answer" (a fork with the user message `Review your
+previous answer for errors in facts, reasoning, code or arithmetic. List each problem with a fix, or say that you
+found none.`, shown as a hint card).
+
+## Vision follow-ups (server side)
+
+- **Container allow-list:** an image is sniffed from its first bytes and decoded only by the Windows Imaging
+  Component codec of that container: PNG, JPEG, GIF, BMP or WebP. Anything else (TIFF, ICO, HEIF, camera raw, ...)
+  is refused with `invalid_image` "unsupported image format", whatever codecs are installed. A PNG must end with
+  its IEND chunk: a truncated upload is refused instead of being decoded with a grey tail.
+- **Encoded-image cache:** besides the 16-entry limit, the cache now holds at most 256 MB of embeddings (it could
+  reach about 600 MB before). The least recently used entries go first; images of the request being served are
+  never dropped.
+- **Context check before encoding:** the prompt length is computed from the image layouts right after
+  preprocessing, so a request that cannot fit is refused with `context_length_exceeded` before any VRAM is borrowed
+  or any encoder time is spent. The check uses the full rendering of the conversation; the exact check after
+  rendering is unchanged. Text-only requests do not go through this code.
+
+## For integrators (stage 3)
+
+- New module `src/retrieval/index.{h,cpp}`, reached from `register.cpp`; routes `/api/retrieval*` and `/api/pdf*`,
+  the `retrieval_search` tool, and the features `retrieval` and `pdf` are registered there. Nothing new to call
+  from cmd_serve; `hooks::tokenize()` is used when the api lane sets it.
+- `src/tools/fstools.h` gains `fs_resolve_dir()` (a folder path to its checked final path).
+- Files outside the caps lane touched by this stage: `src/vision/img_decode.{h,cpp}` (allow-list) and, in
+  `src/main.cpp` EngineGenerator, `put_cached_image()` plus one block before the image encode (the api lane owns
+  these; the edits are small and local, expect a trivial merge).
+- Test program: `build\t_caps_retrieval.exe [SCRATCH]` (no model, no GPU). Add `t_caps_tools`, `t_caps_mcp` and
+  `t_caps_retrieval` to build.ps1's check list at integration (ops lane file).

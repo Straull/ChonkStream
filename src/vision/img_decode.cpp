@@ -110,10 +110,50 @@ template <class T> struct ComPtr {
 };
 } // namespace
 
+namespace {
+// Container allow-list: the image is sniffed from its first bytes and decoded only by the WIC codec of that container
+// (PNG, JPEG, GIF, BMP, WebP: the store's image list), never by whatever other codec happens to be installed.
+// Own GUID constants (the values of wincodec.h), so no INITGUID / uuid library is needed.
+const GUID kFmtPng  = {0x1b7cfaf4, 0x713f, 0x473c, {0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf}};
+const GUID kFmtJpeg = {0x19e4a5aa, 0x5662, 0x4fc5, {0xa0, 0xc0, 0x17, 0x58, 0x02, 0x8e, 0x10, 0x57}};
+const GUID kFmtGif  = {0x1f8a5601, 0x7d4d, 0x4cbd, {0x9c, 0x82, 0x1b, 0xc8, 0xd4, 0xee, 0xb9, 0xa5}};
+const GUID kFmtBmp  = {0x0af1d87e, 0xfcfe, 0x4188, {0xbd, 0xeb, 0xa7, 0x90, 0x64, 0x71, 0xcb, 0xe3}};
+const GUID kFmtWebp = {0xe094b0e2, 0x67f2, 0x45b3, {0xb0, 0xea, 0x11, 0x53, 0x37, 0xca, 0x7c, 0xf3}};
+const GUID* sniff_container(const u8* d, size_t n, const char** name) {
+    if (n >= 8 && memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0) { *name = "PNG"; return &kFmtPng; }
+    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) { *name = "JPEG"; return &kFmtJpeg; }
+    if (n >= 6 && (memcmp(d, "GIF87a", 6) == 0 || memcmp(d, "GIF89a", 6) == 0)) { *name = "GIF"; return &kFmtGif; }
+    if (n >= 14 && d[0] == 'B' && d[1] == 'M') { *name = "BMP"; return &kFmtBmp; }
+    if (n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) { *name = "WebP"; return &kFmtWebp; }
+    return nullptr;
+}
+// A PNG must end with its IEND chunk (a truncated upload is refused instead of being decoded with a grey tail).
+bool png_complete(const u8* d, size_t n) {
+    static const u8 iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    return n >= 8 + 12 && memcmp(d + n - 12, iend, 12) == 0;
+}
+} // namespace
+
+bool image_container_ok(const u8* data, size_t len, std::string* err) {
+    const char* name = nullptr;
+    if (!data || !sniff_container(data, len, &name)) {
+        if (err) *err = "unsupported image format (accepted: PNG, JPEG, GIF, BMP, WebP)";
+        return false;
+    }
+    if (name && strcmp(name, "PNG") == 0 && !png_complete(data, len)) {
+        if (err) *err = "truncated PNG image (no IEND chunk at the end)";
+        return false;
+    }
+    return true;
+}
+
 bool decode_image_bytes(const u8* data, size_t len, RgbImage& out, std::string* err) {
     auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
     if (!data || len == 0) return fail("empty image data");
     if (len > (size_t)128 * 1024 * 1024) return fail("encoded image exceeds 128 MB limit");
+    if (!image_container_ok(data, len, err)) return false;
+    const char* cname = nullptr;
+    const GUID* container = sniff_container(data, len, &cname);
 
     HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool did_init = SUCCEEDED(hr_co);
@@ -133,8 +173,10 @@ bool decode_image_bytes(const u8* data, size_t len, RgbImage& out, std::string* 
     if (FAILED(hr)) return fail("WIC InitializeFromMemory failed");
 
     ComPtr<IWICBitmapDecoder> decoder;
-    hr = factory->CreateDecoderFromStream(stream.p, nullptr, WICDecodeMetadataCacheOnDemand, decoder.put());
-    if (FAILED(hr)) return fail("unsupported or corrupted image format");
+    hr = factory->CreateDecoder(*container, nullptr, decoder.put());
+    if (FAILED(hr)) return fail(std::string("no ") + cname + " decoder is installed");
+    hr = decoder->Initialize(stream.p, WICDecodeMetadataCacheOnDemand);
+    if (FAILED(hr)) return fail(std::string("corrupted ") + cname + " image");
 
     ComPtr<IWICBitmapFrameDecode> frame;
     hr = decoder->GetFrame(0, frame.put());
@@ -182,6 +224,10 @@ bool decode_image_bytes(const u8* data, size_t len, RgbImage& out, std::string* 
     return true;
 }
 #else
+bool image_container_ok(const u8*, size_t, std::string* err) {
+    if (err) *err = "image decoding is only implemented on Windows (WIC) in this build";
+    return false;
+}
 bool decode_image_bytes(const u8*, size_t, RgbImage&, std::string* err) {
     if (err) *err = "image decoding is only implemented on Windows (WIC) in this build";
     return false;

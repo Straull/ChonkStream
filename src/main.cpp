@@ -3116,8 +3116,10 @@ struct EngineGenerator : Generator {
     const Tekken& tok;
     std::string id;
     std::unique_ptr<vision::VisionEncoder> vision;
-    std::vector<CachedImage> img_cache;   // LRU cache of encoded images (up to 16)
+    std::vector<CachedImage> img_cache;   // LRU cache of encoded images (up to 16, and at most kImgCacheBytes)
     u64 img_clock = 0;
+    u64 img_pin = 0;                      // entries used after this clock value belong to the current request
+    static constexpr size_t kImgCacheBytes = (size_t)256 << 20;
     std::vector<int> held;        // exactly the ids the engine has consumed since its last reset
     std::vector<u64> held_sig;    // parallel to held: 0 for text tokens, image-patch signature for [IMG] tokens
     std::vector<ChatMessage> last_msgs;
@@ -3161,6 +3163,18 @@ struct EngineGenerator : Generator {
         for (auto& c : img_cache) {
             if (c.hash == hash) { c.enc = std::move(enc); c.last_used = ++img_clock; return &c.enc; }
         }
+        // byte cap: drop the least recently used entries that the current request does not use
+        const size_t need = enc.embeds.size() * sizeof(f32);
+        for (;;) {
+            size_t total = need;
+            for (const auto& c : img_cache) total += c.enc.embeds.size() * sizeof(f32);
+            if (total <= kImgCacheBytes) break;
+            auto it = img_cache.end();
+            for (auto k = img_cache.begin(); k != img_cache.end(); ++k)
+                if (k->last_used <= img_pin && (it == img_cache.end() || k->last_used < it->last_used)) it = k;
+            if (it == img_cache.end()) break;
+            img_cache.erase(it);
+        }
         if (img_cache.size() >= 16) {
             auto it = std::min_element(img_cache.begin(), img_cache.end(),
                                        [](const CachedImage& a, const CachedImage& b) { return a.last_used < b.last_used; });
@@ -3192,6 +3206,7 @@ struct EngineGenerator : Generator {
                 for (const ContentPart& p : m.parts)
                     if (p.kind == ContentPart::IMAGE) img_parts.push_back(&p);
             encoded_imgs.assign(img_parts.size(), nullptr);
+            img_pin = img_clock;
             // Decode & preprocess uncached images on CPU first (fast; validates images before borrowing VRAM)
             struct PendingImg {
                 size_t ordinal;
@@ -3213,6 +3228,23 @@ struct EngineGenerator : Generator {
                     return sink.error(400, strf("image %zu: %s", i, derr.c_str()), "invalid_image");
                 pending.push_back({i, h, vision::preprocess_pixtral(rgb, vision->config())});
                 seen_pending.push_back(h);
+            }
+            // Context check before any encode: the prompt length only needs the image layouts, which preprocessing
+            // already gives (a request that cannot fit never borrows VRAM nor spends encoder time).
+            {
+                std::vector<ImageLayout> pre_layouts(img_parts.size());
+                for (size_t i = 0; i < img_parts.size(); i++) {
+                    if (encoded_imgs[i]) { pre_layouts[i] = {encoded_imgs[i]->merged_h, encoded_imgs[i]->merged_w}; continue; }
+                    for (const auto& pi : pending)
+                        if (pi.hash == img_parts[i]->hash) { pre_layouts[i] = {pi.pre.merged_h, pi.pre.merged_w}; break; }
+                }
+                const int img_id0 = tok.find_special("[IMG]") >= 0 ? tok.find_special("[IMG]") : vision->config().image_token_id;
+                const int img_brk0 = tok.find_special("[IMG_BREAK]") >= 0 ? tok.find_special("[IMG_BREAK]") : vision->config().image_break_token_id;
+                const int img_end0 = tok.find_special("[IMG_END]") >= 0 ? tok.find_special("[IMG_END]") : vision->config().image_end_token_id;
+                std::vector<PromptEmbedRef> refs0;
+                const size_t n0 = build_prompt_mm(tok, r.messages, r.reasoning_effort, img_id0, img_brk0, img_end0, pre_layouts, refs0).size();
+                if ((int)n0 >= ctx)
+                    return sink.error(400, strf("the prompt has %zu tokens, the context %d", n0, ctx), "context_length_exceeded");
             }
             if (!pending.empty()) {
                 size_t max_vram = 0;

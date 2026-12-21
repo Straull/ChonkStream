@@ -30,6 +30,12 @@ ToolOut fs_write(const Settings& s, const tj::Value& args);
 // path is acceptable for `write`, else the refusal. display receives the normalised "<folder>/<rel>".
 std::string fs_check_path(const Settings& s, std::string_view path, bool write, std::string& display);
 
+// Resolves a tool path that names a folder ("<folder>" or "<folder>/<sub>") to its final path (junctions and links
+// resolved, inside the tools.json folder). root_final receives the final path of the tools.json folder itself.
+// Returns "" on success, else the refusal (starting with "path_not_allowed" when it is a confinement refusal).
+std::string fs_resolve_dir(const Settings& s, std::string_view path, std::wstring& dir_final, std::wstring& root_final,
+                           std::string& display);
+
 // Simple wildcard match on a file name (* and ?), case-insensitive (ASCII).
 bool glob_match(std::string_view pattern, std::string_view name);
 
