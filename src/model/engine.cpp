@@ -2062,14 +2062,16 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     };
     bool user_cancel = false;
     Timer t_cancel;
+    prefill::Stats ps;
+    int polls = 0;       // the pass polls once before it starts, then before every block
     rq.cancel = [&]() {
         const size_t cm = process_commit();
         st.commit_peak = std::max(st.commit_peak, cm);
         st.ram_avail_min_gb = std::min(st.ram_avail_min_gb, avail_gb());
         if (!user_cancel && o.cancel && o.cancel()) { user_cancel = true; t_cancel.reset(); }
+        if (o.progress) { const int tot = std::max(1, ps.segments) * std::max(1, n_run_); o.progress(std::min(std::max(polls++ - 1, 0), tot), tot); }
         return user_cancel;
     };
-    prefill::Stats ps;
     in_ingest_ = true;
     Timer t_pass;
     pf->run(rq, &ps);

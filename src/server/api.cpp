@@ -439,8 +439,8 @@ const char* chat_page_html() { return kPage; }
 namespace {
 
 struct Ev {
-    enum Kind { CONTENT, REASONING, FINISH, ERROR, TOOL, ARGS, LOGPROB } k;
-    std::string text;           // CONTENT / REASONING; ERROR message; TOOL name; ARGS piece; LOGPROB its JSON object;
+    enum Kind { CONTENT, REASONING, FINISH, ERROR, TOOL, ARGS, LOGPROB, PROGRESS } k;
+    std::string text;           // CONTENT / REASONING; ERROR message; TOOL name; ARGS piece; LOGPROB / PROGRESS its JSON object;
                                 // FINISH the matched stop string (A7)
     int index = 0;              // TOOL / ARGS: the call index; LOGPROB: 0 content, 1 reasoning
     FinishReason why = FinishReason::Stop;
@@ -459,6 +459,7 @@ struct Job final : TokenSink {
     // with finish() or error()). state: 0 queued, 1 ingesting, 2 generating, 3 running (not a chat).
     std::string kind = "chat";
     std::function<void(Job&)> work;
+    ApiReply reply;                       // the result of `work` (written before finish())
     std::atomic<int> state{0};
     std::atomic<int> c_prompt{0}, c_cached{0}, c_ingested{0}, c_generated{0}, c_reasoning{0};
     std::atomic<bool> api_cancel{false};  // POST /v1/requests/<id>/cancel (cancel is set too)
@@ -486,6 +487,18 @@ struct Job final : TokenSink {
         cv.notify_all();
     }
     bool is_closed() { std::lock_guard<std::mutex> g(m); return closed; }
+    // A4: the first line at once, then at most 2 per second, plus the last one (generation thread)
+    Clock::time_point t_progress{};
+    bool progress_any = false, progress_end = false;
+    void progress(int done, int total, double elapsed_ms) override {
+        if (!req.stream || !req.include_progress || progress_end) return;
+        const auto now = Clock::now();
+        progress_end = done >= total;
+        if (progress_any && !progress_end && now - t_progress < std::chrono::milliseconds(500)) return;
+        progress_any = true;
+        t_progress = now;
+        push({Ev::PROGRESS, strf("{\"phase\":\"ingest\",\"done\":%d,\"total\":%d,\"elapsed_ms\":%.0f}", done, total, elapsed_ms)});
+    }
 
     bool cancelled() const override { return cancel.load(); }
     // An incomplete character held back on one channel can only be completed by more text of the same channel:
@@ -701,6 +714,14 @@ struct ApiServer::Impl {
     void list_requests(http::Exchange& ex);
     void cancel_request(const std::string& id, http::Request& rq, http::Exchange& ex);
     bool read_json_body(http::Request& rq, http::Exchange& ex, Json& out, bool allow_empty);
+    void handle_sessions(http::Request& rq, http::Exchange& ex);
+    void run_job(http::Request& rq, http::Exchange& ex, const char* kind, std::function<void(TokenSink&, ApiReply&)> fn);
+    bool same_origin(http::Request& rq, http::Exchange& ex);
+    void send_reply(http::Exchange& ex, const ApiReply& a, std::vector<http::Header> extra = {}) {
+        if (a.status >= 400) return send_error(ex, a.status, a.message, a.param, a.code, extra);
+        extra.push_back({"Cache-Control", "no-store"});
+        ex.respond(a.status, "application/json", a.body, extra);
+    }
     std::string new_id();
     std::string model_json() const;
 };
@@ -760,6 +781,7 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     const bool ready = is_ready();
     // ---- route table: path -> allowed methods
     std::string allow, cancel_id;
+    const bool sess = prefix_match(path, "/api/sessions") || path == "/api/prompt-cache";
     const hooks::Route* hook = nullptr;
     if (path == "/" && opt.serve_page) allow = "GET, HEAD, OPTIONS";
     else if (path == "/health" || path == "/v1/models" || path.compare(0, 11, "/v1/models/") == 0 || path == "/v1/requests")
@@ -768,6 +790,14 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     else if (starts_with(path, "/v1/requests/") && path.size() > 20 && path.compare(path.size() - 7, 7, "/cancel") == 0) {
         cancel_id = path.substr(13, path.size() - 20);
         if (!cancel_id.empty() && cancel_id.find('/') == std::string::npos) allow = "POST, OPTIONS";
+    }
+    else if (path == "/api/sessions") allow = "GET, HEAD, POST, OPTIONS";
+    else if (path == "/api/prompt-cache") allow = "GET, HEAD, DELETE, OPTIONS";
+    else if (sess) {
+        const std::string rest = path.substr(13);              // after "/api/sessions": "/<name>" or "/<name>/load"
+        const size_t sl = rest.find('/', 1);
+        if (rest.size() > 1 && sl == std::string::npos) allow = "GET, HEAD, DELETE, OPTIONS";
+        else if (sl != std::string::npos && sl > 1 && rest.substr(sl) == "/load") allow = "POST, OPTIONS";
     }
     else if (is_api && (path == "/api/projects" || path == "/api/conversations" || path == "/api/files"))
         allow = "GET, HEAD, POST, OPTIONS";
@@ -791,7 +821,7 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
                      (allow.find("DELETE") != std::string::npos && rq.method == "DELETE");
     if (!ok_method) return send_error(ex, 405, "method " + rq.method + " not allowed on " + path, "", "method_not_allowed", {{"Allow", allow}});
     // ---- authentication (/v1/* and /api/*)
-    if ((v1 || is_api || hook) && !opt.api_key.empty()) {
+    if ((v1 || is_api || hook || sess) && !opt.api_key.empty()) {
         const std::string* a = rq.header("authorization");
         bool ok = false;
         if (a && a->size() > 7 && http::iequals(std::string_view(*a).substr(0, 7), "bearer ")) {
@@ -815,9 +845,10 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     }
     if (path == "/health") return health(ex);
     // ---- while the model loads: the engine routes wait (the chat route answers with its request id)
-    if (!ready && path != "/v1/chat/completions" && (v1 || prefix_match(path, "/api/sessions") || prefix_match(path, "/api/admin")))
+    if (!ready && path != "/v1/chat/completions" && (v1 || (prefix_match(path, "/api/sessions") && !get) || prefix_match(path, "/api/admin")))
         return send_error(ex, 503, "the model is still loading; retry in a few seconds", "", "model_loading", {{"Retry-After", "2"}});
     if (hook) return handle_hook(*hook, rq, ex);
+    if (sess) return handle_sessions(rq, ex);
     if (is_api) { handle_workspace(rq, ex); return; }
     if (path == "/v1/models") {
         ex.respond(200, "application/json", "{\"object\":\"list\",\"data\":[" + model_json() + "]}");
@@ -908,9 +939,10 @@ void ApiServer::Impl::health(http::Exchange& ex) {
     hb += std::string(",\"workspace\":") + (store ? "true" : "false");
     if (ready) hb += ",\"context_length\":" + std::to_string(info.context_length);
     hb += ",\"version\":" + (ready ? version_final : opt.version_json);
-    hb += std::string(",\"features\":{\"tokenize\":") + (gen.can_tokenize() ? "true" : "false") + ",\"sessions\":false";
+    hb += std::string(",\"features\":{\"tokenize\":") + (gen.can_tokenize() ? "true" : "false") + ",\"sessions\":" + (gen.can_sessions() ? "true" : "false") +
+          ",\"prompt_cache\":" + (gen.can_prompt_cache() ? "true" : "false");
     for (const auto& f : hooks::features()) {
-        if (f.first == "tokenize" || f.first == "sessions") continue;
+        if (f.first == "tokenize" || f.first == "sessions" || f.first == "prompt_cache") continue;
         hb += ",";
         json_quote(hb, f.first);
         hb += f.second && f.second() ? ":true" : ":false";
@@ -1255,6 +1287,10 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
             if (!u->is_bool()) return B("'stream_options.include_usage' must be a boolean", "stream_options.include_usage");
             include_usage = u->as_bool();
         }
+        if (const Json* u = v->find("include_progress"); u && !u->is_null()) {
+            if (!u->is_bool()) return B("'stream_options.include_progress' must be a boolean", "stream_options.include_progress");
+            r.include_progress = u->as_bool();
+        }
     }
     // neutral-only parameters
     if (const Json* v = present("n"); v && !(v->is_int() && v->as_i64() == 1)) return B("only n = 1 is supported", "n");
@@ -1321,6 +1357,17 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
             return B("'continue': true needs an assistant message (the partial answer) as the last message", "continue");
         if (r.cont && !r.messages.back().tool_calls.empty())
             return B("'continue' of an answer with tool calls is not supported", "continue", "not_supported");
+    }
+    // A13 / A14
+    if (const Json* v = present("session")) {
+        if (!v->is_string() || !gen.session_name_ok(v->as_string()))
+            return B(gen.can_sessions() ? "'session' must be the name of a snapshot (A-Z a-z 0-9 . _ -, at most 64 characters)"
+                                        : "this server has no snapshots", "session", gen.can_sessions() ? "" : "not_supported");
+        r.session = v->as_string();
+    }
+    if (const Json* v = present("save_prompt_state")) {
+        if (!v->is_bool()) return B("'save_prompt_state' must be a boolean", "save_prompt_state");
+        r.save_prompt_state = v->as_bool();
     }
     // A12: an unseeded request gets a drawn seed in [0, 2^53) (exact in JavaScript), reported in the recipe
     if (!r.has_seed) {
@@ -1511,14 +1558,14 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 out += "data: " + err_body(e.text, err_type(e.status), "", e.code) + "\n\ndata: [DONE]\n\n";
                 break;
             }
-            if (r.stream && !started) {
-                started = true;
+            if (r.stream && !ex.streaming()) {
                 if (!ex.begin_stream(200, "text/event-stream; charset=utf-8", {{"Cache-Control", "no-cache"}, {"X-Accel-Buffering", "no"}, {"X-Request-Id", rid}})) {
                     client_left = true;
                     break;
                 }
-                out += chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
             }
+            if (e.k == Ev::PROGRESS) { out += ": progress " + e.text + "\n\n"; continue; }      // A4: an SSE comment
+            if (r.stream && !started) out += chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
             started = true;
             if (e.k == Ev::LOGPROB) {
                 std::string& pend = lp_pend[e.index == 1 ? 1 : 0];
@@ -1621,18 +1668,121 @@ static std::string query_param(std::string_view query, std::string_view key) {
     return "";
 }
 
+// writes from another web site are refused: a browser sends Origin with every cross-site POST/PUT/DELETE, and a
+// "simple" cross-site POST (text/plain, form) needs no preflight, so both the origin and the JSON type are checked
+bool ApiServer::Impl::same_origin(http::Request& rq, http::Exchange& ex) {
+    const std::string* org = rq.header("origin");
+    const std::string* hst = rq.header("host");
+    const std::string* sfs = rq.header("sec-fetch-site");
+    if ((org && !(hst && (http::iequals(*org, "http://" + *hst) || http::iequals(*org, "https://" + *hst)))) || (sfs && http::iequals(*sfs, "cross-site"))) {
+        send_error(ex, 403, "cross-origin writes to the workspace are refused", "", "forbidden");
+        return false;
+    }
+    return true;
+}
+
+// ================================================================================================ snapshots, prompt cache
+// A job on the engine thread that is not a chat (GET /v1/requests lists it, cancel works): fn fills the reply.
+void ApiServer::Impl::run_job(http::Request& rq, http::Exchange& ex, const char* kind, std::function<void(TokenSink&, ApiReply&)> fn) {
+    auto job = std::make_shared<Job>();
+    job->req.id = "job-" + hex24(++id_counter);
+    job->kind = kind;
+    job->created = (long long)std::time(nullptr);
+    job->peer = rq.peer;
+    job->work = [fn = std::move(fn)](Job& j) { fn(j, j.reply); if (!j.cancel) j.finish(FinishReason::Stop, Usage()); };
+    const std::vector<http::Header> id_h = {{"X-Request-Id", job->req.id}};
+    bool full;
+    {
+        std::lock_guard<std::mutex> g(qm);
+        full = stopping || (int)queue.size() >= std::max(opt.max_queue, 0) + (current ? 0 : 1);
+        if (!full) queue.push_back(job);
+    }
+    if (full) return send_error(ex, 503, "the server is busy (generation queue full); retry later", "", "server_busy", {{"Retry-After", "1"}});
+    qcv.notify_all();
+    for (;;) {
+        std::deque<Ev> evs;
+        {
+            std::unique_lock<std::mutex> lk(job->m);
+            job->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return !job->evs.empty(); });
+            evs.swap(job->evs);
+        }
+        for (const Ev& e : evs) {
+            if (e.k == Ev::ERROR) return send_error(ex, e.status, e.text, "", e.code, id_h);
+            if (e.k != Ev::FINISH) continue;
+            log(strf("%s %s %s -> %d%s%s", job->req.id.c_str(), job->peer.c_str(), kind, job->reply.status, job->reply.message.empty() ? "" : ": ",
+                     job->reply.message.c_str()));
+            return send_reply(ex, job->reply, id_h);
+        }
+        if (job->api_cancel) return send_error(ex, 409, "the request was cancelled (POST /v1/requests/<id>/cancel)", "", "cancelled", id_h);
+        const bool gone = ex.client_gone();
+        if (!gone && !ex.stopping()) continue;
+        job->cancel = true;
+        {
+            std::lock_guard<std::mutex> g(qm);
+            if (auto it = std::find(queue.begin(), queue.end(), job); it != queue.end()) queue.erase(it);
+        }
+        if (gone) ex.close_after();
+        return send_error(ex, 503, gone ? "client disconnected" : "server shutting down", "", "", id_h);
+    }
+}
+
+void ApiServer::Impl::handle_sessions(http::Request& rq, http::Exchange& ex) {
+    const std::string& path = rq.path;
+    const bool get = rq.method == "GET" || rq.method == "HEAD";
+    if (!get && !same_origin(rq, ex)) return;
+    ApiReply a;
+    if (path == "/api/prompt-cache") { gen.prompt_cache(!get, a); return send_reply(ex, a); }
+    if (path == "/api/sessions" && get) { gen.sessions_list(a); return send_reply(ex, a); }
+    if (!gen.can_sessions()) return send_error(ex, 501, "snapshots are off on this server (--sessions-gb 0)", "", "not_implemented");
+    if (path != "/api/sessions") {
+        const size_t sl = path.find('/', 14);
+        const std::string name = path.substr(14, sl == std::string::npos ? std::string::npos : sl - 14);
+        if (!gen.session_name_ok(name)) return send_error(ex, 404, "no snapshot has this name", "name", "not_found");
+        if (get) { gen.session_read(name, a); return send_reply(ex, a); }
+        if (rq.method == "DELETE") { gen.session_delete(name, a); return send_reply(ex, a); }
+        Json body;
+        if (!read_json_body(rq, ex, body, true)) return;
+        return run_job(rq, ex, "session_load", [this, name](TokenSink& s, ApiReply& r) { gen.session_load(name, s, r); });
+    }
+    Json root;
+    if (!read_json_body(rq, ex, root, false)) return;
+    if (!root.is_object()) return send_error(ex, 400, "the request body must be a JSON object");
+    auto q = std::make_shared<SessionSave>();
+    const Json* v = root.find("name");
+    if (!v || !v->is_string() || !gen.session_name_ok(v->as_string()))
+        return send_error(ex, 400, "'name' must be 1 to 64 characters of A-Z a-z 0-9 . _ - (and not a Windows device name)", "name");
+    q->name = v->as_string();
+    q->title = q->name;
+    if (v = root.find("title"); v && !v->is_null()) {
+        if (!v->is_string() || v->as_string().size() > 1024) return send_error(ex, 400, "'title' must be a string of at most 1024 bytes", "title");
+        if (!v->as_string().empty()) q->title = v->as_string();
+    }
+    if (v = root.find("overwrite"); v && !v->is_null()) {
+        if (!v->is_bool()) return send_error(ex, 400, "'overwrite' must be a boolean", "overwrite");
+        q->overwrite = v->as_bool();
+    }
+    if (v = root.find("messages"); v && !v->is_null()) {
+        BadParam bad;
+        bool iu = false;
+        if (!parse_chat(root, q->prompt, iu, bad)) return send_error(ex, 400, bad.msg, bad.param, bad.code);
+        const std::string why = gen.check(q->prompt);
+        if (!why.empty()) return send_error(ex, 400, why, "messages", "invalid_conversation");
+        const std::string& role = q->prompt.messages.back().role;
+        if (role != "system" && role != "assistant")
+            return send_error(ex, 400, "the messages of a snapshot must end with a system or an assistant message", "messages", "invalid_conversation");
+        if (chat_has_images(q->prompt.messages)) return send_error(ex, 400, "images are not supported in the messages of a snapshot", "messages", "not_supported");
+        q->from_messages = true;
+    }
+    root = Json();
+    std::string().swap(rq.body);
+    run_job(rq, ex, "session_save", [this, q](TokenSink& s, ApiReply& r) { gen.session_save(*q, s, r); });
+}
+
 void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
     const std::string& path = rq.path;
     const bool is_get = rq.method == "GET" || rq.method == "HEAD";
-    // writes from another web site are refused: a browser sends Origin with every cross-site POST/PUT/DELETE, and a
-    // "simple" cross-site POST (text/plain, form) needs no preflight, so both the origin and the JSON type are checked
     if (!is_get) {
-        const std::string* org = rq.header("origin");
-        const std::string* hst = rq.header("host");
-        if (org && !(hst && (http::iequals(*org, "http://" + *hst) || http::iequals(*org, "https://" + *hst))))
-            return send_error(ex, 403, "cross-origin writes to the workspace are refused", "", "forbidden");
-        if (const std::string* sfs = rq.header("sec-fetch-site"); sfs && http::iequals(*sfs, "cross-site"))
-            return send_error(ex, 403, "cross-origin writes to the workspace are refused", "", "forbidden");
+        if (!same_origin(rq, ex)) return;
         if (rq.method != "DELETE") {
             const std::string* ct = rq.header("content-type");
             std::string mt = ct ? http::to_lower(ct->substr(0, ct->find(';'))) : std::string();
@@ -1780,9 +1930,14 @@ void ApiServer::run() {
             if (!j->is_closed() && !j->cancel) j->error(500, "the generator returned without finishing", "");
             for (auto& f : hooks::on_busy()) if (f) f(false);
         }
+        bool idle;
         {
             std::lock_guard<std::mutex> g(m_->qm);
             m_->current.reset();
+            idle = m_->queue.empty() && !m_->stopping;
+        }
+        if (idle && !hooks::device_lost().load()) {
+            try { m_->gen.idle(); } catch (const std::exception& e) { m_->log(std::string("idle work failed: ") + e.what()); }
         }
     }
 }

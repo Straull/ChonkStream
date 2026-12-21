@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <random>
@@ -25,6 +26,7 @@
 #include "load/json.h"
 #include "server/api.h"
 #include "server/hooks.h"
+#include "server/sessions.h"
 #include "model/sampler.h"
 
 using namespace nc;
@@ -93,6 +95,20 @@ struct Mock : Generator {
     std::mutex m;
     std::vector<std::string> order;                   // last user content of every chat() call, in run order
     ChatRequest last;
+    std::atomic<bool> sessions{false};                // A13 / A14 routes (the state is a word, not a model state)
+    std::atomic<int> idles{0};
+    bool can_sessions() const override { return sessions; }
+    bool session_name_ok(const std::string& n) const override { return sessions && SnapshotStore::valid_name(n); }
+    void sessions_list(ApiReply& a) override { a.body = "{\"object\":\"list\",\"data\":[]}"; }
+    void session_read(const std::string& n, ApiReply& a) override { if (n == "a.b") a.body = "{\"name\":\"a.b\"}"; else a.fail(404, "none", "not_found", "name"); }
+    void prompt_cache(bool wipe, ApiReply& a) override { a.body = wipe ? "{\"deleted\":2}" : "{\"enabled\":false}"; }
+    void session_save(const SessionSave& q, TokenSink&, ApiReply& a) override {
+        if (q.name == "taken" && !q.overwrite) return a.fail(409, "exists", "name_taken", "name");
+        a.status = 201;
+        a.body = "{\"name\":\"" + q.name + "\",\"title\":\"" + q.title + "\",\"from\":" + std::to_string(q.from_messages ? (int)q.prompt.messages.size() : 0) + "}";
+    }
+    void session_load(const std::string& n, TokenSink&, ApiReply& a) override { a.body = "{\"name\":\"" + n + "\",\"tokens\":7,\"load_ms\":1}"; }
+    void idle() override { idles++; }
 
     GeneratorInfo info() const override {
         GeneratorInfo g;
@@ -105,6 +121,7 @@ struct Mock : Generator {
     }
     std::string check(const ChatRequest& r) const override {
         if (r.cont && r.messages.back().role == "assistant") return "";      // A11: a partial answer to continue
+        if (sessions && r.messages.back().role == "system") return "";                // A13: a prefix to save
         if (r.messages.back().role != "user" && r.messages.back().role != "tool") return "the last message must come from the user";
         return "";
     }
@@ -142,7 +159,11 @@ struct Mock : Generator {
             s.finish(n >= r.max_tokens ? FinishReason::Length : FinishReason::Stop, us);
             return;
         }
-        if (starts("toolcall")) {           // A6: white space around the arguments, a call without arguments
+        if (starts("ingest")) {              // A4: many progress calls, 30 ms apart
+            for (int k = 0; k <= 40; k++) { s.progress(k * 10, 400, k * 30.0); if (k < 40) sleep_ms(30); }
+            s.content("read");
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("toolcall")) {           // A6: white space around the arguments, a call without arguments
             s.content("\n ");
             s.tool_call(0, "get_weather");
             s.tool_args(0, "  \n{\"city\": ");
@@ -730,7 +751,7 @@ static void test_page_and_stats() {
         for (const char* k : kHdrs) built_in[k] = r.hdr(k);
         CHECK(built_in["content-security-policy"].find("default-src 'none'") != std::string::npos, "built-in CSP: %s", built_in["content-security-policy"].c_str());
         r = roundtrip(P, req(P, "GET", "/health"));
-        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false}}", "health unchanged: %s", r.body.c_str());
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false,\"prompt_cache\":false}}", "health unchanged: %s", r.body.c_str());
         r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hello", false, 5)));
         const size_t at = r.body.find("\"usage\":");
         CHECK(r.status == 200 && at != std::string::npos && r.body.compare(at + 8, usage_today.size() + 11, usage_today + ",\"recipe\":{") == 0, "usage unchanged: %s", r.body.c_str());
@@ -766,7 +787,7 @@ static void test_page_and_stats() {
               r.status);
         r = roundtrip(P, req(P, "GET", "/health"));
         Json j;
-        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false},\"engine\":{\"x\":1}}" &&
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false,\"prompt_cache\":false},\"engine\":{\"x\":1}}" &&
                   parse_json(r.body, j) && j.at("engine").at("x").as_i64() == 1,
               "health_extra: %s", r.body.c_str());
     }
@@ -775,7 +796,7 @@ static void test_page_and_stats() {
         o.health_extra = [] { return std::string(); };
         Fixture f(o);
         Resp r = roundtrip(f.port, req(f.port, "GET", "/health"));
-        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false}}", "health_extra empty: %s", r.body.c_str());
+        CHECK(r.status == 200 && r.body == "{\"status\":\"ok\",\"model\":\"mock-1\",\"busy\":false,\"queued\":0,\"vision\":false,\"workspace\":false,\"context_length\":4096,\"version\":{},\"features\":{\"tokenize\":false,\"sessions\":false,\"prompt_cache\":false}}", "health_extra empty: %s", r.body.c_str());
     }
 }
 
@@ -2671,6 +2692,120 @@ static void test_night_recipe() {
     }
 }
 
+static void test_night_sessions() {
+    printf("[1.2] snapshots, prompt cache, ingestion progress (A13, A14, A4)\n");
+    // ---- sidecars, stores
+    const std::string dir = "build\\t_server_sessions";
+    const std::string b1 = "{\"version\":\"1\",\"commit\":\"c\",\"dirty\":false,\"kernel_hash\":\"k\",\"checkpoint_id\":\"i\",\"kv\":\"fp8\",\"system_fingerprint\":\"f\"}";
+    const std::string b2 = "{\"version\":\"1\",\"commit\":\"c\",\"kernel_hash\":\"k\",\"checkpoint_id\":\"i\",\"kv\":\"fp32\"}";
+    CHECK(same_build(b1, b1) && !same_build(b1, b2) && !same_build("{}", "{}"), "same_build");
+    for (const char* n : {"linux-mm", "a.b_C9", ".."}) CHECK(SnapshotStore::valid_name(n), "name %s", n);
+    for (const char* n : {"", "a/b", "a b", "con", "NUL.x", "com1", "a\\b"}) CHECK(!SnapshotStore::valid_name(n), "bad name %s", n);
+    SnapshotStore st;
+    st.open(dir + "\\s", 1000);
+    CHECK(st.make_dir(), "make_dir");
+    SideInfo si;
+    si.name = "one";
+    si.title = "Titre \xC3\xA9";
+    si.created = 5;
+    si.tokens = 42;
+    si.bytes = 3;
+    si.effort = "high";
+    si.build = b1;
+    si.key = "00000000000000aa";
+    si.conv.tools_json = "[{\"a\": 1}]";
+    ChatMessage u{"user", "x\ny", "", {}};
+    ContentPart t, im;
+    t.text = "x";
+    im.kind = ContentPart::IMAGE;
+    im.mime = "image/png";
+    im.hash = 0xF00Dull;
+    im.text = "123";
+    ContentPart t2 = t;
+    t2.text = "y";
+    u.parts = {t, im, t2};
+    ChatMessage as{"assistant", "ok", "why", {}};
+    as.tool_calls = {{"f", "{\"q\": 1}"}};
+    si.conv.msgs = {{"system", "s", "", {}}, u, as};
+    si.conv.content = "answer";
+    si.conv.reasoning = "r";
+    si.conv.eos = si.conv.hidden = true;
+    CHECK(write_file_atomic(st.path("one"), "abc") && write_file_atomic(st.path("one") + ".json", side_json(si, true)), "write");
+    SideInfo r2;
+    CHECK(side_read(st.path("one") + ".json", r2, true) && side_json(r2, true) == side_json(si, true) && r2.conv.msgs[1].content == "x\ny" &&
+              r2.conv.msgs[1].parts[1].hash == 0xF00Dull && conv_hashes("high", si.conv.tools_json, r2.conv.msgs) == conv_hashes("high", si.conv.tools_json, si.conv.msgs),
+          "sidecar round trip: %s", side_json(r2, true).c_str());
+    std::string l = st.list_json(b1);
+    CHECK(l.find("\"name\":\"one\"") != std::string::npos && l.find("\"compatible\":true") != std::string::npos && st.list_json(b2).find("\"compatible\":false") != std::string::npos &&
+              st.used() > 3 && st.used("one") == 0, "list: %s", l.c_str());
+    bool existed = false;
+    CHECK(st.remove("one", existed) && existed && !st.exists("one") && st.used() == 0, "remove");
+    {
+        PromptCache pc;
+        pc.open(dir + "\\p", 100, 4);
+        pc.clear();
+        auto put = [&](const char* k, u64 n) {
+            if (!pc.make_room(n).empty()) return false;
+            write_file_atomic(pc.path(k), std::string((size_t)n - 2, 'x'));
+            write_file_atomic(pc.path(k) + ".json", "{}");
+            CacheEntry e;
+            e.key = k;
+            e.tokens = 10;
+            e.bytes = n;
+            pc.add(e);
+            sleep_ms(3);
+            return true;
+        };
+        CHECK(put("00000000000000a1", 40) && put("00000000000000a2", 40), "cache add");
+        CHECK(pc.touch("00000000000000a1") && put("00000000000000a3", 40), "cache evict");
+        CHECK(pc.entries().size() == 2 && !file_exists(pc.path("00000000000000a2")) && !pc.make_room(101).empty(), "least recently used first: %s", pc.json().c_str());
+        write_file_atomic(pc.path("00000000000000ff"), "left over");
+        PromptCache p2;
+        p2.open(dir + "\\p", 100, 4);
+        CHECK(p2.entries().size() == 2 && !file_exists(p2.path("00000000000000ff")) && p2.clear() == 2 && p2.entries().empty(), "cache reopen, clear");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    // ---- routes
+    Fixture f(test_options());
+    const int P = f.port;
+    Resp r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"x\"}"));
+    CHECK(r.status == 501 && r.body.find("not_implemented") != std::string::npos, "sessions off: %d %s", r.status, r.body.c_str());
+    f.mock.sessions = true;
+    r = roundtrip(P, req(P, "GET", "/api/sessions"));
+    CHECK(r.status == 200 && r.body.find("\"list\"") != std::string::npos, "list route: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"x\",\"title\":\"T\"}"));
+    CHECK(r.status == 201 && r.body == "{\"name\":\"x\",\"title\":\"T\",\"from\":0}" && r.hdr("x-request-id").compare(0, 4, "job-") == 0, "save: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"d\",\"messages\":[{\"role\":\"system\",\"content\":\"doc\"}]}"));
+    CHECK(r.status == 201 && r.body.find("\"from\":1") != std::string::npos, "save messages: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"d\",\"messages\":[{\"role\":\"user\",\"content\":\"doc\"}]}"));
+    CHECK(r.status == 400, "messages ending with user: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"taken\"}"));
+    CHECK(r.status == 409 && r.body.find("name_taken") != std::string::npos, "name taken: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"../x\"}"));
+    CHECK(r.status == 400, "bad name: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/api/sessions/a.b/load", "{}"));
+    CHECK(r.status == 200 && r.body.find("\"tokens\":7") != std::string::npos, "load: %d %s", r.status, r.body.c_str());
+    CHECK(roundtrip(P, req(P, "GET", "/api/sessions/a.b")).status == 200 && roundtrip(P, req(P, "GET", "/api/sessions/zz")).status == 404 &&
+              roundtrip(P, req(P, "GET", "/api/sessions/a/b/c")).status == 404 && roundtrip(P, req(P, "PUT", "/api/sessions/a", "{}")).status == 405, "read routes");
+    r = roundtrip(P, req(P, "DELETE", "/api/prompt-cache"));
+    CHECK(r.status == 200 && r.body == "{\"deleted\":2}", "wipe: %d %s", r.status, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("hi", false, 3, ",\"session\":\"a.b\",\"save_prompt_state\":true")));
+    {
+        std::lock_guard<std::mutex> g(f.mock.m);
+        CHECK(r.status == 200 && f.mock.last.session == "a.b" && f.mock.last.save_prompt_state, "session reaches the generator: %d", r.status);
+    }
+    CHECK(wait_until([&] { return f.mock.idles > 0; }, 2000), "idle() after the jobs");
+    // ---- progress comments: 1.2 s of ingestion -> the first, two or three in between, the last
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("ingest", true, 3, ",\"stream_options\":{\"include_progress\":true}")));
+    int n = 0;
+    for (size_t p = 0; (p = r.body.find(": progress {\"phase\":\"ingest\"", p)) != std::string::npos; p++) n++;
+    CHECK(r.status == 200 && n >= 3 && n <= 6 && r.body.compare(0, 11, ": progress ") == 0 && r.body.find("\"done\":400,\"total\":400") != std::string::npos &&
+              r.body.find("\"content\":\"read\"") != std::string::npos && r.body.find("\"role\":\"assistant\"") != std::string::npos, "progress: %d lines, %s", n, r.body.c_str());
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("ingest", true, 3)));
+    CHECK(r.status == 200 && r.body.find("progress") == std::string::npos, "no progress by default");
+}
+
 static void test_night_sampling() {
     printf("[1.2] stop, logprobs, penalties (A7-A9)\n");
     {   // StopMatcher alone
@@ -2780,6 +2915,7 @@ int main(int argc, char** argv) {
     test_night_tools();
     test_night_sampling();
     test_night_recipe();
+    test_night_sessions();
     {
         Fixture f(test_options());
         printf("server on 127.0.0.1:%d\n", f.port);

@@ -26,7 +26,7 @@ This file lists the server and API features added for 1.2. A later step folds it
   `"loading":{"phase":"checkpoint","progress":-1,"elapsed_ms":8123}`. The phases are, in order, `starting`,
   `checkpoint`, `experts`, `tiers`, `kernels`, `warmup`, then `ready`. `progress` is between 0 and 1 within a phase, or -1
   when it is not known.
-- Every `/v1/*` route, `/api/sessions*` and `/api/admin/*` answer 503 with code `model_loading` and `Retry-After: 2`.
+- Every `/v1/*` route, the writes and loads of `/api/sessions*` and `/api/admin/*` answer 503 with code `model_loading` and `Retry-After: 2`.
 - `GET /` (the page), the workspace routes and the routes of the other parts of the server work.
 - If the load fails, `/health` answers `"status":"error"` with `loading.error` for 5 seconds, then the process ends with
   exit code 1. The detailed reason is in the server log.
@@ -41,11 +41,11 @@ ready, `version`, and `features`:
 
 ```json
 {"status":"ok","model":"mistral-5-nano","busy":false,"queued":0,"vision":true,"workspace":true,
- "context_length":262144,"version":{...},"features":{"tokenize":true,"sessions":false},"engine":{...}}
+ "context_length":262144,"version":{...},"features":{"tokenize":true,"sessions":true,"prompt_cache":false},"engine":{...}}
 ```
 
 `status` is `ok`, `loading`, `error` or `device_lost`. The features of the other parts of the server (tools, mcp,
-gpu status, ...) and their `/health` members are added after `tokenize` and `sessions` when those parts are present.
+gpu status, ...) and their `/health` members are added after `tokenize`, `sessions` and `prompt_cache` when those parts are present.
 
 ## Request ids, the queue, cancel
 
@@ -279,3 +279,70 @@ Every chat answer has a top-level `recipe` (when streaming, on the chunk that ha
   accepted with `continue`; if the state is gone, the answer starts again from the beginning.
 - On the state path `recipe.seed` is the seed of the first part, and `output_ids_hash` covers only the new tokens.
 - `continue` with tool calls in the partial answer gives 400 `not_supported`.
+
+## Snapshots, prompt cache, ingestion progress
+
+### Named snapshots (`/api/sessions`)
+A snapshot is the state of a conversation, kept as a file: a long document is read once, then asked about for days.
+Files: `<data>\sessions\<name>.ncsess` (session format version 2) and a sidecar
+`<name>.ncsess.json` (title, sizes, build, messages, last answer). `<data>` is `--data-dir DIR` (default: `data` in the
+ChonkStream folder). `--sessions-gb N` limits their total size (default 64; 0 turns snapshots off). A snapshot takes
+about 32 MB plus 5.2 KB per token (`--kv fp8`): 1.4 GB at 262,144 tokens.
+
+| route | what it does |
+|---|---|
+| `GET /api/sessions` | the list, with `compatible`, `quota_bytes` and `used_bytes`. Also answers while the model loads (`compatible` is then null) |
+| `GET /api/sessions/<name>` | the sidecar, messages included |
+| `POST /api/sessions` `{"name","title","overwrite"}` | saves the state the engine holds now: 201 |
+| `POST /api/sessions` `{"name","messages":[...],"reasoning_effort","tools"}` | reads these messages (the last one must be a system or an assistant message) and saves the state: 201. Put the documents in the system message |
+| `POST /api/sessions/<name>/load` | restores the state: `{"name","tokens","load_ms"}` |
+| `DELETE /api/sessions/<name>` | deletes it |
+
+- Names: 1 to 64 characters of `A-Z a-z 0-9 . _ -`, without the Windows device names (`con`, `nul`, ...).
+- Errors: 404 `not_found`, 409 `no_state`, `name_taken`, `session_incompatible` or `session_busy`, 507 `storage_quota`
+  (the quota, or less than 1 GB would stay free on the disk), 501 `not_implemented` when snapshots are off.
+- Saving and loading are jobs of the generation queue: they wait for the running answer, and `/v1/requests` lists them
+  (kinds `session_save` and `session_load`). Closing the connection while the messages are read cancels the job.
+- Chat field `"session":"<name>"`: the conversation starts from that snapshot. It is loaded only when the engine does not
+  already hold a state that begins with it. Send the same `reasoning_effort` and `tools` as for the snapshot, and the same
+  first messages; otherwise 409 `session_mismatch` and nothing is generated. `usage.engine` has `session` and
+  `session_load_ms`.
+- A snapshot only fits the build that wrote it: same version, commit, GPU kernels, checkpoint and `--kv`.
+
+### Prompt cache on the disk (`--prompt-cache-gb N`, off by default)
+With a quota above 0, the server keeps conversation states in `<data>\prompt-cache\` and loads the longest one that a
+request extends, when the engine itself holds less. This is also the recovery after a crash or a restart: send the
+conversation again. **The files contain your conversations in clear text.** `DELETE /api/prompt-cache` deletes them
+(also when the cache is off) and `GET /api/prompt-cache` lists them.
+
+- Autosave: after an answer, when nobody waits, if the conversation has at least `--prompt-cache-min T` tokens
+  (default 4096) and has grown by as many since its last saved state.
+- `"save_prompt_state":true` in a chat request saves the state after the prompt, before the first token. Regenerating
+  the answer then reads one token. Requests with `stop` do this on their own. `usage.engine.prompt_state` is `saved`,
+  `exists`, `too_short` (fewer than T tokens) or `failed`.
+- `usage.engine.prompt_cache` is `hit`, `miss` or `off`, with `prompt_cache_tokens` and, on a hit, `prompt_cache_load_ms`.
+  `cache_hit_tokens` of `/v1/tokenize` tells beforehand.
+- When the quota is reached, the least recently used states are deleted.
+
+### Progress of a long ingestion
+`"stream":true` with `"stream_options":{"include_progress":true}` adds comment lines to the stream while the prompt is
+read, at most 2 per second plus the last one. Standard clients ignore them:
+`: progress {"phase":"ingest","done":61440,"total":140213,"elapsed_ms":41000}`. `total` counts the prompt tokens that were
+not cached; `done` is an estimate during a layer-major pass. `ingested_tokens` of `/v1/requests` now moves during the pass too.
+
+### Decisions
+- A saved state serves a request in two ways: its token ids are a prefix of the request's ids, or the request holds the
+  saved messages, the saved answer and further messages (any number of turns). The second way is needed because the text
+  of an answer does not always give its token ids back.
+- The state in memory is now only continued when `tools` are the same as in the previous request.
+- The sidecar has some members more than planned: `key` (the ids hash, extended by the image signatures when the prompt
+  has images), `tools_json`, `last.hidden`. An image is recorded as hash, type and size, never its content.
+- Builds are compared with the identity taken when the server became ready, because kernels compiled later change the
+  kernel hash.
+- Images are refused in the `messages` of `POST /api/sessions`. A conversation with images can be saved after its answer.
+- Loading a snapshot checks the whole file first, so a damaged file leaves the current conversation in place. Loading a cache
+  entry checks while it reads; a damaged entry is deleted and the prompt is read normally.
+- A state saved in the middle of an answer (cut or stopped) is kept without its random state: `continue` then uses the
+  rendered path.
+- An autosave that has begun is finished before the next request starts (about a second per GB on a fast SSD).
+- `index.json` entries also have `build`, `conv` and `n_msgs`.

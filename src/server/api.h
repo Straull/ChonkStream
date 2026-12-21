@@ -18,6 +18,9 @@
 //   POST /v1/detokenize        {"ids":[...],"keep_special":bool} -> {"object":"detokenize","text":...}
 //   GET  /v1/requests          the running job and the queued ones (id, kind, state, position, token counts)
 //   POST /v1/requests/<id>/cancel   removes a queued job or cancels the running one; 404 if finished or unknown
+//   GET  /api/sessions         named snapshots (A13): list; POST saves the engine's state, or renders and reads "messages"
+//   GET | DELETE /api/sessions/<name>   its sidecar / deletes it;  POST /api/sessions/<name>/load   restores it
+//   GET | DELETE /api/prompt-cache      the on-disk prompt cache (A14): index and totals / wipes it
 //   /api/<prefix>...           routes registered in hooks::routes() (src/server/hooks.h), after the built-in ones
 //
 // Loading (ApiOptions::start_loading): the server answers before the model is ready. Until set_ready(): /health says
@@ -59,6 +62,10 @@
 //                       tool_calls -> 400 not_supported). usage.engine.continue = "state" (exact continuation of the
 //                       answer the engine still holds) or "rendered" (the partial answer rendered open).
 //   no seed             the server draws one in [0, 2^53) and reports it in "recipe" (A12).
+//   session             "NAME" (A13): the snapshot the conversation starts from; it is loaded unless the engine already
+//                       holds it. 404 not_found, 409 session_incompatible, 409 session_mismatch (not a prefix).
+//   save_prompt_state   bool (A14): the state after the prompt goes to the prompt cache before the first token.
+//   stream_options.include_progress  bool (A4), with stream: ": progress {...}" comment lines while the prompt is read.
 //   accepted only with their neutral value (else 400): n = 1, response_format = {"type":"text"}.
 // Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
 // wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local),
@@ -185,6 +192,9 @@ struct ChatRequest {
     bool cont = false;
     // A12: no "seed" given: the server drew `seed` in [0, 2^53) (has_seed stays false: the request is not seeded)
     bool seed_drawn = false;
+    std::string session;                 // A13: "" = none; else a valid snapshot name
+    bool save_prompt_state = false;      // A14: save the state after the prompt in the prompt cache
+    bool include_progress = false;       // A4: the sink forwards progress() to the client
     std::string id;                      // "chatcmpl-..." (for logs)
 };
 
@@ -232,6 +242,9 @@ class TokenSink {
     virtual void counts(int prompt, int cached, int ingested, int generated, int reasoning) {
         (void)prompt; (void)cached; (void)ingested; (void)generated; (void)reasoning;
     }
+    // A4: new prompt tokens fed so far (done, an estimate inside a layer-major pass) of the total to feed. May be called
+    // at any rate: the sink limits what it sends. The first call opens the stream, so errors must come before it.
+    virtual void progress(int done, int total, double elapsed_ms) { (void)done; (void)total; (void)elapsed_ms; }
 };
 
 struct GeneratorInfo {
@@ -241,6 +254,26 @@ struct GeneratorInfo {
     std::string default_effort = "high";
     float default_temperature = 1.0f, default_top_p = 1.0f, default_min_p = 0.0f;
     bool vision = false;                 // true when the loaded model has a vision encoder
+};
+
+// The answer of a snapshot / prompt-cache operation: body is the JSON answer (status < 400), or message / param / code
+// describe the error.
+struct ApiReply {
+    int status = 200;
+    std::string body, message, param, code;
+    void fail(int st, std::string msg, std::string c = "", std::string p = "") {
+        status = st;
+        message = std::move(msg);
+        code = std::move(c);
+        param = std::move(p);
+    }
+};
+// POST /api/sessions
+struct SessionSave {
+    std::string name, title;             // name: checked by the server (Generator::session_name_ok)
+    bool overwrite = false;
+    bool from_messages = false;          // true: read `prompt` (messages, effort, tools) and save that state
+    ChatRequest prompt;
 };
 
 class Generator {
@@ -264,6 +297,21 @@ class Generator {
     virtual std::string count_chat(const ChatRequest& req, TokenCount& out) const { (void)req; (void)out; return "not available"; }
     virtual int vocab_size() const { return 0; }
     virtual std::string detokenize(const std::vector<int>& ids, bool keep_special) const { (void)ids; (void)keep_special; return ""; }
+
+    // ---- named snapshots (A13) and the prompt cache (A14). can_sessions() false -> 501 not_implemented. I/O threads,
+    // also while the model loads (files only):
+    virtual bool can_sessions() const { return false; }
+    virtual bool can_prompt_cache() const { return false; }              // the cache is on (/health "features")
+    virtual bool session_name_ok(const std::string& name) const { (void)name; return false; }
+    virtual void sessions_list(ApiReply& a) { a.fail(501, "snapshots are not available", "not_implemented"); }
+    virtual void session_read(const std::string& name, ApiReply& a) { (void)name; sessions_list(a); }
+    virtual void session_delete(const std::string& name, ApiReply& a) { (void)name; sessions_list(a); }
+    virtual void prompt_cache(bool wipe, ApiReply& a) { (void)wipe; a.fail(501, "the prompt cache is not available", "not_implemented"); }
+    // engine thread, as chat(): jobs. The sink is only used for cancelled() and counts().
+    virtual void session_save(const SessionSave& q, TokenSink& sink, ApiReply& a) { (void)q; (void)sink; sessions_list(a); }
+    virtual void session_load(const std::string& name, TokenSink& sink, ApiReply& a) { (void)name; (void)sink; sessions_list(a); }
+    // engine thread: a job has ended and no other one waits (A14 autosave)
+    virtual void idle() {}
 };
 
 // ------------------------------------------------------------------------------------------------ server
