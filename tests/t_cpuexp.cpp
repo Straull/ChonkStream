@@ -571,6 +571,58 @@ static void test_canon_p2_exhaustive(CpuExperts& ce) {
     report("AVX-512 quantise_x_p2 + early start/join == canon bit-exact", bad == 0, strf("(%d mismatches over 203 vectors)", bad));
 }
 
+static void test_cpu_groups(CpuExperts& ce) {
+    const int L = 768, F = 4096;
+    Rng g(0x6C0F7);
+    std::vector<u8> canon_rec[4], fast_rec[4];
+    for (int i = 0; i < 4; i++) {
+        canon_rec[i].resize(ce.record_bytes());
+        fast_rec[i].resize(ce.record_bytes());
+        for (size_t k = 0; k < canon_rec[i].size(); k++) canon_rec[i][k] = (u8)g.next();
+        // keep scales in finite range 110..126
+        const size_t w1s = (size_t)F * (L / 2), w2 = w1s + (size_t)F * (L / 32), w2s = w2 + (size_t)L * (F / 2);
+        for (size_t k = w1s; k < w2; k++) canon_rec[i][k] = (u8)(110 + ((u32)g.next() % 17));
+        for (size_t k = w2s; k < canon_rec[i].size(); k++) canon_rec[i][k] = (u8)(110 + ((u32)g.next() % 17));
+        ce.to_record(canon_rec[i].data(), fast_rec[i].data());
+    }
+    std::vector<f32> xs[4];
+    const f32* xp[4];
+    for (int b = 0; b < 4; b++) {
+        xs[b].resize((size_t)L);
+        for (int i = 0; i < L; i++) xs[b][(size_t)i] = g.normal();
+        xp[b] = xs[b].data();
+    }
+    // Reference: evaluate_each per token
+    std::vector<f32> ref[4][4];
+    for (int b = 0; b < 4; b++)
+        for (int e = 0; e < 4; e++) {
+            ref[b][e].resize((size_t)L);
+            const u8* rp[1] = {fast_rec[e].data()};
+            f32* yp[1] = {ref[b][e].data()};
+            ce.evaluate_each(xp[b], rp, 1, yp);
+        }
+    int bad = 0;
+    for (int B : {2, 3, 4}) {
+        std::vector<f32> outs(4 * 4 * (size_t)L, 0.0f);
+        CpuExperts::Group grps[4]{};
+        // Mix of m = B, m = 1, m = 2, m = min(B,3)
+        grps[0].rec = fast_rec[0].data(); grps[0].m = B;
+        for (int j = 0; j < B; j++) { grps[0].tok[j] = j; grps[0].out[j] = outs.data() + (size_t)(0 * 4 + j) * L; }
+        grps[1].rec = fast_rec[1].data(); grps[1].m = 1;
+        grps[1].tok[0] = B - 1; grps[1].out[0] = outs.data() + (size_t)(1 * 4 + 0) * L;
+        grps[2].rec = fast_rec[2].data(); grps[2].m = 2;
+        grps[2].tok[0] = 0; grps[2].out[0] = outs.data() + (size_t)(2 * 4 + 0) * L;
+        grps[2].tok[1] = B - 1; grps[2].out[1] = outs.data() + (size_t)(2 * 4 + 1) * L;
+        grps[3].rec = fast_rec[3].data(); grps[3].m = (B >= 3 ? 3 : 2);
+        for (int j = 0; j < grps[3].m; j++) { grps[3].tok[j] = j; grps[3].out[j] = outs.data() + (size_t)(3 * 4 + j) * L; }
+        ce.evaluate_groups(xp, B, grps, 4);
+        for (int gi = 0; gi < 4; gi++)
+            for (int j = 0; j < grps[gi].m; j++)
+                if (memcmp(grps[gi].out[j], ref[grps[gi].tok[j]][gi].data(), (size_t)L * 4) != 0) bad++;
+    }
+    report("AVX-512 evaluate_groups (B=2..4, m=1..4) == evaluate_each bit-exact", bad == 0, strf("(%d mismatched rows)", bad));
+}
+
 int main(int argc, char** argv) {
     bool real = true;
     for (int i = 1; i < argc; i++) {
@@ -587,6 +639,7 @@ int main(int argc, char** argv) {
             test_fast_random(ce);
             test_fast_scales(ce);
             test_canon_p2_exhaustive(ce);
+            test_cpu_groups(ce);
             if (real) {
                 const char* env = getenv("NC_CKPT");
                 test_real(ce, env && *env ? env : "<NC_CKPT not set>");

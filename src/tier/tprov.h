@@ -93,6 +93,13 @@ class TierProvider : public ExpertProvider {
     void l3_hint(int moe_ord, const int* ids, int n) override { t_.warm_l3_hint(moe_ord, ids, n); }
     void warm_l3_begin(int moe_ord) override { t_.warm_l3_begin(moe_ord); }
     void warm_l3_abort() override { t_.warm_l3_abort(); }
+    bool batched_ranked() const override { return true; }
+    void begin_batch_ranked(int moe_ord, const int* ids, int B, int k, std::vector<GpuBatchGroup>& gpu_groups, u32 gpu_masks[4]) override {
+        static_assert(sizeof(GpuBatchGroup) == sizeof(Tiers::BatchGpuGroup), "BatchGpuGroup layout mismatch");
+        t_.begin_batch_ranked(moe_ord, ids, B, k, (std::vector<Tiers::BatchGpuGroup>&)gpu_groups, gpu_masks);
+    }
+    bool start_cpu_batch(const f32* const* rs, int B, f32* y_all) override { return t_.start_batch_hits_y(rs, B, y_all); }
+    void finish_batch_y(const f32* const* rs, int B, f32* y_all) override { t_.finish_batch_y(rs, B, y_all); }
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     bool wants_prefetch() const override { return want_; }

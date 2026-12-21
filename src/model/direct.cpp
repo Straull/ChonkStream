@@ -263,6 +263,84 @@ void DirectProvider::finish_y(const f32* r, f32* y) {
     t_eval_ += t.sec();
 }
 
+void DirectProvider::begin_batch_ranked(int moe_ord, const int* ids, int B, int k, std::vector<GpuBatchGroup>& gpu_groups, u32 gpu_masks[4]) {
+    if (!pend_.empty()) die("DirectProvider::begin_batch_ranked: finish() was not called for the previous block");
+    if (moe_ord < 0 || moe_ord >= (int)locs_.size()) die("DirectProvider::begin_batch_ranked: MoE ordinal %d out of range", moe_ord);
+    if (B < 1 || B > 4) die("DirectProvider::begin_batch_ranked: B=%d out of range", B);
+    if (locs_[(size_t)moe_ord].empty()) locs_[(size_t)moe_ord] = expert_locs(ck_, moe_ord);
+    gpu_groups.clear();
+    for (int b = 0; b < 4; b++) gpu_masks[b] = 0;
+    ranked_ = true;
+    batch_k_ = k;
+    for (int b = 0; b < B; b++) {
+        for (int i = 0; i < k; i++) {
+            const int e = ids[(size_t)b * k + i];
+            if (e < 0 || e >= n_experts_) die("DirectProvider::begin_batch_ranked: expert id %d out of range", e);
+            const int gid = moe_ord * n_experts_ + e;
+            const bool want_gpu = slab_ && (opt_.rule == GpuRule::ALL || (opt_.rule == GpuRule::EVEN && gid % 2 == 0));
+            if (want_gpu) {
+                int slot = -1;
+                auto it = slot_of_.find(gid);
+                if (it != slot_of_.end()) slot = it->second;
+                else if (next_slot_ < gpu::slab_slots(slab_)) {
+                    Timer t;
+                    Rec rec = read_record(gid);
+                    RecView v(rec->data(), latent_, hidden_);
+                    check_scales(v.s1, (size_t)hidden_ * (size_t)(latent_ / 32));
+                    check_scales(v.s2, (size_t)latent_ * (size_t)(hidden_ / 32));
+                    gpu::slab_upload(slab_, next_slot_, rec->data());
+                    slot = next_slot_++;
+                    slot_of_[gid] = slot;
+                    n_upload_++;
+                    t_upload_ += t.sec();
+                }
+                if (slot >= 0) {
+                    bool added = false;
+                    for (auto& g : gpu_groups)
+                        if (g.slot == slot && g.m < 4) { g.tok[g.m] = b; g.rank[g.m] = i; g.m++; added = true; break; }
+                    if (!added) {
+                        GpuBatchGroup g{};
+                        g.slot = slot; g.m = 1; g.tok[0] = b; g.rank[0] = i;
+                        gpu_groups.push_back(g);
+                    }
+                    gpu_masks[b] |= 1u << i;
+                    n_gpu_++;
+                    continue;
+                }
+            }
+            pend_.push_back(Pend{gid, 1.0f, i, b});
+            n_cpu_++;
+        }
+    }
+}
+
+void DirectProvider::finish_batch_y(const f32* const* rs, int B, f32* y_all) {
+    (void)B;
+    if (!ranked_) die("DirectProvider::finish_batch_y: not opened by begin_batch_ranked()");
+    const int n = (int)pend_.size();
+    if (n == 0) return;
+    Timer t;
+    std::atomic<int> next{0};
+    auto work = [&](int th) {
+        for (;;) {
+            int i = next.fetch_add(1);
+            if (i >= n) break;
+            const Pend& p = pend_[(size_t)i];
+            Rec rec = fetch(p.gid);
+            canon::eval_canonical(rec->data(), latent_, hidden_, clamp_, rs[p.tok],
+                                  y_all + (size_t)(p.tok * batch_k_ + p.rank) * (size_t)latent_,
+                                  h_[(size_t)th].data());
+        }
+    };
+    int nt = std::min(opt_.threads, n);
+    std::vector<std::thread> pool;
+    for (int th = 1; th < nt; th++) pool.emplace_back(work, th);
+    work(0);
+    for (auto& th : pool) th.join();
+    pend_.clear();
+    t_eval_ += t.sec();
+}
+
 void DirectProvider::reset_stats() {
     n_cpu_ = n_gpu_ = n_read_ = n_hit_ = n_upload_ = tokens_ = 0;
     t_read_ = t_eval_ = t_upload_ = 0;

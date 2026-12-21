@@ -368,6 +368,39 @@ void CpuExperts::evaluate_each_join() {
     last_active_ = st.active_columns;
 }
 
+void CpuExperts::evaluate_groups(const f32* const* rs, int B, const Group* groups, int ng, bool reuse_xq) {
+    if (ng < 0) die("CpuExperts::evaluate_groups: ng = %d", ng);
+    if (ng == 0) return;
+    if (fast_) {
+        static_assert(sizeof(Group) == sizeof(ek::CpuGroup), "CpuGroup layout mismatch");
+        ek::Stats st{};
+        impl_->pool->evaluate_groups(rs, B, (const ek::CpuGroup*)groups, ng, &st, reuse_xq);
+        last_active_ = st.active_columns;
+        return;
+    }
+    u64 active = 0;
+    for (int g = 0; g < ng; g++) {
+        for (int j = 0; j < groups[g].m; j++) {
+            canon::eval_canonical(groups[g].rec, latent_, hidden_, clamp_, rs[groups[g].tok[j]], groups[g].out[j], impl_->h.data());
+            for (int c = 0; c < hidden_; c++) active += impl_->h[(size_t)c] != 0.0f;
+        }
+    }
+    last_active_ = active;
+}
+
+void CpuExperts::evaluate_groups_start(const f32* const* rs, int B, const Group* groups, int ng, bool reuse_xq) {
+    if (ng <= 0 || !fast_) return;
+    static_assert(sizeof(Group) == sizeof(ek::CpuGroup), "CpuGroup layout mismatch");
+    impl_->pool->evaluate_groups_start(rs, B, (const ek::CpuGroup*)groups, ng, reuse_xq);
+}
+
+void CpuExperts::evaluate_groups_join() {
+    if (!fast_) return;
+    ek::Stats st{};
+    impl_->pool->evaluate_groups_join(&st);
+    last_active_ = st.active_columns;
+}
+
 void CpuExperts::warm_l3_begin(const u8* const* records, int n, bool include_w2) {
     if (fast_ && n > 0) impl_->pool->warm_l3_begin(records, n, include_w2);
 }

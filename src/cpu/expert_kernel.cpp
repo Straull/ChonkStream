@@ -242,6 +242,45 @@ EK_INLINE __m512 w1_group_i24(const uint8_t* gp, const XDigits& xq) {
     return z;
 }
 
+template <int M>
+EK_INLINE void w1_group_i24_m(const uint8_t* gp, const XDigits* xqs, const int* toks, __m512* z_out) {
+    const __m512i T1 = _mm512_load_si512(TBL1.v);
+    for (int j = 0; j < M; j++) z_out[j] = _mm512_setzero_ps();
+    for (int b = 0; b < NB1; b++) {
+        const uint8_t* t = gp + w1_tile_off(b);
+        __m512i a0[M], a1[M], a2[M];
+        for (int j = 0; j < M; j++) {
+            const XDigits& xq = xqs[toks[j]];
+            a0[j] = _mm512_set1_epi32(xq.corr[0][b]);
+            a1[j] = _mm512_set1_epi32(xq.corr[1][b]);
+            a2[j] = _mm512_set1_epi32(xq.corr[2][b]);
+        }
+        for (int q = 0; q < 4; q++) {
+            const __m512i v = _mm512_loadu_si512(t + 64 * q);
+            const __m512i wl = _mm512_permutexvar_epi8(v, T1);
+            const __m512i wh = _mm512_permutexvar_epi8(_mm512_srli_epi16(v, 4), T1);
+            const int o = 32 * b + 8 * q;
+            for (int j = 0; j < M; j++) {
+                const XDigits& xq = xqs[toks[j]];
+                const __m512i d0l = bcast4(xq.d[0] + o), d0h = bcast4(xq.d[0] + o + 4);
+                const __m512i d1l = bcast4(xq.d[1] + o), d1h = bcast4(xq.d[1] + o + 4);
+                const __m512i d2l = bcast4(xq.d[2] + o), d2h = bcast4(xq.d[2] + o + 4);
+                a0[j] = _mm512_dpbusd_epi32(a0[j], wl, d0l); a0[j] = _mm512_dpbusd_epi32(a0[j], wh, d0h);
+                a1[j] = _mm512_dpbusd_epi32(a1[j], wl, d1l); a1[j] = _mm512_dpbusd_epi32(a1[j], wh, d1h);
+                a2[j] = _mm512_dpbusd_epi32(a2[j], wl, d2l); a2[j] = _mm512_dpbusd_epi32(a2[j], wh, d2h);
+            }
+        }
+        const __m512 sc = scale16(gp + w1_scale_off(b));
+        const __m512 c65k = _mm512_set1_ps(65536.0f);
+        for (int j = 0; j < M; j++) {
+            const XDigits& xq = xqs[toks[j]];
+            const __m512 f = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a2[j]), c65k,
+                                             _mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_slli_epi32(a1[j], 8), a0[j])));
+            z_out[j] = _mm512_fmadd_ps(_mm512_mul_ps(f, _mm512_set1_ps(xq.half_step[b])), sc, z_out[j]);
+        }
+    }
+}
+
 // ---- W2: one pass over N active columns of a block, all NO outputs --------------------------------------
 //   FIRST   : the block accumulator starts at 0 (otherwise it is loaded from acc[])
 //   LAST    : apply the block scales and add into out[] (otherwise store the partial sums to acc[])
@@ -301,6 +340,8 @@ struct alignas(64) Worker {
     float acc[NO];                 // partial sums of the W2 block being decoded
     float hg[MAX_BPT * 32];        // g_e * act(z) of the current task
     uint32_t mask[MAX_BPT];        // active columns of each block of the current task
+    alignas(64) float hg_g[4][MAX_BPT * 32];   // grouped tasks (m <= 4)
+    uint32_t mask_g[4][MAX_BPT];
     const uint8_t* pf_cur;         // software prefetch cursor into the next task's W1 stream
     const uint8_t* pf_end;
     uint64_t bytes;
@@ -431,13 +472,16 @@ struct Pool::Impl {
         bool touch_w2 = true;
         // evaluate_each: per-task partials part[task][NO], then reduce tasks (expert, 128-output slice)
         bool each = false;
+        bool group = false;
+        const CpuGroup* groups = nullptr;
+        int ng = 0;
         float* part = nullptr;         // unused since the partials live with their workers (kept for the layout comment)
         float** pptr = nullptr;        // [total] the partial of every task
         float* const* outs = nullptr;
         int total2 = 0;
         int slice_w = 64;
     } job;
-    XDigits xq;
+    XDigits xq[4];
     size_t part_cap = 0;           // tasks the per-worker partial buffers hold
     std::vector<float*> pptr_mem;  // [part_cap] partial of every task of the current call
 
@@ -475,6 +519,7 @@ struct Pool::Impl {
     void task_w1(Worker& w, const uint8_t* ex, float g, int b0, int b1);
     bool task_w2(Worker& w, const uint8_t* ex, int b0, int b1, float* out, bool out_zero);
     void run_tasks(Worker& w);
+    void run_group_tasks(Worker& w);
     void run_warm(Worker& w);
     void worker_main(int tid);
     void park(uint64_t last);
@@ -489,7 +534,7 @@ void Pool::Impl::task_w1(Worker& w, const uint8_t* ex, float g, int b0, int b1) 
     for (int B = b0; B < b1; B++) {
         const uint8_t* gp = ex + (size_t)(2 * B) * W1_GROUP_BYTES;       // row groups 2B and 2B+1 = hidden units 32B .. 32B+31
         __m512 z0, z1;
-        if (i24) { z0 = w1_group_i24(gp, xq); z1 = w1_group_i24(gp + W1_GROUP_BYTES, xq); }
+        if (i24) { z0 = w1_group_i24(gp, xq[0]); z1 = w1_group_i24(gp + W1_GROUP_BYTES, xq[0]); }
         else     { z0 = w1_group_f32(gp, x);  z1 = w1_group_f32(gp + W1_GROUP_BYTES, x); }
         __m512 h0 = act_ps(z0), h1 = act_ps(z1);
         if (!each) { h0 = _mm512_mul_ps(h0, gv); h1 = _mm512_mul_ps(h1, gv); }      // unweighted in evaluate_each
@@ -650,6 +695,7 @@ void Pool::Impl::worker_main(int tid) {
         joined.v.fetch_add(1);                               // seq_cst: Dekker pair with the caller's closed=1 / read joined
         if (!closed.v.load() && tid < job.active) {
             if (is_warm_job) run_warm(w);
+            else if (job.group) run_group_tasks(w);
             else run_tasks(w);
         }
         joined.v.fetch_sub(1);
@@ -757,7 +803,7 @@ void Pool::evaluate(const float* x, const uint8_t* const* experts, const float* 
     J.active = (tuning.active_threads > 0 && tuning.active_threads < I.nthreads) ? tuning.active_threads : I.nthreads;
     J.next_pf = tuning.next_w1_prefetch < 0 ? 0 : tuning.next_w1_prefetch;
     J.w1_kernel = tuning.w1_kernel; J.touch_w2 = tuning.touch_w2;
-    if (J.w1_kernel == 1) quantise_x(x, I.xq);
+    if (J.w1_kernel == 1) quantise_x(x, I.xq[0]);
     I.next.v.store(0, std::memory_order_relaxed);
     I.closed.v.store(0);                                     // open the call ...
     I.gen.v.fetch_add(1);                                    // ... and announce it
@@ -798,6 +844,7 @@ void Pool::evaluate_each_start(const float* x, const uint8_t* const* experts, in
     J.next_pf = tuning.next_w1_prefetch < 0 ? 0 : tuning.next_w1_prefetch;
     J.w1_kernel = 1; J.touch_w2 = tuning.touch_w2;
     J.each = true;
+    J.group = false;
     J.outs = outs;
     J.slice_w = (n <= 2) ? 32 : 64;
     J.total2 = n * (NO / J.slice_w);
@@ -814,7 +861,7 @@ void Pool::evaluate_each_start(const float* x, const uint8_t* const* experts, in
     }
     for (int t = 0; t < I.nthreads; t++) I.workers[t].lused = 0;
     J.pptr = I.pptr_mem.data();
-    if (!reuse_xq) quantise_x_p2(x, I.xq);
+    if (!reuse_xq) quantise_x_p2(x, I.xq[0]);
     I.next.v.store(0, std::memory_order_relaxed);
     I.next2.v.store(0, std::memory_order_relaxed);
     I.done.v.store(0, std::memory_order_relaxed);
@@ -848,6 +895,172 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, int n, f
     }
     evaluate_each_start(x, experts, n, outs, reuse_xq);
     evaluate_each_join(stats);
+}
+
+void Pool::Impl::run_group_tasks(Worker& w) {
+    const int bpt = job.bpt, tpe = job.tasks_per_expert, total = job.total;
+    const __m512 zero = _mm512_setzero_ps();
+    int k = next.v.fetch_add(1, std::memory_order_relaxed);
+    while (k < total) {
+        const int g = k / tpe, task = k % tpe, b0 = task * bpt, b1 = (b0 + bpt < NB2) ? b0 + bpt : NB2;
+        const CpuGroup& grp = job.groups[g];
+        const int m = grp.m;
+        const uint8_t* ex = grp.rec;
+        for (int B = b0; B < b1; B++) {
+            const uint8_t* gp = ex + (size_t)(2 * B) * W1_GROUP_BYTES;
+            __m512 z0[4], z1[4];
+            switch (m) {
+            case 1: w1_group_i24_m<1>(gp, xq, grp.tok, z0); w1_group_i24_m<1>(gp + W1_GROUP_BYTES, xq, grp.tok, z1); break;
+            case 2: w1_group_i24_m<2>(gp, xq, grp.tok, z0); w1_group_i24_m<2>(gp + W1_GROUP_BYTES, xq, grp.tok, z1); break;
+            case 3: w1_group_i24_m<3>(gp, xq, grp.tok, z0); w1_group_i24_m<3>(gp + W1_GROUP_BYTES, xq, grp.tok, z1); break;
+            default: w1_group_i24_m<4>(gp, xq, grp.tok, z0); w1_group_i24_m<4>(gp + W1_GROUP_BYTES, xq, grp.tok, z1); break;
+            }
+            uint32_t m_union = 0;
+            for (int j = 0; j < m; j++) {
+                const __m512 h0 = act_ps(z0[j]), h1 = act_ps(z1[j]);
+                float* hg = w.hg_g[j] + (B - b0) * 32;
+                _mm512_store_ps(hg, h0);
+                _mm512_store_ps(hg + 16, h1);
+                const uint32_t mk = (uint32_t)_mm512_cmp_ps_mask(h0, zero, _CMP_NEQ_UQ) | ((uint32_t)_mm512_cmp_ps_mask(h1, zero, _CMP_NEQ_UQ) << 16);
+                w.mask_g[j][B - b0] = mk;
+                m_union |= mk;
+                w.cols += (uint32_t)_mm_popcnt_u32(mk);
+            }
+            w.blocks += (m_union != 0);
+            w.bytes += 2 * W1_GROUP_BYTES + (m_union ? NO + W2_COL_BYTES * (uint32_t)_mm_popcnt_u32(m_union) : 0);
+        }
+        const int kn = next.v.fetch_add(1, std::memory_order_relaxed);
+        if (kn < total && job.next_pf > 0) {
+            w.pf_cur = job.groups[kn / tpe].rec + (size_t)(2 * ((kn % tpe) * bpt)) * W1_GROUP_BYTES;
+            w.pf_end = w.pf_cur + job.next_pf;
+        } else w.pf_cur = w.pf_end = nullptr;
+        const uint8_t* w2 = ex + W1_BYTES;
+        if (job.touch_w2) {
+            __m512i a = _mm512_setzero_si512();
+            for (int B = b0; B < b1; B++) {
+                uint32_t mu = 0;
+                for (int j = 0; j < m; j++) mu |= w.mask_g[j][B - b0];
+                if (!mu) continue;
+                const uint8_t* blk = w2 + (size_t)B * W2_BLOCK_BYTES;
+                a = touch_range(blk, NO, a);
+                while (mu) {
+                    const int jj = (int)_tzcnt_u32(mu); mu &= mu - 1;
+                    const uint8_t* c = blk + NO + W2_COL_BYTES * jj;
+                    for (int l = 0; l < W2_COL_LINES / 2; l++) {
+                        a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 64 * (W2_COL_LINES / 2 + l)));
+                        a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 64 * l));
+                    }
+                    if (W2_COL_LINES & 1) a = _mm512_xor_si512(a, _mm512_loadu_si512(c + 64 * (W2_COL_LINES - 1)));
+                }
+            }
+            w.sink ^= (uint32_t)_mm512_cvtsi512_si32(a);
+        }
+        for (int j = 0; j < m; j++) {
+            float* out = w.lpart + (size_t)(w.lused++) * NO;
+            w.dirty = true;
+            bool wrote = false;
+            for (int B = b0; B < b1; B++)
+                wrote |= w2_block(w, out, !wrote, w2 + (size_t)B * W2_BLOCK_BYTES, w.hg_g[j] + (B - b0) * 32, w.mask_g[j][B - b0]);
+            if (wrote) job.pptr[(size_t)(g * 4 + j) * tpe + task] = out;
+            else { job.pptr[(size_t)(g * 4 + j) * tpe + task] = nullptr; w.lused--; }
+        }
+        if (w.pf_cur < w.pf_end) prefetch_step(w, 64);
+        done.v.fetch_add(1, std::memory_order_release);
+        k = kn;
+    }
+    while (done.v.load(std::memory_order_acquire) < total) _mm_pause();
+    const int total2 = job.total2, sw = job.slice_w, nsl = NO / sw;
+    for (int k2 = next2.v.fetch_add(1, std::memory_order_relaxed); k2 < total2; k2 = next2.v.fetch_add(1, std::memory_order_relaxed)) {
+        const int gj = k2 / nsl, g = gj >> 2, j = gj & 3;
+        const CpuGroup& grp = job.groups[g];
+        if (j >= grp.m) continue;
+        const int sl = (k2 % nsl) * sw;
+        float* const* pp = job.pptr + (size_t)gj * tpe;
+        const int nvec = sw / 16;
+        __m512 a[4];
+        for (int c = 0; c < nvec; c++) a[c] = _mm512_setzero_ps();
+        for (int t = 0; t < tpe; t++) {
+            const float* p = pp[t];
+            if (!p) continue;
+            for (int c = 0; c < nvec; c++) a[c] = _mm512_add_ps(a[c], _mm512_load_ps(p + sl + 16 * c));
+        }
+        float* o = grp.out[j] + sl;
+        for (int c = 0; c < nvec; c++) _mm512_storeu_ps(o + 16 * c, a[c]);
+    }
+}
+
+void Pool::evaluate_groups_start(const float* const* xs, int B, const CpuGroup* groups, int ng, bool reuse_xq) {
+    Impl& I = *impl_;
+    if (ng <= 0) return;
+    if (B < 1 || B > 4 || !groups || (!reuse_xq && !xs)) { std::fputs("ek::Pool::evaluate_groups: invalid arguments\n", stderr); std::abort(); }
+    if (I.in_call.test_and_set(std::memory_order_acquire)) { std::fputs("ek::Pool::evaluate_groups: concurrent calls on one pool are not allowed\n", stderr); std::abort(); }
+    Impl::Job& J = I.job;
+    J.x = nullptr; J.experts = nullptr; J.weights = nullptr; J.n = ng;
+    J.bpt = 2;
+    J.tasks_per_expert = (NB2 + J.bpt - 1) / J.bpt;
+    J.total = ng * J.tasks_per_expert;
+    J.active = (tuning.active_threads > 0 && tuning.active_threads < I.nthreads) ? tuning.active_threads : I.nthreads;
+    J.next_pf = tuning.next_w1_prefetch < 0 ? 0 : tuning.next_w1_prefetch;
+    J.w1_kernel = 1; J.touch_w2 = tuning.touch_w2;
+    J.each = true;
+    J.group = true;
+    J.groups = groups;
+    J.ng = ng;
+    J.outs = nullptr;
+    J.slice_w = (ng <= 2) ? 32 : 64;
+    J.total2 = ng * 4 * (NO / J.slice_w);
+    const size_t need = (size_t)ng * 4 * (size_t)J.tasks_per_expert;
+    if (need > I.part_cap) {
+        I.part_cap = need;
+        I.pptr_mem.assign(I.part_cap, nullptr);
+        for (int t = 0; t < I.nthreads; t++) {
+            Worker& w = I.workers[t];
+            if (w.lpart) _aligned_free(w.lpart);
+            w.lpart = (float*)_aligned_malloc(I.part_cap * NO * sizeof(float), 64);
+            if (!w.lpart) { std::fputs("ek::Pool::evaluate_groups: out of memory\n", stderr); std::abort(); }
+            w.lcap = (int)I.part_cap;
+        }
+    }
+    for (int t = 0; t < I.nthreads; t++) I.workers[t].lused = 0;
+    J.pptr = I.pptr_mem.data();
+    if (!reuse_xq) {
+        for (int b = 0; b < B; b++) quantise_x_p2(xs[b], I.xq[b]);
+    }
+    I.next.v.store(0, std::memory_order_relaxed);
+    I.next2.v.store(0, std::memory_order_relaxed);
+    I.done.v.store(0, std::memory_order_relaxed);
+    I.closed.v.store(0);
+    I.gen.v.fetch_add(1);
+    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
+}
+
+void Pool::evaluate_groups_join(Stats* stats) {
+    Impl& I = *impl_;
+    Impl::Job& J = I.job;
+    I.run_group_tasks(I.workers[0]);
+    I.closed.v.store(1);
+    while (I.joined.v.load() != 0) _mm_pause();
+    J.each = false;
+    J.group = false;
+    J.groups = nullptr;
+    Stats st{0, 0, 0, 0};
+    for (int t = 0; t < I.nthreads; t++) {
+        Worker& w = I.workers[t];
+        if (!w.dirty) continue;
+        st.weight_bytes += w.bytes; st.active_columns += w.cols; st.active_blocks += w.blocks; st.threads_used++;
+        w.bytes = 0; w.cols = 0; w.blocks = 0; w.dirty = false;
+    }
+    if (stats) *stats = st;
+    I.in_call.clear(std::memory_order_release);
+}
+
+void Pool::evaluate_groups(const float* const* xs, int B, const CpuGroup* groups, int ng, Stats* stats, bool reuse_xq) {
+    if (ng <= 0) {
+        if (stats) *stats = Stats{0, 0, 0, 0};
+        return;
+    }
+    evaluate_groups_start(xs, B, groups, ng, reuse_xq);
+    evaluate_groups_join(stats);
 }
 
 void Pool::Impl::run_warm(Worker& w) {

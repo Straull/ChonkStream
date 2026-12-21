@@ -76,6 +76,11 @@ struct CpuExperts {
     // Split evaluate_each (fast path only; generic falls back to synchronous evaluate_each inside join).
     void evaluate_each_start(const f32* r, const u8* const* records, int n, f32* const* y, bool reuse_xq = false);
     void evaluate_each_join();
+    // Phase 3.2: grouped B=2..4 canonical evaluation.
+    struct Group { const u8* rec; int m; int tok[4]; f32* out[4]; };
+    void evaluate_groups(const f32* const* rs, int B, const Group* groups, int ng, bool reuse_xq = false);
+    void evaluate_groups_start(const f32* const* rs, int B, const Group* groups, int ng, bool reuse_xq = false);
+    void evaluate_groups_join();
     // Phase 2.3: L3 pre-warming of predicted RAM experts on helper threads.
     void warm_l3_begin(const u8* const* records, int n, bool include_w2 = true);
     void warm_l3_abort();

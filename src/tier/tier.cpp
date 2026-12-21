@@ -225,6 +225,15 @@ struct Tiers::Impl {
     std::vector<std::array<int, L3_HINT_MAX>> l3_hint_ids;
     std::vector<int> l3_hint_n;
     const u8* l3_ptrs[L3_HINT_MAX] = {};
+    // ---- Phase 3.2: batched rank-order pending step
+    struct BMiss { int g, slot; std::vector<std::pair<int, int>> targets; };
+    bool batch_mode = false;
+    int batch_B = 1, batch_k = 0;
+    std::vector<CpuExperts::Group> bhits;
+    std::vector<BMiss> bmiss;
+    std::vector<std::pair<std::pair<int, int>, std::pair<int, int>>> bdups; // (dst tok,dst rank) <- (src tok,src rank)
+    std::vector<CpuExperts::Group> bgrps;
+    std::vector<int> bhit_slot;
     i64 hits_t0 = 0;
     std::vector<f32*> ev_out;
     std::vector<f32> ones;
@@ -1065,10 +1074,11 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     I.l3_hint_n.assign((size_t)I.n_ord, 0);
 
     // ---- RAM arena
+    const int min_ram = std::max(1, opt.max_batch) * I.top_k;
     I.n_ram = (int)std::min<size_t>(opt.ram_bytes / I.stride, (size_t)I.n);
-    if (I.n_ram < I.top_k)
-        die("Tiers: ram_bytes = %zu holds %d record(s) of %zu bytes; at least top_k = %d are required (a step may consist of misses only)",
-            opt.ram_bytes, I.n_ram, I.stride, I.top_k);
+    if (I.n_ram < min_ram)
+        die("Tiers: ram_bytes = %zu holds %d record(s) of %zu bytes; at least %d are required (max_batch=%d * top_k=%d)",
+            opt.ram_bytes, I.n_ram, I.stride, min_ram, std::max(1, opt.max_batch), I.top_k);
     I.arena_bytes = (size_t)I.n_ram * I.stride;
     I.arena = (u8*)VirtualAlloc(nullptr, I.arena_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!I.arena) die("Tiers: cannot allocate the RAM arena (%.2f GB, error %lu)", (double)I.arena_bytes / 1073741824.0, GetLastError());
@@ -1080,8 +1090,9 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     if (opt.promote_jobs < 1 || opt.promote_jobs > 256) die("Tiers: promote_jobs = %d out of range [1, 256]", opt.promote_jobs);
     for (int s = I.n_ram - 1; s >= 0; s--) I.ram_free.push_back(s);
 
-    // ---- staging buffers + requests (a step may need top_k requests while prefetch_inflight speculative ones are allocated)
-    const int nreq = std::max(opt.load_inflight, I.top_k + opt.prefetch_inflight);
+    // ---- staging buffers + requests (a step may need max_batch * top_k requests while prefetch_inflight speculative ones are allocated)
+    const int nreq = opt.max_batch > 1 ? std::max({opt.load_inflight, 48, opt.max_batch * I.top_k + opt.prefetch_inflight + 8})
+                                       : std::max(opt.load_inflight, I.top_k + opt.prefetch_inflight);
     I.stage_one = (size_t)(((u64)I.rec + SECTOR - 1) & ~(SECTOR - 1)) + SECTOR;
     I.stage_total = I.stage_one * (size_t)nreq;
     I.stage_mem = (u8*)VirtualAlloc(nullptr, I.stage_total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1637,6 +1648,280 @@ void Tiers::warm_l3_begin(int moe_ord, bool include_w2) {
 
 void Tiers::warm_l3_abort() {
     im->cpu.warm_l3_abort();
+}
+
+void Tiers::begin_batch_ranked(int moe_ord, const int* ids, int B, int k, std::vector<BatchGpuGroup>& gpu_groups, u32 gpu_masks[4]) {
+    Impl& I = *im;
+    const i64 t0 = qpc();
+    if (I.pending) die("Tiers::begin_batch_ranked: previous step still has CPU work pending");
+    if (moe_ord < 0 || moe_ord >= I.n_ord) die("Tiers::begin_batch_ranked: MoE ordinal %d out of range", moe_ord);
+    if (B < 1 || B > 4) die("Tiers::begin_batch_ranked: B = %d outside 1..4", B);
+    if (k < 0 || k > I.top_k) die("Tiers::begin_batch_ranked: k = %d outside 0..%d", k, I.top_k);
+    if (k > 0 && !ids) die("Tiers::begin_batch_ranked: null ids");
+    if (B > 1 && B * k + I.opt.prefetch_inflight > (int)I.reqs.size())
+        die("Tiers::begin_batch_ranked: B=%d * k=%d exceeds request pool (%zu); set TierOptions::max_batch", B, k, I.reqs.size());
+    gpu_groups.clear();
+    for (int b = 0; b < 4; b++) gpu_masks[b] = 0;
+    I.hits.clear(); I.miss.clear(); I.dups.clear();
+    I.bhits.clear(); I.bmiss.clear(); I.bdups.clear(); I.bhit_slot.clear();
+    I.ranked = true;
+    I.batch_mode = true;
+    I.batch_B = B;
+    I.batch_k = k;
+    I.collect();
+    if (I.promo_busy > 0) {
+        I.promo_poll(false);
+        for (int b = 0; b < B; b++)
+            for (int i = 0; i < k; i++) {
+                const int e = ids[b * k + i];
+                if (e >= 0 && e < I.n_exp && I.tier[(size_t)moe_ord * I.n_exp + e] == T_DEMOTING)
+                    I.promo_settle(moe_ord * I.n_exp + e);
+            }
+    }
+    I.nstep += (u64)B;
+    if (++I.epoch == 0) { std::fill(I.ram_pin.begin(), I.ram_pin.end(), 0u); I.epoch = 1; }
+    I.inc *= std::pow(I.growth, (double)B);
+    if (I.inc > 1e12) I.renorm();
+    const f32 finc = (f32)I.inc;
+    I.st.steps += (u64)B;
+    I.began = true;
+    for (int b = 0; b < B; b++) {
+        for (int i = 0; i < k; i++) {
+            const int e = ids[b * k + i];
+            if (e < 0 || e >= I.n_exp) die("Tiers::begin_batch_ranked: expert id %d out of range", e);
+            const size_t g = (size_t)moe_ord * I.n_exp + e;
+            I.total[g]++;
+            I.heat[g] += finc;
+            I.conv_use(g);
+            switch (I.tier[g]) {
+            case VRAM: {
+                const int s = I.slot[g];
+                bool added = false;
+                for (auto& grp : gpu_groups)
+                    if (grp.slot == s && grp.m < 4) {
+                        grp.tok[grp.m] = b; grp.rank[grp.m] = i; grp.m++; added = true; break;
+                    }
+                if (!added) {
+                    BatchGpuGroup grp{};
+                    grp.slot = s; grp.m = 1; grp.tok[0] = b; grp.rank[0] = i;
+                    gpu_groups.push_back(grp);
+                }
+                gpu_masks[b] |= 1u << i;
+                I.st.hits_vram++;
+                break;
+            }
+            case RAM: {
+                const int s = I.slot[g];
+                const u8* ptr = I.ram_ptr(s);
+                bool added = false;
+                for (size_t hi = 0; hi < I.bhits.size(); hi++) {
+                    if (I.bhit_slot[hi] == s && I.bhits[hi].m < 4) {
+                        auto& grp = I.bhits[hi];
+                        grp.tok[grp.m] = b; grp.out[grp.m] = (f32*)(uintptr_t)(b * k + i); grp.m++;
+                        added = true; break;
+                    }
+                }
+                if (!added) {
+                    CpuExperts::Group grp{};
+                    grp.rec = ptr; grp.m = 1; grp.tok[0] = b; grp.out[0] = (f32*)(uintptr_t)(b * k + i);
+                    I.bhits.push_back(grp);
+                    I.bhit_slot.push_back(s);
+                }
+                I.ram_pin[(size_t)s] = I.epoch;
+                I.st.hits_ram++;
+                if (I.ram_pf[(size_t)s] == PF_FRESH) {
+                    I.pf_fresh--;
+                    I.pf_live_remove((int)g);
+                    I.pf_used(s, I.st.pf_used_ready);
+                } else if (I.ram_pf[(size_t)s] == PF_STALE) I.pf_used(s, I.st.pf_used_later);
+                break;
+            }
+            case T_LOADING: {
+                for (auto& bm : I.bmiss)
+                    if (bm.g == (int)g) { bm.targets.push_back({b, i}); break; }
+                I.st.hits_ram++;
+                break;
+            }
+            case T_PREFETCH: {
+                Req* q = I.find_spec((int)g);
+                q->eng_spec = false;
+                q->user = (int)I.bmiss.size();
+                if (!q->expired) I.pf_live_remove((int)g);
+                q->expired = false;
+                I.spec_out--;
+                I.real_out++;
+                Impl::BMiss bm;
+                bm.g = (int)g; bm.slot = q->slot; bm.targets.push_back({b, i});
+                I.bmiss.push_back(std::move(bm));
+                I.tier[g] = T_LOADING;
+                I.ram_pin[(size_t)q->slot] = I.epoch;
+                if (I.disarm(q)) {
+                    I.st.misses++;
+                    I.st.pf_late++;
+                    I.st.bytes_read += q->len;
+                    I.start_real(q);
+                } else {
+                    q->adopted = true;
+                    q->t_adopt = qpc();
+                    I.adopted_out++;
+                    I.st.pf_used_inflight++;
+                    I.st.pf_reads++;
+                    I.st.pf_rank_reads[Impl::rank_bucket(q->rank)]++;
+                    I.st.pf_rank_used[Impl::rank_bucket(q->rank)]++;
+                    I.st.pf_bytes += q->len;
+                }
+                break;
+            }
+            default: {
+                Impl::BMiss bm;
+                bm.g = (int)g; bm.slot = -1; bm.targets.push_back({b, i});
+                I.bmiss.push_back(std::move(bm));
+                I.tier[g] = T_LOADING;
+                I.st.misses++;
+                break;
+            }
+            }
+        }
+    }
+    for (size_t i = 0; i < I.specq.size();) {
+        const Impl::Spec& sp = I.specq[i];
+        if (sp.target == moe_ord || I.nstep >= sp.expire) {
+            if (I.tier[(size_t)sp.g] == T_LOADING) I.st.pf_late++; else I.st.pf_cancelled++;
+            I.specq.erase(I.specq.begin() + (std::ptrdiff_t)i);
+        } else i++;
+    }
+    for (size_t i = 0; i < I.pf_live.size();) {
+        const Impl::Live L = I.pf_live[i];
+        if (L.g / I.n_exp == moe_ord || I.nstep >= L.expire) {
+            I.pf_live[i] = I.pf_live.back();
+            I.pf_live.pop_back();
+            I.expire(L.g);
+        } else i++;
+    }
+    I.last_ord = moe_ord;
+    int n_new = 0;
+    for (const auto& bm : I.bmiss) n_new += bm.slot < 0;
+    if (n_new > 0) {
+        std::vector<int> slots;
+        I.take_ram_slots(n_new, slots);
+        const bool alone = n_new == 1 && I.io_infl.load(std::memory_order_acquire) == 0;
+        I.st.miss_steps++;
+        size_t j = 0;
+        for (size_t i = 0; i < I.bmiss.size(); i++) {
+            auto& bm = I.bmiss[i];
+            if (bm.slot >= 0) continue;
+            bm.slot = slots[j++];
+            I.ram_owner[(size_t)bm.slot] = bm.g;
+            I.ram_pf[(size_t)bm.slot] = 0;
+            I.ram_pin[(size_t)bm.slot] = I.epoch;
+            Req* q = I.alloc_req(bm.g, K_RAM, bm.slot, (int)i, I.opt.miss_streaming);
+            if (alone) { q->alone = true; if (q->xf || I.opt.miss_split_shards) q->nparts = I.opt.miss_split; }
+            I.start_real(q);
+            I.real_out++;
+            I.st.bytes_read += q->len;
+        }
+    }
+    I.pump();
+    I.open = true;
+    I.pending = !I.bhits.empty() || !I.bmiss.empty();
+    I.st.ms_begin += ticks_ms(qpc() - t0);
+}
+
+bool Tiers::start_batch_hits_y(const f32* const* rs, int B, f32* y_all) {
+    Impl& I = *im;
+    if (!I.open || !I.batch_mode || !I.cpu.fast() || I.bhits.empty() || I.hits_started) return false;
+    const size_t L = (size_t)I.latent;
+    for (auto& grp : I.bhits)
+        for (int j = 0; j < grp.m; j++) {
+            const size_t idx = (size_t)(uintptr_t)grp.out[j];
+            grp.out[j] = y_all + idx * L;
+        }
+    I.hits_t0 = qpc();
+    I.cpu.evaluate_groups_start(rs, B, I.bhits.data(), (int)I.bhits.size(), false);
+    I.hits_started = true;
+    return true;
+}
+
+void Tiers::finish_batch_y(const f32* const* rs, int B, f32* y_all) {
+    Impl& I = *im;
+    const i64 t0 = qpc();
+    if (!I.open || !I.batch_mode) die("Tiers::finish_batch_y without begin_batch_ranked()");
+    I.open = false;
+    const size_t L = (size_t)I.latent;
+    const int k = I.batch_k;
+    bool xq_ready = false;
+    if (I.hits_started) {
+        I.cpu.evaluate_groups_join();
+        I.st.ms_eval += ticks_ms(qpc() - I.hits_t0);
+        I.hits_started = false;
+        xq_ready = true;
+    } else if (!I.bhits.empty()) {
+        for (auto& grp : I.bhits)
+            for (int j = 0; j < grp.m; j++) {
+                const size_t idx = (size_t)(uintptr_t)grp.out[j];
+                grp.out[j] = y_all + idx * L;
+            }
+        const i64 e0 = qpc();
+        I.cpu.evaluate_groups(rs, B, I.bhits.data(), (int)I.bhits.size(), false);
+        I.st.ms_eval += ticks_ms(qpc() - e0);
+        xq_ready = true;
+    }
+    size_t remaining = I.bmiss.size();
+    while (remaining) {
+        I.bgrps.clear();
+        for (Req* q = I.wait_done(); q;) {
+            Req* nx = q->next;
+            const auto& bm = I.bmiss[(size_t)q->user];
+            if (q->kind != K_RAM || q->g != bm.g || q->slot != bm.slot) die("tier: stray completion for expert %d", q->g);
+            if (q->bad && I.cpu.fast()) I.bad_scale(q->g, q->bad);
+            I.tier[(size_t)bm.g] = RAM;
+            I.slot[(size_t)bm.g] = bm.slot;
+            if (q->adopted) {
+                I.adopted_out--;
+                I.st.ms_pf_io += ticks_ms(q->t1 - q->t0);
+                I.st.ms_pf_lead += ticks_ms(std::max<i64>(0, q->t_adopt - q->t0));
+                I.st.ms_pf_rest += ticks_ms(std::max<i64>(0, q->t1 - q->t_adopt));
+            } else {
+                I.st.ms_io += ticks_ms(q->t1 - q->t0);
+                I.st.ms_convert += ticks_ms(q->t2 - q->t1);
+                if (q->alone) {
+                    I.st.misses_alone++;
+                    I.st.ms_io_alone += ticks_ms(q->t1 - q->t0);
+                    if (q->nparts > 1) I.st.split_reads++;
+                }
+            }
+            const u8* ptr = I.ram_ptr(bm.slot);
+            for (size_t ti = 0; ti < bm.targets.size();) {
+                CpuExperts::Group grp{};
+                grp.rec = ptr;
+                const int m = (int)std::min<size_t>(4, bm.targets.size() - ti);
+                grp.m = m;
+                for (int j = 0; j < m; j++) {
+                    const auto pr = bm.targets[ti + (size_t)j];
+                    grp.tok[j] = pr.first;
+                    grp.out[j] = y_all + (size_t)(pr.first * k + pr.second) * L;
+                }
+                I.bgrps.push_back(grp);
+                ti += (size_t)m;
+            }
+            I.release(q);
+            I.real_out--;
+            remaining--;
+            q = nx;
+        }
+        if (remaining == 0) I.pump();
+        const i64 e0 = qpc();
+        I.cpu.evaluate_groups(rs, B, I.bgrps.data(), (int)I.bgrps.size(), xq_ready);
+        xq_ready = true;
+        I.st.ms_eval += ticks_ms(qpc() - e0);
+    }
+    I.bhits.clear();
+    I.bmiss.clear();
+    I.bdups.clear();
+    I.bhit_slot.clear();
+    I.batch_mode = false;
+    I.pending = false;
+    I.st.ms_finish += ticks_ms(qpc() - t0);
 }
 
 // ====================================================================================================================

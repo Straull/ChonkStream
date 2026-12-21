@@ -149,6 +149,13 @@ struct Stats {
     uint32_t threads_used;           // pool threads that executed at least one task
 };
 
+struct CpuGroup {
+    const uint8_t* rec = nullptr;
+    int m = 0;                       // 1..4 tokens sharing this expert record
+    int tok[4] = {0, 0, 0, 0};       // indices into xs[0..B-1]
+    float* out[4] = {nullptr, nullptr, nullptr, nullptr};
+};
+
 // Persistent pool of worker threads, one per physical core, pinned. Workers spin (pause) while waiting for the
 // next call and go to sleep after Options::spin_us of inactivity. The calling thread works as worker 0.
 // One evaluate() at a time per pool (not re-entrant); any thread may call it.
@@ -209,6 +216,11 @@ public:
     // Split evaluate_each so helper threads start immediately while the caller finishes GPU queueing / lookahead.
     void evaluate_each_start(const float* x, const uint8_t* const* experts, int n, float* const* outs, bool reuse_xq = false);
     void evaluate_each_join(Stats* stats = nullptr);
+
+    // Phase 3.2: grouped B=2..4 canonical evaluation — each expert record is loaded once across its m tokens.
+    void evaluate_groups(const float* const* xs, int B, const CpuGroup* groups, int ng, Stats* stats = nullptr, bool reuse_xq = false);
+    void evaluate_groups_start(const float* const* xs, int B, const CpuGroup* groups, int ng, bool reuse_xq = false);
+    void evaluate_groups_join(Stats* stats = nullptr);
 
     // Phase 2.3: pre-warm predicted RAM-resident experts into the 3D V-Cache L3 on helper threads (caller stays free).
     // Aborts cleanly within ~1-2 us on warm_l3_abort() before any evaluate*() call.

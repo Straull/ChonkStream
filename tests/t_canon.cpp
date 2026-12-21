@@ -237,6 +237,46 @@ static void real_experts(const Checkpoint& ck, bool use_gpu) {
     if (use_gpu) g.free_();
 }
 
+static void gpu_group_check() {
+    const int L = 768, F = 4096, ne = 4, r_stride = L + 512;
+    std::mt19937_64 rng(777);
+    std::vector<std::vector<u8>> recs;
+    for (int k = 0; k < ne; k++) recs.push_back(rand_record(L, F, rng));
+    Gpu g;
+    g.make(L, F, ne);
+    for (int k = 0; k < ne; k++) gpu::slab_upload(g.slab, k, recs[(size_t)k].data());
+    std::vector<f32> rbuf((size_t)4 * r_stride, 0.0f);
+    std::vector<f32> ref[4][4];
+    std::vector<f32> h((size_t)F);
+    for (int b = 0; b < 4; b++) {
+        auto xb = rand_x(L, 1, rng);
+        memcpy(rbuf.data() + (size_t)b * r_stride + 512, xb.data(), (size_t)L * 4);
+        for (int k = 0; k < ne; k++) {
+            ref[b][k].resize((size_t)L);
+            canon::eval_canonical(recs[(size_t)k].data(), L, F, 16.0f, xb.data(), ref[b][k].data(), h.data());
+        }
+    }
+    gpu::dptr dr = gpu::upload_new(rbuf);
+    gpu::dptr dY = gpu::alloc_n<f32>(16 * (size_t)L);
+    int bad = 0;
+    for (int B : {2, 3, 4}) {
+        gpu::ExpertYGroup grps[4]{};
+        grps[0] = {0, B, {0, 1, 2, 3}, {0, 1, 2, 3}};
+        grps[1] = {1, 1, {B - 1, 0, 0, 0}, {4, 0, 0, 0}};
+        grps[2] = {2, 2, {0, B - 1, 0, 0}, {5, 6, 0, 0}};
+        grps[3] = {3, B >= 3 ? 3 : 2, {0, 1, 2, 0}, {7, 8, 9, 0}};
+        gpu::experts_run_y_batch(g.slab, dr + 512 * 4, r_stride, dY, 4, grps, 16.0f);
+        auto Y = gpu::download_vec<f32>(dY, 16 * (size_t)L);
+        for (int gi = 0; gi < 4; gi++)
+            for (int j = 0; j < grps[gi].m; j++)
+                if (first_diff(Y.data() + (size_t)grps[gi].row[j] * L, ref[grps[gi].tok[j]][grps[gi].slot].data(), (size_t)L) >= 0) bad++;
+    }
+    gpu::release(dr); gpu::release(dY);
+    g.free_();
+    EXPECT(bad == 0, "GPU experts_run_y_batch (B=2..4, r_stride) differs from canon::eval_canonical in %d rows", bad);
+    printf("GPU experts_run_y_batch (B=2..4, r_stride): %s\n", bad ? "DIFFERS" : "bit-identical");
+}
+
 static void sum_check() {
     std::mt19937_64 rng(5);
     std::normal_distribution<f32> nd(0.0f, 1.0f);
@@ -390,6 +430,7 @@ int main(int argc, char** argv) {
         synthetic(96, 160, 7.5f, 3, 3, true);           // clamp not a power of two
         synthetic(768, 4096, 16.0f, 6, 4, true);        // Nano: fast CPU path
         threads_check(nullptr);
+        gpu_group_check();
         sum_check();
         if (real) {
             Checkpoint ck = Checkpoint::open(dir);

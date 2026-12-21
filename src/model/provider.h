@@ -77,6 +77,17 @@ struct ExpertProvider {
     virtual void warm_l3_begin(int moe_ord) { (void)moe_ord; }
     virtual void warm_l3_abort() {}
 
+    // ---- Phase 3.2: BATCHED RANK-ORDER interface (B = 1..4). Deduplicates experts across the batch so each
+    // unique expert record is read/evaluated once per layer. y_all has layout [B][k][latent].
+    struct GpuBatchGroup { int slot; int m; int tok[4]; int rank[4]; };
+    virtual bool batched_ranked() const { return false; }
+    virtual void begin_batch_ranked(int moe_ord, const int* ids, int B, int k, std::vector<GpuBatchGroup>& gpu_groups, u32 gpu_masks[4]) {
+        (void)moe_ord; (void)ids; (void)B; (void)k; (void)gpu_groups; (void)gpu_masks;
+        die("ExpertProvider::begin_batch_ranked: not implemented");
+    }
+    virtual bool start_cpu_batch(const f32* const* rs, int B, f32* y_all) { (void)rs; (void)B; (void)y_all; return false; }
+    virtual void finish_batch_y(const f32* const* rs, int B, f32* y_all) { (void)rs; (void)B; (void)y_all; die("ExpertProvider::finish_batch_y: not implemented"); }
+
     // ---- LAYER-MAJOR INGESTION (Engine::ingest, src/prefill). The pass evaluates the routed experts itself (pexp)
     // from canonical records; the provider only says where they are, and is told the prompt's routing afterwards.
     //   ingest_begin(): between steps, before the pass: complete or cancel everything asynchronous (promotions, fills,

@@ -105,6 +105,12 @@ void experts_run(ExpertSlab*, dptr r, dptr z, int B, const int* n, const int* sl
 // Two launches (none if n == 0); shares the slab's scratch with experts_run (stream order). latent <= 1024.
 void experts_run_y(ExpertSlab*, dptr r, dptr Y, int n, const int* slots, const int* rows, f32 clamp);
 
+// Phase 3.2: grouped canonical per-expert outputs for B = 1..4. Each unique VRAM slot in groups[0..n_groups)
+// is read ONCE from GDDR7 across its m (1..4) tokens. Token b's latent input is at r + b * r_stride_floats * 4.
+// Bit-identical to experts_run_y and canon::eval_canonical.
+struct ExpertYGroup { int slot; int m; int tok[4]; int row[4]; };
+void experts_run_y_batch(ExpertSlab*, dptr r, int r_stride_floats, dptr Y, int n_groups, const ExpertYGroup* groups, f32 clamp);
+
 int    slab_slots(const ExpertSlab*);                      // current number of slots (reduced by slab_shrink)
 int    slab_top_k(const ExpertSlab*);
 size_t slab_record_bytes(const ExpertSlab*);

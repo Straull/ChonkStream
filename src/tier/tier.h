@@ -300,6 +300,7 @@ struct TierOptions {
     bool miss_offload = false;       // offload real miss ReadFile calls to I/O threads via IOCP (KEY_START_REAL; measured -1.8%)
     bool pf_split = false;           // split idle speculative reads from the expert file by miss_split (measured neutral)
     int load_inflight = 16;          // reads kept in flight by load_initial() (the SSD saturates at 2 in flight)
+    int max_batch = 1;               // Phase 3.2: max tokens per batched step (sizes request pool & min RAM slots)
     double half_life_tokens = 2000;  // half-life of the decayed usage counter, in tokens
     f32 promote_ratio = 1.5f;        // rebalance hysteresis: heat(RAM) > ratio * heat(VRAM) + margin
     f32 promote_margin = 3.0f;
@@ -392,6 +393,11 @@ class Tiers {
     void warm_l3_hint(int moe_ord, const int* ids, int n);
     void warm_l3_begin(int moe_ord, bool include_w2 = false);
     void warm_l3_abort();
+    // Phase 3.2: batched rank-order interface (B = 1..4). Deduplicates (moe_ord, e) across the batch and issues one NVMe burst.
+    struct BatchGpuGroup { int slot; int m; int tok[4]; int rank[4]; };
+    void begin_batch_ranked(int moe_ord, const int* ids, int B, int k, std::vector<BatchGpuGroup>& gpu_groups, u32 gpu_masks[4]);
+    bool start_batch_hits_y(const f32* const* rs, int B, f32* y_all);
+    void finish_batch_y(const f32* const* rs, int B, f32* y_all);
 
     // Hint: ordinal moe_ord will probably route ids[0..n) soon (most likely first; duplicates and residents are
     // ignored). Never blocks; legal at any time after load_initial(), also between begin() and finish(). See "prefetch".

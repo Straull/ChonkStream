@@ -56,6 +56,9 @@ class DirectProvider : public ExpertProvider {
     bool ranked() const override { return true; }
     void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) override;
     void finish_y(const f32* r, f32* y) override;
+    bool batched_ranked() const override { return true; }
+    void begin_batch_ranked(int moe_ord, const int* ids, int B, int k, std::vector<GpuBatchGroup>& gpu_groups, u32 gpu_masks[4]) override;
+    void finish_batch_y(const f32* const* rs, int B, f32* y_all) override;
     void end_token() override { tokens_++; }
     std::string stats_line() const override;
 
@@ -90,8 +93,9 @@ class DirectProvider : public ExpertProvider {
     std::unordered_map<int, int> slot_of_;             // gid -> slot
     int next_slot_ = 0;
     // pending CPU work of the current block
-    struct Pend { int gid; f32 w; int rank; };
+    struct Pend { int gid; f32 w; int rank; int tok = 0; };
     std::vector<Pend> pend_;
+    int batch_k_ = 0;
     std::vector<std::vector<f32>> y_, h_;              // per pending pair: output [latent]; per thread: scratch [hidden]
     // statistics
     u64 n_cpu_ = 0, n_gpu_ = 0, n_read_ = 0, n_hit_ = 0, n_upload_ = 0, tokens_ = 0;

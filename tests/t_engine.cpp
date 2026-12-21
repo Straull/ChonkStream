@@ -1902,9 +1902,44 @@ static void test_cuda_graph(const std::string& root) {
     }
 }
 
+static void test_step_batch(const std::string& root) {
+    for (const char* model : {"te_a", "te_k"}) {
+        const std::string dir = root + "\\build\\" + model;
+        Checkpoint ck = Checkpoint::open(dir);
+        const ModelConfig& c = ck.cfg;
+        std::vector<int> ids = {1, 5, 11, 3, 7, 13, 2, 9, 4, 6, 10, 8};
+        for (int& x : ids) x = x % c.vocab;
+        auto opts = [](bool cg) {
+            EngineOptions eo;
+            eo.max_ctx = 64; eo.vram_slots = 64; eo.verbose = false;
+            eo.sched = 1; eo.fuse = true; eo.fuse_db = true; eo.rank_sum = true;
+            eo.cuda_graph = cg; eo.lookahead = 0; eo.head_split = false;
+            return eo;
+        };
+        for (int B : {2, 3, 4}) {
+            Engine e0(ck, opts(false)), e1(ck, opts(false));
+            DirectOptions d; d.rule = GpuRule::EVEN;
+            DirectProvider p0(ck, d, e0.slab()), p1(ck, d, e1.slab());
+            e0.set_provider(&p0); e1.set_provider(&p1);
+            int bad = 0, rows = 0;
+            for (size_t pos = 0; pos + (size_t)B <= ids.size(); pos += (size_t)B) {
+                const f32* lout[4] = {};
+                e1.step_batch(ids.data() + pos, B, true, false, 0.0f, nullptr, lout);
+                for (int b = 0; b < B; b++) {
+                    const f32* l0 = e0.step(ids[pos + (size_t)b], true);
+                    rows++;
+                    if (!l0 || !lout[b] || memcmp(l0, lout[b], (size_t)c.vocab * 4) != 0) bad++;
+                }
+            }
+            e0.set_provider(nullptr); e1.set_provider(nullptr);
+            check(bad == 0 && rows > 0, "step_batch %s B=%d: %d of %d rows differ bit-for-bit", model, B, bad, rows);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool no_python = false, sched_only = false, rank_only = false, session_only = false, graph_only = false;
+    bool no_python = false, sched_only = false, rank_only = false, session_only = false, graph_only = false, batch_only = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-python")) no_python = true;
         else if (!strcmp(argv[i], "--sched-only")) sched_only = true;
@@ -1912,12 +1947,21 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rank-only")) rank_only = true;      // only the rank-order test (needs build\te_a, te_k)
         else if (!strcmp(argv[i], "--session-only")) session_only = true;   // only the session test (needs build\te_a, te_k)
         else if (!strcmp(argv[i], "--graph-only")) graph_only = true;
+        else if (!strcmp(argv[i], "--batch-only")) batch_only = true;
         else { printf("unknown option %s\n", argv[i]); return 2; }
     }
     const char* root_e = getenv("NC_ROOT");
     const char* py_e = getenv("NC_PY");
     if (!root_e) die("NC_ROOT is not set (dot-source env.ps1)");
     std::string root = root_e, py = py_e && !no_python ? py_e : "";
+    if (batch_only) {
+        gpu::init();
+        test_step_batch(root);
+        gpu::sync();
+        printf("%d checks, %d failed\n", g_checks, g_fails);
+        printf("ALL: %s\n", g_fails ? "FAIL" : "PASS");
+        return g_fails ? 1 : 0;
+    }
     if (graph_only) {
         gpu::init();
         test_cuda_graph(root);
@@ -1967,6 +2011,7 @@ int main(int argc, char** argv) {
         test_sched_lag(root);
         test_rank_order(root);
         test_cuda_graph(root);
+        test_step_batch(root);
         test_session(root);
         test_lookahead(root);
         test_wrong_model(root);

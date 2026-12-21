@@ -32,6 +32,8 @@ namespace nc {
 namespace gpu {
 struct GdpCore;       // src/gpu/gdp.h
 struct AttCore;       // src/gpu/attn.h
+struct Mat;           // src/gpu/linear.h
+struct SplitHead;     // src/gpu/linear.h
 }
 
 struct EngineOptions {
@@ -309,6 +311,13 @@ class Engine {
     // The whole logits row of the last step (downloaded now if step_cands kept it on the GPU), or nullptr if that step
     // computed no logits.
     const f32* fetch_logits();
+    // Phase 3.2: batched forward pass (1 <= B <= 4) for MTP speculative verification.
+    void step_batch(const int* tokens, int B, bool want_logits, bool cand_mode, f32 cand_delta,
+                    LogitCands* cands_out = nullptr, const f32** logits_out = nullptr);
+    const f32* fetch_logits_row(int b);
+    const gpu::Mat& output_mat() const;
+    const gpu::SplitHead* output_split() const;
+    gpu::dptr hidden_dev(int b = 0) const;
     int pos() const { return pos_; }
     // ---- sequence state for src/model/session.h. The model state of a sequence is exactly the GDP cores and the
     // attention cores of the blocks run (the three streams are rebuilt from the embedding at every step) plus pos().
