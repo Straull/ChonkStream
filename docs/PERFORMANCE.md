@@ -50,6 +50,11 @@ otherwise:
 - **One run at a time:** other development work used the machine between runs and waited for each run to end;
   23.3 to 25.1 GiB of RAM available at the start; the suite flags and leaves out a run during which other programs
   used more than one CPU core on average.
+- **Ingestion rows re-measured on 21 December 2026** (4K and 16K at 21 GiB, and the 17 GiB rows of
+  [Prompt ingestion](#prompt-ingestion) up to 64K): every recorded run started from a folder in which an earlier,
+  unrecorded run of the same command had already compiled the GPU kernels, so none includes that compile
+  ([why it matters](#prompt-ingestion)). The 21 GiB rows were run by hand with the suite's request-shape command (same
+  options), the 17 GiB rows by the suite.
 - Every run is one engine process; the model load (16.0 s at 21 GiB) is excluded from every rate. Cells are
   **median [min-max]** over the runs; GB = 10^9 bytes, `--ram-gb` and the machine's RAM and VRAM in GiB.
 - **Fresh installation** means the expert file already built and no usage file yet. Without the expert file the
@@ -223,29 +228,31 @@ Prompts of 150 tokens or more go through the layer-major pass inside the engine 
 its VRAM from the expert slab, uses the token engine's accumulation order (`--gemm-order mv`), one set of expert
 slots (`--ingest-sets 1`) and takes each expert from where it is (`--ingest-source tiers`: the slab in place, the RAM
 arena converted for the GPU, the SSD for the rest). Prompts are built from this repository's own source files by
-`bench\longctx.py`; learnt statistics.
+`bench\longctx.py`; learnt statistics. The 21 GiB and 17 GiB rows from 1K to 64K tokens were measured in processes
+started from a folder the engine had already run in, so they do not include the kernel compile of a first start from
+a new folder (see below); the 17 GiB rows up to 64K and the 4K and 16K rows at 21 GiB were measured on 21 December.
 
 | Prompt | Setting | Ingestion | Tokens/s | Time to first token | Generation right after | Runs | Source |
 |---:|---|---|---:|---:|---:|---|---|
-| 4,113 tokens | 21 GiB, 256 MB (1.0.1) | layer-major pass | 573.9 | 7.22 s | 60.89 tokens/s (128 tokens) | 1 | suite, request shape |
-| 16,394 tokens | 21 GiB, 256 MB (1.0.1) | layer-major pass | 1,205.0 | 13.66 s | 69.69 (512 tokens) | 1 | suite, request shape |
+| 4,113 tokens | 21 GiB, 256 MB (1.0.1) | layer-major pass | 594.5 [593.8-595.2] | 6.92 s [6.91-6.94] | 58.84 [57.11-60.58] tokens/s (128 tokens) | 2 | the suite's request-shape command |
+| 16,394 tokens | 21 GiB, 256 MB (1.0.1) | layer-major pass | 1,194.2 | 13.74 s | 68.82 (512 tokens) | 1 | the suite's request-shape command |
 | 66,066 tokens | 21 GiB, 256 MB (1.0.1) | layer-major pass | 1,272.5 | 51.97 s | 62.66 (256 tokens) | 1 | suite, request shape |
 | 258,924 tokens | 21 GiB, 256 MB (1.0.1) | layer-major pass, in two processes | 1,110 | 233.31 s of ingestion | 41.76 (64 tokens) | 1 | `nc run`, beside the suite |
 | 4,113 tokens | default settings (1.0.1) | layer-major pass | 620.6 | 6.68 s (13.52 s on the first run) | 59.79 (64 tokens) | 2 | `nc bench --ids-file` |
 | 16,394 tokens | default settings (1.0.1) | layer-major pass | 1,200.2 | 13.72 s | 56.55 (64 tokens) | 1 | `nc bench --ids-file` |
 | 66,066 tokens | default settings (1.0.1) | layer-major pass | 1,272.0 | 52.00 s | 55.38 (64 tokens) | 1 | `nc bench --ids-file` |
-| 1,020 tokens | 17 GiB (1.0) | layer-major pass | 198 | 5.20 s | 53.3 (64 tokens) | 3 | suite, long context |
-| 1,020 tokens | 17 GiB (1.0.1) | token steps (`--ingest steps`) | 60.1 | 16.98 s | 42.2 | 1 | suite |
-| 4,113 tokens | 17 GiB (1.0) | layer-major pass | 585 | 7.09 s | 52.8 (64 tokens) | 3 | suite |
-| 4,113 tokens | 17 GiB (1.0.1) | token steps | 64.4 | 63.91 s | 43.6 | 1 | suite |
-| 16,394 tokens | 17 GiB (1.0) | layer-major pass | 1,195 | 13.79 s | 50.8 (64 tokens) | 2 | suite |
-| 66,066 tokens | 17 GiB (1.0) | layer-major pass | 1,270 | 52.08 s | 53.3 (256 tokens) | 1 (two more: 52.1 s each) | suite, request shape |
+| 1,020 tokens | 17 GiB (1.0.1) | layer-major pass | 180.2 [179.1-180.4] | 5.67 s [5.66-5.70] | 50.81 (64 tokens) | 3 | suite, long context |
+| 1,020 tokens | 17 GiB (1.0.1) | token steps (`--ingest steps`) | 60.4 [59.7-61.1] | 16.89 s [16.69-17.10] | 42.13 | 5 | suite |
+| 4,113 tokens | 17 GiB (1.0.1) | layer-major pass | 540.5 [539.0-541.9] | 7.62 s [7.60-7.64] | 52.07 (64 tokens) | 2 | suite |
+| 4,113 tokens | 17 GiB (1.0.1) | token steps | 64.5 [64.3-64.8] | 63.80 s [63.46-64.01] | 43.69 | 4 | suite |
+| 16,394 tokens | 17 GiB (1.0.1) | layer-major pass | 1,130 [1,076-1,183] | 14.55 s [13.86-15.24] | 46.50 [42.16-50.84] (64 tokens) | 2 | suite |
+| 66,066 tokens | 17 GiB (1.0.1) | layer-major pass | 1,268.2 | 52.10 s | 54.84 (256 tokens) | 1 | suite, request shape |
 | 130,407 tokens | 17 GiB (1.0.1) | layer-major pass | 1,251 | 104.3 s | 39.2 (64 tokens) | 1 | `nc run`, beside the suite |
 | 258,924 tokens | 17 GiB (1.0) | layer-major pass, in two processes | 1,138 | 227.52 s of ingestion | 33.24 (64 tokens) | 1 | `nc run`, beside the suite |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/chart-ingestion-dark.svg">
-  <img alt="Prompt ingestion speed inside the engine against prompt length, logarithmic axis: at 21 GiB with a 256 MB VRAM reserve (1.0.1) 574 tokens/s at 4K, 1,205 at 16K, 1,273 at 64K, 1,110 at 256K (two processes); at 17 GiB (1.0; 128K: 1.0.1) 198 at 1K, 585 at 4K, 1,195 at 16K, 1,268 at 64K, 1,251 at 128K, 1,138 at 256K; token steps (1.0.1) 60.07 and 64.36 tokens/s" src="img/chart-ingestion-light.svg" width="100%">
+  <img alt="Prompt ingestion speed inside the engine against prompt length, logarithmic axis: at 21 GiB with a 256 MB VRAM reserve (1.0.1) 594 tokens/s at 4K, 1,194 at 16K, 1,273 at 64K, 1,110 at 256K (two processes); at 17 GiB (1.0.1; 256K: 1.0) 180 at 1K, 540 at 4K, 1,130 at 16K (1,076 to 1,183), 1,268 at 64K, 1,251 at 128K, 1,138 at 256K; token steps (1.0.1) 60.42 and 64.48 tokens/s" src="img/chart-ingestion-light.svg" width="100%">
 </picture>
 
 - **The 256K rows** were fed in two processes through a session file (the first half of the ids, saved, then loaded
@@ -259,22 +266,26 @@ arena converted for the GPU, the SSD for the rest). Prompts are built from this 
   before the pass, at least 2.18 GB during it. The pass shrank the expert slab from 2,784 to 896 (first 256K process)
   and 704 slots (second), and the slab grew back to 2,592 and 2,400 after it. The smallest free VRAM the engine saw
   was 0.28 to 0.51 GB; `nvidia-smi`, sampled every 0.7 s, never showed less than 955 MiB. No display or driver event.
-- **A first long prompt can take twice as long.** At default settings the first 4K prompt of a series took 13.24 and
-  13.52 s (two series), the next one 6.65 and 6.68 s. The warm-up token was normal (0.26 s), so this is not the
-  driver translating kernels; the extra time is on the host side of the pass (conversion of RAM-resident experts:
-  21.68 s of CPU time against 12.71 s). It was seen after runs with a smaller arena; the cause is not known. The 4K
-  and 64K prompts of the 21 GiB suite were normal. On a later morning the slowdown did not go away: every pass of 1K
-  to 16K tokens took 1.5 to 2.3 times its usual time (the 16K request at 21 GiB: 19.95 and 20.04 s), and the
-  suite's 4K request took 13.37 to 13.64 s to the first token in four processes, one run each (15.85 s in a fifth
-  one started with an empty kernel cache folder), against 7.22 s, with the same extra conversion time (21.3 to 21.5 s
-  of CPU time against 13.5 s) and this time a slow warm-up token (1.3 to 1.9 s against 0.35 s). Giving the engine a
-  kernel cache folder of its own (`CUDA_CACHE_PATH`), already filled by a previous run, did not change it: in every
-  process the driver wrote 64 new kernel entries to the cache, with the same sizes from one process to the next but
-  under new names, whatever the folder. The 128K and 256K passes of that morning took their usual time. The cause is
-  not known.
-- **Below 150 tokens** prompts are fed token by token. At 1,020 tokens the pass is already 3.2 times faster to the
-  first token than token steps (17 GiB, 1.0); the crossover itself was not measured on the final engine (the threshold
-  comes from development measurements of an earlier token path).
+- **A first start from a new folder compiles the kernels again.** The engine compiles its GPU kernels at run time
+  with NVIDIA's kernel compiler (NVRTC, the DLLs next to `nc.exe`), which keeps its own cache in the NVIDIA driver's
+  cache folder, and that cache depends on the folder `nc.exe` is started from (its working directory). The first
+  process started from a folder where the engine has never run compiles all its kernels again: about 8.6 s of CPU
+  time on the engine thread, about 1 s of it in the warm-up token at start-up and 6 to 7 s in the first long prompt
+  of that process. At 21 GiB the 4,113-token prompt took 13.4 to 13.6 s to the first token in such a process (warm-up
+  token 1.3 to 1.4 s) against 6.9 s from a folder already used (warm-up token 0.2 to 0.4 s). Later prompts of the same
+  process and later starts from the same folder do not pay it; generation speed and the generated tokens are the
+  same. `start.bat` and `start.ps1` start the engine from the installation folder, so they pay it once after
+  installation (with `-Console`, from the folder you run them from). If you start `nc.exe` by hand or from scripts,
+  always start it from the same folder. At default settings the first 4K prompt of a series took 13.24 and 13.52 s
+  and the next one 6.65 and 6.68 s, with a normal warm-up token (0.26 s); whether that was the same compile was not
+  checked.
+- **The 16K pass at 17 GiB** took 13.86 s in one run and 15.24 s in the other. During the slower run other programs
+  used more CPU time (9.3 against 6.6 CPU-seconds during the prompt) and the pass found fewer experts in VRAM (1,372
+  against 1,468; the expert slab had 2,464 slots before it instead of 2,528); the suite did not flag it (its
+  threshold is one core on average), so it is kept.
+- **Below 150 tokens** prompts are fed token by token. At 1,020 tokens the pass is already 3.0 times faster to the
+  first token than token steps (5.67 s against 16.89 s, 17 GiB, 1.0.1); the crossover itself was not measured on
+  the final engine (the threshold comes from development measurements of an earlier token path).
 - **At 4K the pass waits for the SSD** (17 GiB, 1.0): about 6,500 expert records (21.8 GB) are read for a 4K prompt
   and the pass waits 3.6 to 3.9 s for them. A quiet machine that has run the binary before: 6.99 to 7.13 s of
   ingestion (4 runs, fresh start). `--gemm-order seq` is 5 to 6 % faster there (6.59 to 6.75 s) but its results are
@@ -288,14 +299,15 @@ arena converted for the GPU, the SSD for the rest). Prompts are built from this 
   out before the pass takes 0.65 to 0.86 s instead of 0.03 s. From a fresh start: 13.24 s at 16K, 51.1 to 51.2 s at
   64K.
 - **Generation right after a long prompt is slower for the first tokens**, because the pass shrank the slab and the
-  attention caches took part of it: at 21 GiB, 60.89 tokens/s over the 128 tokens after 4K and 62.66 over 256 tokens
-  after 64K, against 72.46 after the short prompts (different texts, so only a rough comparison); at 17 GiB (1.0),
-  52.8 to 55.9 tokens/s over the first 64 to 128 tokens after a 1K to 4K prompt with learnt statistics, 33 to 41 from
-  a fresh start. The slab fills again as generation goes on (69.69 tokens/s over 512 tokens after 16K at 21 GiB).
+  attention caches took part of it: at 21 GiB, 58.84 tokens/s (57.11 and 60.58) over the 128 tokens after 4K and
+  62.66 over 256 tokens after 64K, against 72.46 after the short prompts (different texts, so only a rough
+  comparison); at 17 GiB, 50.81 and 52.07 tokens/s over the 64 tokens after a 1K and a 4K prompt with learnt
+  statistics (1.0.1), 33 to 41 from a fresh start (1.0). The slab fills again as generation goes on (68.82 tokens/s
+  over 512 tokens after 16K at 21 GiB).
 - **The first long prompt after a new build** took about 8 s longer at 4K in an emulation (17 GiB, 1.0): with the
   NVIDIA driver's kernel cache disabled for one process (`CUDA_CACHE_DISABLE=1`), 15.5 s instead of 7.0 s at 4K and a
-  warm-up token of 1.7 s instead of 0.3 to 0.5 s; the driver keeps the translated kernels in its cache, so later
-  prompts take the normal time. The real first run of a new build was not reproduced.
+  warm-up token of 1.7 s instead of 0.3 to 0.5 s; with the cache in use, later prompts take the normal time. The
+  real first run of a new build was not reproduced.
 
 ## Context length
 
@@ -391,13 +403,17 @@ about 0.2 ms per token.
   [above](#fresh-installation-learnt-statistics-and-new-topics).
 - **Context length** and the tokens right after a long prompt: see [Prompt ingestion](#prompt-ingestion) and
   [Context length](#context-length).
+- **The folder `nc.exe` is started from:** the first process started from a new folder compiles the GPU kernels
+  again, 6 to 7 s more on its first long prompt: see [Prompt ingestion](#prompt-ingestion).
 - **Variation between runs** of the same configuration is under 1 % in most rows above.
 
 ## Open points
 
 - One machine. No other GPU, CPU, amount of RAM or SSD was measured; thread placement was measured on one 8-core
   Zen 5 only (hybrid processors, processors with two core complexes and hyper-threading switched off are untested).
-- The first long prompt of a series sometimes takes twice the usual time (above); the cause is not known.
+- The first process started from a new folder compiles the GPU kernels again, which costs 6 to 7 s more on its first
+  long prompt (above). The slow first 4K prompt at default settings, with a normal warm-up token, was not traced to
+  it.
 - Generation right after a long prompt is slower for the first tokens (above); the slab refill is not tuned for it.
 - An explicit `--threads` above the number of usable logical CPUs is accepted without a warning and is much slower.
 - Not measured at the maximum configuration: the context and session scenarios, the 1K prompt and token steps, the
@@ -472,6 +488,12 @@ and `-GpuLockScript` (one GPU job at a time on the development machine), which c
   and the summary.
 - **Disturbed runs**: a run during which other programs used more than one CPU core on average (`-BusyCores`) is
   flagged and left out of the statistics, not repeated. Close everything you can before a measurement.
+- **The first run of a suite** includes the GPU kernel compile: the script starts every engine from the output
+  folder's `work\` folder, so the first engine of a new output folder compiles the kernels again (about 1 s more in
+  its warm-up token and 6 to 7 s more in its first long prompt; [Prompt ingestion](#prompt-ingestion)) and later
+  runs from that folder do not. The 21 GiB and 17 GiB ingestion figures above from 1K to 64K are later runs of their
+  suites, or runs made after an unrecorded run from the same folder. Do not compare the time to first token of a
+  suite's first run with that of a later run.
 - **Results**: the output folder holds every run's report and console output, `summary.md` (ending with a block for the
   README; `python -I bench\summarize.py <folder> --readme README.md` writes it in place, between the README's two
   marker comments) and `summary.json`; `python -I bench\plot.py <folder>\summary.json --out docs\img` draws the
@@ -508,6 +530,8 @@ dist\nc.exe run --prompt-file bench\prompts\code.txt --seed 1101 --effort high -
   fresh start, leave out the two copies and give `--usage` a path that does not exist yet. For default settings,
   leave out `--ram-gb` and `--vram-reserve-mb`.
 - Fix the arena (`--ram-gb`) so that runs are comparable; the default arena depends on what else is running.
+- Start every run from the same folder (here the repository root), and do not time the first run from a new folder:
+  it compiles the GPU kernels again ([Prompt ingestion](#prompt-ingestion)).
 - Give every run the same starting usage file (a copy): every run updates the file it is given.
 - Read `generation: ... tokens/s` at the end of the output, or `gen_tps` and `misses_per_token` in the JSON report
   ([what they measure](#what-the-figures-measure)); its `foreign_other_cpu_s` (CPU time used by other programs during

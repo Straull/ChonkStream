@@ -222,8 +222,8 @@ default `--ingest auto`, a prompt whose part before its last token has at least 
 
 `nc check`, `nc logits` and `nc score` feed token by token by default (`nc logits --ingest pass` sends the rows
 before `--from` through the pass). The threshold of 150 tokens was chosen during development, from measurements of the pass against an earlier token path;
-on the release engine a 1,020-token prompt reaches its first token 3.2 times sooner through the pass (5.2 s against
-16.4 s), and the crossover was not measured again.
+on the release engine a 1,020-token prompt reaches its first token 3.0 times sooner through the pass (5.7 s against
+16.9 s), and the crossover was not measured again.
 
 - **Memory.** Before it runs, the pass checks that the RAM available, minus the host memory it plans, stays at or
   above `--ingest-keep-gb` (1.5 GB). With the default arena (available RAM minus 3 GB) this holds on a quiet machine
@@ -236,8 +236,12 @@ on the release engine a 1,020-token prompt reaches its first token 3.2 times soo
 - **Cancelling.** The pass checks for cancellation before every block. In the server, a client that disconnects
   during the ingestion cancels it; the conversation state is then reset, so the next request ingests its whole
   prompt again. From the command line, Ctrl+C stops the process.
-- **First use.** The first long prompt after a new build takes about 8 s more at 4K: the NVIDIA driver translates
-  the pass's GPU kernels once and keeps them in its cache.
+- **First start from a new folder.** The GPU kernels are compiled at run time, and the compiler's cache depends on
+  the folder `nc.exe` is started from. The first process started from a new folder compiles them again: about 1 s
+  more at start-up and 6 to 7 s more on its first long prompt (4K: about 13.5 s instead of 6.9 s to the first
+  token). Later prompts of that process and later starts from the same folder are not affected, so start `nc.exe`
+  from the same folder every time (`start.bat` and `start.ps1` start it from the installation folder; with
+  `-Console`, from the folder they are run from).
 - **Right after a long prompt** the first generated tokens are slower: the pass borrowed the expert slab's VRAM and
   the slab fills again as generation goes on ([PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion)).
 

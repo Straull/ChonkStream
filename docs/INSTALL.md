@@ -131,7 +131,8 @@ Then your browser opens the chat page. Type a message and press Enter.
   memory next time (`usage.bin` next to `nc.exe`). On the development PC, with a 21 GiB arena and a 256 MB VRAM
   reserve, generation ran at 62.16 tokens/s on ten new prompts from a fresh installation and 69.87 once the engine had
   learnt from eight short conversations; at default settings 71.39 over the four benchmark prompts. The first long
-  prompt after a new build can take about 8 seconds more, once.
+  prompt after installation takes 6 to 7 seconds more, once: the engine compiles its GPU kernels the first time it
+  is started from a folder, and `start.bat` always starts it from the installation folder.
 - To check the whole installation without the browser, run `.\start.bat -SelfTest`: it starts the engine, sends a
   short question and a cancelled one through the chat page's address, prints `PASS` or `FAIL` for each, and stops.
 

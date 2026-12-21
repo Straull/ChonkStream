@@ -302,6 +302,13 @@ Other things that change the numbers without being visible in a report:
 - **Laptop power settings and thermal limits.** Use the mains and a performance power plan; the plan's name is
   recorded in `env.json`.
 - **The file cache and a reboot.** See section 6: only the model load time is affected.
+- **The first run of a results folder.** The engine compiles its GPU kernels at run time, and the compiler's cache
+  depends on the folder the engine is started from. The script starts every engine from the results folder's
+  `work/`, so in a new results folder the first run compiles the kernels again: about 1 s more in its model load (the
+  warm-up token) and 6 to 7 s more in its first long prompt (4,113 tokens: about 13.5 s instead of 6.9 s to the first
+  token). Later runs of the same folder do not pay it, and generation speed is not affected. The 1K to 64K ingestion
+  figures at 21 and 17 GiB in `docs/PERFORMANCE.md` are later runs of their suites, or runs made after an unrecorded
+  run from the same folder. Do not compare the time to first token of a suite's first run with that of a later run.
 - **The usage file.** Runs that start without usage statistics are slower at first. Compare numbers only between
   runs with the same `usage_start` (written in the summary) and the same start.
 - **A different engine build or prompt.** The summary records the SHA-256 of the engine binary, of each prompt

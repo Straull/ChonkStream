@@ -195,9 +195,12 @@ equal segments.
 - **Cancelling.** The pass checks for cancellation before every block. The server cancels it when the client
   disconnects; the sequence is then reset (its state would be incomplete), so the next request starts from an empty
   conversation and ingests its whole prompt.
-- **First use.** The GPU kernels are compiled by NVRTC to PTX at start-up; the NVIDIA driver translates the PTX to
-  machine code when a kernel is first loaded and keeps the result in its cache. The first long prompt after a new
-  build therefore takes about 8 s more at 4K, once.
+- **First use.** The GPU kernels are compiled by NVRTC to PTX when they are first needed (during loading, in the
+  warm-up token and in the first pass); the NVIDIA driver translates the PTX to machine code and keeps the result in
+  its cache. NVRTC keeps its own cache in the same folder, and its entries depend on the working directory of the
+  process, so the first process started from a new folder compiles every kernel again: about 8.6 s of CPU time on
+  the engine thread, about 1 s at start-up and 6 to 7 s in the first long prompt. Later prompts of that process and
+  later starts from the same folder find the kernels in the cache.
 
 ## Start-up checks and live statistics
 

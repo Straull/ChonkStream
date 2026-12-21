@@ -85,13 +85,13 @@ The file is probably UTF-16 (what `>` writes in Windows PowerShell 5.1). Save it
 **The first tokens are slow.**
 Expected in four cases: the very first conversations (no usage file yet); the start of any conversation on a new
 topic (more misses until the placement follows it); a long prompt (ingestion time, then a few slower tokens while
-the expert slab fills again); and the first long prompt after a new build (about 8 s more at 4K, once, while the
-NVIDIA driver translates the GPU kernels). A first long prompt has also taken twice the usual time without a new
-build (4,113 tokens: 13.24 to 13.52 s instead of 6.65 to 6.70 s, the extra time on the host side of the pass), seen
-three times after runs with a smaller arena; the next prompt took the normal time. On one later morning it lasted
-instead: every prompt of 1K to 16K tokens took 1.5 to 2.3 times the usual time, process after process, and a kernel
-cache folder of the engine's own (`CUDA_CACHE_PATH`) did not help. The cause is not known. Figures:
-[PERFORMANCE.md](PERFORMANCE.md#fresh-installation-learnt-statistics-and-new-topics).
+the expert slab fills again); and the first start of `nc.exe` from a folder it has never been started from. The
+kernel compiler's cache depends on that folder, so such a start compiles the GPU kernels again: about 1 s more at
+start-up and 6 to 7 s more on the first long prompt of that process (4,113 tokens: about 13.5 s instead of 6.9 s to
+the first token). Later prompts of the same process and later starts from the same folder are not affected.
+`start.bat` and `start.ps1` start the engine from the installation folder, so they pay it once after installation;
+if you start `nc.exe` by hand or from a script and every first long prompt is slow, start it from the same folder
+every time. Figures: [PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion).
 
 **A long prompt is very slow (minutes instead of seconds), and a line `warning: N prompt tokens fed token by token
 (much slower): too little RAM for the ingestion pass (...)` appears.**

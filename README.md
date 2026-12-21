@@ -52,7 +52,7 @@ is slower, as experts are then read from the checkpoint files; not measured). **
 | Generation, four prompts x 3 runs | **72.46 tokens/s** (66.26 to 78.27) | **71.39** (65.87 to 77.40) | code / French / story / maths: 67.42 / 72.45 / 78.16 / 72.47 at the maximum, 66.26 / 71.11 / 77.09 / 71.68 at default |
 | Time between generated tokens | median 13.16 ms, 99th percentile 23.41 ms | 13.38 / 23.61 ms | same 12 runs |
 | Time to first token, short prompt | 1.33 s (0.92 to 1.93) | 1.34 s (0.92 to 2.10) | 77 to 132 prompt tokens |
-| Long prompt, time to first token | 7.22 s for 4,113 tokens, 13.66 s for 16,394, 51.97 s for 66,066 | 6.68 s (13.52 s on a first run), 13.72 s, 52.00 s | layer-major pass inside the engine (574, 1,205 and 1,273 tokens/s at the maximum); single runs, two at default 4K |
+| Long prompt, time to first token | 6.92 s for 4,113 tokens (6.91 and 6.94), 13.74 s for 16,394, 51.97 s for 66,066 | 6.68 s (13.52 s on a first run), 13.72 s, 52.00 s | layer-major pass inside the engine (594, 1,194 and 1,273 tokens/s at the maximum); two runs at 4K, otherwise single runs; a first start from a new folder adds 6 to 7 s ([why](docs/PERFORMANCE.md#prompt-ingestion)) |
 | Ten prompts the statistics never saw | 69.87 (64.93 to 76.55); fresh installation 62.16 (51.24 to 64.22) | not measured | 1 run per prompt and start |
 | Expert lookups without a demand read | 98.69 % (3.66 SSD misses per token) | 98.66 % (3.78) | the generation runs above |
 | Other arenas, prompt `code` | 69.81 at 22.5 GiB, against 67.42 at 21 | 66.26 | 3 runs per point. Smaller arenas, 1024 MB reserve: 58.18 at 17 GiB, 46.16 at 12, 30.92 at 6 |
@@ -136,10 +136,12 @@ AVX-512 or AVX2 at start-up; to build the all-AVX-512 Zen 5 reference binary (or
 `$env:NC_MARCH = 'znver5'` (or `'native'`) and add `-Rebuild` to `.\start.bat`.
 
 **First-use costs.** The first conversations are slower while the engine learns which experts you use (62.16 against
-69.87 tokens/s on ten new prompts at the maximum configuration above; keep `usage.bin`). The first long prompt after a
-build can take about 8 s more, once (the driver translates the ingestion kernels and keeps them in its cache), and the
-first long prompt of a series has sometimes taken twice the usual time for a reason not yet found
-([open points](docs/PERFORMANCE.md)).
+69.87 tokens/s on ten new prompts at the maximum configuration above; keep `usage.bin`). The first time `nc.exe` is
+started from a folder it compiles its GPU kernels again: about 1 s more at start-up and 6 to 7 s more on the first
+long prompt (4K: about 13.5 s instead of 6.9 s to the first token); later prompts and later starts from the same
+folder are not affected. `start.bat` and `start.ps1` start it from the installation folder, so this happens once
+after installation; if you start `nc.exe` yourself, always start it from the same folder
+([details](docs/PERFORMANCE.md#prompt-ingestion)).
 
 ## Using it
 
