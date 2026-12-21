@@ -407,3 +407,57 @@ Modèle conservateur baseline (`T_1 = 13,54 ms`, `T_cpu+ssd = 5,27 ms`, `T_dense
   - Lot 1.3 bisection `--cpu-early off` vs `on` : `off` régresse de **−0,83 %** (`70,29 → 69,71 tok/s`, `p50/p99 13,59/23,20 → 14,73/25,73 ms`) → conservé par défaut à `on`.
   - Lot 1.4 (`src/gpu/expert.cpp` : `YR2=8` + zero-skip élément par élément) : régression d'environ **−2 %** sur les 6 premiers runs (divergence warp / occupation réduite), reverté.
 - **Tests validés** : `build.ps1 check -Jobs 8` (**11/11 PASS**, `t_engine` 168/168), `t_canon` (102/102 bit-exact), `t_cpuexp` (0 mismatch / 203 vecteurs vs `canon`, real experts PASS), `t_tier --no-perf` (`ALL: PASS`), `t_ingest` (`ALL: PASS`), `t_prefill` (244/244 PASS).
+
+---
+
+## Annexe C — Résultats Phase 2 (Optimisations structurelles B=1, 100 % bit-identiques)
+
+*(Mesures A/B appariées à **`-RamGb 21 -RamMarginGb 1.5 --vram-reserve-mb 256`** avec `usage_warm.bin` (`vs-pote-21gb-coldwarm\work\usage_warm.bin`) et `data\experts.ncx`, sur RTX 5070 Ti + Ryzen 7 9800X3D + Samsung 990 PRO. Tous les 4 hashs déterministes sont strictement identiques à la baseline sur l'ensemble des runs : `code=9e07a74059013670`, `fr=4d255390b10585ee`, `story=7539f18f5f09271c`, `math=b977da110b2a9deb`. Binaire final sauvegardé dans `build\ab\p2-final\`.)*
+
+### C.1 Détail par jalon à 21 GiB (`gen`, 256 tokens, 1 rép. / 4 runs propres par côté)
+
+| Jalon | Commit | Comparaison | `code` | `fr` | `story` | `math` | **Médiane** | **Δ** | `p50 / p99` (ms) | `gpu_q` | `sync_a` | `rt+la` | `cpu_exp` | `logits` | `lnch` | Hashs |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 2.1 CUDA Graphs (`--cuda-graph`) | `3bb9a0e` | `off → on` | 70,27 → 72,15 | 75,59 → 75,90 | 80,57 → 82,27 | 75,63 → 77,59 | 75,61 → **76,75** | **+1,51 %** | 12,75/20,12 → 12,07/18,52 | 2,03 → **0,55** | 3,75 → 4,80 | 0,46 → 0,46 | 4,65 → 4,86 | 2,11 → 2,14 | 454 → **85** | 4/4 OK |
+| 2.2 Split-p12 head (`--head-split`) | `96e9574` | `off → on` | 71,89 → 75,12 | 75,48 → 80,65 | 82,36 → 86,15 | 77,11 → 80,50 | 76,30 → **80,58** | **+5,61 %** | 12,65/20,06 → 11,94/19,68 | 0,53 → 0,53 | 4,95 → 4,80 | 0,45 → 0,45 | 4,76 → 4,73 | 2,14 → **1,66** | 85 → 85 | 4/4 OK |
+| 2.3a L3 Warm `W1+W2`, `p=12` | *(testé)* | `off → on` | 74,75 → 74,84 | 80,46 → 77,67 | 86,13 → 83,85 | 80,20 → 78,73 | 80,33 → 78,20 | **−2,65 %** | 12,00/19,52 → 12,31/19,46 | 0,53 → 0,57 | 4,79 → 5,99 | 0,45 → 0,67 | 4,80 → **3,46** | 1,66 → 1,73 | 85 → 85 | 4/4 OK |
+| 2.3b L3 Warm `W1-only`, `p=8` | `0d39011` | `off → on` | 74,75 → 74,21 | 80,46 → 79,76 | 86,13 → 83,70 | 80,20 → 79,59 | 80,33 → 79,67 | **−0,82 %** | 12,00/19,52 → 12,12/19,54 | 0,53 → 0,54 | 4,79 → 5,59 | 0,45 → 0,64 | 4,80 → **3,82** | 1,66 → 1,69 | 85 → 85 | 4/4 OK |
+
+### C.2 Gate final Phase 2 à 21 GiB — 3 répétitions (`p1-final-21gb` → `p2-final-21gb`, 12/12 runs propres par côté)
+
+| Prompt | `p1-final` (tok/s) | `p2-final` (tok/s) | **Δ** | `tot` (ms) | `gpu_q` | `sync_a` | `rt+la` | `cpu_exp` | `logits` | `miss` | `lnch` | Hash |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `code` | 70,91 | **74,80** | **+5,49 %** | 14,10 → 13,36 | 2,01 → 0,54 | 3,56 → 4,66 | 0,60 → 0,60 | 5,68 → 5,72 | 2,10 → 1,63 | 4,5 → 4,5 | 456 → 85 | `9e07a74059013670` OK |
+| `fr` | 75,70 | **80,24** | **+6,00 %** | 13,20 → 12,45 | 1,98 → 0,53 | 3,61 → 4,72 | 0,44 → 0,44 | 4,78 → 4,81 | 2,13 → 1,69 | 2,9 → 2,9 | 453 → 85 | `4d255390b10585ee` OK |
+| `story` | 80,26 | **85,59** | **+6,64 %** | 12,45 → 11,68 | 1,85 → 0,48 | 4,74 → 5,75 | 0,31 → 0,32 | 3,19 → 3,22 | 2,15 → 1,68 | 1,7 → 1,7 | 453 → 85 | `7539f18f5f09271c` OK |
+| `math` | 75,66 | **79,96** | **+5,68 %** | 13,21 → 12,50 | 1,96 → 0,53 | 3,81 → 4,90 | 0,46 → 0,47 | 4,72 → 4,81 | 2,10 → 1,63 | 3,1 → 3,1 | 454 → 85 | `b977da110b2a9deb` OK |
+| **Médiane** | **75,69** | **80,04** | **+5,74 %** | **13,21 → 12,49** | **1,97 → 0,53** | **3,72 → 4,82** | **0,45 → 0,45** | **4,75 → 4,81** | **2,11 → 1,66** | **2,9 → 3,0** | **453 → 85** | **4/4 OK (24/24)** |
+
+- `p50 / p99` : **`12,73 / 20,25 ms` → `12,04 / 19,75 ms`**.
+- **Gain cumulé indicatif** : Phase 1 (+3,08 % à 19 GiB) × Phase 2 (+5,74 % à 21 GiB) ≈ **+9,0 %** (capacités d'arène distinctes).
+
+### C.3 Décisions & tests Phase 2
+- **2.1 (`--cuda-graph on`)** : activé par défaut (`launches −81,2 %`, `gpu_q −1,44 ms/tok`).
+- **2.2 (`--head-split on`)** : activé par défaut (`logits −0,45 ms/tok`, `2,11 → 1,66 ms`, bit-exact).
+- **2.3 (`--l3-warm off`)** : le pré-chauffage L3 réduit réellement `cpu_exp` de **−0,98 ms/tok** (`W1-only`, `p=8`) à **−1,34 ms/tok** (`W1+W2`, `p=12`), prouvant l'effet du 3D V-Cache. Mais en `B=1` à 21 GiB, `sync_a` absorbe presque tout le gain (GPU limitant) et le lookahead forcé coûte `+0,13 ms` (`la`) + `+0,05–0,08 ms` (`rt`) + `+0,03–0,07 ms` (`logits`). Conservé en option **`--l3-warm on|off` (défaut `off`, `W1-only`, `p_warm=8`)** pour zéro régression en `B=1` et réévaluation sous `B=2..4` (Phase 3).
+- **Tests validés** :
+  - `build.ps1 check -Jobs 8` : **11/11 PASS** (`t_engine` **172/172**, `t_stream` 3 129/3 129, `t_attn` PASS).
+  - `t_linear.exe --no-bench` : **ALL: PASS** (`split_head` bit-exact inclus).
+  - `t_cpuexp.exe` : **ALL: PASS**.
+  - `t_tier.exe --ckpt D:\models\nano --xf d:\mistral\data\experts.ncx --no-perf` : tous les tests de justesse PASS ; seule une flakiness de compteur dans `X11 (demote ram)` (`issued_busy == 0` sur 18 promotions, `max rel err 2,62e-07`, `X11 (demote ssd)` PASS 2/3 runs — la RTX 5070 Ti termine les 24 filler kernels avant l'émission de `promote_async`).
+
+### C.4 Projection MTP `S_d` réactualisée post-Phase 2 (avant d'ouvrir la Phase 3)
+
+Formule identique à l'Annexe A (`C_verify(d+1) = T_dense(d+1) + T_cpu · U(d+1)/U(1)`, `C_catchup = 0,42 · (G_d − 1)`), avec `T_1 = 12,49 ms` et `T_dense(2/3/4) = 8,25 / 8,65 / 9,25 ms` (−1,05 ms vs Annexe A) :
+
+| Hypothèse `T_cpu` | Draft head | `S_1` (`B=2`) | `S_2` (`B=3`) | `S_3` (`B=4`) | `code` *(d=2)* | `fr` *(d=1)* | Verdict (`>= 1,15×`) |
+|---|---|---:|---:|---:|---:|---:|---|
+| Post-Phase 2 (`4,81 ms`, L3 `off`) | `full` BF16 | 1,084× | 0,991× | 0,890× | 1,159× | 1,021× | NO-GO |
+| Post-Phase 2 (`4,81 ms`, L3 `off`) | `full` p12 | 1,111× | 1,030× | 0,933× | 1,205× | 1,047× | NO-GO |
+| Post-Phase 2 (`4,81 ms`, L3 `off`) | `split` p1 | 1,142× | 1,075× | 0,984× | 1,257× | 1,076× | NO-GO |
+| Post-Phase 2 (`4,81 ms`, L3 `off`) | **`int4`** | **1,172×** | 1,120× | 1,035× | **1,309×** | 1,104× | **GO** |
+| Post-Phase 2 (`4,81 ms`, L3 `off`) | **`short64k`** | **1,200×** | **1,164×** | 1,086× | **1,359×** | 1,130× | **GO** |
+| Sensibilité L3 `W1` (`3,82 ms`) | `int4` | **1,294×** | **1,247×** | **1,158×** | **1,457×** | **1,219×** | **GO** |
+| Sensibilité L3 `W1` (`3,82 ms`) | **`short64k`** | **1,328×** | **1,301×** | **1,221×** | **1,519×** | **1,251×** | **GO** |
+
+*(Confirmation du GO Phase 3 avec draft head rapide `short64k` ou `int4`, profondeur par défaut `K = 1`. Réévaluer `--l3-warm on` dès que `CpuGroup` `B = 2..4` est opérationnel.)*
