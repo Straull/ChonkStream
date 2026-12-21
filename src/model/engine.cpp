@@ -343,6 +343,7 @@ struct Engine::Impl {
     bool h2_own_scr = false;
     int h2_cap2 = 0;                   // rows the two-pass selection may hold (more: full pass)
     std::vector<std::pair<u32, u32>> h2_pairs;
+    dptr hd_u = 0;                     // measurement only (Engine::set_head_dummy): bounds + partial maxima
     std::vector<u32> h_cand;
     std::vector<int> cand_id;
     std::vector<f32> cand_val;
@@ -1454,6 +1455,8 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 if (!early) prov_->start_y(r_lat, yrow);
                 if (la_on) lookahead_host(b);
                 const auto q0 = now();
+                if (hd_left_ > 0 && prov_->pending_misses() > 0)
+                    for (int i = 0; i < hd_q_ && hd_left_ > 0; i++, hd_gate_++) { hd_left_--; gpu::head2_coarse_piece(m.h2, m.h, m.hd_u, m.hd_u + 4 * (dptr)c.vocab, hd_left_ % 8, 8); }
                 const u32 g = ++m.bseq;
                 if (g == 0x7FFFFFFFu) m.bseq = 0;               // 2 g + 1 must not wrap
                 if (gp) gpu::record(m.gap_ev[(size_t)ord].b);
@@ -1643,6 +1646,11 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     const f32* result = nullptr;
     gap_r();
     if (want_logits) {
+        if (hd_p_ > 0 && h2_on_ && ++hd_tok_ % hd_n_ == 0) {      // measurement only
+            if (!m.hd_u) m.hd_u = gpu::alloc(4 * (size_t)c.vocab + gpu::head2_scratch_bytes(c.vocab, 1));
+            for (; hd_left_ > 0; hd_tail_++) { hd_left_--; gpu::head2_coarse_piece(m.h2, m.h, m.hd_u, m.hd_u + 4 * (dptr)c.vocab, hd_left_ % 8, 8); }
+            hd_left_ = hd_p_;
+        }
         h2_partial_ = false;
         bool h2_done = false;
         // after a step whose two-pass work was wasted (selection over capacity or void, or more candidates than cand_cap:
@@ -1673,6 +1681,15 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 logits_state_ = 2;
                 h2_partial_ = true;           // the device row holds the coarse bounds, not the logits
                 h2_done = true;
+                static FILE* hdump = [] { const char* e = getenv("NC_HDUMP"); return e ? fopen(e, "wb") : nullptr; }();
+                if (hdump) {              // measurement only: {position, token fed, final hidden state}
+                    std::vector<f32> hv((size_t)c.dim);
+                    gpu::download(hv.data(), m.h, hv.size() * 4);
+                    const int hd[2] = {pos_, token};
+                    fwrite(hd, 4, 2, hdump);
+                    fwrite(hv.data(), 4, hv.size(), hdump);
+                    fflush(hdump);
+                }
                 if (total <= (u32)opt_.cand_cap) {
                     if (total > (u32)first)
                         gpu::download(m.h_cand.data() + 4 + 2 * (size_t)first, m.cand_out + 16 + 8 * (dptr)first, 8 * ((size_t)total - (size_t)first));

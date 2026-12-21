@@ -62,9 +62,16 @@ void   head2_release(Head2Mat& m);
 size_t head2_scratch_bytes(int rows, int cap2);
 void   head2_full(const Head2Mat& m, dptr x, dptr y);
 void   head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, int cap2, dptr out, int cap);
+// Steps 2-5 of head2_select after any first pass: U = the values to select on (upper bounds for a certified result),
+// part[np] = the first pass's partial maxima (key = order-preserving value << 32 | ~row). window > 0: the threshold is
+// the largest key's value - window instead of (exact logit of that row) + delta: a ranking without proof.
+void   head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr part, int np, dptr scratch, int cap2, dptr out, int cap);
 // the bound constants for a row structure (cols / 32 blocks, at most max_exc exceptions per row); exposed for tests
 void   head2_constants(int cols, int max_exc, float* k1, float* k2, float* kabs, float* bmax);
 // TEST ONLY: the coarse value a_r and bound B_r of every row (2 * rows floats at ab: a then B), one launch
 void   head2_coarse_debug(const Head2Mat& m, dptr x, dptr ab);
+// MEASUREMENT ONLY: the coarse pass over piece i of n (whole thread blocks) of the rows, one launch; U: rows floats,
+// part: head2_scratch_bytes(rows, 1) bytes are enough
+void   head2_coarse_piece(const Head2Mat& m, dptr x, dptr U, dptr part, int i, int n);
 
 } // namespace nc::gpu

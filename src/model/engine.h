@@ -504,6 +504,11 @@ class Engine {
     void set_bell_limit_us(int us);                      // EngineOptions::bell_limit_us (1 .. 100000)
     void set_bell_fault(int mode, double ms, int every);   // EngineOptions::bell_fault* (tests)
     void set_bell_one_submit(bool on) { opt_.bell_one_submit = on; }
+    // MEASUREMENT ONLY (abbench --head-dummy P:Q[:N]): every N tokens (4) a second coarse head pass of P pieces of 1/8, at
+    // most Q of them in front of each doorbell gate that waits for an SSD read, the rest at the end of the window
+    void set_head_dummy(int pieces, int per_gate, int every) { hd_p_ = pieces; hd_q_ = per_gate; hd_n_ = every < 1 ? 4 : every; hd_left_ = 0; hd_tok_ = 0; hd_gate_ = hd_tail_ = 0; }
+    u64 hd_gate_ = 0, hd_tail_ = 0;      // pieces queued in front of gates / at the end of a window
+    int hd_p_ = 0, hd_q_ = 0, hd_n_ = 4, hd_left_ = 0, hd_tok_ = 0;
     void set_bell_blocks(int which) { if (which < 0 || which > 2) die("engine: bell_blocks = %d (0, 1, 2)", which); opt_.bell_blocks = which; }
     void set_gap_probe(bool on);
     // P of the routing lookahead (depth 1), 1 .. the P the engine was built with (its buffers); 0 is not allowed here:

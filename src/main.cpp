@@ -2277,7 +2277,7 @@ struct AbRun {
     u64 launches = 0;
     u64 steps = 0;
 };
-const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
+const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "head-dummy", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
                                   "threads", "thread-placement"};
 std::string trim(const std::string& s) {
@@ -2459,6 +2459,12 @@ static int cmd_abbench(const Args& a_in) {
             if (v != "all" && v != "nomiss" && v != "miss") die("--configs: --bell-blocks must be all, nomiss or miss");
             E.set_bell_blocks(v == "all" ? 0 : v == "nomiss" ? 1 : 2);
         } else E.set_bell_blocks(eo0.bell_blocks);
+        {
+            int dp = 0, dq = 0, dn = 4;           // measurement only
+            if (c.has("head-dummy") && sscanf(c.str("head-dummy").c_str(), "%d:%d:%d", &dp, &dq, &dn) < 2) die("--configs: --head-dummy P:Q[:N]");
+            fprintf(stderr, "head-dummy before: %llu pieces at gates, %llu at window ends\n", (unsigned long long)E.hd_gate_, (unsigned long long)E.hd_tail_);
+            E.set_head_dummy(dp, dq, dn);
+        }
         E.set_early_cpu(onoff("early-cpu", eo0.early_cpu));
         g_gpu_sample = onoff("gpu-sample", gs0);
         if (c.has("lookahead")) {

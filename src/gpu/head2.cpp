@@ -240,6 +240,20 @@ extern "C" __global__ void h2t(const unsigned char* __restrict__ HP, const unsig
     }
 }
 
+// threshold for an uncertified ranking (head2_tail with window > 0): the largest key minus the window
+extern "C" __global__ void h2w(const u64* __restrict__ part2, int n2, float window, Scal* __restrict__ sc) {
+    __shared__ u64 sh[33];
+    u64 key = 0;
+    for (int i = threadIdx.x; i < n2; i += blockDim.x) key = part2[i] > key ? part2[i] : key;
+    key = blockmax64(key, sh);
+    if (threadIdx.x == 0) {
+        const float um = ukey((u32)(key >> 32));
+        sc->flag = fabsf(um) <= 3.0e38f ? 0u : 1u;
+        sc->count = 0u;
+        sc->thr = (double)um - (double)window;
+    }
+}
+
 // selection: every row with U >= thr appends its index to the pair list (order of the atomics)
 extern "C" __global__ void h2s(const float* __restrict__ U, int rows, Scal* __restrict__ sc, u32* __restrict__ pairs, int cap) {
     if (sc->flag) return;
@@ -312,7 +326,7 @@ extern "C" __global__ void h2k(const Scal* __restrict__ sc, const u32* __restric
 }
 )KS";
 
-Fn g_h2f, g_h2c, g_h2r, g_h2t, g_h2s, g_h2g, g_h2k;
+Fn g_h2f, g_h2c, g_h2r, g_h2t, g_h2s, g_h2g, g_h2k, g_h2w;
 void h2_init() {
     if (g_h2f) return;
     Module* m = compile("head2", H2_SRC);
@@ -323,6 +337,7 @@ void h2_init() {
     g_h2s = function(m, "h2s");
     g_h2g = function(m, "h2g");
     g_h2k = function(m, "h2k");
+    g_h2w = function(m, "h2w");
 }
 const int kRedBlocks = 64;     // partial-maximum blocks of h2r
 const int kGatherBlocks = 1024; // persistent blocks of the re-scoring
@@ -489,20 +504,41 @@ void head2_coarse_debug(const Head2Mat& m, dptr x, dptr ab) {
     release(scr);
 }
 
+void head2_coarse_piece(const Head2Mat& m, dptr x, dptr U, dptr part, int i, int n) {
+    check_x(m, x, "head2_coarse_piece");
+    if (n < 1 || i < 0 || i >= n) die("head2_coarse_piece: piece %d of %d", i, n);
+    h2_init();
+    const size_t R = (size_t)coarse_rows(), nb = part_count(m.rows);
+    const size_t b0 = nb * (size_t)i / (size_t)n, b1 = nb * (size_t)(i + 1) / (size_t)n, r0 = b0 * R, r1 = std::min((size_t)m.rows, b1 * R);
+    if (r1 <= r0) return;
+    Head2Mat p = m;                         // a view of the rows [r0, r1): the exception offsets are absolute
+    p.rows = (int)(r1 - r0);
+    p.H = m.H + r0 * m.hb;
+    p.tab = m.tab + 4 * (dptr)r0;
+    coarse(p, x, U + 4 * (dptr)r0, part + 8 * (dptr)b0, 0);
+}
+
 void head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, int cap2, dptr out, int cap) {
     check_x(m, x, "head2_select");
     if (!U || !scratch || !out) die("head2_select: null pointer");
     if (cap < 1 || cap2 < 1) die("head2_select: cap = %d, cap2 = %d", cap, cap2);
     if (!(delta <= 0.0f) || !std::isfinite(delta)) die("head2_select: delta = %g must be finite and <= 0", (double)delta);
     h2_init();
-    dptr sc = scratch, part2 = scratch + 64, part = part2 + 8 * (dptr)kRedBlocks, list = part + 8 * (dptr)part_count(m.rows);
+    const dptr part = scratch + 64 + 8 * (dptr)kRedBlocks;
     coarse(m, x, U, part, 0);
-    int np = (int)part_count(m.rows), per = (np + kRedBlocks - 1) / kRedBlocks;
+    head2_tail(m, x, delta, 0.0f, U, part, (int)part_count(m.rows), scratch, cap2, out, cap);
+}
+
+void head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr part, int np, dptr scratch, int cap2, dptr out, int cap) {
+    h2_init();
+    dptr sc = scratch, part2 = scratch + 64, list = part2 + 8 * (dptr)kRedBlocks + 8 * (dptr)part_count(m.rows);
+    int per = (np + kRedBlocks - 1) / kRedBlocks;
     launch1(g_h2r, (u32)kRedBlocks, 256, part, np, per, part2);
     dptr H = m.H, L = m.L, XP = m.n_exc ? m.tab : 0, XE = m.ent;
     int nb = m.cols / 32, hb = (int)m.hb, lb = (int)m.lb, n2 = kRedBlocks, rows = m.rows;
     const u32 T = (u32)threads_for(m.cols);
-    {
+    if (window > 0.0f) launch1(g_h2w, 1, 64, part2, n2, window, sc);
+    else {
         void* args[] = {&H, &L, &XP, &XE, &x, &part2, &n2, &nb, &hb, &lb, &delta, &sc};
         launch(g_h2t, 1, 1, 1, T, 1, 1, 0, args);
     }
