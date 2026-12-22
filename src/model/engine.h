@@ -156,7 +156,7 @@ struct EngineOptions {
     // check every two-pass step against the full pass (die() on any difference): the re-scored logits bit for bit, the
     // maximum, and that every row the candidate rule keeps on the full row was selected. Slower (one more full pass).
     bool head2_verify = false;
-    // ---- draft head (src/gpu/headdraft.h, src/model/draftgen.h, docs/next/head.md). Allocates what step_draft and the
+    // ---- draft head (src/gpu/headdraft.h, src/model/draftgen.h, docs/HOW-IT-WORKS.md). Allocates what step_draft and the
     // certified pass for four states need next to the two-pass head (about 165 MB of VRAM: a 1-bit copy of the matrix, two
     // checkpoints of the mixer states, bounds). Nothing changes for step / step_cands. Without the two-pass head, or for
     // a matrix of another shape: not available (draft_status()).

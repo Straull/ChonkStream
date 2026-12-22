@@ -1195,7 +1195,7 @@ void Engine::borrow_vram_end() {
 }
 
 // ------------------------------------------------------------------------------------------------ draft head
-// docs/next/head.md. The certified pass of a window of four states is cut into kCertPass pieces of rows and two pieces with
+// docs/HOW-IT-WORKS.md. The certified pass of a window of four states is cut into kCertPass pieces of rows and two pieces with
 // the selections (two states each); at most kCertPerGate of them in front of a gate (measured: five cost time).
 static const int kCertPass = 9, kCertPerGate = 3;
 

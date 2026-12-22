@@ -1,5 +1,5 @@
 // headdraft.h — the draft head: a cheap ranking of the vocabulary rows that proposes the next token, and the certified
-// pass for four hidden states at once that proves or corrects the proposals later (docs/next/head.md, EngineOptions::
+// pass for four hidden states at once that proves or corrects the proposals later (docs/HOW-IT-WORKS.md, EngineOptions::
 // draft_head). Both work next to the two-plane head of head2.h, which holds the weights.
 //
 //   draft_prepare   x -> x' = crms x in 8 bit planes, u1 . x; and a copy of x with its norm for the certified pass
@@ -7,7 +7,7 @@
 //                   head2_tail(window > 0) then scores the best rows exactly
 //   cert_piece      piece i of n of the certified pass: U_r >= the computed exact logit of row r for each of the four
 //                   saved states (plane H of head2.h; bound = one stored number per row times a norm of the state; the
-//                   proof is in docs/next/head.md). head2_tail(window = 0) then gives the candidates of head2_select
+//                   proof is in docs/CORRECTNESS.md). head2_tail(window = 0) then gives the candidates of head2_select
 //   StateCopy       copies a list of device buffers into one block and back in one launch (checkpoints of the mixers)
 // Everything is queued on the current stream. Not thread-safe.
 #pragma once

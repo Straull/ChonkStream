@@ -233,7 +233,7 @@ bool draft_upload(const HostMat& h, const Head2Mat& m, DraftMat& d, std::string*
     }
     std::vector<u32> S((size_t)V * 96, 0);
     std::vector<f32> rc((size_t)V * 2), en((size_t)V);
-    // docs/next/head.md: e_r = up(||D (w - w^)|| + g(39 + k) ||D w^|| + g(18 + k) ||D w||), and ||D w^|| <= ||D w|| + ||D (w - w^)||
+    // docs/CORRECTNESS.md: e_r = up(||D (w - w^)|| + g(39 + k) ||D w^|| + g(18 + k) ||D w||), and ||D w^|| <= ||D w|| + ||D (w - w^)||
     const double u = std::ldexp(1.0, -24);
     auto gam = [&](int n) { return n * u / (1.0 - n * u); };
     const double g1 = gam(39 + m.max_exc), g2 = gam(18 + m.max_exc);

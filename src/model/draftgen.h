@@ -1,4 +1,4 @@
-// draftgen.h — generation with the draft head (EngineOptions::draft_head, docs/next/head.md).
+// draftgen.h — generation with the draft head (EngineOptions::draft_head, docs/HOW-IT-WORKS.md).
 //
 // The engine runs ahead on tokens proposed by the draft head. Every four steps form a window; the certified pass over a
 // window's four hidden states runs during the next window, each draw is repeated with the same random state on the

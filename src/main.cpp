@@ -494,7 +494,7 @@ static const bool kDefaultEarlyFlush = false;
 // generated tokens (proven per step by --head2-verify over 7,600 steps), -0.45 ms per generated token at a 17 GiB arena
 // and -0.42 ms at --ram-gb 21 --vram-reserve-mb 256 (paired series, 8 of 8 pairs each), no VRAM taken from the slab.
 static const bool kDefaultHead2 = true;
-// Draft head (EngineOptions::draft_head, docs/next/head.md) for run / bench / serve / abbench: identical tokens, 0.71 ms less per token
+// Draft head (EngineOptions::draft_head, docs/HOW-IT-WORKS.md) for run / bench / serve / abbench: identical tokens, 0.71 ms less per token
 // than an engine without it (17 GiB of RAM, the experts it displaces from the VRAM counted; every pair negative).
 static const bool kDefaultDraftHead = true;
 // Single-launch FFN (EngineOptions::ffn1; docs/DESIGN.md, "Single-launch FFN"). Bit-identical either way; on: -0.11 ms per
