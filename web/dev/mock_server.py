@@ -89,8 +89,8 @@ CSP = ("default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; style-s
        "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
        "require-trusted-types-for 'script'; trusted-types 'none'")
 TOKEN = "%064x" % random.SystemRandom().getrandbits(256)      # X-NC-Token, as the engine: new at each start
-VERSION = {"version": "1.2.0", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
-           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.2.0-0000000-5e6f7a8b-fp8"}
+VERSION = {"version": "1.2.1", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
+           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.2.1-0000000-5e6f7a8b-fp8"}
 
 
 def now_ms():

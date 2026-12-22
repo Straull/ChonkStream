@@ -185,8 +185,8 @@ it starts and uses what it finds.
 **With a release ZIP**, `update.ps1` does the work and can undo it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.0-win-x64.zip -DryRun   # shows the plan
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.0-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.1-win-x64.zip -DryRun   # shows the plan
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.1-win-x64.zip
 powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 ```
 

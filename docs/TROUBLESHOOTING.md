@@ -100,6 +100,10 @@ task without outside text.
 **A snapshot in the library is marked as incompatible, or a request gets 409 `session_incompatible`.**
 It was saved by another build, checkpoint or `--kv`. Read the document again.
 
+**The engine stopped with `fatal: Tiers::set_heat: inside a pending step`.** A fault of 1.2.0 with long messages,
+corrected in 1.2.1 ([who is affected](../CHANGELOG.md#121-2026-12-22)). Update, or start 1.2.0 with `--ingest-heat
+legacy`.
+
 **The server stopped with exit code 3.** The GPU was lost: a driver reset, or a device error. `start.ps1` starts the
 server again by itself, at most 3 times in 10 minutes. If it happens again, update the driver, go back to the default
 `--vram-reserve-mb`, and check the temperature in the engine panel of the page.

@@ -1,5 +1,24 @@
 # Changes
 
+## 1.2.1 (2026-12-22)
+
+One correction. Nothing else in the engine changed: same tokens, same speed, same options.
+
+- **A long message after an answer could end the program**, with `fatal: Tiers::set_heat: inside a pending step` as the
+  last line of the engine's log. The chat page then says "The engine does not answer", and the engine has to be
+  started again. Chats kept on the disk were not damaged and the message was already saved, but the running answer was
+  lost and the conversation had to be read again.
+  - **Who is affected:** 1.2.0 with less than 19 GiB of RAM for the experts (`--ram-gb` below 19, or no `--ram-gb` and
+    less than about 22 GiB of RAM free at the start), when a message brings 150 new tokens or more; and 1.2.0 with any
+    amount of RAM when it brings 16,384 tokens or more. A new conversation in the same program is affected too.
+  - **When:** the last token computed before the message had all ten experts of the last block in VRAM. At `--ram-gb
+    17` this was so for 12 of 596 tokens looked at, about 1 in 50. The same first answer then failed every time.
+  - **1.1.0** has the same fault, but only `--ingest-heat exact` or `mix` reaches it there; its default does not.
+  - **If you stay on 1.2.0**, `--ingest-heat legacy` avoids it, with the same tokens.
+- Snapshots saved in the library of the page fit only the build that wrote them: read those documents again after the
+  update. Expert files, settings, chats and the compiled GPU kernels stay valid.
+- Tests: a case for this fault in `t_tier` (V7); the relay test knows two addresses that the chat page of 1.2.0 added.
+
 ## 1.2.0 (2026-12-22)
 
 Faster generation and much faster reading of very long prompts, with the same tokens for the same text request;
