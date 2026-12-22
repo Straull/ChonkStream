@@ -2,11 +2,12 @@
 
 What changed in the ingestion pass for contexts of several hundred thousand tokens, item by item. All of it keeps the
 results of the pass bit for bit: the same kernels run on the same bytes in the same order; only where data waits, how
-many tokens one segment holds and how a search is divided over the GPU change. Prompts that already fitted (up to about
-260,000 tokens on the reference machine) take the same path as before.
+many tokens one segment holds and how a search is divided over the GPU change. The summary is at the end of the page.
 
 Reference machine: RTX 5070 Ti 16 GB, 32 GB of RAM, `--ram-gb 17`, the default VRAM reserve of 1,024 MB. The long runs
 use one prompt of 1,045,097 tokens fed in four processes with a session file in between; one run each.
+
+After the first three items only (parked caches, segment search, selection blocks):
 
 | part (about 261,000 tokens) | before | now | segments before -> now | caches parked |
 |---|---:|---:|---|---:|
@@ -218,3 +219,95 @@ with 8 reads always in flight (4.7 GB/s when nothing is converted from RAM), aga
 (6 MB with gaps, one thread, page-locked memory, 8 in flight) in a program that does only that. More reads in flight,
 smaller buffers or more conversion threads change nothing. `--ingest-verbose` now prints the reader's rate and, per
 block, when it was routed and when its experts had arrived.
+
+## Integer pre-filter of the 2,048 positions (default from 40,960 tokens on)
+
+The fused search still computed every fp32 score only to throw 99 % of them away. A cheaper computation now discards most
+positions first, and the exact scores are computed for the others only:
+
+1. the queries (`ab_cq`) and the keys are split into an 8-bit integer part and a remainder;
+2. the threshold of a row is read off a sample of integer scores (`ab_csample`); it is a guess, as before;
+3. `ab_coarse` computes, for every position, an upper bound of its score from 4-way byte dot products (128 products
+   instead of 512 multiply-adds) and keeps the positions whose bound reaches the threshold;
+4. `ab_refine` computes the scores of those positions with the operations of the one-token kernel, in its order, and
+   keeps the ones at or above the threshold; `ab_pick` selects from that list as before.
+
+Why exact: with k = 4 (kI + e) and q = u (qI + f), the product k.q / 4 differs from the integer estimate u (kI.qI) by at most
+|e| |q| + |kI| |u f| (Cauchy-Schwarz). The integer sum is exact. A head with a positive weight can only raise a score with
+its product, a head with a negative weight can only lower it, so the sum of the per-head bounds bounds the score. The
+margin is widened by several times the largest rounding error of the fp32 score and of the bound itself (the count is in
+`src/gpu/attnb.cpp`). A position that is dropped therefore has a score below the threshold and was not in the list
+before either: the list is the same set, and so is everything after it. Rows whose list overflows (16,384 positions), or with
+infinite or NaN queries, are searched again the plain way.
+
+Checked: the lists of 256 rows at 262,144 random keys are identical to those of the fp32 search; `t_attnb` compares positions, outputs
+and caches with one-token steps (tiny shapes with the pre-filter forced, and 262,144 tokens).
+
+Synthetic data, one layer, us per token (scores / selection):
+
+| context | before | now |
+|---:|---|---|
+| 65,536 | 4.28 / 0.85 | 2.97 / 0.66 |
+| 262,144 | 15.85 / 1.67 | 6.34 / 0.94 |
+| 1,048,576 | 62.97 / 5.48 | 20.82 / 2.70 |
+
+Real model, 60,000 tokens behind a context of 783,821: 63.6 s before, 47.0 s after, same tokens generated.
+
+The byte dot product runs at half the rate of a multiply-add on this GPU (12.7 against 23.6 T/s measured on registers); the kernel
+reaches about 7 T/s. Ten tile shapes were measured; 64 rows x 64 keys with 4 x 4 pairs per thread is the best.
+
+## Faster host routing (default)
+
+During the routing phase of a block the GPU waited for the processor, which picks the 10 experts of each token out of 512. The
+selection now takes one pass over the keys instead of ten, and the router outputs are copied by the routing threads. Same
+experts in the same order (largest key first, lower index on ties), same weights. 60,000 tokens: 1.85 s of routing before, 1.07 s
+after; 47.0 s in all before, 46.4 s after.
+
+## Expert products (measured, nothing changed)
+
+On full tiles of 64 rows the expert kernels run at 31 TFLOP/s, 65 % of the peak rate measured on registers. Eight other tile shapes give the
+same bits and 5 to 30 TFLOP/s: none is faster.
+
+## Summary
+
+Reference machine, 17 GiB for the experts, default VRAM reserve, one run each. "Before" is the engine without any item of this
+page. The generated tokens are the same on every line.
+
+| prompt | before | now | |
+|---|---:|---:|---:|
+| 4,096 tokens | 7.29 s | 6.94 s | 1.05x |
+| 16,384 tokens | 13.62 s | 11.53 s | 1.18x |
+| 65,536 tokens | 51.96 s | 41.67 s | 1.25x |
+| 261,272 tokens (part 1 below) | 224.0 s | 164.6 s | 1.36x |
+| 1,045,097 tokens, in four parts | 1,595.6 s | 727.0 s | 2.19x |
+
+The long prompt, part by part (about 261,000 tokens each, a session file in between; loading the model and the session files
+is not counted):
+
+| part | before | now | segments now | caches parked | wait for the SSD |
+|---|---:|---:|---|---:|---:|
+| 1 | 224.0 s | 164.6 s | 4 x 65,318 | 0 | 0.00 s |
+| 2 | 300.7 s | 176.3 s | 5 x 52,255 | 0 | 0.00 s |
+| 3 | 386.7 s | 187.3 s | 4 x 65,319 | 4 of 8 | 0.00 s |
+| 4 | 684.2 s | 198.9 s | 4 x 65,319 | 5 of 8 | 0.00 s |
+
+The question at the end asks for five numbers planted at 1, 26, 49, 74 and 100 % of the prompt: all five are right, and the 44
+generated tokens are those of the run before these changes. Generation after the prompt: 21.5 tokens/s (22.2 before).
+
+The aim was 660 s: 67 s are missing. Where the time goes, from the GPU time of every kernel over 60,000 tokens
+behind 783,821 (measured, 46.5 s in all), and carried over to the whole prompt (calculated):
+
+| phase | 60,000 tokens, GPU time | whole prompt, calculated |
+|---|---:|---:|
+| dense products | 21.6 s | 376 s |
+| routed experts | 8.4 s | 146 s |
+| search of the 2,048 positions | 8.8 s | about 100 s (grows with the context) |
+| attention on them | 2.5 s | 44 s |
+| state-space mixer | 1.4 s | 24 s |
+| residual streams, norms | 1.0 s | 17 s |
+| outside the kernels | 2.6 s | about 20 s |
+
+What could come next, exact as well, with calculated ceilings: larger token chunks for the experts (1.9 s of their 8.4 s go into tiles
+of 32 and 16 rows, the leftovers of each chunk: 15 to 20 s; costs VRAM for the output slots); the pre-filter
+closer to the peak rate of its instruction (about 20 s); the attention on the selected positions, which runs at about
+6 TFLOP/s (about 20 s); the dense products (each 10 % is 38 s).
