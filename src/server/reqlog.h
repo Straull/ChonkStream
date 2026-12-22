@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../common/base.h"
+#include "../common/jsonl.h"
 
 namespace nc {
 
@@ -26,14 +27,16 @@ class RequestLog {
     std::string open(const std::string& path, u64 max_bytes = (u64)16 << 20, int files = 5);
     void write(std::string line);         // any thread; the newline is added. Ignored when not open.
     void close();                         // writes what is queued, then stops the thread
+    // Removes lines from every file of the log ("forget this", retention); any thread, between two batches of the writer.
+    JsonlCount remove(const LineTest& drop, bool dry);
   private:
     void run();
     void rotate();
     std::string path_;
     u64 max_ = 0, size_ = 0;
     int files_ = 5;
-    FILE* f_ = nullptr;                   // the writer thread's once it runs
-    std::mutex mu_;
+    FILE* f_ = nullptr;                   // under file_mu_ once the writer runs
+    std::mutex mu_, file_mu_;
     std::condition_variable cv_;
     std::vector<std::string> q_;
     bool stop_ = true;

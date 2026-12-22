@@ -138,6 +138,7 @@ void Recorder::open(const std::string& data_dir, bool on, double quota_gb) {
             r.parent = run.parent;
             r.parent_step = run.parent_step;
             r.job = run.job;
+            r.conversation = run.conversation;
             r.created = r.updated = run.created;
             r.steps = (int)run.steps.size();
             for (const Step& s : run.steps) { r.tools += (int)s.events.size(); r.updated = s.ts; r.fingerprint = s.build.str_or("system_fingerprint", ""); }
@@ -268,7 +269,8 @@ void Recorder::step(const StepRecord& s) {
             for (auto& [id, r] : runs_)
                 for (size_t i = r.links.size(); i-- > 0 && !goes_on;) {
                     if (r.links[i] != links[k]) continue;
-                    const bool last = i + 1 == r.links.size() && r.job.empty();
+                    const bool last = i + 1 == r.links.size() && r.job.empty() &&
+                                      (r.conversation.empty() || s.req.conversation.empty() || r.conversation == s.req.conversation);
                     if (!parent.empty() && !last) continue;
                     parent = id;
                     at = (int)i + 1;
@@ -280,6 +282,7 @@ void Recorder::step(const StepRecord& s) {
     auto it = runs_.find(run);
     if (it == runs_.end()) return;
     Info& r = it->second;
+    if (r.conversation.empty()) r.conversation = s.req.conversation;
     Tail& tl = tail(run);
     std::string o;
     auto once = [&](const std::string& h) {
@@ -293,7 +296,8 @@ void Recorder::step(const StepRecord& s) {
         th = tools::hex64(fnv64(s.req.tools_json.data(), s.req.tools_json.size()));
         if (once("t" + th)) o += "{\"t\":\"tools\",\"h\":\"" + th + "\",\"j\":" + tj::quoted(s.req.tools_json) + "}\n";
     }
-    o += "{\"t\":\"step\",\"n\":" + std::to_string(r.steps + 1) + ",\"ts\":" + num(now_s()) + ",\"id\":" + tj::quoted(s.id) + ",\"kind\":" + tj::quoted(s.kind) + ",\"outcome\":" +
+    o += "{\"t\":\"step\",\"n\":" + std::to_string(r.steps + 1) + ",\"ts\":" + num(now_s()) + ",\"id\":" + tj::quoted(s.id) +
+         (r.conversation.empty() ? std::string() : ",\"conversation\":" + tj::quoted(r.conversation)) + ",\"kind\":" + tj::quoted(s.kind) + ",\"outcome\":" +
          tj::quoted(s.outcome) + ",\"build\":" + s.build_json + ",\"params\":" + s.params_json + ",\"tools\":\"" + th + "\",\"messages\":[";
     for (size_t i = 0; i < mh.size(); i++) o += (i ? ",\"" : "\"") + mh[i] + "\"";
     o += "],\"content\":" + tj::quoted(s.content) + ",\"reasoning\":" + tj::quoted(s.reasoning) + ",\"calls\":" + calls_json(s.calls) + ",\"finish\":" + tj::quoted(s.finish);
@@ -376,6 +380,7 @@ bool Recorder::load(const std::string& id, Run& out, bool with_ids) {      // no
             s.n = (int)out.steps.size() + 1;
             s.ts = v.num_or("ts", 0);
             s.id = v.str_or("id", "");
+            if (out.conversation.empty()) out.conversation = v.str_or("conversation", "");
             s.outcome = v.str_or("outcome", "");
             s.finish = v.str_or("finish", "");
             s.content = v.str_or("content", "");
@@ -445,6 +450,13 @@ std::string Recorder::list_json() {
     return o + "]}";
 }
 
+std::vector<RunBrief> Recorder::briefs() {
+    std::lock_guard<std::mutex> g(mu_);
+    std::vector<RunBrief> v;
+    for (auto& [id, r] : runs_)
+        v.push_back({id, r.title, r.source, r.parent, r.job, r.conversation, r.updated, r.bytes, std::find(pins_.begin(), pins_.end(), id) != pins_.end()});
+    return v;
+}
 bool Recorder::remove(const std::string& id) {
     std::lock_guard<std::mutex> g(mu_);
     auto it = runs_.find(id);

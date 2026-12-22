@@ -3,13 +3,14 @@
 //
 // A run is one conversation with tools. The server finds the run a request belongs to by itself: the request begins with
 // the messages and the answer of an earlier step. A request that begins with a step that is not the last one (an edited
-// message, a regenerated answer) opens a new run, with that step as its parent. No client has to do anything.
+// message, a regenerated answer) or that comes from another conversation opens a new run, with that step as its parent.
+// An incognito request is never recorded (ApiServer). No client has to do anything.
 //
 //   <data>\runs\<run id>.jsonl    one JSON object per line, only ever appended; a line cut by a crash is ignored:
 //     {"t":"run","id","created","source","title","parent"?,"parent_step"?,"job"?}
 //     {"t":"msg","h","m"}          a message (as in /v1/chat/completions), once; "h" = its hash
 //     {"t":"tools","h","j"}        a tool list, canonical text
-//     {"t":"step","n","ts","id","outcome","build":{},"params":{},"tools","messages":["h",..],"content","reasoning","calls":[..],
+//     {"t":"step","n","ts","id","conversation"?,"outcome","build":{},"params":{},"tools","messages":["h",..],"content","reasoning","calls":[..],
 //      "finish","stop_hit","prompt_tokens","cached","keep","ids","out","feed","rng":[4],"parser","reasoning_base","exact","why"}
 //                                  ids: the prompt ids after the first `keep` ids of (prompt + output) of the step before
 //     {"t":"tool","ts","call_id","name","arguments","body":{}}      the answer of POST /api/tools/call or of a decision
@@ -44,11 +45,13 @@ struct Step {
     std::shared_ptr<RunTrace> trace;                                    // with_ids
 };
 struct Run {
-    std::string id, title, source, parent, job;
+    std::string id, title, source, parent, job, conversation;
     double created = 0;
     int parent_step = 0;
     std::vector<Step> steps;
 };
+
+struct RunBrief { std::string id, title, source, parent, job, conversation; double updated = 0; unsigned long long bytes = 0; bool pinned = false; };
 
 class Recorder {
   public:
@@ -62,7 +65,8 @@ class Recorder {
     void pin(const std::string& run, bool keep);                     // the quota does not delete the run of a job that still works
     bool load(const std::string& run, Run& out, bool with_ids);
     std::string list_json();
-    bool remove(const std::string& run);
+    std::vector<RunBrief> briefs();                                  // for "forget this" and retention (jobs.cpp)
+    bool remove(const std::string& run);                             // false: no such run, or its file is in use
     int clear();                                                     // runs deleted
     static bool valid_id(const std::string& id);
   private:

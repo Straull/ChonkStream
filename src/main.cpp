@@ -28,6 +28,7 @@
 #include "runs/recorder.h"
 #include "server/api.h"
 #include "server/guard.h"
+#include "server/privacy.h"
 #include "server/hooks.h"
 #include "server/reqlog.h"
 #include "server/sessions.h"
@@ -3257,6 +3258,7 @@ struct EngineGenerator : Generator {
     PromptCache cache;
     std::string build;
     long long saved_len = 0;      // tokens of the state that a file already holds (autosave: growth since then)
+    bool incog = false;           // the state holds an incognito request: it is never written to the disk
     // A11: the answer that the last request cut by length, as the engine still holds it (held = everything but the
     // pending token). Immutable once made; the next chat request takes it (whatever that request is).
     struct Cut {
@@ -3418,7 +3420,7 @@ struct EngineGenerator : Generator {
         }
         return h;
     }
-    void drop_state() { held.clear(); held_sig.clear(); held_feed.clear(); last = SavedConv(); cut.reset(); saved_len = 0; }
+    void drop_state() { held.clear(); held_sig.clear(); held_feed.clear(); last = SavedConv(); cut.reset(); saved_len = 0; incog = false; }
     // Saves the state the engine holds as path + path.json (engine thread) and fills in si. "" or an error.
     std::string save_state(const std::string& path, SideInfo& si) {
         Timer t;
@@ -3524,7 +3526,7 @@ struct EngineGenerator : Generator {
     }
     void idle() override {        // A14 autosave: the client has its answer and nobody waits
         const long long n = (long long)held.size(), mn = cache.min_tokens();
-        if (!cache.enabled() || n < mn || n - saved_len < mn || !(last.eos || cut)) return;
+        if (incog || !held_by_client || !cache.enabled() || n < mn || n - saved_len < mn || !(last.eos || cut)) return;
         cache_state(last);
     }
     // ---- /api/sessions, /api/prompt-cache
@@ -3561,6 +3563,7 @@ struct EngineGenerator : Generator {
             if ((int)ids.size() >= s.eng->options().max_ctx)
                 return a.fail(400, strf("the messages have %zu tokens, the context %d", ids.size(), s.eng->options().max_ctx), "context_length_exceeded", "messages");
         } else if (held.empty()) return a.fail(409, "the engine holds no conversation to save", "no_state");
+        else if (incog) return a.fail(409, "the engine holds an incognito conversation: it is not saved", "incognito");
         const u64 need = state_bytes(q.from_messages ? ids.size() : held.size()), used = snaps.used(q.name);
         if (used + need > snaps.quota())
             return a.fail(507, strf("%.2f GB more would exceed the quota of the snapshots (%.2f of %.2f GB used; --sessions-gb)", need / 1e9, used / 1e9, snaps.quota() / 1e9),
@@ -3571,6 +3574,7 @@ struct EngineGenerator : Generator {
         SideInfo si;
         si.name = q.name;
         si.title = q.title;
+        si.sources_json = q.sources_json;
         if (q.from_messages && !feed_prefix(q.prompt, ids, sink)) return;        // cancelled
         si.conv = last;
         if (const std::string e = save_state(snaps.path(q.name), si); !e.empty()) return a.fail(500, "the snapshot could not be saved: " + e);
@@ -3618,6 +3622,7 @@ struct EngineGenerator : Generator {
             sink.counts(total, cached, (int)from + 1 - cached, 0, 0);
         }
         held_sig.assign(held.size(), 0);
+        incog = false;
         last.msgs = r.messages;
         last.effort = r.reasoning_effort;
         last.tools_json = r.tools_json;
@@ -3649,8 +3654,10 @@ struct EngineGenerator : Generator {
         for (const char* e : {"", ".json", ".tmp", ".json.tmp"}) DeleteFileW(widen_path(park_path + e).c_str());
     }
     void park_client() {
+        if (incog) img_cache.clear();                // an incognito conversation is never put aside: it is read again
         if (!held_by_client || park_path.empty()) return;
         held_by_client = false;
+        if (incog) return;
         if (held.size() < 256 || !(last.eos || !last.msgs.empty())) return;      // read again as quickly
         const u64 need = state_bytes(held.size()), fr = disk_free_bytes(park_path);
         const size_t cut_at = park_path.find_last_of("\\/");
@@ -3709,12 +3716,28 @@ struct EngineGenerator : Generator {
     std::vector<u64> pub_sig;
     SavedConv pub_last;
     std::shared_ptr<const Cut> pub_cut;
+    bool pub_incog = false;
     void publish_state() {
         std::lock_guard<std::mutex> g(pub_mu);
         pub_held = held;
         pub_sig = held_sig;
         pub_last = last;
         pub_cut = cut;
+        pub_incog = incog;
+    }
+    bool state_matches(const StateMatch& match) const override {
+        std::lock_guard<std::mutex> g(pub_mu);
+        return (!pub_held.empty() && match(pub_last, pub_incog)) || (park_ok && match(park.conv, false));
+    }
+    bool drop_state_if(const StateMatch& match) override {
+        const bool parked = park_ok && match(park.conv, false);
+        if (parked) park_drop();
+        if (held.empty() || !match(last, incog)) return parked;
+        s.eng->reset();
+        drop_state();
+        img_cache.clear();
+        publish_state();
+        return true;
     }
     int context_tokens() const override { std::lock_guard<std::mutex> g(pub_mu); return (int)pub_held.size(); }
     bool can_tokenize() const override { return true; }
@@ -3799,7 +3822,6 @@ struct EngineGenerator : Generator {
         struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};     // every way out
         if (r.background) park_client();
         chat_impl(r, sink);
-        held_by_client = !r.background;
     }
     void chat_impl(const ChatRequest& r, TokenSink& sink) {
         Engine& eng = *s.eng;
@@ -4023,7 +4045,7 @@ struct EngineGenerator : Generator {
                     how = "prompt cache";
                     pc_tokens = h.e.tokens;
                     pc_ms = tl.ms();
-                    cache.touch(h.e.key);
+                    if (!r.incognito) cache.touch(h.e.key);
                 } else {
                     fprintf(stderr, "warning: prompt cache: entry %s dropped: %s\n", h.e.key.c_str(), e.c_str());
                     cache.drop(h.e.key);
@@ -4050,6 +4072,9 @@ struct EngineGenerator : Generator {
         else last.msgs = strip_images(r.cont ? std::vector<ChatMessage>(r.messages.begin(), r.messages.end() - 1) : r.messages);
         last.effort = r.reasoning_effort;
         last.tools_json = r.tools_json;
+        last.conv_id = r.incognito ? std::string() : r.conversation;
+        incog = r.incognito;
+        held_by_client = !r.background;
         Usage u;
         u.prompt_tokens = (int)ids.size();
         u.cached_tokens = (int)from;
@@ -4143,7 +4168,7 @@ struct EngineGenerator : Generator {
                                 r.id.c_str(), n_pass, ist.sec, ist.sec_cancel * 1e3);
                     return false;
                 }
-                if (s.eng->options().verbose) fprintf(stderr, "serve: %s: %s\n", r.id.c_str(), ingest_line(ist).c_str());
+                if (s.eng->options().verbose && !r.incognito) fprintf(stderr, "serve: %s: %s\n", r.id.c_str(), ingest_line(ist).c_str());
                 if (got == n_pass) {
                     feed_add(held_feed, 'p', n_pass);
                     held.insert(held.end(), ids.begin() + (long long)from, ids.begin() + (long long)from + n_pass);
@@ -4168,7 +4193,7 @@ struct EngineGenerator : Generator {
             }
             const f32* ov = overrides.empty() ? nullptr : overrides[i];
             // A14: the state before the last prompt token (regenerate, compare and branch switches start again from it)
-            if (i + 1 == ids.size() && cache.enabled() && (r.save_prompt_state || !r.stop.empty()) && !r.cont) pc_saved = cache_state(last);
+            if (i + 1 == ids.size() && cache.enabled() && (r.save_prompt_state || !r.stop.empty()) && !r.cont && !r.incognito && !r.background) pc_saved = cache_state(last);
             if (i + 1 == ids.size()) step_logits(ids[i], ov);
             else if (ov) eng.step_embed(ov, false);
             else eng.step(ids[i], false);
@@ -4297,7 +4322,7 @@ struct EngineGenerator : Generator {
         u64 st1[5] = {};
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st1);
         if (live) { live->sample_vram(); live->publish(s); }      // the end of an answer: the VRAM figures too
-        if (s.eng->options().verbose)
+        if (s.eng->options().verbose && !r.incognito)
             fprintf(stderr, "serve: %s: %d prompt tokens, %d reused (%s), %zu ingested in %.2f s (%.1f tokens/s, %s); %d generated (%d reasoning) in %.2f s "
                     "(%.2f tokens/s)%s; context %d\n", r.id.c_str(), u.prompt_tokens, u.cached_tokens, how, ids.size() - (size_t)u.cached_tokens, s_pf,
                     s_pf > 0 ? (double)(ids.size() - (size_t)u.cached_tokens) / s_pf : 0.0, ing_how, u.completion_tokens, u.reasoning_tokens, s_gen,
@@ -4555,6 +4580,7 @@ static int cmd_serve(const Args& a) {
     gen.park_path = data_dir + "\\runs\\parked.ncsess";
     gen.park_drop();                             // left by a server that was killed
     ApiServer srv(gen, o);
+    privacy::start(&gen.snaps, &gen.cache, &reqlog);       // "forget this" works while the model loads
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
     // the token of this start, for scripts of this account (guard.h); deleted at every exit
     atexit(guard::remove_token_file);
@@ -4621,6 +4647,7 @@ static int cmd_serve(const Args& a) {
     srv.stop();
     runs::stop();
     gen.park_drop();
+    privacy::stop();
     guard::remove_token_file();
     caps::stop_mcp();
     SetConsoleCtrlHandler(on_ctrl, FALSE);

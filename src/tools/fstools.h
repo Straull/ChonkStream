@@ -14,6 +14,7 @@
 #pragma once
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "settings.h"
 #include "tjson.h"
@@ -35,6 +36,12 @@ std::string fs_check_path(const Settings& s, std::string_view path, bool write, 
 // Returns "" on success, else the refusal (starting with "path_not_allowed" when it is a confinement refusal).
 std::string fs_resolve_dir(const Settings& s, std::string_view path, std::wstring& dir_final, std::wstring& root_final,
                            std::string& display);
+
+// Reads a whole file by its tool path, with the same confinement, for the user (freshness.h), not for the model. Returns ""
+// or the reason ("not found: ..." when it does not exist); a file above max is an error. size receives the size on disk.
+std::string fs_read_bytes(const Settings& s, std::string_view path, size_t max, std::string& out, unsigned long long& size);
+// The entries of a folder by its tool path: names, "/" at the end of a folder's name; links are left out.
+std::vector<std::string> fs_names(const Settings& s, std::string_view path);
 
 // Simple wildcard match on a file name (* and ?), case-insensitive (ASCII).
 bool glob_match(std::string_view pattern, std::string_view name);

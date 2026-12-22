@@ -18,6 +18,7 @@
 
 #include "../load/json.h"
 #include "../server/hooks.h"
+#include "../server/privacy.h"
 #include "../server/sessions.h"
 #include "../tools/taint.h"
 #include "../tools/toolbox.h"
@@ -690,6 +691,7 @@ void open(const std::string& data_dir, bool record, double record_gb) {
         const size_t e = n.find(".ncsess");
         if (e != std::string::npos && !keep.count(n.substr(0, e + 7))) DeleteFileW(widen_path(g_dir + "\\state\\" + n).c_str());
     }
+    add_keepers();
     g_open = true;
 }
 void start(Host h) {

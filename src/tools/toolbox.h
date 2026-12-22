@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/jsonl.h"
 #include "settings.h"
 #include "tjson.h"
 #include "types.h"
@@ -115,6 +116,8 @@ std::string approvals_json();
 void audit_event(const std::string& what, const std::string& risk, const char* decision, const std::string& detail);
 // GET /api/tools/audit body (latest first)
 std::string audit_json(int limit);
+// Removes lines of the audit log, all its files ("forget this", retention; privacy.h). dry: only counts.
+JsonlCount audit_remove(const LineTest& drop, bool dry);
 
 // The cap on tool output (characters), with the "[truncated: N more characters]" line.
 std::string cap_output(const std::string& s, size_t max_chars = 100000);

@@ -6,7 +6,7 @@ Two features of `nc serve`, both behind the **Runs** button of the chat page:
   differently from any step;
 - **jobs** are tasks and batches that run without the page, survive a restart, and wait for you when they need a permission.
 
-Nothing leaves the computer. Requests without tools are not recorded, and their tokens are what they were.
+Nothing leaves the computer. Requests without tools and incognito requests are not recorded, and their tokens are what they were.
 
 ## The flight recorder
 
@@ -15,7 +15,8 @@ the messages, the tool list, the sampling options, the seed and the random state
 prompt was fed, the tool calls, the questions and your answers, the exact results, and the build and model.
 
 **The files are clear text** and hold what the tools read. `--record off` records nothing; `--record-gb N` limits the space
-(default 2 GB, the oldest runs go first). The page deletes one run or all of them.
+(default 2 GB, the oldest runs go first). The page deletes one run or all of them. "Forget this" of a chat deletes its runs, and offers
+the jobs forked from them; retention rules exist for both (see `context.md`).
 
 A conversation is one run. When you edit an earlier message or regenerate an answer, the new branch is a run of its own that
 names its parent.

@@ -3,6 +3,7 @@
 // Thread-safe (mutex-guarded), atomic file writes, strict ID validation (no path traversal), zero external dependencies.
 #pragma once
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +20,10 @@ struct StoreResult {
     std::string body;
     std::string content_disposition;   // optional (for non-image binary downloads)
 };
+
+// for privacy.h
+struct ConvFile { std::string id, name; u64 bytes = 0; bool shared = false; };        // shared: another conversation or a project uses it too
+struct ConvCopy { std::string id, title; u64 bytes = 0; };
 
 class WorkspaceStore {
   public:
@@ -57,6 +62,15 @@ class WorkspaceStore {
 
     // Full-text search over conversation titles, message content and reasoning, and text files (no index).
     StoreResult search(const std::string& query, int limit);
+
+    // ---- for "forget this" and retention (privacy.h); they change nothing
+    std::vector<ConvFile> conversation_files(std::string_view id);
+    // conversations that hold messages of this one: forks, compact copies, summaries (settings.copy_of names it)
+    std::vector<ConvCopy> conversation_copies(std::string_view id, const std::set<std::string>& nodes);
+    int conversations_naming(const std::string& text, std::string_view except);      // how many hold "text" as a JSON string
+    std::vector<ConvCopy> old_conversations(i64 before_ms, bool keep_pinned);         // not changed since
+    std::vector<ConvFile> unused_files(i64 before_ms);                               // uploaded before, used by nothing
+    bool file_exists(std::string_view id);
 
   private:
     std::string root_;

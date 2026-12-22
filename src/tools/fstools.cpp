@@ -224,6 +224,31 @@ std::string fs_resolve_dir(const Settings& s, std::string_view path, std::wstrin
     return "";
 }
 
+std::string fs_read_bytes(const Settings& s, std::string_view path, size_t max, std::string& out, unsigned long long& size) {
+    Target t;
+    std::string err;
+    out.clear();
+    size = 0;
+    if (!split_path(s, path, t, err)) return err;
+    Handle h = open_checked(t, GENERIC_READ, err);
+    if (!h.ok()) return err;
+    if (is_dir_handle(h.h)) return t.display + " is a folder";
+    if (!read_handle(h.h, 0, max, out, size)) return "cannot read " + t.display;
+    if (size > max) return t.display + " is larger than the limit";
+    return "";
+}
+std::vector<std::string> fs_names(const Settings& s, std::string_view path) {
+    Target t;
+    std::string err;
+    std::wstring fin;
+    std::vector<std::string> v;
+    if (!split_path(s, path, t, err)) return v;
+    Handle h = open_checked(t, FILE_READ_ATTRIBUTES, err, &fin);
+    if (!h.ok() || !is_dir_handle(h.h)) return v;
+    for (const Entry& e : list_dir(fin)) if (!e.link) v.push_back(e.dir ? e.name + "/" : e.name);
+    return v;
+}
+
 // ------------------------------------------------------------------------------------------------ fs_list
 ToolOut fs_list(const Settings& s, const tj::Value& args) {
     std::string path = args.str_or("path", "");

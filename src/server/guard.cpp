@@ -53,6 +53,17 @@ const std::vector<RouteRule>& route_table() {
         {"/api/presets", "GET, HEAD, POST", A::Private, P::Hook},
         {"/api/presets/{id}", "GET, HEAD, PUT, DELETE", A::Private, P::Hook},
         {"/api/search", "GET, HEAD", A::Private, P::Hook},
+        // the reader's books (reading.h), changed files (freshness.h), retention and "forget this" (privacy.h)
+        {"/api/books", "GET, HEAD, POST", A::Private, P::Hook},
+        {"/api/books/{id}", "GET, HEAD, PUT, DELETE", A::Private, P::Hook},
+        {"/api/books/{id}/text", "GET, HEAD", A::Private, P::Hook},
+        {"/api/context/locate", "POST", A::Private, P::Hook},
+        {"/api/context/check", "POST", A::Private, P::Hook},
+        {"/api/context/read", "POST", A::Private, P::Hook},
+        {"/api/privacy/forget", "POST", A::Private, P::Hook},
+        {"/api/privacy/release", "POST", A::Private, P::Hook},
+        {"/api/privacy/retention", "GET, HEAD, PUT", A::Private, P::Hook},
+        {"/api/privacy/retention/run", "POST", A::Private, P::Hook},
         // tools, MCP, retrieval, PDF
         {"/api/tools", "GET", A::Private, P::Hook},
         {"/api/tools/settings", "GET, PUT", A::Private, P::Hook},

@@ -97,6 +97,92 @@ void add_job(const std::shared_ptr<Job>& j, double created) {      // g_mu held
     g_jobs[j->id] = j;
 }
 
+// g_mu held; not for a job the thread works on. false: its file is in use.
+bool remove_job(Job& j) {
+    if (!DeleteFileW(widen_path(job_path(j.id)).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    drop_state_file(j.snapshot);
+    recorder().pin(j.run, false);
+    taint::forget(j.id);
+    tools::private_context_forget(j.id);
+    g_jobs.erase(std::string(j.id));
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------ "forget this", retention
+// The recorded runs of a conversation; and, for the user to choose like other copies, the forks made from them: a job, or
+// what is left of one (its run), with the recorded run and the tool log of that job.
+std::vector<RunBrief> forks_of(const std::string& conversation, const std::vector<RunBrief>& runs) {
+    std::set<std::string> from;
+    for (auto& r : runs) if (r.conversation == conversation) from.insert(r.id);
+    std::vector<RunBrief> v;
+    if (from.empty()) return v;
+    std::lock_guard<std::mutex> g(g_mu);
+    for (bool more = true; more;) {                       // forks of forks
+        more = false;
+        for (auto& r : runs) if (!r.job.empty() && from.count(r.parent) && from.insert(r.id).second) { more = true; v.push_back(r); }
+        for (auto& [id, j] : g_jobs)                      // a fork that has not begun has no run
+            if (from.count(j->parent) && from.insert("job " + id).second && std::none_of(v.begin(), v.end(), [&](const RunBrief& r) { return r.job == id; }))
+                v.push_back({"", j->title, "fork", j->parent, id, "", j->updated, 0, false});
+    }
+    return v;
+}
+void add_keepers() {
+    privacy::Keeper f;
+    f.kind = "job";
+    f.find = [](const privacy::Trace& t, std::vector<privacy::Item>& v) {
+        for (const RunBrief& r : forks_of(t.id, recorder().briefs())) v.push_back({"job", r.job, r.title, 1, r.bytes, true, false});
+    };
+    f.erase = [](const privacy::Trace&, const privacy::Item& i) -> std::string {
+        std::vector<std::string> runs;
+        for (const RunBrief& r : recorder().briefs()) if (r.job == i.id) runs.push_back(r.id);
+        {
+            std::lock_guard<std::mutex> g(g_mu);
+            if (auto it = g_jobs.find(i.id); it != g_jobs.end()) {
+                const std::shared_ptr<Job> hold = it->second;
+                if (hold->busy) { hold->want = "cancel"; return "the job is working: it is being cancelled"; }
+                if (!remove_job(*hold)) return "the file of the job is in use";
+            }
+        }
+        for (const std::string& r : runs) if (!recorder().remove(r)) return "its recorded run is in use";
+        return privacy::erase_tool_lines(i.id);
+    };
+    f.expire = [](long long before, bool dry) {           // jobs that ended; their recorded runs have a rule of their own
+        privacy::Expired e;
+        std::lock_guard<std::mutex> g(g_mu);
+        std::vector<std::shared_ptr<Job>> old;
+        for (auto& [id, j] : g_jobs) if (finished(*j) && !j->busy && j->updated * 1e3 < (double)before) old.push_back(j);
+        for (auto& j : old) {
+            if (e.names.size() < 20) e.names.push_back(j->title);
+            if (!dry && !remove_job(*j)) { e.failed++; continue; }
+            e.count++;
+        }
+        return e;
+    };
+    privacy::add_keeper(std::move(f));
+    privacy::Keeper k;
+    k.kind = "recorder";
+    k.find = [](const privacy::Trace& t, std::vector<privacy::Item>& v) {
+        for (const RunBrief& r : recorder().briefs()) if (r.conversation == t.id) v.push_back({"recorder", r.id, r.title, 1, r.bytes});
+    };
+    k.erase = [](const privacy::Trace&, const privacy::Item& i) -> std::string {
+        if (recorder().remove(i.id)) return "";
+        for (const RunBrief& r : recorder().briefs()) if (r.id == i.id) return "the file is in use";
+        return "";
+    };
+    k.expire = [](long long before, bool dry) {
+        privacy::Expired e;
+        for (const RunBrief& r : recorder().briefs()) {
+            if (r.pinned || r.updated * 1e3 >= (double)before) continue;
+            if (!dry && !recorder().remove(r.id)) { e.failed++; continue; }
+            e.count++;
+            e.bytes += r.bytes;
+            if (e.names.size() < 20) e.names.push_back(r.title.empty() ? r.id : r.title);
+        }
+        return e;
+    };
+    privacy::add_keeper(std::move(k));
+}
+
 // ------------------------------------------------------------------------------------------------ helpers
 void reply(HttpReply& r, int status, const std::string& body) { r.status = status; r.body = body; r.headers.push_back({"Cache-Control", "no-store"}); }
 bool refuse(HttpReply& r, int status, const std::string& msg, const char* code = "") { r = hooks::error_reply(status, msg, code); return true; }
@@ -391,12 +477,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
         if (is_get(c)) { reply(r, 200, job_value(j, true, false).dump()); return true; }
         if (c.method != "DELETE") return wrong_method(r, "GET, DELETE");
         if (j.busy) { j.want = "cancel"; return refuse(r, 409, "the job is working: it is being cancelled, remove it in a moment", "busy"); }
-        drop_state_file(j.snapshot);
-        DeleteFileW(widen_path(job_path(j.id)).c_str());
-        recorder().pin(j.run, false);
-        taint::forget(j.id);
-        tools::private_context_forget(j.id);
-        g_jobs.erase(it);
+        if (!remove_job(j)) return refuse(r, 409, "the file of the job is in use, remove it in a moment", "busy");
         reply(r, 200, "{\"deleted\":true}");
         return true;
     }

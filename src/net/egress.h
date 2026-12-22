@@ -40,6 +40,8 @@
 #include <utility>
 #include <vector>
 
+#include "../common/jsonl.h"
+
 namespace nc::net {
 
 // ------------------------------------------------------------------------------------------------ addresses
@@ -122,6 +124,7 @@ class Ledger {
     // "bytes_out","bytes_in","first","last","hosts":[{"host","requests","denied","bytes_out","bytes_in","clients":[..]}]}
     std::string summary_json(std::string_view conversation) const;
     const std::string& path() const { return path_; }
+    JsonlCount remove(const LineTest& drop, bool dry);         // lines of every file ("forget this", retention)
   private:
     std::string path_;
     uint64_t max_bytes_;

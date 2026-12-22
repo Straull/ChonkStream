@@ -13,7 +13,10 @@
 #include "../load/json.h"
 #include "../vision/img_decode.h"
 #include "guard.h"
+#include "freshness.h"
 #include "hooks.h"
+#include "privacy.h"
+#include "reading.h"
 #include "sessions.h"      // messages_json
 #include "store.h"
 
@@ -785,6 +788,7 @@ struct ApiServer::Impl {
     void metrics(http::Exchange& ex);
     void admin(http::Request& rq, http::Exchange& ex);
     void queue_vram(const std::string& mode, double gb);
+    std::string drop_state(Generator::StateMatch match);
     // qm held: no room for one more client job (the jobs of request_vram() and local_chat() do not count)
     bool queue_full() const {
         const int n = (int)std::count_if(queue.begin(), queue.end(), [](const std::shared_ptr<Job>& j) { return !j->detached && !j->low; });
@@ -1091,7 +1095,7 @@ void ApiServer::Impl::record(const std::string& id, const char* kind, const char
     t_cached += (unsigned long long)std::max(cached, 0);
     t_gen += (unsigned long long)std::max(generated, 0);
     t_reason += (unsigned long long)std::max(reasoning, 0);
-    if (!opt.request_log) return;
+    if (!opt.request_log || (r && r->incognito)) return;
     auto str = [](const std::string& s) { return s.empty() ? std::string("null") : jq(s); };
     auto num = [](const char* f, double v) { return v >= 0 && std::isfinite(v) ? strf(f, v) : std::string("null"); };
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1106,6 +1110,7 @@ void ApiServer::Impl::record(const std::string& id, const char* kind, const char
          (r ? std::to_string((long long)(u && u->seed_known ? u->seed_used : r->seed)) : std::string("null"));
     o += ",\"prompt_ids_hash\":" + str(u ? u->prompt_ids_hash : std::string()) + ",\"output_ids_hash\":" + str(u ? u->output_ids_hash : std::string()) +
          ",\"system_fingerprint\":" + str(fingerprint());
+    if (r && !r->conversation.empty()) o += ",\"conversation\":" + jq(r->conversation);
     if (opt.log_content && r) {
         o += ",\"messages\":";
         messages_json(o, r->messages);
@@ -1163,11 +1168,34 @@ void ApiServer::Impl::queue_vram(const std::string& mode, double gb) {
     {
         std::lock_guard<std::mutex> g(qm);
         if (stopping) return;
-        queue.erase(std::remove_if(queue.begin(), queue.end(), [](const std::shared_ptr<Job>& j) { return j->detached; }), queue.end());
+        queue.erase(std::remove_if(queue.begin(), queue.end(), [](const std::shared_ptr<Job>& j) { return j->detached && j->kind == "vram"; }), queue.end());
         queue.push_front(job);
         yield_low();
     }
     qcv.notify_all();
+}
+
+// privacy.h: the engine forgets the conversation it holds in memory when `match` accepts it. "" = done or not held, else
+// why it is not done yet (it still happens, when the running answer ends).
+std::string ApiServer::Impl::drop_state(Generator::StateMatch match) {
+    if (!is_ready()) return "";
+    auto job = std::make_shared<Job>();
+    job->req.id = "job-" + hex24(++id_counter);
+    job->kind = "state_drop";
+    job->detached = true;
+    job->created = (long long)std::time(nullptr);
+    job->peer = "engine";
+    job->work = [this, match](Job& j) { gen.drop_state_if(match); j.finish(FinishReason::Stop, Usage()); };
+    {
+        std::lock_guard<std::mutex> g(qm);
+        if (stopping) return "";
+        if (!current && queue.empty() && !gen.state_matches(match)) return "";
+        queue.push_front(job);
+        yield_low();
+    }
+    qcv.notify_all();
+    std::unique_lock<std::mutex> lk(job->m);
+    return job->cv.wait_for(lk, std::chrono::seconds(4), [&] { return job->closed; }) ? "" : "an answer is running: the engine drops it when that answer ends";
 }
 
 // ---- POST /v1/tokenize (A5): on this I/O thread, never waits for a generation
@@ -1581,6 +1609,14 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         if (!v->is_bool()) return B("'save_prompt_state' must be a boolean", "save_prompt_state");
         r.save_prompt_state = v->as_bool();
     }
+    if (const Json* v = present("incognito")) {
+        if (!v->is_bool()) return B("'incognito' must be a boolean", "incognito");
+        r.incognito = v->as_bool();
+    }
+    if (const Json* v = present("conversation")) {
+        if (!v->is_string() || !WorkspaceStore::valid_id(v->as_string())) return B("'conversation' must match ^[A-Za-z0-9_-]{1,64}$", "conversation");
+        r.conversation = v->as_string();
+    }
     // A12: an unseeded request gets a drawn seed in [0, 2^53) (exact in JavaScript), reported in the recipe
     if (!r.has_seed) {
         const std::string h = hex24(++id_counter);
@@ -1704,8 +1740,8 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     job->req.id = rid;
     job->created = (long long)std::time(nullptr);
     job->peer = rq.peer;
-    // the flight recorder keeps the requests with tools
-    const bool rec = opt.on_step && ((!job->req.tools_json.empty() && !job->req.tool_choice_none) ||
+    // the flight recorder keeps the requests with tools, never an incognito one
+    const bool rec = opt.on_step && !job->req.incognito && ((!job->req.tools_json.empty() && !job->req.tool_choice_none) ||
                                      std::any_of(job->req.messages.begin(), job->req.messages.end(), [](const ChatMessage& m) { return m.role == "tool"; }));
     job->req.want_trace = rec;
     // ---- queue
@@ -1863,7 +1899,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             ended = true;
             n_done++;
             double sec = std::chrono::duration<double>(Clock::now() - job->t_start).count();
-            log(strf("%s %s %s msgs=%zu -> %s, %d prompt (%d cached) + %d generated tokens, %.2f s%s", r.id.c_str(), job->peer.c_str(),
+            if (!r.incognito) log(strf("%s %s %s msgs=%zu -> %s, %d prompt (%d cached) + %d generated tokens, %.2f s%s", r.id.c_str(), job->peer.c_str(),
                      r.stream ? "stream" : "json", r.messages.size(), finish_str(e.why), e.usage.prompt_tokens, e.usage.cached_tokens,
                      e.usage.completion_tokens, sec, calls.empty() ? "" : strf(", %zu tool call(s)", calls.size()).c_str()));
             record(rid, "chat", "completed", 200, "", job.get(), &r, &e.usage, finish_str(e.why), &content);
@@ -2137,6 +2173,10 @@ void ApiServer::Impl::handle_sessions(http::Request& rq, http::Exchange& ex) {
             return send_error(ex, 400, "the messages of a snapshot must end with a system or an assistant message", "messages", "invalid_conversation");
         if (chat_has_images(q->prompt.messages)) return send_error(ex, 400, "images are not supported in the messages of a snapshot", "messages", "not_supported");
         q->from_messages = true;
+        if (v = root.find("sources_json"); v && !v->is_null()) {
+            if (!v->is_string() || v->as_string().size() > ((size_t)16 << 20)) return send_error(ex, 400, "'sources_json' must be a string of at most 16 MB", "sources_json");
+            q->sources_json = v->as_string();
+        }
     }
     root = Json();
     std::string().swap(rq.body);
@@ -2231,6 +2271,14 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
     hooks::request_vram() = [w = m_->self](const std::string& mode, double gb) {
         std::lock_guard<std::mutex> g(w->mu);
         if (w->p) w->p->queue_vram(mode, gb);
+    };
+    privacy::engine().holds = [w = m_->self](const Generator::StateMatch& m) {
+        std::lock_guard<std::mutex> g(w->mu);
+        return w->p && w->p->is_ready() && w->p->gen.state_matches(m);
+    };
+    privacy::engine().drop = [w = m_->self](const Generator::StateMatch& m) {
+        std::lock_guard<std::mutex> g(w->mu);
+        return w->p ? w->p->drop_state(m) : std::string();
     };
     m_->token = opt.token.empty() ? guard::random_secret() : opt.token;
     // every running or queued chat request holds an I/O thread while it waits: keep 3 more for /health, 503s, etc.

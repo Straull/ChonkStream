@@ -586,6 +586,10 @@ std::vector<taint::Source> WorkspaceStore::node_sources(const Json& m, const std
             const std::string id = at->at(k).string_or("id", "");
             add_file(conv, id, at->at(k).string_or("name", id), v);
         }
+    if (const Json* b = m.find("book"); b && b->is_object()) {                    // text of a book (reading.h)
+        add_source(v, "document", "book: " + b->string_or("title", "?"));
+        taint::add(conv, "document", v.back().source);
+    }
     if (const Json* r = m.find("retrieval"); r && r->is_object() && r->find("context")) {
         const std::string ctx = r->string_or("context", ""), src = "index " + r->string_or("index", "?");
         add_source(v, "retrieval", src);
@@ -746,6 +750,7 @@ StoreResult WorkspaceStore::list_conversations(std::string_view project_filter) 
                           ",\"project_id\":" + jq(pid) +
                           ",\"message_count\":" + std::to_string(n_msgs) +
                           ",\"preview\":" + jq(preview) +
+                          (j.bool_or("pinned", false) ? ",\"pinned\":true" : "") +
                           strf(",\"created_at\":%lld,\"updated_at\":%lld}", (long long)created_at, (long long)updated_at);
         items.push_back({updated_at, std::move(sum)});
     }
@@ -869,6 +874,86 @@ StoreResult WorkspaceStore::delete_conversation(std::string_view id) {
     // the conversation's attachments go with it, unless another conversation or a project still uses them
     const int nf = delete_orphan_files(cand);
     return {200, "application/json", strf("{\"deleted\":true,\"files_deleted\":%d}", nf), ""};
+}
+
+// ---- for privacy.h
+std::vector<ConvFile> WorkspaceStore::conversation_files(std::string_view id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<ConvFile> out;
+    std::vector<std::string> mine, refs;
+    for (const char* sub : {"conversations", "projects"})
+        for (const std::string& x : list_json_ids(sub)) {
+            std::string raw;
+            Json j;
+            if (read_all(root_ + "/" + sub + "/" + x + ".json", raw) && safe_parse_json(raw, j) && j.is_object()) file_refs_of(j, x == id ? mine : refs);
+        }
+    const std::set<std::string> others(refs.begin(), refs.end());
+    std::set<std::string> done;
+    for (const std::string& f : mine) {
+        std::string raw;
+        Json j;
+        if (!valid_id(f) || !done.insert(f).second || !read_all(file_meta_path(f), raw) || !safe_parse_json(raw, j) || !j.is_object()) continue;
+        out.push_back({f, j.string_or("name", f), (u64)std::max<i64>(0, j.i64_or("size", 0)), others.count(f) > 0});
+    }
+    return out;
+}
+std::vector<ConvCopy> WorkspaceStore::conversation_copies(std::string_view id, const std::set<std::string>& nodes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<ConvCopy> out;
+    for (const std::string& x : list_json_ids("conversations")) {
+        std::string raw;
+        Json j;
+        if (x == id || !read_all(conv_path(x), raw) || !safe_parse_json(raw, j) || !j.is_object()) continue;
+        const Json* st = j.find("settings");
+        bool hit = st && st->is_object() && st->string_or("copy_of", "") == id;
+        for (const char* list : {"messages", "nodes"}) {
+            const Json* ms = j.find(list);
+            for (size_t i = 0; !hit && ms && ms->is_array() && i < ms->size(); i++)
+                hit = ms->at(i).is_object() && nodes.count(ms->at(i).string_or("id", "")) > 0;
+        }
+        if (hit) out.push_back({x, j.string_or("title", "New chat"), raw.size()});
+    }
+    return out;
+}
+int WorkspaceStore::conversations_naming(const std::string& text, std::string_view except) {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const std::string& x : list_json_ids("conversations")) {
+        std::string raw;
+        if (x != except && read_all(conv_path(x), raw) && raw.find(jq(text)) != std::string::npos) n++;
+    }
+    return n;
+}
+std::vector<ConvCopy> WorkspaceStore::old_conversations(i64 before_ms, bool keep_pinned) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<ConvCopy> out;
+    for (const std::string& x : list_json_ids("conversations")) {
+        std::string raw;
+        Json j;
+        if (!read_all(conv_path(x), raw) || !safe_parse_json(raw, j) || !j.is_object()) continue;
+        const i64 t = j.i64_or("updated_at", 0);
+        if (t <= 0 || t >= before_ms || (keep_pinned && j.bool_or("pinned", false))) continue;
+        out.push_back({x, j.string_or("title", "New chat"), raw.size()});
+    }
+    return out;
+}
+std::vector<ConvFile> WorkspaceStore::unused_files(i64 before_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> refs;
+    collect_file_refs(refs);
+    const std::set<std::string> used(refs.begin(), refs.end());
+    std::vector<ConvFile> out;
+    for (const std::string& f : list_json_ids("files", ".meta.json")) {
+        std::string raw;
+        Json j;
+        if (used.count(f) || !read_all(file_meta_path(f), raw) || !safe_parse_json(raw, j) || !j.is_object()) continue;
+        const i64 t = j.i64_or("created_at", 0);
+        if (t > 0 && t < before_ms) out.push_back({f, j.string_or("name", f), (u64)std::max<i64>(0, j.i64_or("size", 0))});
+    }
+    return out;
+}
+bool WorkspaceStore::file_exists(std::string_view id) {
+    return valid_id(id) && (path_is_file(file_meta_path(id)) || path_is_file(file_bin_path(id)));
 }
 
 // ================================================================================================ Files

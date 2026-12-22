@@ -615,6 +615,13 @@ void audit_event(const std::string& what, const std::string& risk, const char* d
     audit(settings_get(), c, what, risk, decision, detail, 0, false, 0);
 }
 
+JsonlCount audit_remove(const LineTest& drop, bool dry) {
+    std::lock_guard<std::mutex> g(g_audit_mu);
+    JsonlCount n;
+    for (int k = 0; k <= 4; k++) n.add(jsonl_remove(audit_path(k), drop, dry));
+    return n;
+}
+
 std::string audit_json(int limit) {
     limit = std::clamp(limit, 1, 1000);
     std::vector<std::string> lines;
