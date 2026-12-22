@@ -2020,6 +2020,7 @@ LocalAnswer ApiServer::Impl::local_chat(const LocalChat& q) {
     job->req.id = a.id = new_id();
     job->req.want_trace = true;
     job->req.background = true;
+    job->req.conversation = q.conversation;
     job->req.forced = q.forced;
     job->req.state_file = q.state_file;
     job->req.save_to = q.save_to;

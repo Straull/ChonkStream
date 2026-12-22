@@ -110,7 +110,7 @@ bool remove_job(Job& j) {
 
 // ------------------------------------------------------------------------------------------------ "forget this", retention
 // The recorded runs of a conversation; and, for the user to choose like other copies, the forks made from them: a job, or
-// what is left of one (its run), with the recorded run and the tool log of that job.
+// what is left of one (its run), with the recorded run and the log lines of that job.
 std::vector<RunBrief> forks_of(const std::string& conversation, const std::vector<RunBrief>& runs) {
     std::set<std::string> from;
     for (auto& r : runs) if (r.conversation == conversation) from.insert(r.id);
@@ -144,7 +144,7 @@ void add_keepers() {
             }
         }
         for (const std::string& r : runs) if (!recorder().remove(r)) return "its recorded run is in use";
-        return privacy::erase_tool_lines(i.id);
+        return privacy::erase_log_lines(i.id);
     };
     f.expire = [](long long before, bool dry) {           // jobs that ended; their recorded runs have a rule of their own
         privacy::Expired e;

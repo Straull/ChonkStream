@@ -217,6 +217,9 @@ static void test_forget(const std::string& data) {
     CHECK(rb.size() == 1 && rb[0].conversation == other, "recorded runs");
     CHECK(!file_exists(data + "\\internals\\chatcmpl-0a.nci") && file_exists(data + "\\internals\\chatcmpl-0b.nci"), "recordings of the internals API");
     CHECK(!snaps.exists("with-id") && !snaps.exists("old-one") && snaps.exists("foreign") && cache.entries().empty(), "snapshots and cache");
+    log.write("{\"ts\":4000000000.5,\"id\":\"j\",\"conversation\":\"job_1\",\"messages\":" + tj::quoted(CANARY) + "}");       // of a fork
+    Sleep(200);
+    CHECK(privacy::erase_log_lines("job_1").empty(), "the log lines of a job");
     log.write("{\"ts\":4000000000.5,\"id\":\"d\"}");
     Sleep(200);
     log.close();

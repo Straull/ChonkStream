@@ -66,8 +66,8 @@ struct Keeper {
 };
 // Replaces a keeper of the same kind. Items are deleted in the order of the list; the conversation itself is always the last.
 void add_keeper(Keeper k);
-// The lines of a conversation (or of a job) in the tool, network and sandbox logs. "" or an error.
-std::string erase_tool_lines(const std::string& conversation);
+// Deletes the lines of a conversation (or of a job) in the tool, network, sandbox and request logs. "" or an error.
+std::string erase_log_lines(const std::string& conversation);
 
 // Set by ApiServer: the conversation the engine holds in memory.
 struct EngineSlot {

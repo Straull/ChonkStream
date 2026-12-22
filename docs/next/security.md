@@ -52,7 +52,7 @@ closes its connection.
 | page | `/` | no | no |
 | status | `/health` | no | no |
 | programs | `/v1/*`, `/metrics` | no | yes |
-| private | `/api/*`: tools, MCP, approvals, files, search indexes, chats, projects, prompts, snapshots, prompt cache, game mode, shutdown | **yes** | yes |
+| private | `/api/*`: tools, MCP, approvals, files, search indexes, chats, projects, prompts, snapshots, prompt cache, recorded runs, jobs, books, changed files, recordings of the internals API, "forget this" and retention, game mode, shutdown | **yes** | yes |
 
 **Your own programs** use `/v1/` as before. A program that sends the `Origin` header of a web page, like some browser
 extensions and desktop apps built on a browser, is refused.

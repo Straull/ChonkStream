@@ -592,10 +592,12 @@ void add_keeper(Keeper k) {
     for (Keeper& x : v) if (x.kind == k.kind) { x = std::move(k); return; }
     if (!v.empty() && v.back().kind == "conversation") v.insert(v.end() - 1, std::move(k)); else v.push_back(std::move(k));
 }
-std::string erase_tool_lines(const std::string& conversation) {
+std::string erase_log_lines(const std::string& conversation) {
     Trace t;
     t.id = conversation;
-    return tool_lines(t, false).ok ? "" : "a log file is in use";
+    std::string why;
+    for (const Keeper& k : list()) if (k.kind == "tool_log" || k.kind == "request_log") if (const std::string e = k.erase(t, {}); !e.empty()) why = e;
+    return why;
 }
 EngineSlot& engine() { static EngineSlot s; return s; }
 

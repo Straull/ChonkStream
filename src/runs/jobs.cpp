@@ -426,6 +426,7 @@ bool step_model(Job& j) {
         const long long seed = j.steps < (int)j.seeds.size() ? j.seeds[(size_t)j.steps] : j.seed + j.steps;
         q.body = body_of(j.messages, j.params, j.tools_json, ",\"seed\":" + std::to_string(seed));
         q.run = j.run;
+        q.conversation = j.id;
         q.record = !j.run.empty();
         used = j.snapshot;
         if (!used.empty() && file_exists(state_path(used))) q.state_file = state_path(used);

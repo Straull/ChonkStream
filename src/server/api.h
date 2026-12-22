@@ -401,6 +401,7 @@ struct StepRecord {
 struct LocalChat {
     std::string body;                                // as POST /v1/chat/completions
     std::string kind = "job", run;                   // kind: shown by GET /v1/requests
+    std::string conversation;                        // the job id: names its lines in the request log (privacy.h)
     std::string state_file, save_to;
     std::shared_ptr<const RunTrace> forced;
     bool record = true;                              // give it to ApiOptions::on_step
