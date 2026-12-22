@@ -147,3 +147,74 @@ at length only for single positions and one row at a time; for the 32 rows of a 
 it costs half of the full product. Leaving out the heads with a negative weight (they can only lower a score) helps in
 two or three layers of eight only (5 to 24 % of the positions left), and nothing in the others. As no bound was built,
 no rounding margin had to be proved.
+
+## Faster dense products in the mat-vec's order (default)
+
+The dense matrix products are the largest part of a long ingestion (475 us per token of 775 at 16,384 tokens, about 470 s
+of a million-token prompt). They follow the summation order of the one-token matrix-vector kernel, so that a prompt
+ingested in one pass and the same prompt fed token by token give the same bits. That order costs almost twice the time of
+a plain product, and unpacking the 12-bit weights had been suspected. Measured on the GPU, that was not the reason:
+
+* a kernel that decodes each weight once into 16-bit pairs in shared memory, otherwise unchanged, gives 0.90 to 1.05 times
+  the speed, so decoding once per block (the plan's first idea) was dropped;
+* with the operand loads replaced by registers (wrong results, timing only) the same arithmetic runs three times faster.
+  The time goes into operand loads and their latency, not into the additions of the tree.
+
+The new kernel (`gemh` in `src/gpu/gemm.cpp`) is arranged around that. One GPU thread computes half of a 32-column block
+of the mat-vec (two of its four chains) for 8 input rows that stay in registers; 256 threads share the weights of 32
+outputs, staged in shared memory as 16-bit pairs. The 32 partial sums of a warp are combined by shuffles that halve what
+each thread holds, so every addition of the tree is made once instead of 32 times. The input is read through a rearranged
+copy, made before each product (about 1 % of the time) in 32 MB of VRAM that the plan counts.
+
+Why exact: the same chains in the same column order, the same tree, the same FP8 scaling, the same order of the warps, the
+exceptions of the packed matrices after them; only which thread makes an addition changes, and a + b = b + a bit for bit.
+`t_gemm --mv-wide` compares every output with the plain kernel (three weight formats, exceptions that matter, activation,
+accumulation, strides, row ranges, small scratch).
+
+| product, 2,048 rows, ms | before | now |
+|---|---:|---:|
+| 18,432 x 3,072, 12-bit | 15.2 | 10.8 |
+| 1,280 x 3,072, 12-bit | 1.18 | 0.84 |
+| 3,072 x 1,536, 12-bit | 1.36 | 1.19 |
+| 4,096 x 3,072, FP8 | 3.50 | 2.61 |
+| 3,072 x 12,288, FP8 | 10.3 | 8.5 |
+
+Products of fewer than 256 outputs, or whose width is not a multiple of 256, keep the plain kernel.
+
+On the real model (17 GiB, one run each), 16,384 tokens: 13.31 s before, 11.88 s after; GPU time of the dense products
+7.82 s before, 6.04 s after, with the copies.
+
+With the two next items, one run each, same tokens generated:
+
+| | before | now |
+|---|---:|---:|
+| 4,096 tokens | 7.36 s | 7.00 s |
+| 16,384 tokens | 13.31 s | 11.67 s |
+| 65,536 tokens (*) | 49.9 s | 42.8 s |
+| 60,000 tokens behind a context of 783,821 | 70.4 s | 63.6 s |
+
+(*) The run "before" read its experts from the checkpoint files instead of the expert files, by mistake; neither run waited
+for the SSD. Calculated from the last line: about 120 s less for a million tokens.
+
+## Reads handed over by a thread of the pass (default)
+
+The records that arrive from the SSD or from the RAM conversion threads were copied to the GPU, their buffers reused and
+the next reads issued by the thread that queues the GPU work, between two micro-batches. A thread of the pass now does
+only that (`Options::io_thread`). Same records in the same slots, and a block still starts only when all of its experts
+have arrived. One run each: 4,096 tokens, pass 6.78 s before, 6.32 s after; 16,384 tokens, 11.02 s before, 10.80 s after
+(that figure includes the next item).
+
+## Nothing past the last mixer (default)
+
+The state left by a prompt is the state of the mixers and of the attention caches. After the last block's mixer, its output
+product and its dense network only feed the final hidden state, which the engine takes from the last token, fed on its own.
+The pass now stops there for the last block when no hidden row is wanted (`Options::skip_tail`). Calculated from the
+product times: about 9 us per token (9 s for a million tokens, 0.14 s for 16,384).
+
+## What limits a prompt of 4,096 tokens now (measured, nothing built)
+
+The GPU is idle for about 3 s of the 6.3 s of the pass, waiting for experts. In the pass the SSD delivers 3.9 to 4.0 GB/s
+with 8 reads always in flight (4.7 GB/s when nothing is converted from RAM), against 6.3 GB/s for the same kind of reads
+(6 MB with gaps, one thread, page-locked memory, 8 in flight) in a program that does only that. More reads in flight,
+smaller buffers or more conversion threads change nothing. `--ingest-verbose` now prints the reader's rate and, per
+block, when it was routed and when its experts had arrived.

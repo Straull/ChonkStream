@@ -64,6 +64,7 @@ struct ExpertReader::Impl {
     std::condition_variable cv;
     std::deque<std::pair<int, int>> tasks;     // (buffer, record index in its run)
     bool quit = false;
+    HANDLE timer = nullptr;                    // high-resolution timer of wait_any (null = not available)
     HANDLE host_ev = nullptr;                  // auto-reset: a host run completed (wakes wait_any)
     int n_host = 0;                            // host runs in flight
     void worker() {
@@ -113,6 +114,7 @@ ExpertReader::ExpertReader(const Checkpoint& ck, size_t rec_bytes, int n_buffers
     for (int i = 0; i < n_buffers; i++) m.remaining[(size_t)i].store(0);
     m.host_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!m.host_ev) die("ExpertReader: CreateEvent failed");
+    m.timer = CreateWaitableTimerExW(nullptr, nullptr, 2 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
     m.clock.reset();
 }
 
@@ -137,6 +139,7 @@ ExpertReader::~ExpertReader() {
     }
     for (HANDLE f : m.h) CloseHandle(f);
     if (m.host_ev) CloseHandle(m.host_ev);
+    if (m.timer) CloseHandle(m.timer);
     delete m_;
 }
 
@@ -369,9 +372,19 @@ bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, con
     return n_reading == 0 && m.n_host == 0 && m.todo.empty();
 }
 
-void ExpertReader::wait_any(int ms) {
+void ExpertReader::wait_any(int ms, void* extra) {
     HANDLE hs[64];
     DWORD n = 0;
+    if (extra) {                                               // the I/O thread of the pass
+        hs[n++] = (HANDLE)extra;
+        bool copying = false;
+        for (Buf& b : m_->bufs) copying = copying || b.state == 2;
+        if (copying && m_->timer) {                            // a copy completes without an event: look again in 0.2 ms
+            LARGE_INTEGER due;
+            due.QuadPart = -2000;
+            if (SetWaitableTimer(m_->timer, &due, 0, nullptr, nullptr, FALSE)) hs[n++] = m_->timer;
+        } else if (copying) ms = std::min(ms, 1);
+    }
     if (m_->n_host > 0) hs[n++] = m_->host_ev;                 // a host run completes
     for (Buf& b : m_->bufs) if (b.state == 1 && !b.run.host() && n < 64) hs[n++] = b.ev;
     if (n && (m_->dbg.delay_ms > 0 || m_->dbg.jitter_ms > 0)) { Sleep(1); return; }   // the events are already signalled

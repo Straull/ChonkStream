@@ -125,6 +125,10 @@ struct Options {
     int spec_tokens = 8192;        // ... and, before any needed share is known, when the segment has >= this many tokens
     int spec_min_tokens = 1024;    // never read ahead whole banks for segments shorter than this
     bool balance_segments = true;  // schedule 1, automatic segment: equal segments with the same number of passes
+    bool io_thread = true;         // schedule 1: a thread of the pass hands the reads over (copies them to the device, reuses the
+                                   //     buffers, issues the next ones) instead of the pass's thread between two micro-batches
+    bool skip_tail = true;         // the last block computes nothing past its mixer's state when no row of the segment is wanted
+                                   //     (dense FFN or none; not with Request::capture): nothing reads those streams again
     int inflight_mb = 2;           // pacing: micro-batches queued ahead of the GPU (>= 1)
     // accumulation order of EVERY dense product of the pass (gemm.h "ACCUMULATION ORDER"):
     //   0 = seq: one fma chain per output (the default of the module);
