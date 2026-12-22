@@ -106,7 +106,8 @@ namespace nc::gpu {
 // ===================================================================================================================
 
 // ------------------------------------------------------------------------------------------------ GEMM
-enum : unsigned { GEMM_ACCUM = 1u, GEMM_ACT = 2u, GEMM_MV = 4u };
+enum : unsigned { GEMM_ACCUM = 1u, GEMM_ACT = 2u, GEMM_MV = 4u,
+                  GEMM_SAME_X = 8u };   // GEMM_MV hint: X holds what it held at the previous product (gemm_mv_scratch)
 
 // Y[m][r] = sum_c W[r][c] X[m][c]          X: [M][W.cols] fp32, Y: [M][W.rows] fp32, 1 <= M
 void gemm(const Mat& W, dptr X, dptr Y, int M);
@@ -147,6 +148,12 @@ extern GemmTune gemm_tune;
 // GEMM_MV: 32-column blocks per column segment of gpu::mv on this matrix (cols / 32 when the row is one segment), with
 // or without the fused activation, at batch gemm_tune.mv_batch. Compiles linear's kernel if needed.
 int gemm_mv_segment(const Mat& W, bool act);
+
+// GEMM_MV, wide form: 1.1 to 1.4 times faster, same bits. It reads X through a rearranged copy, for which the caller lends
+// `bytes` of device memory (rows x cols rounded up to 1024 x 4 bytes at a time; less memory = more launches; 0, 0 = take it
+// back, the plain kernel then runs). The memory must stay valid until the products queued with it have run. Used for
+// matrices of 256 rows or more whose width is a multiple of 256; the others keep the plain kernel.
+void gemm_mv_scratch(dptr p, size_t bytes);
 long long gemm_launch_count();   // GEMM kernel launches queued so far by this module (tests)
 struct GemmPlan { int config, bk, bm, bn, threads, blocks, occupancy /*blocks per SM*/, regs; };
 GemmPlan gemm_plan(MatKind kind, bool f32_weights, int rows, int cols, int M);   // what gemm would launch

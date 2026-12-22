@@ -1609,7 +1609,59 @@ static HostMat edge_fp8_mv(int rows, int cols, u64 seed) {
     return m;
 }
 
+// the wide form (gemm_mv_scratch) against the plain mat-vec-order kernel, every output bit for bit: formats, exceptions that
+// matter, flags, strides, row ranges, a scratch smaller than the product, the reuse of the rearranged input
+static void wide_case(const char* name, const HostMat& H, bool p12, int M, size_t scr_rows) {
+    Mat W = upload_as(H, p12);
+    const int N = H.rows, K = H.cols, ldx = K + 4, ldy = N + 3, Kt = (K + 1023) / 1024 * 1024;
+    const std::vector<f32> X = rand_vec((size_t)M * ldx, 99 + N + K, 1.0f), Y0 = rand_vec((size_t)M * ldy, 7, 1.0f);
+    const dptr dX = upload_new(X), dY = alloc((size_t)M * ldy * 4), dS = alloc(scr_rows * Kt * 4);
+    long long bad = 0, launches = 0;
+    for (unsigned f : {0u, (unsigned)GEMM_ACCUM, (unsigned)GEMM_ACT, (unsigned)(GEMM_ACCUM | GEMM_ACT)}) {
+        std::vector<f32> r[2];
+        for (int w = 0; w < 2; w++) {
+            gemm_mv_scratch(w ? dS : 0, w ? scr_rows * Kt * 4 : 0);
+            upload(dY, Y0.data(), Y0.size() * 4);
+            const long long l0 = gemm_launch_count();
+            gemm_ex(W, dX, ldx, dY, ldy, M, GEMM_MV | f, 4.0f);
+            if (w && !f) launches = gemm_launch_count() - l0;
+            r[w] = download_vec<f32>(dY, Y0.size());
+        }
+        bad += ndiff(r[0], r[1]);
+    }
+    if (N >= 600) {                                          // two row ranges, the second one on the same input
+        std::vector<f32> r[2];
+        for (int w = 0; w < 2; w++) {
+            gemm_mv_scratch(w ? dS : 0, w ? scr_rows * Kt * 4 : 0);
+            upload(dY, Y0.data(), Y0.size() * 4);
+            gemm_range(W, 0, 288, dX, ldx, dY, ldy, M, GEMM_MV);
+            gemm_range(W, 288, N - 288, dX, ldx, dY + 288 * 4, ldy, M, GEMM_MV | GEMM_SAME_X);
+            r[w] = download_vec<f32>(dY, Y0.size());
+        }
+        bad += ndiff(r[0], r[1]);
+    }
+    gemm_mv_scratch(0, 0);
+    printf("  wide %-14s %-4s %5d x %-5d M=%-4d scratch %4zu rows: %lld launches, %lld outputs differ from the plain kernel\n", name, kname(H, p12), N, K, M, scr_rows, launches, bad);
+    if (bad || launches < 2) { printf("FAIL wide %s\n", name); fails++; }
+    for (dptr p : {dX, dY, dS}) release(p);
+    mat_release(W);
+}
+static void wide(bool quick) {
+    printf("[7w] mat-vec order, wide form == plain form\n");
+    wide_case("fp8", rand_fp8(300, 512, 801), false, 700, 700 / 256 * 256 + 256);
+    wide_case("fp8 edge", edge_fp8_mv(256, 1024, 802), false, 129, 256);
+    wide_case("bf16", rand_bf16(700, 1280, 803), false, 1000, 512);
+    wide_case("p12", p12_bf16(1000, 768, 804), true, 300, 512);
+    wide_case("p12 big exc", p12_bf16_sig(650, 1536, 805), true, 65, 256);
+    wide_case("one row", rand_fp8(256, 256, 806), false, 1, 256);
+    if (quick) return;
+    wide_case("wqkvg", rand_bf16(18432, 3072, 807), true, 300, 512);
+    wide_case("shared w2", rand_fp8(3072, 4096, 808), false, 2048, 2048);
+    wide_case("ffn w2", rand_fp8(3072, 12288, 809), false, 600, 512);
+}
+
 static void tests(bool quick) {
+    wide(quick);
     printf("[7] mat-vec order (GEMM_MV): host emulation == gpu::mv bit for bit; GEMM_MV == emulation == gpu::mv\n");
     check_case("tiny wqkvg", rand_bf16(384, 96, 701), false, 37, 400, true);
     check_case("tiny wqkv", rand_fp8(128, 96, 702), false, 37, 400, true);
@@ -1692,6 +1744,8 @@ static void bench(int reps) {
     if (mem_free() < need) die("bench-mv: %zu MB of VRAM free, %zu MB needed (incl. 1 GB left for the desktop)", mem_free() >> 20, need >> 20);
     const dptr dX = alloc(maxx * 4), dY = alloc(maxy * 4);
     upload(dX, rand_vec(maxx, 1).data(), maxx * 4);
+    const dptr dS = alloc((size_t)2048 * 4096 * 4);          // as the pass lends it for micro-batches of 2,048 rows
+    gemm_mv_scratch(dS, (size_t)2048 * 4096 * 4);
     double pass[2][3][2] = {};      // [round][M][seq, mv] ms per pass
     double flop[3] = {0, 0, 0};
     double longest = 0;
@@ -1699,8 +1753,8 @@ static void bench(int reps) {
     for (int round = 0; round < 2; round++) {
         for (const Shape& s : shapes) {
             if (g_only && !strstr(s.name, g_only)) continue;
-            HostMat h = s.kind == MatKind::FP8 ? rand_fp8(s.rows, s.cols, 3) : rand_bf16(s.rows, s.cols, 3);
-            Mat W = mat_upload(h);
+            HostMat h = s.kind == MatKind::FP8 ? rand_fp8(s.rows, s.cols, 3) : p12_bf16(s.rows, s.cols, 3);
+            Mat W = upload_as(h, s.kind == MatKind::BF16);
             h = HostMat();
             for (int mi = 0; mi < 3; mi++) {
                 const int M = Ms[mi];
@@ -1713,7 +1767,7 @@ static void bench(int reps) {
                 printf("%-14s %5d %5d %4s %5d | %8.3f %7.2f | %8.3f %7.2f     | %6.3f |", s.name, s.rows, s.cols, s.kind == MatKind::FP8 ? "FP8" : "BF16", M, ts,
                        fl / ts * 1e-9, tm, fl / tm * 1e-9, tm / ts);
                 if (round == 0) {
-                    for (int c = 0; c < 8; c++) {
+                    for (int c = 0; c < 1; c++) {
                         gemm_tune.mv_config = c;
                         printf(" %5.1f", fl / time_ms(reps, [&] { gemm_ex(W, dX, s.cols, dY, s.rows, M, GEMM_MV); }) * 1e-9);
                     }
@@ -1754,6 +1808,11 @@ int main(int argc, char** argv) {
             Timer t;
             mvo::tests(!strcmp(argv[i], "--mv-quick"));
             printf("total %.1f s\n", t.sec());
+            printf(fails ? "ALL: FAIL (%d)\n" : "ALL: PASS\n", fails);
+            return fails ? 1 : 0;
+        } else if (!strcmp(argv[i], "--mv-wide")) {
+            init();
+            mvo::wide(false);
             printf(fails ? "ALL: FAIL (%d)\n" : "ALL: PASS\n", fails);
             return fails ? 1 : 0;
         } else if (!strcmp(argv[i], "--mv-real") && i + 1 < argc) {

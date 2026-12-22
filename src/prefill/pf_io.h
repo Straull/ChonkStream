@@ -1,7 +1,8 @@
 // pf_io.h — expert record reader of the ingestion engine: reads sets of canonical expert records straight from the
 // checkpoint shards (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, sector-aligned superset reads, one handle per
 // shard), coalescing records that are adjacent in the FILE into one request of at most run_records records, into a
-// ring of pinned host buffers. Driven by the caller's thread (no thread of its own): service() hands completed records
+// ring of pinned host buffers. No thread of its own, no lock (the pass drives it from its I/O thread and serialises every
+// call but wait_any with its own mutex): service() hands completed records
 // to a callback (which stages them) and issues new requests; buffers are recycled when the caller's `done(...)`
 // reports that every record staged from them has been copied.
 //
@@ -95,7 +96,9 @@ class ExpertReader {
     // Non-blocking. Returns true when nothing is queued or in flight.
     bool service_jobs(const OnRecord& on_record, const Done& done, const Ready& ready = nullptr);
     // Blocks at most `ms` milliseconds until a request in flight completes (returns at once when none is in flight).
-    void wait_any(int ms);
+    // extra: one more event (HANDLE) that ends the wait. While a buffer waits for its copies, or when nothing is in flight
+    // and extra is given, the wait lasts at most about 0.2 ms / until extra.
+    void wait_any(int ms, void* extra = nullptr);
 
     // ---- single set (schedule 0; job 0)
     // Queues the records `ids` (expert ids, any order, distinct) of MoE ordinal moe_ord. A previous set must be done.

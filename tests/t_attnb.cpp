@@ -243,16 +243,16 @@ static void tiny() {
             run_case(sh.name, sh.d, o, 2 * K + 1, {{true, 90}, {true, 33}}, 3, 17 + mode, small);
             run_case(sh.name, sh.d, o, 0, P(500), 4, 18 + mode, small);
             // the fused search from the first sparse row on; score_bytes >= the lists of a few rows (else: plain search)
-            for (int stride : {1, 2}) {
+            for (int stride : {1, 2, 3}) {                   // 3: stride 1 without the integer pre-filter
                 gpu::AttbOpts fu;
-                fu.fused_from = 1; fu.fused_stride = stride; fu.max_pass_rows = 37; fu.score_bytes = 65536;
+                fu.fused_from = 1; fu.fused_stride = stride == 3 ? 1 : stride; fu.coarse_from = stride == 3 ? -1 : 1; fu.max_pass_rows = 37; fu.score_bytes = 65536;
                 gpu::AttbProfile prof;
                 gpu::attnb_set_profile(&prof);
                 run_case(sh.name, sh.d, o, 0, P(K + 40), 3, 13 + mode, fu);
                 run_case(sh.name, sh.d, o, 5, {{true, 2 * K}, {false, 7}, {true, 50}, {false, 3}, {true, 1}}, 3, 16 + mode, fu);
                 run_case(sh.name, sh.d, o, 0, P(700), 0, 18 + mode, fu);
                 gpu::attnb_set_profile(nullptr);
-                printf("     fused search, stride %d: %lld rows, %lld redone by the plain search\n", stride, prof.fused_rows, prof.redone_rows);
+                printf("     fused search, stride %d: %lld rows (%lld with the pre-filter, too long for %lld), %lld redone by the plain search\n", stride, prof.fused_rows, prof.coarse_rows, prof.long_rows, prof.redone_rows);
                 EXPECT(prof.fused_rows > 700);
             }
         }
@@ -388,6 +388,7 @@ static void bench(bool fp8) {
     if (const char* e = getenv("AB_SEL")) bo.sel_blocks = atoi(e);                  // sweeps
     if (const char* e = getenv("AB_SCORE_MB")) bo.score_bytes = (size_t)atoi(e) << 20;
     if (const char* e = getenv("AB_FUSED")) bo.fused_from = atoi(e);
+    if (const char* e = getenv("AB_COARSE")) bo.coarse_from = atoi(e);
     if (const char* e = getenv("AB_STRIDE")) bo.fused_stride = atoi(e);
     if (const char* e = getenv("AB_PART")) bo.part_rows = atoi(e);
     printf("   sel_blocks %d\n", bo.sel_blocks);
@@ -431,7 +432,7 @@ static void bench(bool fp8) {
             printf("   %-9d %5d | %7.2f us | %7.2f us %7.2f us %7.2f us %7.2f us | %7.2f us | %lld / %lld   (us per token per layer; phases from GPU events)\n",
                    C, M, median(tp) / M, prof.ms[0] * 1e3 / n, prof.ms[1] * 1e3 / n, prof.ms[2] * 1e3 / n, prof.ms[3] * 1e3 / n, tot,
                    prof.launches / REPS, prof.passes / REPS);
-            if (prof.fused_rows) printf("   fused search: %lld rows, %lld redone\n", prof.fused_rows, prof.redone_rows);
+            if (prof.fused_rows) printf("   fused search: %lld rows, %lld redone, %lld with the pre-filter (too long for %lld)\n", prof.fused_rows, prof.redone_rows, prof.coarse_rows, prof.long_rows);
             printf("BENCHROW %s C=%d M=%d proj=%.2f attn=%.2f append=%.2f idx=%.2f sel=%.2f att=%.2f x8=%.1f\n", fp8 ? "fp8" : "f32", C, M, median(tp) / M, tot,
                    prof.ms[0] * 1e3 / n, prof.ms[1] * 1e3 / n, prof.ms[2] * 1e3 / n, prof.ms[3] * 1e3 / n, 8 * tot);
             fflush(stdout);

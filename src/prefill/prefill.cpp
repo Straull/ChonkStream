@@ -6,7 +6,9 @@
 #include "prefill.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #include "../model/engine.h"     // nc::route_topk: the engine's own routing function
@@ -77,6 +79,15 @@ inline size_t cols_row_bytes(const ModelRef& M, size_t cap) {
         for (const Mat* W : {&k.w2, &k.sw2})
             if (W->w && gpu::mat_is_cols(*W)) b = std::max(b, al256(gpu::mat_cols_rows_bytes(*W, cols_chunk_rows(*W, cap))));
     return b;
+}
+// memory lent to the wide form of the dense products (gpu::gemm_mv_scratch): one micro-batch of the widest input up to 4096
+// columns (wider ones, the dense FFN's, go through it a part of the micro-batch at a time); 0 when no product can use it
+inline size_t mv_scratch_bytes(const ModelRef& M, int m) {
+    int cols = 0;
+    for (const BlockRef& k : M.blk)
+        for (const Mat* W : {&k.wqkvg, &k.wo, &k.wqkv, &k.idx_wq, &k.w1, &k.w2, &k.gate_down, &k.up, &k.sw1, &k.sw2})
+            if (W->w && W->cols % 256 == 0 && W->rows >= 256) cols = std::max(cols, std::min(4096, (W->cols + 1023) / 1024 * 1024));
+    return m >= 256 ? al256((size_t)((m + 255) / 256 * 256) * (size_t)cols * 4) : 0;
 }
 // SSD reader geometry: 0 = the schedule's default (schedule 0: 8 records per request, 2 in flight, 8 buffers = 214 MB
 // pinned; schedule 1: 16 records, 4 in flight, 12 buffers = 642 MB pinned, measured best at 16K: docs/PREFILL-DESIGN.md 13)
@@ -276,13 +287,57 @@ struct Prefill::Impl {
         gpu::pexp_stage(bank, s, rec);
         slot_job[(size_t)s] = job;
         job_staged[(size_t)job]++;
+        handed++;
     }
     // the slots of job j are free once every pexp_run of job j - sets has been queued (pexp orders a staging behind
     // the runs QUEUED before it that read the slot): only then may its records be staged; earlier, a completed read of j
     // is held in its buffer (ExpertReader::Ready), so that the read-ahead of the next block can run during P3 / P4
     std::vector<char> p3_queued;
     bool job_ready(int j) const { return j < sets || (j - sets < (int)p3_queued.size() && p3_queued[(size_t)(j - sets)]); }
-    void service_b() {
+    // ---- I/O thread (Options::io_thread). It alone calls service_jobs / wait_any; every other call of the reader, and
+    // p3_queued / slot_job / job_staged, are under rmu. pexp_stage (copy stream) and pexp_run (default stream) touch
+    // different slots at any time: a slot is staged only once job_ready says its last run is queued, and run only once the
+    // pass has seen, under rmu, that every record of its job was staged.
+    std::thread iot;
+    std::mutex rmu;
+    std::condition_variable rcv;       // records were handed over
+    HANDLE kick = nullptr;             // auto-reset: something was queued, or became ready, or quit
+    bool io_quit = false;
+    std::unique_lock<std::mutex> rlock() { return iot.joinable() ? std::unique_lock<std::mutex>(rmu) : std::unique_lock<std::mutex>(); }
+    void io_kick() { if (kick) SetEvent(kick); }
+    void io_start() {
+        typedef int(__stdcall * Ctx)(void*);
+        const HMODULE dll = GetModuleHandleA("nvcuda.dll");
+        const Ctx get = dll ? (Ctx)(void*)GetProcAddress(dll, "cuCtxGetCurrent") : nullptr, set = dll ? (Ctx)(void*)GetProcAddress(dll, "cuCtxSetCurrent") : nullptr;
+        void* ctx = nullptr;
+        if (!get || !set || get(&ctx) || !ctx) return;          // the pass's thread serves the reads itself
+        kick = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!kick) return;
+        io_quit = false;
+        iot = std::thread([this, set, ctx] {
+            if (set(ctx)) die("prefill: the I/O thread cannot use the CUDA context");
+            std::unique_lock<std::mutex> lk(rmu);
+            while (!io_quit) {
+                const u64 n0 = handed;
+                service_now();
+                if (handed != n0) rcv.notify_all();
+                lk.unlock();
+                reader->wait_any(20, kick);
+                lk.lock();
+            }
+        });
+    }
+    void io_stop() {
+        if (iot.joinable()) {
+            { std::lock_guard<std::mutex> lk(rmu); io_quit = true; }
+            io_kick();
+            iot.join();
+        }
+        if (kick) { CloseHandle(kick); kick = nullptr; }
+    }
+    u64 handed = 0;
+    void service_b() { if (!iot.joinable()) service_now(); }
+    void service_now() {
         reader->service_jobs([this](int j, int e, const u8* r) { stage_b(j, e, r); }, [this](int j, int e) { return gpu::pexp_stage_done(bank, slot_of(j, e)); },
                              [this](int j) { return job_ready(j); });
     }
@@ -298,7 +353,11 @@ struct Prefill::Impl {
         const int mo = M.blk[(size_t)b].spec.moe_ord;
         std::vector<int> all;
         for (int e = 0; e < E; e++) if (!(P.src_ && P.src_->device_record(mo, e))) all.push_back(e);
-        reader->add(g, mo, all);
+        {
+            const auto lk = rlock();
+            reader->add(g, mo, all);
+        }
+        io_kick();
         job_queued[(size_t)g] = 1;
         st->spec_jobs++;
         service_b();
@@ -359,13 +418,14 @@ Plan Prefill::plan(int n, int pos0) const {
             dec = std::max(dec, s);
         }
     dec += cols_row_bytes(m_, o_.col_cap);                       // row-major copy of a column-stored FFN matrix (gpu::mat_upload_cols)
+    const size_t mv_scr = o_.gemm_order == 1 ? mv_scratch_bytes(m_, m) : 0;
     size_t gdp_scr = 0;
     for (const BlockRef& k : m_.blk) if (k.gdp) { gdp_scr = 1024 * gpu::gdp_prefill_bytes_per_token(k.gdp); break; }
     size_t att_scr = 0;
     for (const BlockRef& k : m_.blk) if (k.att) { att_scr = gpu::attnb_scratch_bytes(k.att) + (size_t)m * c.idx_topk * 4; break; }
     auto pexp_bytes = [&](int CC, int sets) { return has_moe ? gpu::pexp_device_bytes_for(c.latent, c.exp_hidden, sets * c.n_experts, c.top_k * CC) : (size_t)0; };
     int T = o_.segment > 0 ? std::min(o_.segment, n) : 0;
-    auto total = [&](int TT, int CC, int sets) { return arena(std::min(m, TT)) + (size_t)TT * seg_row + dec + gdp_scr + att_scr + pexp_bytes(CC, sets) + 64 * 256; };
+    auto total = [&](int TT, int CC, int sets) { return arena(std::min(m, TT)) + (size_t)TT * seg_row + dec + mv_scr + gdp_scr + att_scr + pexp_bytes(CC, sets) + 64 * 256; };
     auto chunk = [&](int TT) { return o_.pexp_chunk > 0 ? std::min(o_.pexp_chunk, TT) : std::min(TT, 8192); };
     // attention cache rows that run() will still reserve (progressive caches): the plan must count them, else
     // a plan made before run() (by a caller, or pf_main's printout) overestimates what is left for the module
@@ -397,6 +457,7 @@ Plan Prefill::plan(int n, int pos0) const {
     }
     p.segment = T; p.micro = m; p.pexp_chunk = C; p.n_segments = (n + T - 1) / T; p.bank_sets = sets;
     p.terms = {{"micro-batch arena", arena(m)}, {"segment buffers S + R + Z", (size_t)T * seg_row}, {"decode-once buffer + row copy of a column-stored FFN matrix", dec},
+               {"rearranged input of the dense products", mv_scr},
                {"gdp_prefill scratch", gdp_scr}, {"attn_prefill scratch + selection capture", att_scr},
                {strf("pexp bank (%d x %d slots + rows + outputs + ring)", sets, c.n_experts), pexp_bytes(C, sets)},
                {"(attention cache rows still to reserve; not in vram_total)", att_grow}};
@@ -480,6 +541,10 @@ void Prefill::Impl::run(const Request& rq) {
     if (dec_bytes) dec = alloc(dec_bytes, "decode-once buffer");
     col_bytes = cols_row_bytes(M, o.col_cap);
     if (col_bytes) colbuf = alloc(col_bytes, "row-major copy of a column-stored FFN matrix");
+    if (o.gemm_order == 1) {
+        const size_t b = mv_scratch_bytes(M, m);
+        gpu::gemm_mv_scratch(b ? alloc(b, "rearranged input of the dense products") : 0, b);
+    }
     sets = pl.bank_sets;
     st->bank_sets = sets;
     if (has_moe) {
@@ -554,11 +619,12 @@ void Prefill::Impl::run(const Request& rq) {
             stop = true;
             t_cancel.reset();
             st->cancelled = true;
-            if (reader) reader->cancel_all();
+            if (reader) { const auto lk = rlock(); reader->cancel_all(); }
             if (o.verbose) fprintf(stderr, "prefill: cancelled\n");
         }
         return stop;
     };
+    if (o.schedule >= 1 && reader && o.io_thread) io_start();
     if (o.schedule >= 1 && reader && !cancelled())
         for (int g = 0; g < sets; g++) maybe_read_ahead(g);
     for (int seg = 0; seg < n_seg && !stop; seg++) {
@@ -569,7 +635,8 @@ void Prefill::Impl::run(const Request& rq) {
         auto mb_rows = [&](int k) { return std::min(m, Ts - k * m); };
         Timer t_seg;
         const double wait0 = st->sec_wait_reads;
-        const u64 bytes0 = reader ? reader->stats().bytes : 0;
+        auto io_bytes = [&]() -> u64 { if (!reader) return 0; const auto lk = rlock(); return reader->stats().bytes; };
+        const u64 bytes0 = io_bytes();
         const size_t peak_before = st->vram_peak;
         st->vram_peak = 0;
         note_mem();
@@ -634,16 +701,17 @@ void Prefill::Impl::run(const Request& rq) {
                     const int mr = mb_rows(kk);
                     gpu::event_wait(evp[kk & 1]);
                     Timer tr;
-                    f32* lg = lg_host.data() + (size_t)kk * m * E;
-                    memcpy(lg, lgp[kk & 1], (size_t)mr * E * 4);
+                    const f32* lgk = lgp[kk & 1];
                     const int r0 = kk * m;
                     const int nt = std::max(1, std::min(o.route_threads, mr / 64));
                     std::vector<std::thread> th;
                     for (int t = 0; t < nt; t++)
                         th.emplace_back([&, t] {
-                            for (int i = r0 + t; i < r0 + mr; i += nt)
+                            for (int i = r0 + t; i < r0 + mr; i += nt) {
+                                memcpy(lg_host.data() + (size_t)i * E, lgk + (size_t)(i - r0) * E, (size_t)E * 4);
                                 route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
                                            w_host.data() + (size_t)i * K);
+                            }
                         });
                     for (auto& x : th) x.join();
                     if (o.fault == 15 && fb)
@@ -667,7 +735,7 @@ void Prefill::Impl::run(const Request& rq) {
                     tick(K_ELTWISE);
                     cap("xs", kk, aXS, H, H);
                     prod(k.gate_down, 0, E, aXS, H, aLG, E, mr);
-                    prod(k.gate_down, E, L, aXS, H, rowp(R, (size_t)kk * m, (size_t)L), L, mr);
+                    prod(k.gate_down, E, L, aXS, H, rowp(R, (size_t)kk * m, (size_t)L), L, mr, o.gemm_order == 1 ? gpu::GEMM_SAME_X : 0u);
                     tick(K_DENSE);
                     if (o.fault == 11 && fb) {
                         gpu::Read rf;
@@ -705,7 +773,7 @@ void Prefill::Impl::run(const Request& rq) {
                     tick(K_ELTWISE);
                     cap("xs", kk, aXS, H, H);
                     prod(k.gate_down, 0, E, aXS, H, aLG, E, mr);
-                    prod(k.gate_down, E, L, aXS, H, rowp(R, (size_t)kk * m, (size_t)L), L, mr);
+                    prod(k.gate_down, E, L, aXS, H, rowp(R, (size_t)kk * m, (size_t)L), L, mr, o.gemm_order == 1 ? gpu::GEMM_SAME_X : 0u);
                     tick(K_DENSE);
                     if (o.fault == 11 && fb) {         // shared expert input from the block-INPUT streams (wrong on purpose)
                         gpu::Read rf;
@@ -790,9 +858,12 @@ void Prefill::Impl::run(const Request& rq) {
 
             // ---------------- schedule 1: the job of this (segment, block): withdraw what a read-ahead queued but the
             // routing does not need, add what is needed and not queued (FIFO: in front of any later job)
+            double t_line[3] = {0, 0, 0};                     // (verbose only)
+            int pend[2] = {0, 0};
             const int gjob = moe && o.schedule >= 1 ? seg * n_moe_run + (int)(std::find(moe_blocks.begin(), moe_blocks.end(), b) - moe_blocks.begin()) : -1;
             int n_need_ssd = 0;
             auto issue_reads_b = [&]() {
+                auto lk = rlock();
                 count.assign((size_t)E, 0);
                 for (size_t i = 0; i < (size_t)Ts * K; i++) count[(size_t)ids_host[i]]++;
                 std::vector<int> need;
@@ -816,6 +887,9 @@ void Prefill::Impl::run(const Request& rq) {
                 if (!need.empty()) reader->add(gjob, k.spec.moe_ord, need);
                 job_queued[(size_t)gjob] = 1;
                 last_frac = (double)n_need / E;
+                t_line[0] = t_all.sec(); pend[0] = reader->pending(gjob);
+                if (lk) lk.unlock();
+                io_kick();
                 // the next job's whole-bank read-ahead is queued NOW (behind this job's own records): its completed
                 // reads are held until this job's P3 is queued (job_ready), so the SSD keeps reading during P2 / P3 / P4
                 maybe_read_ahead(gjob + sets);
@@ -826,13 +900,21 @@ void Prefill::Impl::run(const Request& rq) {
                 gpu::Event eidle = ev[(size_t)((q + (long long)ev.size() - 1) % (long long)ev.size())];   // the last micro-batch queued
                 double t_idle0 = -1;
                 if (q == 0) t_idle0 = 0;
-                while (reader->pending(gjob) > 0) {
+                if (iot.joinable()) {
+                    std::unique_lock<std::mutex> lk(rmu);
+                    t_line[1] = t_all.sec(); pend[1] = reader->pending(gjob);
+                    while (reader->pending(gjob) > 0) {
+                        if (t_idle0 < 0 && gpu::event_done(eidle)) t_idle0 = tw.sec();
+                        rcv.wait_for(lk, std::chrono::milliseconds(1));
+                    }
+                } else while (reader->pending(gjob) > 0) {
                     service();
                     if (reader->pending(gjob) == 0) break;
                     if (t_idle0 < 0 && gpu::event_done(eidle)) t_idle0 = tw.sec();
                     reader->wait_any(1);
                 }
                 const double w = tw.sec();
+                t_line[2] = t_all.sec();
                 st->sec_wait_reads += w;
                 if (t_idle0 >= 0) st->sec_gpu_idle_reads += w - t_idle0;
                 tick(K_READS);
@@ -845,6 +927,7 @@ void Prefill::Impl::run(const Request& rq) {
             };
 
             // ---------------- P2: mixer read, mixer, mixer write (+ dense FFN)
+            const bool tail = o.skip_tail && b == nb - 1 && !moe && !o.fault && !rq.capture && !(hpos < rq.n_h && rq.h_rows[hpos] < s0 + Ts);
             auto p2 = [&]() {
                 std::vector<int> order((size_t)n_mb);
                 for (int kk = 0; kk < n_mb; kk++) order[(size_t)kk] = kk;
@@ -878,6 +961,7 @@ void Prefill::Impl::run(const Request& rq) {
                         gpu::gdp_prefill(k.gdp, qkvg, db, y, mr);
                         tick(K_GDP);
                         cap("y", kk, y, d.out_cols(), d.out_cols());
+                        if (tail) { pace_after(); continue; }
                         prod(k.wo, y, aU, mr);
                         tick(K_DENSE);
                     } else {
@@ -921,6 +1005,7 @@ void Prefill::Impl::run(const Request& rq) {
                         }
                         tick(K_ATTN);
                         cap("o", kk, oo, d.out_cols(), d.out_cols());
+                        if (tail) { pace_after(); continue; }
                         prod(k.wo, oo, aU, mr);
                         tick(K_DENSE);
                     }
@@ -969,7 +1054,12 @@ void Prefill::Impl::run(const Request& rq) {
                     if (gjob >= 0) service();
                 }
                 // schedule 1: every run reading the slots of job gjob is queued: the job that reuses them may be staged now
-                if (gjob >= 0) { p3_queued[(size_t)gjob] = 1; maybe_read_ahead(gjob + sets); service(); }
+                if (gjob >= 0) {
+                    { const auto lk = rlock(); p3_queued[(size_t)gjob] = 1; }
+                    io_kick();
+                    maybe_read_ahead(gjob + sets);
+                    service();
+                }
             };
             // ---------------- P4: FFN read (after the mixer write), shared expert, latent norm, up, ONE write
             auto p4 = [&]() {
@@ -1029,8 +1119,8 @@ void Prefill::Impl::run(const Request& rq) {
             }
             note_mem();
             if (o.verbose && moe)
-                fprintf(stderr, "  segment %d block %2d %c%c: %d experts needed\n", seg, b, k.spec.mixer, k.spec.ffn,
-                        st->needed[(size_t)seg * c.n_moe + (size_t)k.spec.moe_ord]);
+                fprintf(stderr, "  segment %d block %2d %c%c: %d experts needed; routed at %.3f s with %d records pending, products of the mixer queued at %.3f s with %d, reads done at %.3f s, block queued at %.3f s\n",
+                        seg, b, k.spec.mixer, k.spec.ffn, st->needed[(size_t)seg * c.n_moe + (size_t)k.spec.moe_ord], t_line[0], pend[0], t_line[1], pend[1], t_line[2], t_all.sec());
         }
         if (stop) break;
         // ---------------- final read of the wanted rows
@@ -1059,7 +1149,7 @@ void Prefill::Impl::run(const Request& rq) {
         {
             Stats::Seg sg;
             sg.pos0 = p0; sg.n = Ts; sg.sec = t_seg.sec(); sg.sec_wait = st->sec_wait_reads - wait0;
-            sg.bytes = (reader ? reader->stats().bytes : 0) - bytes0;
+            sg.bytes = io_bytes() - bytes0;
             note_mem();
             sg.vram_peak = st->vram_peak;
             st->vram_peak = std::max(st->vram_peak, peak_before);
@@ -1076,6 +1166,7 @@ void Prefill::Impl::run(const Request& rq) {
     gpu::sync();
     note_mem();
     // ---- teardown: every buffer of the module is given back (also the bricks' scratch)
+    io_stop();
     if (reader) {
         if (o.schedule >= 1) {
             while (!reader->service_jobs([this](int j, int e, const u8* r) { stage_b(j, e, r); }, [this](int j, int e) { return gpu::pexp_stage_done(bank, slot_of(j, e)); }))
@@ -1093,6 +1184,11 @@ void Prefill::Impl::run(const Request& rq) {
         st->records_cancelled = is.cancelled;
         st->records_host = is.host_records;
         st->sec_host = is.sec_host;
+        if (o.verbose)
+            fprintf(stderr, "prefill: reader: %llu requests of %.1f records, %.1f ms each; %.2f s with a request in flight (%.2f GB/s), first to last %.2f s; %llu host runs, %.1f ms each; "
+                            "%llu records withdrawn, %llu read for nothing\n", (unsigned long long)is.requests, (double)is.records / std::max<u64>(is.requests, 1),
+                    1e3 * is.sec_busy / std::max<u64>(is.requests, 1), is.sec_inflight, is.bytes / 1e9 / std::max(1e-9, is.sec_inflight), is.sec_first_last,
+                    (unsigned long long)is.host_runs, 1e3 * is.sec_host / std::max<u64>(is.host_runs, 1), (unsigned long long)is.cancelled, (unsigned long long)st->records_unneeded);
         delete reader;
         reader = nullptr;
     }
@@ -1104,6 +1200,7 @@ void Prefill::Impl::run(const Request& rq) {
     for (auto& e : ev) gpu::event_destroy(e);
     ev.clear();
     gpu::free_pinned(emb_pin);
+    gpu::gemm_mv_scratch(0, 0);
     free_all();
     gpu::gdp_prefill_release_scratch();
     gpu::attnb_release_scratch();

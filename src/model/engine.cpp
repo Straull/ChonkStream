@@ -153,15 +153,14 @@ void route_topk(const f32* logits, const f32* bias, int n, int k, f32 routed_sca
         key[(size_t)e] = v;
     }
     if (keys_out) memcpy(keys_out, key.data(), (size_t)n * sizeof(f32));
-    // k passes of "largest remaining key, first index on ties" (n = 512, k = 10: a few microseconds)
-    thread_local std::vector<u8> taken;
-    taken.assign((size_t)n, 0);
-    for (int i = 0; i < k; i++) {
-        int best = -1;
-        for (int e = 0; e < n; e++)
-            if (!taken[(size_t)e] && (best < 0 || key[(size_t)e] > key[(size_t)best])) best = e;
-        taken[(size_t)best] = 1;
-        ids[i] = best;
+    // the k largest keys, descending, the first index on ties: one pass, a sorted list of the best so far (no NaN here)
+    int have = 0;
+    for (int e = 0; e < n; e++) {
+        const f32 v = key[(size_t)e];
+        if (have == k && !(v > key[(size_t)ids[k - 1]])) continue;
+        int i = have < k ? have++ : k - 1;
+        for (; i > 0 && v > key[(size_t)ids[i - 1]]; i--) ids[i] = ids[i - 1];
+        ids[i] = e;
     }
     route_weights(logits, ids, k, routed_scale, w);
 }
