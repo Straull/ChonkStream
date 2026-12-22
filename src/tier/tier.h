@@ -336,6 +336,10 @@ struct TierOptions {
     double half_life_tokens = 2000;  // half-life of the decayed usage counter, in tokens
     f32 promote_ratio = 1.5f;        // rebalance hysteresis: heat(RAM) > ratio * heat(VRAM) + margin
     f32 promote_margin = 3.0f;
+    // which RAM resident leaves for a new one. false: the one with the lowest heat (usage file and this conversation, decayed).
+    // true: the one this conversation used least (the same decayed counter without the usage file); among experts it has not
+    // used, the last in the order of the initial placement. Promotions always follow the heat. Placement only.
+    bool evict_by_use = false;
     bool demote_keep = false;        // promote_async: the displaced VRAM expert is downloaded (async) into the promoted
                                      // expert's old RAM slot (true) or simply dropped to the SSD (false). Measured (
                                      // 4 conversations, 6 and 14 GB arenas): keeping it does not reduce the misses
@@ -465,6 +469,7 @@ class Tiers {
     void set_miss_ring(bool on);
     void set_prefetch_limits(int inflight, int queue);        // TierOptions::prefetch_inflight (at most its value at construction) / prefetch_queue
     void set_promote_stream(bool on);
+    void set_evict_by_use(bool on);
 
     // At most max_moves promotions (see "rebalance"). Returns the number of moves made. Not allowed while
     // has_cpu_work(). Synchronises with the GPU (download + upload of 3.3 MB per swap): call it between tokens.
@@ -526,7 +531,8 @@ class Tiers {
     // set_heat(heat[n_managed()]): replaces every expert's decayed counter by the given value, in "uses" as heat_of()
     // returns it (finite, >= 0); totals, conversation counts and the tiers are untouched. Between steps (dies inside a
     // pending step).
-    void set_heat(const f32* heat);
+    // use: the same for the counter of TierOptions::evict_by_use (use_of); null: it takes the values of heat.
+    void set_heat(const f32* heat, const f32* use = nullptr);
     // The current conversation is over (Engine::reset -> ExpertProvider::sequence_reset): the next routing starts a new
     // one for the conversation counts.
     void conversation_end();
@@ -673,6 +679,7 @@ class Tiers {
     int  slot_of(int g) const;       // slot in its tier, -1 on SSD
     u64  total_of(int g) const;
     f32  heat_of(int g) const;       // decayed counter in "uses"
+    f32  use_of(int g) const;        // the same without the usage file (TierOptions::evict_by_use)
     int  pending_cpu() const;        // CPU experts (RAM hits + misses) of the pending step; 0 when none is pending
     const ExpertLoc& loc_of(int g) const;
 

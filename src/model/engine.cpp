@@ -5,6 +5,7 @@
 #include <psapi.h>
 
 #include "engine.h"
+#include "sigmoid_approx.h"
 
 #include <immintrin.h>
 
@@ -78,8 +79,71 @@ static void wait_flag(const volatile u32* flag, u32 seq) {
 }
 
 // ------------------------------------------------------------------------------------------------ routing
-void route_topk(const f32* logits, const f32* bias, int n, int k, f32 routed_scale, bool score_space, int* ids, f32* w, f32* keys_out) {
+static void route_weights(const f32* logits, const int* ids, int k, f32 routed_scale, f32* w) {
+    f32 sum = 0.0f;
+    for (int i = 0; i < k; i++) { w[i] = sigmoidf(logits[ids[i]]); sum = sum + w[i]; }
+    for (int i = 0; i < k; i++) w[i] = (w[i] / sum) * routed_scale;
+}
+// The k largest keys in one pass: the key of expert e enters behind every key that is not smaller, so among equal keys
+// the lower index comes first, as in the k passes of route_topk. Entries arrive in ascending e.
+struct TopK {
+    f32 v[32];
+    int m = 0, k;
+    int* ids;
+    TopK(int k_, int* ids_) : k(k_), ids(ids_) {}
+    bool full() const { return m == k; }
+    void add(f32 x, int e) {
+        if (m == k && !(x > v[k - 1])) return;
+        int j = m < k ? m++ : k - 1;
+        for (; j > 0 && x > v[j - 1]; j--) { v[j] = v[j - 1]; ids[j] = ids[j - 1]; }
+        v[j] = x;
+        ids[j] = e;
+    }
+};
+// The same ids as route_topk's k passes, without computing every key exactly (score space only). Each approximate key is
+// within E of the exact one: the bound of sigmoid8 plus the rounding of the two sums (2^-24 of a sum each). With t = the
+// k-th largest approximate key, k experts have an exact key >= t - E, and an expert whose approximate key is below
+// t - 2 E has an exact key below t - E: it is not among the top k. The exact keys of the others decide.
+// false (nothing decided): a NaN or infinite value is present; the caller takes the k passes.
+static bool route_prefilter(const f32* logits, const f32* bias, int n, int k, int* ids) {
+    alignas(32) thread_local f32 ap[4096];
+    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 mx = _mm256_setzero_ps(), bad = _mm256_setzero_ps();
+    for (int e = 0; e < n; e += 8) {
+        const __m256 x = _mm256_loadu_ps(logits + e);
+        __m256 s = sigmoid8(x);
+        if (bias) s = _mm256_add_ps(s, _mm256_loadu_ps(bias + e));
+        _mm256_store_ps(ap + e, s);
+        bad = _mm256_or_ps(bad, _mm256_or_ps(_mm256_cmp_ps(x, x, _CMP_UNORD_Q), _mm256_cmp_ps(s, s, _CMP_UNORD_Q)));
+        mx = _mm256_max_ps(mx, _mm256_and_ps(s, absm));
+    }
+    alignas(32) f32 mv[8];
+    _mm256_store_ps(mv, mx);
+    f32 M = 0.0f;
+    for (f32 v : mv) M = std::max(M, v);
+    if (_mm256_movemask_ps(bad) || !(M < 1e6f)) return false;
+    TopK a(k, ids);
+    int e0 = 0;
+    for (; e0 < n && !a.full(); e0 += 8) for (int i = 0; i < 8; i++) a.add(ap[e0 + i], e0 + i);
+    for (int e = e0; e < n; e += 8) {
+        u32 b = (u32)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(ap + e), _mm256_set1_ps(a.v[k - 1]), _CMP_GT_OQ));
+        for (; b; b &= b - 1) { const int i = e + (int)_tzcnt_u32(b); a.add(ap[i], i); }
+    }
+    const f32 E = kSigmoidApproxErr + 1.3e-7f * M;
+    const f32 lim = a.v[k - 1] - 2.5f * E;                // 2.5, not 2: covers the rounding of this line
+    TopK x(k, ids);
+    for (int e = 0; e < n; e += 8) {
+        u32 b = (u32)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(ap + e), _mm256_set1_ps(lim), _CMP_GE_OQ));
+        for (; b; b &= b - 1) { const int i = e + (int)_tzcnt_u32(b); x.add(sigmoidf(logits[i]) + (bias ? bias[i] : 0.0f), i); }
+    }
+    return x.full();
+}
+void route_topk(const f32* logits, const f32* bias, int n, int k, f32 routed_scale, bool score_space, int* ids, f32* w, f32* keys_out, bool prefilter) {
     if (k < 1 || k > n) die("route_topk: k = %d outside 1..%d", k, n);
+    if (prefilter && score_space && !keys_out && k <= 32 && n % 8 == 0 && n <= 4096 && route_prefilter(logits, bias, n, k, ids)) {
+        route_weights(logits, ids, k, routed_scale, w);
+        return;
+    }
     thread_local std::vector<f32> key;
     key.resize((size_t)n);
     for (int e = 0; e < n; e++) {
@@ -98,9 +162,7 @@ void route_topk(const f32* logits, const f32* bias, int n, int k, f32 routed_sca
         taken[(size_t)best] = 1;
         ids[i] = best;
     }
-    f32 sum = 0.0f;
-    for (int i = 0; i < k; i++) { w[i] = sigmoidf(logits[ids[i]]); sum = sum + w[i]; }
-    for (int i = 0; i < k; i++) w[i] = (w[i] / sum) * routed_scale;
+    route_weights(logits, ids, k, routed_scale, w);
 }
 
 // ------------------------------------------------------------------------------------------------ routing lookahead
@@ -1280,7 +1342,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         Blk& k = m.blk[(size_t)b];
         const int E = c.n_experts, K = c.top_k, L = c.latent;
         route_topk(m.h_gd.data(), k.rbias.empty() ? nullptr : k.rbias.data(), E, K, c.routed_scale, c.bias_in_score_space, m.h_ids.data(),
-                   m.h_w.data());
+                   m.h_w.data(), nullptr, opt_.host_trim);
         if (hook_) hook_(b, m.h_gd.data(), m.h_ids.data(), m.h_w.data());
         gmask = 0;
         if (rk) {
@@ -1316,18 +1378,10 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         else gpu::experts_run(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.zg, B, &n_gpu, m.g_slots.data(), m.g_weights.data(), c.act_clamp);
     };
     // the lookahead's host part for MoE block b: recall of the earlier predictions for b, predictions for b's targets
-    auto lookahead_host = [&](int b) {
-        Blk& k = m.blk[(size_t)b];
-        lap(PH_QUEUE);
+    // recall of the predictions that earlier blocks made for block b (h_ids = what was really routed): statistics only.
+    // EngineOptions::host_trim: counted after the block's CPU experts, when the engine thread has nothing else to do
+    auto lookahead_recall = [&](int b) {
         const int E = c.n_experts, K = c.top_k;
-        if (m.la_seq) {                    // lookahead_split: the predictions of this block, queued right behind its router
-            int nla = 0;
-            while (nla < opt_.lookahead_depth && k.la_tgt[nla] >= 0) nla++;
-            wait_flag(m.flag2_h, m.la_seq);
-            memcpy(m.h_gd.data() + m.la_off, m.gd_h + m.la_off, (size_t)nla * (size_t)E * sizeof(f32));
-            m.la_seq = 0;
-        }
-        // recall of the predictions that earlier blocks made for THIS block (h_ids = what was really routed)
         for (int d = 0; d < opt_.lookahead_depth; d++) {
             if (m.la_stamp[d][(size_t)b] != m.stamp) continue;
             const f32* pk = m.la_key[d].data() + (size_t)b * (size_t)E;
@@ -1344,14 +1398,36 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 for (int t = 0; t < LA_NT; t++) ls.hit[t] += rank < LA_T[t];
             }
         }
-        // predictions for the next MoE block(s): keys exactly like the real routing, top-P to the provider
+    };
+    auto lookahead_host = [&](int b) {
+        Blk& k = m.blk[(size_t)b];
+        lap(PH_QUEUE);
+        const int E = c.n_experts;
+        if (m.la_seq) {                    // lookahead_split: the predictions of this block, queued right behind its router
+            int nla = 0;
+            while (nla < opt_.lookahead_depth && k.la_tgt[nla] >= 0) nla++;
+            wait_flag(m.flag2_h, m.la_seq);
+            memcpy(m.h_gd.data() + m.la_off, m.gd_h + m.la_off, (size_t)nla * (size_t)E * sizeof(f32));
+            m.la_seq = 0;
+        }
+        if (!opt_.host_trim) lookahead_recall(b);
+        // predictions for the next MoE block(s): keys like the real routing (host_trim: within kSigmoidApproxErr of them:
+        // only a hint for the reads depends on them), top-P to the provider
         for (int d = 0; d < opt_.lookahead_depth && k.la_tgt[d] >= 0; d++) {
             const int tb = k.la_tgt[d];
             const Blk& t = m.blk[(size_t)tb];
             const f32* lg = m.h_gd.data() + m.la_off + (size_t)d * (size_t)E;
             f32* pk = m.la_key[d].data() + (size_t)tb * (size_t)E;
             const f32* bias = t.rbias.empty() ? nullptr : t.rbias.data();
-            for (int e = 0; e < E; e++) {
+            if (opt_.host_trim && c.bias_in_score_space && E % 8 == 0) {
+                const __m256 inf = _mm256_set1_ps(INFINITY);
+                for (int e = 0; e < E; e += 8) {
+                    const __m256 x = _mm256_loadu_ps(lg + e);
+                    __m256 v = sigmoid8(x);
+                    if (bias) v = _mm256_add_ps(v, _mm256_loadu_ps(bias + e));
+                    _mm256_storeu_ps(pk + e, _mm256_blendv_ps(v, inf, _mm256_or_ps(_mm256_cmp_ps(x, x, _CMP_UNORD_Q), _mm256_cmp_ps(v, v, _CMP_UNORD_Q))));
+                }
+            } else for (int e = 0; e < E; e++) {
                 f32 v = (c.bias_in_score_space ? sigmoidf(lg[e]) : lg[e]) + (bias ? bias[e] : 0.0f);
                 if (v != v) v = INFINITY;
                 pk[e] = v;
@@ -1622,6 +1698,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     m.gap_wait_submit = false;
                 }
                 m.t_last = now();
+                if (la_on && opt_.host_trim) { lookahead_recall(b); lap(PH_LOOKAHEAD); }
                 continue;
             }
             if (la_on) lookahead_host(b);
@@ -1656,6 +1733,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 gpu::flush();
                 if (opt_.gap_probe) { stats_.gap.n_flush_early++; stats_.gap.flush_early_us += 1e6 * std::chrono::duration<double>(now() - f0).count(); }
             }
+            if (la_on && opt_.host_trim) { lap(PH_QUEUE); lookahead_recall(b); lap(PH_LOOKAHEAD); }
             continue;
         }
         // ---------------------------------------------------------------- every block without MoE
@@ -1698,7 +1776,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 gpu::ffn_s(k.sw1, k.sw2, m.f, m.ftmp, m.u2, B, c.act_clamp, b);  // shared expert, queued
                 dptr z = m.zg;
                 if (cpu && opt_.flush) gpu_flush();                                // let the queued GPU work start now
-                if (la_on) lookahead_host(b);
+                if (la_on) { lookahead_host(b); if (opt_.host_trim) lookahead_recall(b); }
                 if (cpu) {
                     lap(PH_QUEUE);
                     if (rk) prov_->finish_y(m.h_gd.data() + c.n_experts, m.h_yc.data());

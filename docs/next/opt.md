@@ -114,3 +114,59 @@ the same two promotions as any other token, which cost 0.04 ms of host time. The
   that turns out to be needed is then waited for at low priority: the slowest 1 % of tokens go from 26-30 to 81-100 ms.
 - `--miss-io ring`: needed reads go through a Windows 11 I/O ring. With the arena registered as ring buffers, tokens took
   23 to 39 ms, so it is not registered; without that, the ring is as fast as the completion port and no faster.
+
+## Processor side and eviction
+
+Same setup as above: official files, `--ram-gb 17`, 500 tokens, the four reference conversations, `nc abbench`, pairs that
+other programs disturbed left out. Negative is faster. The logits (600 ids, rows 480 to 599) are byte-identical to the
+earlier binary and every configuration generated the reference ids.
+
+| Option | ms per token, paired | Clean pairs | Default |
+|---|---|---|---|
+| `--evict-by use` (was: by heat) | median -0.30 (code, math), -0.20 (French, story); -0.37 to +0.26 | 7, 6 negative | **use** |
+| `--host-trim on` | median -0.06 (code, math), -0.03 (French, story); -0.20 to -0.02 | 6, all negative | **on** |
+| both, against the previous defaults | median -0.25 (-0.43 to -0.14) | 5, all negative | |
+| `--pool-tail on` | median +0.08 and -0.03 (-0.18 to +0.14) | 6, 3 negative | off |
+| `--l2-entry on` | median -0.02 and -0.02 (-0.18 to +0.57) | 7, 5 negative | off |
+
+### Eviction by the use of this conversation: `--evict-by use`
+
+When an expert is read from the SSD, one RAM resident leaves. It used to be the one with the lowest heat, and the heat
+contains the counts of the usage file: an expert that earlier conversations used a lot stayed although this one never asked
+for it. Now a second counter decides, with the same decay but without the usage file: it starts below half a use, by the
+rank of the initial placement, so experts this conversation has not used leave first, the least likely of them before the
+others. Promotions to the VRAM still follow the heat. Misses over all steps: code 3,121 to 2,951, French 2,799 to 2,735,
+story 1,623 to 1,424, math 2,785 to 2,538. After a 16K prompt there is no difference (68.3 and 69.0 tokens/s against 69.0
+and 69.2; the same share of misses). `--evict-by heat` restores the previous rule.
+
+With this rule, `--promote-margin 3` is still slower than 10 (median +0.20 ms, 5 of 7 pairs) and `--demote ram` still costs
+time (+0.17 ms, 7 of 7 pairs) although it removes 0.2 to 0.3 misses per token.
+
+### Less work on the engine thread: `--host-trim`
+
+- Routing: the 512 sigmoids are computed approximately, 8 at a time (`src/model/sigmoid_approx.h`), and only the experts
+  that can be among the top 10 get their exact key. The approximation is within 1.2e-7 of the exact function for every
+  float; the bound used is 1e-6. A NaN or infinite value takes the old path. The ids and the weights are the same.
+- The predicted keys of the lookahead use the approximation too (they only choose what to read ahead), and its recall
+  statistics are counted after the block's CPU experts instead of before them.
+- The input of the CPU experts is quantised with AVX-512 instead of a scalar loop: 3.2 microseconds less per call, the same
+  digits for every input (480,000 blocks compared with the reference, NaN, infinities and subnormals included).
+
+The small GPU kernels no longer build their option strings on every launch (no option, not measured on its own).
+
+### Options kept, off
+
+- `--pool-tail on`: at the end of a CPU expert call a task waits for a free thread instead of being claimed in advance, and
+  an expert's partial sums are added as soon as its own tasks are done. up to 1.3 microseconds less per call in a benchmark with
+  cold records (`t_compact --bench --real <version-1 expert file>`); nothing measurable per token.
+- `--l2-entry on`: the 12-bit mat-vecs prefetch their first weight row into the GPU's L2 before they read the input.
+
+### Tried and removed, or not built
+
+- One W2 pass for 3, 5, 6 or 7 columns, and passes of up to 16 columns: 0.3 to 2.3 microseconds per call SLOWER on cold records
+  than the passes of 8, 4, 2 and 1 (16 columns: 27.3 to 27.7, 69.2 to 70.5 and 111.2 to 113.5 for 1, 3 and 5 experts). Removed.
+- Digits kept from one wave of a block to the next: with the vectorised loop the
+  estimated gain is about a microsecond per token. Not built.
+- Keeping reused experts in the L3, non-temporal reads of the others and an L3 pre-touch: not built. At most about 28 of the
+  130 RAM evaluations of a token could find their record in the L3, which bounds the gain at about 0.16 ms.
+- Large pages for the RAM arena: they need the Windows right "Lock pages in memory", which the process does not have.

@@ -293,18 +293,21 @@ class TierProvider : public ExpertProvider {
         if (n > 0 && !o_.heat_snapshot.empty()) write_heat_snapshot(n);
         // exact / mix: the new heat from the earlier heat (read before add_counts moves the decay clock) and the weights
         // gathered by ingest_routes; a pass that reported no routing (no MoE block run) keeps the legacy counting
-        std::vector<f32> next;
+        std::vector<f32> next, next_use;
         if (n > 0 && o_.heat_mode != IngestHeat::legacy && doc_n_ > 0) {
             if (doc_n_ != n) die("TierProvider::ingest_end: %d prompt tokens, the routing of %d reported", n, doc_n_);
             const int E = t_.experts_per_ordinal(), L = M / E;
             const double h = t_.half_life_tokens(), decay = std::exp2(-(double)n / h);
             const double a = o_.heat_mode == IngestHeat::exact ? 0.0 : o_.heat_alpha;     // mix, or automatic on a long prompt
             next.resize((size_t)M);
+            next_use.resize((size_t)M);
             for (int g = 0; g < M; g++) {
                 const double tail = std::exp2(-((double)(L - 1 - g / E) / (double)L) / h);    // the ordinal's age
                 const u32 cnt = (counts_old && n_old > 0 ? counts_old[g] : 0u) + (counts_recent && n_recent > 0 ? counts_recent[g] : 0u);
                 const double even = doc_mass_ * (double)cnt / (double)n;
-                next[(size_t)g] = (f32)(decay * (double)t_.heat_of(g) + tail * ((1.0 - a) * doc_hits_[(size_t)g] + a * even));
+                const double doc = tail * ((1.0 - a) * doc_hits_[(size_t)g] + a * even);
+                next[(size_t)g] = (f32)(decay * (double)t_.heat_of(g) + doc);
+                next_use[(size_t)g] = (f32)(decay * (double)t_.use_of(g) + doc);
             }
         }
         doc_n_ = 0;
@@ -312,7 +315,7 @@ class TierProvider : public ExpertProvider {
         // both in the CURRENT conversation (counted once with what begin() routes afterwards)
         if (counts_old && n_old > 0) t_.add_counts(counts_old, n_old, true);
         if (counts_recent && n_recent > 0) t_.add_counts(counts_recent, n_recent, true);
-        if (!next.empty()) t_.set_heat(next.data());
+        if (!next.empty()) t_.set_heat(next.data(), next_use.data());
         refill_due_ = true;
         last_ingest_fills_ = 0;
         last_ingest_refill_ms_ = 0;

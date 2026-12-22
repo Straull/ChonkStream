@@ -50,6 +50,7 @@ void mxfp4_mv(const u8* codes, const u8* scales, int rows, int cols, const f32* 
 struct CpuExperts::Impl {
     ek::Pool* pool = nullptr;
     bool use_avx512 = false;
+    bool vec_quant = true, tail = false;            // set_pool_tuning
     std::vector<f32> h, y;
     std::vector<u8> ones;          // evaluate_each_alt without a per-record mask
 };
@@ -98,6 +99,13 @@ void CpuExperts::reset_pool(int threads, bool leave_first_core) {
     po.kernel = impl_->use_avx512 ? ek::Kernel::AVX512 : ek::Kernel::AVX2;   // the kernel chosen by the constructor
     impl_->pool = new ek::Pool(po);
     leave_first_core_ = leave_first_core;
+    set_pool_tuning(impl_->vec_quant, impl_->tail);
+}
+
+void CpuExperts::set_pool_tuning(bool vec_quant, bool tail) {
+    impl_->vec_quant = vec_quant;
+    impl_->tail = tail;
+    if (impl_->pool) { impl_->pool->tuning.vec_quant = vec_quant; impl_->pool->tuning.tail = tail; }
 }
 
 int CpuExperts::threads() const { return fast_ ? impl_->pool->threads() : 1; }

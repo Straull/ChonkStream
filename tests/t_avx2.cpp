@@ -29,12 +29,14 @@
 #include "../src/cpu/compact.h"
 #include "../src/cpu/expert_kernel.h"
 #include "../src/cpu/expert_kernel_avx2.h"
+#include "../src/cpu/expert_kernel_avx512.h"
 #include "../src/model/direct.h"
 #include "../src/model/direct_avx2.h"
 #include "../src/model/direct_avx512.h"
 #include "../src/model/sampler.h"
 #include "../src/model/sampler_avx2.h"
 #include "../src/model/sampler_avx512.h"
+#include "../src/model/sigmoid_approx.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -43,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -612,6 +615,55 @@ static void test_start_join() {
     for (u8* q : recs) aligned_free(q);
 }
 
+// the vectorised input quantisation against canon::quant_block, and the bound of sigmoid8
+static void test_quantiser_sigmoid() {
+    if (cpu_has_avx512()) {
+        const ek::KernelOps& ops = ek::kernel_ops_avx512();
+        std::mt19937_64 rng(5);
+        int bad = 0, n = 0;
+        auto q = std::make_unique<ek::XDigits>();
+        alignas(64) f32 x[ek::NI];
+        const f32 sp[] = {0.0f, -0.0f, INFINITY, -INFINITY, NAN, FLT_MAX, -FLT_MAX, FLT_MIN, 1e-45f, -1e-45f, 8355711.0f, 8355711.5f, 8388608.0f, 1.0f, 0.5f};
+        for (int it = 0; it < 20000; it++) {
+            for (int b = 0; b < ek::NB1; b++) {
+                const int ex = (int)(rng() % 280) - 150;                   // every exponent, subnormals included
+                for (int i = 0; i < 32; i++) {
+                    f32 v = (f32)std::ldexp((double)(i64)(rng() % 33554432) - 16777216.0, ex - 24);
+                    if (it % 4 == 1) { const u32 u = (u32)rng(); memcpy(&v, &u, 4); }                  // any bit pattern
+                    if (it % 4 == 2 && rng() % 8 == 0) v = sp[rng() % (sizeof sp / sizeof *sp)];
+                    if (it % 4 == 3) v = (f32)std::ldexp((double)(rng() % 64) * 0.5, (int)(rng() % 3)) * (rng() & 1 ? 1.0f : -1.0f);   // rounding ties
+                    x[32 * b + i] = v;
+                }
+                if (it % 4 == 3) x[32 * b] = (b & 1) ? 4194304.0f : 8355711.0f;
+            }
+            ops.quantise_p2(x, *q);
+            for (int b = 0; b < ek::NB1; b++) {
+                int8_t d[3][32];
+                f32 hs;
+                canon::quant_block(x + 32 * b, d, &hs);
+                bool ok = !memcmp(&hs, &q->half_step[b], 4);
+                for (int t = 0; t < 3; t++) {
+                    int s = 0;
+                    for (int i = 0; i < 32; i++) s += d[t][i];
+                    ok = ok && !memcmp(d[t], q->d[t] + 32 * b, 32) && q->corr[t][b] == -12 * s;
+                }
+                bad += !ok;
+                n++;
+            }
+        }
+        report("vectorised input quantisation == canon::quant_block", bad == 0, strf("%d blocks, %d wrong", n, bad));
+    }
+    const u64 step = getenv("NC_EXHAUSTIVE") ? 8 : 8 * 61;                 // NC_EXHAUSTIVE=1: every float
+    f32 worst = 0.0f;
+    for (u64 u = 0; u < (1ull << 32); u += step) {
+        alignas(32) f32 x[8], y[8];
+        for (u32 i = 0; i < 8; i++) { const u32 v = (u32)u + i; memcpy(&x[i], &v, 4); }
+        _mm256_store_ps(y, sigmoid8(_mm256_load_ps(x)));
+        for (int i = 0; i < 8; i++) if (x[i] == x[i]) { const f32 d = std::fabs(y[i] - sigmoidf(x[i])); if (!(d <= worst)) worst = d; }
+    }
+    report("sigmoid8 within kSigmoidApproxErr / 2 of sigmoidf", worst <= 0.5f * kSigmoidApproxErr, strf("largest difference %.3g", (double)worst));
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "--child-force-avx2") == 0) return run_child_force_avx2();
     printf("CPU dispatch: hw_avx512=%d, active=%s, forced_avx2=%d\n",
@@ -623,6 +675,7 @@ int main(int argc, char** argv) {
     test_sampler();
     test_force_avx2_env(argv[0]);
     test_start_join();
+    test_quantiser_sigmoid();
     printf("%d checks, %d failed\n%s\n", g_checks, g_fail, g_fail ? "ALL: FAIL" : "ALL: PASS");
     return g_fail ? 1 : 0;
 }

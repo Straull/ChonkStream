@@ -379,8 +379,12 @@ struct KeyFn { int a, b, c, d; Fn f; int maxt; };
 std::vector<KeyFn> g_resn, g_addn;
 Fn g_tohost = nullptr, g_sighost = nullptr;
 
-const KeyFn& get_fn(std::vector<KeyFn>& cache, const char* src, const char* entry, int a, int b, int c, int d, std::vector<std::string> defs, const std::string& name) {
+// defs() and name() build the strings of a kernel that is not compiled yet: called once per key, not once per launch
+template <class D, class N>
+const KeyFn& get_fn(std::vector<KeyFn>& cache, const char* src, const char* entry, int a, int b, int c, int d, D make_defs, N make_name) {
     for (const KeyFn& k : cache) if (k.a == a && k.b == b && k.c == c && k.d == d) return k;
+    const std::vector<std::string> defs = make_defs();
+    const std::string name = make_name();
     Module* m = compile(name.c_str(), src, defs);
     Fn f = function(m, entry);
     cache.push_back({a, b, c, d, f, func_max_threads(f)});
@@ -424,8 +428,8 @@ void resn_impl(const char* who, bool init, dptr S, dptr e, int B, int H, dptr u,
     const int T = nominal_threads(H);
     const int per = (H + T - 1) / T;
     const KeyFn& k = get_fn(g_resn, RESN_SRC, "resn", init ? 1 : 0, nu, n_reads, per,
-                            {strf("INIT=%d", init ? 1 : 0), strf("NU=%d", nu), strf("NR=%d", n_reads), strf("PER=%d", per)},
-                            strf("small_resn_i%d_u%d_r%d_p%d", init ? 1 : 0, nu, n_reads, per));
+                            [&] { return std::vector<std::string>{strf("INIT=%d", init ? 1 : 0), strf("NU=%d", nu), strf("NR=%d", n_reads), strf("PER=%d", per)}; },
+                            [&] { return strf("small_resn_i%d_u%d_r%d_p%d", init ? 1 : 0, nu, n_reads, per); });
     if (k.maxt < T) die("%s: the fused kernel cannot launch %d threads (limit %d) for width %d", who, T, k.maxt, H);
     struct Rd { f32 a[4][3]; dptr o[4]; dptr g[4]; } rd;
     memset(&rd, 0, sizeof rd);
@@ -454,7 +458,7 @@ void add_rmsnorm(dptr a, dptr b, dptr gain, dptr z_out, dptr y, int B, int n, f3
     if (overlaps(y, row, z_out, row)) die("add_rmsnorm: y overlaps z_out");
     const int T = nominal_threads(n);
     const int per = (n + T - 1) / T;
-    const KeyFn& k = get_fn(g_addn, ADDN_SRC, "addn", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_addn_p%d", per));
+    const KeyFn& k = get_fn(g_addn, ADDN_SRC, "addn", per, 0, 0, 0, [&] { return std::vector<std::string>{strf("PER=%d", per)}; }, [&] { return strf("small_addn_p%d", per); });
     if (k.maxt < T) die("add_rmsnorm: the fused kernel cannot launch %d threads (limit %d) for width %d", T, k.maxt, n);
     void* args[] = {&a, &b, &gain, &z_out, &y, &n, &eps};
     launch(k.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
@@ -475,7 +479,7 @@ void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr g
     if (overlaps(y, row, z_out, row)) die("moe_sum_rmsnorm: y overlaps z_out");
     const int T = nominal_threads(n);
     const int per = (n + T - 1) / T;
-    const KeyFn& kf = get_fn(g_moes, MOES_SRC, "moes", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_moes_p%d", per));
+    const KeyFn& kf = get_fn(g_moes, MOES_SRC, "moes", per, 0, 0, 0, [&] { return std::vector<std::string>{strf("PER=%d", per)}; }, [&] { return strf("small_moes_p%d", per); });
     if (kf.maxt < T) die("moe_sum_rmsnorm: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
     struct Wts { f32 w[32]; } wt;
     memset(&wt, 0, sizeof wt);
@@ -502,7 +506,7 @@ void moe_sum_rmsnorm_gated(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, 
     if (overlaps(y, row, z_out, row)) die("moe_sum_rmsnorm_gated: y overlaps z_out");
     const int T = nominal_threads(n);
     const int per = (n + T - 1) / T;
-    const KeyFn& kf = get_fn(g_moeg, MOEG_SRC, "moeg", per, 0, 0, 0, {strf("PER=%d", per)}, strf("small_moeg_p%d", per));
+    const KeyFn& kf = get_fn(g_moeg, MOEG_SRC, "moeg", per, 0, 0, 0, [&] { return std::vector<std::string>{strf("PER=%d", per)}; }, [&] { return strf("small_moeg_p%d", per); });
     if (kf.maxt < T) die("moe_sum_rmsnorm_gated: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
     struct Wts { f32 w[32]; } wt;
     memset(&wt, 0, sizeof wt);

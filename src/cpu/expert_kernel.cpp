@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -234,7 +235,10 @@ struct Pool::Impl {
         int total2 = 0;
         const uint8_t* alt = nullptr;  // evaluate_each: alt[e] != 0 = experts[e] is evaluated by altk
         const AltKernel* altk = nullptr;
+        bool tail = false;             // Tuning::tail
     } job;
+    std::unique_ptr<PadAtomicI32[]> edone;   // [edone_cap] evaluate_each with Tuning::tail: tasks completed per expert
+    int edone_cap = 0;
     XDigits xq;
     KernelOps ops{};
     bool use_avx512 = false;
@@ -272,22 +276,33 @@ struct Pool::Impl {
 void Pool::Impl::run_tasks(Worker& w) {
     const int bpt = job.bpt, tpe = job.tasks_per_expert, total = job.total;
     const bool each = job.each;
-    int k = next.v.fetch_add(1, std::memory_order_relaxed);
+    // Tuning::tail: a task is claimed ahead (to prefetch it) only while more tasks than threads are left; at the end of a
+    // call a thread claims when it is free, so no task waits behind another thread's current one
+    const bool tail = each && job.tail;
+    const int ahead = tail ? total - job.active : total;
+    auto claim = [&]() { return next.v.fetch_add(1, std::memory_order_relaxed); };
+    auto claim_ahead = [&]() { return tail && next.v.load(std::memory_order_relaxed) >= ahead ? -1 : claim(); };
+    auto completed = [&](int e) {
+        if (tail) edone[(size_t)e].v.fetch_add(1, std::memory_order_release);
+        else done.v.fetch_add(1, std::memory_order_release);
+    };
+    int k = claim();
     while (k < total) {
         float* out = w.out;
         if (each) {                                          // the task's own partial, from +0, in this worker's memory
             out = w.lpart + (size_t)(w.lused++) * NO;
             job.pptr[k] = out;
-            std::memset(out, 0, sizeof(float) * NO);
+            // (a task of the second layout clears its partial itself)
+            if (!(tail && job.alt && job.alt[k / tpe])) std::memset(out, 0, sizeof(float) * NO);
             w.dirty = true;
         } else if (!w.dirty) { std::memset(w.out, 0, sizeof(w.out)); w.dirty = true; }
         const int e = k / tpe, b0 = (k % tpe) * bpt, b1 = (b0 + bpt < NB2) ? b0 + bpt : NB2;
         const uint8_t* ex = job.experts[e];
         if (job.alt && job.alt[e]) {                         // a record of the second layout (evaluate_each only: bpt == 2)
-            const int kn = next.v.fetch_add(1, std::memory_order_relaxed);
+            const int kn = claim_ahead();
             const uint8_t* pf = nullptr;
             const uint8_t* pfe = nullptr;
-            if (kn < total && job.next_pf > 0) {
+            if (kn >= 0 && kn < total && job.next_pf > 0) {
                 const int en = kn / tpe;
                 if (job.alt[en]) {
                     pf = job.altk->w1_stream(job.experts[en], kn % tpe);
@@ -296,14 +311,14 @@ void Pool::Impl::run_tasks(Worker& w) {
                 pfe = pf + job.next_pf;
             }
             job.altk->task(xq, ex, k % tpe, out, w.alt_scratch, pf, pfe, job.touch_w2);
-            done.v.fetch_add(1, std::memory_order_release);
-            k = kn;
+            completed(e);
+            k = kn >= 0 ? kn : claim();
             continue;
         }
         ops.task_w1(w, xq, job.x, ex, each ? 1.0f : job.weights[e], b0, b1, job.w1_kernel, each);
         // claim the next task now: its W1 stream is prefetched while this task's W2 is decoded
-        const int kn = next.v.fetch_add(1, std::memory_order_relaxed);
-        if (kn < total && job.next_pf > 0) {
+        const int kn = claim_ahead();
+        if (kn >= 0 && kn < total && job.next_pf > 0) {
             const int en = kn / tpe;
             if (job.alt && job.alt[en]) {
                 w.pf_cur = job.altk->w1_stream(job.experts[en], kn % tpe);
@@ -312,15 +327,17 @@ void Pool::Impl::run_tasks(Worker& w) {
             w.pf_end = w.pf_cur + job.next_pf;
         } else w.pf_cur = w.pf_end = nullptr;
         ops.task_w2(w, ex, b0, b1, out, job.touch_w2);
-        if (each) done.v.fetch_add(1, std::memory_order_release);
-        k = kn;
+        if (each) completed(e);
+        k = kn >= 0 ? kn : claim();
     }
     if (!each) return;
-    // phase 2: once every task is complete, outs[e][slice] = +0 + part[e][0] + part[e][1] + ... (task order)
-    while (done.v.load(std::memory_order_acquire) < total) _mm_pause();
+    // phase 2: once every task (Tuning::tail: every task of expert e) is complete, outs[e][slice] = +0 + part[e][0] +
+    // part[e][1] + ... (task order)
+    if (!tail) while (done.v.load(std::memory_order_acquire) < total) _mm_pause();
     const int total2 = job.total2;
     for (int k2 = next2.v.fetch_add(1, std::memory_order_relaxed); k2 < total2; k2 = next2.v.fetch_add(1, std::memory_order_relaxed)) {
         const int e = k2 / (NO / 64), sl = (k2 % (NO / 64)) * 64;
+        if (tail) while (edone[(size_t)e].v.load(std::memory_order_acquire) < tpe) _mm_pause();
         ops.reduce_each(job.pptr + (size_t)e * tpe, tpe, sl, job.outs[e] + sl);
     }
 }
@@ -547,7 +564,13 @@ void Pool::evaluate_each_start(const float* x, const uint8_t* const* experts, co
         }
     }
     J.pptr = I.pptr_mem.data();
-    quantise_x_p2(x, I.xq);
+    J.tail = tuning.tail;
+    if (J.tail) {
+        if (I.edone_cap < n) { I.edone.reset(new PadAtomicI32[(size_t)n]); I.edone_cap = n; }
+        for (int e = 0; e < n; e++) I.edone[(size_t)e].v.store(0, std::memory_order_relaxed);
+    }
+    if (tuning.vec_quant && I.ops.quantise_p2) I.ops.quantise_p2(x, I.xq);
+    else quantise_x_p2(x, I.xq);
     I.next.v.store(0, std::memory_order_relaxed);
     I.next2.v.store(0, std::memory_order_relaxed);
     I.done.v.store(0, std::memory_order_relaxed);

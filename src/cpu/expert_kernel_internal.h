@@ -31,6 +31,7 @@ struct KernelOps {
     void (*task_w2)(Worker& w, const uint8_t* ex, int b0, int b1, float* out, bool touch_w2);
     void (*reduce_each)(float* const* pp, int tpe, int sl, float* out);
     void (*reduce_eval)(Worker* workers, int nthreads, float* out, Stats& st);
+    void (*quantise_p2)(const float* x, XDigits& q);      // the canonical input quantisation, vectorised; null: the scalar loop
 };
 
 } // namespace ek

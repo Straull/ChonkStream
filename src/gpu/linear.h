@@ -143,6 +143,7 @@ struct LinearTune {
     int p12_fault = 0;                // TEST ONLY: corrupt the packed host buffer before the load-time verification
                                       //   1 sign|mantissa byte, 2 delta nibble, 3 block exponent, 4 exception value,
                                       //   5 exception column, 6 drop an exception, 7 delta 15 on a regular weight
+    bool p12_l2pre = false;           // the packed kernel prefetches its block's first weight row into the L2 before it reads x (same values)
     int p12_variant = 0;              // BENCHMARK ONLY, exception handling of packed mat-vecs without fused activation
                                       //   (mv, the second half of ffn): 0 = in-kernel CSR (default),
                                       //   1 = exceptions ignored (WRONG results: lower bound), 2 = one extra launch per

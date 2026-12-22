@@ -361,7 +361,7 @@ void reduce_eval_avx2(Worker* workers, int nthreads, float* out, Stats& st) {
     for (int c = 0; c < NO / 8; c++) _mm256_storeu_ps(out + 8 * c, acc[c]);
 }
 
-const KernelOps kOpsAvx2 = {task_w1_avx2, task_w2_avx2, reduce_each_avx2, reduce_eval_avx2};
+const KernelOps kOpsAvx2 = {task_w1_avx2, task_w2_avx2, reduce_each_avx2, reduce_eval_avx2, nullptr};
 
 } // namespace
 

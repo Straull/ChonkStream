@@ -84,6 +84,10 @@ struct EngineOptions {
     // first emb_cache token ids (byte tokens and the earliest, most frequent merges) are read at the first step, and up to
     // as many others as they are used. Same bytes, same conversion. 0: every row is read from the checkpoint file
     int emb_cache = 0;
+    // engine thread: the router's top k from approximate keys and the exact keys of the few candidates (same ids, same
+    // weights: route_topk), the predicted keys approximate too, and the lookahead's recall statistics counted when the
+    // block's CPU experts are done. Time only.
+    bool host_trim = true;
     // schedule D: the router output is read back in front of the lookahead's gate mat-vecs, the predicted logits after
     // them with a flag of their own, so that the routing does not wait for the prediction; same values
     bool lookahead_split = false;
@@ -208,9 +212,10 @@ struct LogitCands {
 //   key[e] = sigmoid(logit[e]) + bias[e]   (score space)   or   logit[e] + bias[e]   (logit space); NaN key -> +inf
 //   ids    = the k largest keys in descending order, the LOWER index first among equal keys
 //   w[i]   = sigmoid(logit[ids[i]]) / (sum of the k sigmoids, added in that order) * routed_scale
-// bias may be null (= zeros). keys_out, if not null, receives the n keys.
+// bias may be null (= zeros). keys_out, if not null, receives the n keys. prefilter: the same ids and weights, found from
+// approximate keys and the exact keys of the few experts near the top (engine.cpp, route_prefilter); time only.
 void route_topk(const f32* logits, const f32* bias, int n, int k, f32 routed_scale, bool score_space, int* ids, f32* w,
-                f32* keys_out = nullptr);
+                f32* keys_out = nullptr, bool prefilter = true);
 
 enum Phase {
     PH_EMBED,      // embedding row read (host, positional file read) + upload (also absorbs a queued tail of the previous token)
@@ -529,6 +534,7 @@ class Engine {
     void set_lookahead_skip(int skip);
     void set_emb_cache(int rows) { opt_.emb_cache = rows < 0 ? 0 : rows; }      // EngineOptions::emb_cache
     void set_lookahead_split(bool on) { opt_.lookahead_split = on; }
+    void set_host_trim(bool on) { opt_.host_trim = on; }
     void set_lookahead_depth(int depth);
     int  lookahead_p_max() const;
     // brings the expert slab to exactly n slots (a chunk boundary, at most its size at construction): vacated and released

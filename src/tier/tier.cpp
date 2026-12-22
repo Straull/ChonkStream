@@ -186,6 +186,7 @@ struct Tiers::Impl {
     std::vector<u8> conv_seen;           // [n] the current conversation routed it already
     bool conv_open = false;              // the current conversation has routed something (counted in n_conv)
     std::vector<f32> heat;               // raw decayed counter; true value = heat / inc
+    std::vector<f32> use;                // the same without the usage file: starts below 0.5, by placement rank (evict_by_use)
     double inc = 1.0, growth = 1.0;
 
     // ---- RAM tier
@@ -1195,6 +1196,7 @@ struct Tiers::Impl {
     void renorm() {
         const f32 k = (f32)(1.0 / inc);
         for (auto& h : heat) h *= k;
+        for (auto& h : use) h *= k;
         inc = 1.0;
     }
     // m RAM slots for the misses of the pending step (or for a speculative read): free slots first, then the residents
@@ -1203,6 +1205,7 @@ struct Tiers::Impl {
     // out[i] takes the record of expert gs[i].
     void take_ram_slots(const std::vector<int>& gs, std::vector<int>& out, bool may_fail = false) {
         const int m = (int)gs.size();
+        const std::vector<f32>& cold = opt.evict_by_use ? use : heat;
         out.clear();
         if (!gcls.empty()) {
             // several slot sizes: the largest records choose first, each the coldest resident of the slots it fits
@@ -1217,7 +1220,7 @@ struct Tiers::Impl {
                         for (int s = 0; s < n_ram; s++) {
                             const i32 g = ram_owner[(size_t)s];
                             if (g < 0 || scls[(size_t)s] > k || ram_pin[(size_t)s] == epoch || ram_pf[(size_t)s] == PF_FRESH || tier[(size_t)g] != RAM || ram_prot[(size_t)s]) continue;
-                            if (b < 0 || heat[(size_t)g] < bh) { b = s; bh = heat[(size_t)g]; }
+                            if (b < 0 || cold[(size_t)g] < bh) { b = s; bh = cold[(size_t)g]; }
                         }
                         if (b >= 0) evict_slot(b);
                     }
@@ -1239,7 +1242,7 @@ struct Tiers::Impl {
         for (int s = 0; s < n_ram; s++) {
             const i32 g = ram_owner[(size_t)s];
             if (g < 0 || ram_pin[(size_t)s] == epoch || ram_pf[(size_t)s] == PF_FRESH || tier[(size_t)g] != RAM || ram_prot[(size_t)s]) continue;
-            const f32 h = heat[(size_t)g];
+            const f32 h = cold[(size_t)g];
             if ((int)cand.size() == need && !(h < worst)) continue;
             auto it = std::upper_bound(cand.begin(), cand.end(), std::make_pair(h, s));
             cand.insert(it, std::make_pair(h, s));
@@ -1557,6 +1560,7 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     I.conv.assign((size_t)I.n_ord_all * I.n_exp, 0);
     I.conv_seen.assign((size_t)I.n, 0);
     I.heat.assign((size_t)I.n, 0.0f);
+    I.use.assign((size_t)I.n, 0.0f);
     I.growth = std::pow(2.0, 1.0 / (opt.half_life_tokens * (double)I.n_ord));
 
     // ---- RAM arena
@@ -1718,6 +1722,7 @@ void Tiers::load_initial() {
             return I.conv[(size_t)a] != I.conv[(size_t)b] ? I.conv[(size_t)a] > I.conv[(size_t)b] : I.total[(size_t)a] > I.total[(size_t)b];
         });
     else std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return I.total[(size_t)a] > I.total[(size_t)b]; });
+    for (int i = 0; i < I.n; i++) I.use[(size_t)order[(size_t)i]] = (f32)(0.5 * (1.0 - (double)i / (double)I.n) * I.inc);
     struct Target { int g, kind, slot; };
     std::vector<Target> tg;
     const int nv = std::min(I.n_vram, I.n);
@@ -1897,6 +1902,7 @@ void Tiers::begin_impl(int moe_ord, const int* ids, const f32* weights, int k, s
         const f32 w = weights[i];
         I.total[g]++;
         I.heat[g] += finc;
+        I.use[g] += finc;
         I.conv_use(g);
         switch (I.tier[g]) {
         case VRAM:
@@ -2556,16 +2562,21 @@ void Tiers::add_counts(const u32* counts, int tokens, bool conversation) {
         if (!c) continue;
         I.total[(size_t)g] += c;
         I.heat[(size_t)g] += (f32)c * finc;
+        I.use[(size_t)g] += (f32)c * finc;
         if (conversation) I.conv_use((size_t)g);      // part of the CURRENT conversation, like begin()
     }
 }
 
-void Tiers::set_heat(const f32* heat) {
+void Tiers::set_heat(const f32* heat, const f32* use) {
     Impl& I = *im;
     if (I.open || I.pending) die("Tiers::set_heat: inside a pending step");
+    if (!use) use = heat;
+    for (int g = 0; g < I.n; g++)
+        if (!(use[g] >= 0.0f) || !std::isfinite(use[g])) die("Tiers::set_heat: expert %d: use %g (finite and >= 0)", g, (double)use[g]);
     for (int g = 0; g < I.n; g++)
         if (!(heat[g] >= 0.0f) || !std::isfinite(heat[g])) die("Tiers::set_heat: expert %d: heat %g (finite and >= 0)", g, (double)heat[g]);
     I.heat.assign(heat, heat + I.n);
+    I.use.assign(use, use + I.n);
     I.inc = 1.0;
 }
 
@@ -2821,7 +2832,7 @@ struct Tiers::State {
     u64 n_conv = 0;
     std::vector<u8> conv_seen;
     bool conv_open = false;
-    std::vector<f32> heat;
+    std::vector<f32> heat, use;
     double inc = 1.0;
     std::vector<i32> ram_owner, ram_free;
     std::vector<u32> ram_pin;
@@ -2845,7 +2856,7 @@ std::shared_ptr<const Tiers::State> Tiers::snapshot() const {
     s->owner = this;
     s->n = I.n; s->n_ram = I.n_ram; s->n_vram = I.n_vram;
     s->tier = I.tier; s->slot = I.slot; s->total = I.total; s->conv = I.conv; s->n_conv = I.n_conv;
-    s->conv_seen = I.conv_seen; s->conv_open = I.conv_open; s->heat = I.heat; s->inc = I.inc;
+    s->conv_seen = I.conv_seen; s->conv_open = I.conv_open; s->heat = I.heat; s->use = I.use; s->inc = I.inc;
     s->ram_owner = I.ram_owner; s->ram_free = I.ram_free; s->ram_pin = I.ram_pin;
     s->vram_owner = I.vram_owner; s->vram_free = I.vram_free;
     s->ram_pf = I.ram_pf; s->ram_pf_rank = I.ram_pf_rank; s->pf_live = I.pf_live; s->pf_fresh = I.pf_fresh;
@@ -2863,7 +2874,7 @@ bool Tiers::state_equal(const State& s, std::string* why) const {
     if (s.slot != I.slot) return no("slot of an expert");
     if (s.total != I.total) return no("usage totals");
     if (s.conv != I.conv || s.n_conv != I.n_conv || s.conv_seen != I.conv_seen || s.conv_open != I.conv_open) return no("conversation counts");
-    if (s.heat != I.heat || s.inc != I.inc) return no("heat");
+    if (s.heat != I.heat || s.use != I.use || s.inc != I.inc) return no("heat");
     if (s.ram_owner != I.ram_owner || s.ram_free != I.ram_free) return no("RAM slot owners / free list");
     if (s.ram_pin != I.ram_pin || s.epoch != I.epoch) return no("RAM pins / epoch");
     if (s.vram_owner != I.vram_owner || s.vram_free != I.vram_free) return no("VRAM slot owners / free list");
@@ -2950,7 +2961,7 @@ Tiers::RestoreInfo Tiers::restore(const State& s) {
     if (I.cbuf_mem) { VirtualFree(I.cbuf_mem, 0, MEM_RELEASE); I.cbuf_mem = nullptr; }
     // the tables
     I.tier = s.tier; I.slot = s.slot; I.total = s.total; I.conv = s.conv; I.n_conv = s.n_conv;
-    I.conv_seen = s.conv_seen; I.conv_open = s.conv_open; I.heat = s.heat; I.inc = s.inc;
+    I.conv_seen = s.conv_seen; I.conv_open = s.conv_open; I.heat = s.heat; I.use = s.use; I.inc = s.inc;
     I.ram_owner = s.ram_owner; I.ram_free = s.ram_free; I.ram_pin = s.ram_pin;
     I.vram_owner = s.vram_owner; I.vram_free = s.vram_free;
     I.ram_pf = s.ram_pf; I.ram_pf_rank = s.ram_pf_rank; I.pf_live = s.pf_live; I.pf_fresh = s.pf_fresh;
@@ -2994,6 +3005,11 @@ f32 Tiers::heat_of(int g) const {
     if (g < 0 || g >= im->n) die("Tiers::heat_of: expert %d out of range", g);
     return (f32)((double)im->heat[(size_t)g] / im->inc);
 }
+f32 Tiers::use_of(int g) const {
+    if (g < 0 || g >= im->n) die("Tiers::use_of: expert %d out of range", g);
+    return (f32)((double)im->use[(size_t)g] / im->inc);
+}
+void Tiers::set_evict_by_use(bool on) { im->opt.evict_by_use = on; }
 int Tiers::pending_cpu() const { return im->pending ? (int)(im->hits.size() + im->miss.size()) : 0; }
 const ExpertLoc& Tiers::loc_of(int g) const {
     if (g < 0 || g >= im->n) die("Tiers::loc_of: expert %d out of range", g);

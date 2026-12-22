@@ -162,6 +162,10 @@ static const char* const USAGE =
     "                          output head instead of at the end of the token)\n"
     "                          --emb-cache N (embedding rows of the N first token ids, and of up to N others once used, stay in\n"
     "                          RAM; 0: every token reads its row from the file)\n"
+    "                          --evict-by heat|use (the RAM resident that leaves for a new expert: the one with the lowest heat, usage\n"
+    "                          file included, or the one this conversation used least)\n"
+    "                          --host-trim, --pool-tail, --l2-entry on|off (time only, for comparisons: engine-thread\n"
+    "                          work, end of a CPU expert call, L2 prefetch in the GPU mat-vecs)\n"
     "                          --ram-classes N (slots of N sizes in a compact RAM arena: a few more records in the same bytes;\n"
     "                          default 1)\n"
     "            CPU threads: --threads N (CPU expert threads, the engine thread included; tier provider: default one per\n"
@@ -292,7 +296,8 @@ static Args parse_args() {
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
                                                  "ingest-heat-tokens", "pf-prio", "lookahead-wrap",
-                                                 "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache"};
+                                                 "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
+                                                 "evict-by", "host-trim", "pool-tail", "l2-entry"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
                                                 "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify"};
@@ -451,6 +456,11 @@ static const bool kDefaultPromoteTail = true;
 static const double kDefaultPromoteMargin = 10.0;    // against 3 (the default until 1.1.0): median -0.36 ms per token at --ram-gb 17 (all 9 undisturbed pairs)
 static const int  kDefaultRamClasses = 1;            // 3 sizes: 60 more records, under 0.05 ms per token
 static const int  kDefaultEmbCache = 0;              // 5120: about -0.03 ms per token, below what is kept as a default
+static const char* const kDefaultEvictBy = "use";
+// time on the processor and the GPU, same values bit for bit
+static const bool kDefaultHostTrim = true;
+static const bool kDefaultPoolTail = false;
+static const bool kDefaultL2Entry = false;
 static bool on_off(const Args& a, const char* k, bool def) {
     const std::string v = a.str(k, def ? "on" : "off");
     if (v != "on" && v != "off") die("--%s must be on or off", k);
@@ -727,6 +737,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.lookahead_split = on_off(a, "lookahead-split", kDefaultLookaheadSplit);
         eo.lookahead_skip = a.integer("lookahead-skip", kDefaultLookaheadSkip);
         eo.emb_cache = a.integer("emb-cache", kDefaultEmbCache);
+        eo.host_trim = on_off(a, "host-trim", kDefaultHostTrim);
+        gpu::linear_tune.p12_l2pre = on_off(a, "l2-entry", kDefaultL2Entry);
         if (eo.emb_cache < 0 || eo.emb_cache > 65536) die("--emb-cache must be in [0, 65536]");
         if (eo.lookahead_skip < 0 || eo.lookahead_skip > 1) die("--lookahead-skip must be 0 or 1");
     }
@@ -775,6 +787,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             s.thread_placement = tp == "on";
             s.n_experts = n_exp;
             s.cpu.reset(new CpuExperts(c, a.integer("threads", 0), s.thread_placement));
+            s.cpu->set_pool_tuning(eo.host_trim, on_off(a, "pool-tail", kDefaultPoolTail));
             if (eo.verbose && s.cpu->fast())
                 fprintf(stderr, "cpu experts (%s): %s\n", s.cpu->kernel_name(), s.cpu->placement().c_str());
         }
@@ -821,6 +834,9 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             const std::string pb = a.str("place-by", kDefaultPlaceBy);
             if (pb != "conv" && pb != "uses") die("--place-by must be conv or uses");
             to.place_by_conv = pb == "conv";
+            const std::string eb = a.str("evict-by", kDefaultEvictBy);
+            if (eb != "heat" && eb != "use") die("--evict-by must be heat or use");
+            to.evict_by_use = eb == "use";
         }
         {
             const std::string fp = a.str("first-placement", "id");
@@ -2363,7 +2379,8 @@ struct AbRun {
 const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
                                   "threads", "thread-placement", "lookahead-wrap", "pf-prio", "lookahead-skip", "lookahead-split",
-                                  "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "pf-inflight", "pf-queue", "emb-cache"};
+                                  "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "pf-inflight", "pf-queue", "emb-cache",
+                                  "evict-by", "host-trim", "pool-tail", "l2-entry"};
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && isspace((unsigned char)s[a])) a++;
@@ -2562,6 +2579,14 @@ static int cmd_abbench(const Args& a_in) {
         E.set_lookahead_split(onoff("lookahead-split", eo0.lookahead_split));
         E.set_lookahead_skip(c.integer("lookahead-skip", eo0.lookahead_skip));
         E.set_emb_cache(c.integer("emb-cache", eo0.emb_cache));
+        E.set_host_trim(onoff("host-trim", eo0.host_trim));
+        s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), onoff("pool-tail", on_off(a, "pool-tail", kDefaultPoolTail)));
+        gpu::linear_tune.p12_l2pre = onoff("l2-entry", on_off(a, "l2-entry", kDefaultL2Entry));
+        {
+            const std::string v = c.str("evict-by", s.to.evict_by_use ? "use" : "heat");
+            if (v != "heat" && v != "use") die("--configs: --evict-by must be heat or use");
+            T.set_evict_by_use(v == "use");
+        }
         E.set_lookahead_depth(c.integer("lookahead-depth", eo0.lookahead_depth));
         {
             const std::string v = c.str("miss-io", s.to.miss_ring ? "ring" : "port");
