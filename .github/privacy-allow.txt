@@ -1,0 +1,33 @@
+# Text that the privacy scan of a release may meet in these files. Everything else of the same kind is an error.
+#
+#   file | kind | regular expression | reason
+#
+# An entry allows a hit only in its file, only of its kind, and only when a match of the expression covers the whole hit.
+# Allowed are neutral examples (reserved or invented names, folders that every Windows has) and the names of Windows variables
+# and folders that a program needs. Never a real account, host, address or personal path. The brackets in the
+# expressions keep the scan from finding this list itself.
+
+# the names of the per-user application folders, not their value
+tools/bugreport.ps1 | local-folder | \$env:(LOCAL)?APP[D]ATA|<(local)?app[d]ata> | the report replaces these folders by a neutral word
+tools/storage.ps1 | local-folder | \$env:LOCALAPP[D]ATA | finds the engine's own kernel cache
+uninstall.ps1 | local-folder | \$env:(LOCAL)?APP[D]ATA | refuses to delete these folders; finds the kernel cache
+tools/sandbox/nc_sandbox.cpp | local-folder | (?i)(LOCAL)?APP[D]ATA(\b|=) | the sandbox denies these folders and sets the variable of its child
+tools/sandbox/nc_sandbox.cpp | local-folder | (P\.|, P\.|std::wstring )app[d]ata\b|inside_app[d]ata | names of a variable and of an error code
+tests/t_sandbox.cpp | local-folder | (?i)(LOCAL)?APP[D]ATA(\b|%) | the test tries to read and write there and must be refused
+tests/t_sandbox.cpp | local-folder | inside_app[d]ata | an error code of the sandbox
+tests/test_page_untrusted.py | local-folder | "LOCALAPP[D]ATA" | finds the installed browser
+update.ps1 | local-folder | data[\\]down[l]oads[\\] | the program's own folder for downloaded archives
+
+# folders that every Windows installation has
+tests/t_sandbox.cpp | machine-path | C:[\\]{2}Program[D]ata\b | a sandboxed program must not list or write it
+tests/t_sandbox.cpp | machine-path | C:[\\]{2}[U]sers[\\]{2}Public\b | a sandboxed program must not write it
+tests/t_sandbox.cpp | user-path | C:[\\]{2}[U]sers[\\]{2}Public\b | the shared folder of Windows, not an account
+tests/t_sec.cpp | machine-path | "C:[\\]{2}[U]sers" | fallback when the profile variable is not set
+src/common/winpath.h | machine-path | C:[\\]\.\.\. | the form of a path in a comment
+
+# reserved or invented addresses, in tests of URL checks and in a mock page
+tests/t_caps_tools.cpp | email | user:pw@x[.]org | a URL with a user name, which must be refused
+tests/t_egress.cpp | email | user@example[.]com | the same
+tests/t_egress.cpp | email | 80@x[.]com | the same
+tests/t_egress.cpp | email | user@a[.]example[.]org | the same, in a redirect
+web/dev/mock_server.py | email | someone@example[.]org | a mail link in the text of the mock server

@@ -283,8 +283,8 @@ static const char* const USAGE =
     "                          --ingest-source tiers|vram|ssd (where the pass takes the experts: slab in place + RAM arena converted\n"
     "                          + SSD, default tiers; vram: slab + SSD; ssd: every expert from the SSD)  --ingest-threads N (RAM\n"
     "                          records converted in parallel, default 4)  --ingest-verbose (one line per segment and block)\n"
-    "                          --ingest-park auto|off (very long contexts: attention caches that leave no room for large segments wait\n"
-    "                          in RAM during the pass and take turns on the GPU; same results; default auto)\n"
+    "                          --ingest-park auto|off|all (very long contexts: attention caches that leave no room for large segments wait\n"
+    "                          in RAM during the pass and take turns on the GPU; same results; default auto; all = every cache, for tests)\n"
     "                          --ingest-long-reserve-mb N (VRAM kept free during the pass when the wanted segment does not fit with\n"
     "                          --vram-reserve-mb; at least 256; 0 = off, the default)\n"
     "                          --ingest-keep-gb X (GB of RAM that must stay available while the pass runs, at least 0.5,\n"
@@ -855,8 +855,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         g_ing.io.verbose = a.has("ingest-verbose");
         {
             const std::string pk = a.str("ingest-park", "auto");
-            if (pk != "auto" && pk != "off") die("--ingest-park must be auto or off");
-            g_ing.io.park = pk == "auto" ? -1 : 0;
+            if (pk != "auto" && pk != "off" && pk != "all") die("--ingest-park must be auto, off or all");
+            g_ing.io.park = pk == "auto" ? -1 : pk == "all" ? 1 << 20 : 0;        // all (tests): clamped to the number of attention blocks
             const int lr = a.integer("ingest-long-reserve-mb", 0);
             if (lr != 0 && lr < 256) die("--ingest-long-reserve-mb must be 0 (off) or at least 256");
             g_ing.io.long_reserve = (size_t)lr << 20;
@@ -1828,7 +1828,7 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     cf.integer("ingest_seg_max", g_ing.io.seg_max);
     cf.str("gemm_order", g_ing.io.gemm_order ? "mv" : "seq");
     cf.integer("ingest_sets", g_ing.io.bank_sets);
-    cf.str("ingest_park", g_ing.io.park < 0 ? "auto" : "off");
+    cf.str("ingest_park", g_ing.io.park < 0 ? "auto" : g_ing.io.park > 0 ? "all" : "off");
     cf.integer("ingest_long_reserve_mb", (long long)(g_ing.io.long_reserve >> 20));
     cf.str("ingest_source", !g_ing.io.src_vram ? "ssd" : g_ing.io.src_ram ? "tiers" : "vram");
     cf.num("ingest_keep_gb", g_ing.io.host_keep_ram_gb);
