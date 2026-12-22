@@ -5,8 +5,8 @@
 //   * nothing starts unless nc serve was launched with --mcp on (default off); the servers are those of the file, read once
 //     at launch. No web request can add or edit one. The only request that starts a server is the approval below;
 //   * a server works only as the user approved it (pin.h, <data>\mcp.lock). A new server, or one whose program or
-//     configuration changed, runs once in quarantine (sandbox level 0, none of its folders, no network), lists its tools
-//     and is stopped; it waits in state "new" or "changed", its tools hidden from the model, until the user approves
+//     configuration changed, runs once in quarantine (sandbox level 0, no network, none of its folders: an empty temporary
+//     folder takes the place of each folder argument), lists its tools and is stopped; it waits in state "new" or "changed", its tools hidden from the model, until the user approves
 //     what the review shows. A server whose tools changed is stopped the same way, also while nc serve runs;
 //   * a command that downloads code when it starts (npx, uvx ...) is refused, with an explanation of how to pin it;
 //   * every call of an MCP tool asks the user (risk "mcp"); "always allow" is never offered for one, because the text of its
@@ -60,7 +60,14 @@ struct ServerConf {
     bool network = false, write = false, folders_with_network = false;
     std::vector<std::string> folders, allowed_hosts;
     int memory_mb = 2048;
+    // set by the client for a first session, never by mcp.json: nothing of the above is granted, and the arguments that name
+    // a folder of "folders" or "cwd" (or a folder below one) name an empty temporary folder instead (quarantine_folders)
+    bool quarantine = false;
 };
+
+// The folders that c names in its arguments and variables ("D:/notes", "--root=D:/notes") and declares in "folders" or "cwd".
+// In quarantine an empty folder, made for that session and deleted after it, takes the place of each.
+std::vector<std::string> quarantine_folders(const ServerConf& c);
 
 // Reads an mcp.json text. A missing "mcpServers" is an empty list. Returns false with a message on the first error.
 bool parse_config(const std::string& text, std::vector<ServerConf>& out, std::string& err);

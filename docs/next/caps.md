@@ -143,7 +143,7 @@ Rules, all on purpose:
 - **Off by default.** Without `--mcp on` no server is started (they are listed as `disabled`).
 - **Only the servers of the file, read at launch.** The page and the API cannot add or edit a server. Edit `mcp.json` and
   restart nc serve to change anything.
-- **You approve each server** after seeing its tools, and again when its program, its access or its tools change
+- **You approve each server** after seeing its tools (listed in a first session without network, with an empty folder in place of yours), and again when its program, its access or its tools change
   (`mcp.lock`, see `security.md`). Until then its tools are not offered. The approval is the only request that starts a server,
   and it starts exactly what the review shows. Commands that download their code (`npx`, `uvx`) are refused.
 - **Every call asks you**, with the server, the tool and the full arguments in the dialog. The descriptions of MCP tools
@@ -239,8 +239,8 @@ file adds `"config_error":"..."`. The route is read only (other methods: 405). `
 `"mcp":{"enabled":true,"servers":1,"ready":1,"to_review":0}` and `features.mcp`.
 
 In state `new` or `changed`, `review` is what the user must see, all of it as plain text:
-`{"approval_id":"mcp_..","kind":"new"|"changed","command","args","program","program_sha256","files":[{"path","sha256"}],"program_folders","access"`
-(or `"url"`)`,"names":[..],"changes":[{"what","before","after"}],"tools":[{"name","description","parameters"}],"flagged":[{"tool","text","why"}],"flagged_note","notes":[..]}`.
+`{"approval_id":"mcp_..","kind":"new"|"changed","command","args","program","program_sha256","files":[{"path","sha256"}],"program_folders","access","empty_folders"`
+(`empty_folders`: the declared folders that were replaced by an empty one while its tools were listed; or `"url"`)`,"names":[..],"changes":[{"what","before","after"}],"tools":[{"name","description","parameters"}],"flagged":[{"tool","text","why"}],"flagged_note","notes":[..]}`.
 `approval_id` is null when the server cannot be approved (it could not list its tools).
 
 `POST /api/mcp/approvals/{id}` `{"decision":"approve"|"deny"}` -> `{"status":"approved"}` or `{"status":"denied"}`; 404

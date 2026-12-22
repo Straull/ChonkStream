@@ -97,6 +97,11 @@ static void write_file(const std::string& p, const std::string& s) {
     FILE* f = _wfopen(tools::widen(p).c_str(), L"wb");
     if (f) { fwrite(s.data(), 1, s.size(), f); fclose(f); }
 }
+static std::string read_text(const std::string& p) {
+    std::string s;
+    if (FILE* f = _wfopen(tools::widen(p).c_str(), L"rb")) { char b[4096]; for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n); fclose(f); }
+    return s;
+}
 static std::string exe_path() {
     wchar_t b[32768];
     DWORD n = GetModuleFileNameW(nullptr, b, 32768);
@@ -293,6 +298,14 @@ int main(int argc, char** argv) {
         na.push(tj::Value::string("--help"));
         nc.set("args", na);
         ms.set("nc", nc);
+        // a server that refuses to start without its folder: declared, not declared
+        for (const char* n : {"dir", "undeclared"}) {
+            tj::Value d = ps;
+            d.get("args")->push(tj::Value::string("-Root"));
+            d.get("args")->push(tj::Value::string(allowed));
+            d.set("sandbox", J(std::string(n) == "dir" ? "{\"folders\":[" + tj::quoted(allowed) + "]}" : "{}"));
+            ms.set(n, d);
+        }
         ms.set("off", J(R"({"command":"powershell","enabled":false})"));
         ms.set("bad", J(R"({"command":"no-such-program-here"})"));
     }
@@ -324,7 +337,20 @@ int main(int argc, char** argv) {
     settle();
     CHECK(server_entry(list, "ps")->str_or("state", "") == "new" && server_entry(list, "web")->str_or("state", "") == "new", "new servers wait: %s", list.dump().c_str());
     CHECK(!J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__echo") && !J(route("GET", "/api/tools").body).get("meta")->get("web_search"), "nothing offered before the approval");
-    for (const char* n : {"ps", "web"}) {
+    {   // quarantine: an empty folder in place of the real one, gone afterwards; the card says so
+        const tj::Value* d = server_entry(list, "dir");
+        std::string log = read_text(scratch + "\\data\\logs\\mcp-dir.log");
+        CHECK(d->str_or("state", "") == "new" && d->get("review")->get("empty_folders")->dump() == J("[" + tj::quoted(allowed) + "]").dump() && d->get("review")->get("tools")->a.size() == 1, "%s", d->dump().c_str());
+        CHECK(log.find("folder1, entries: 0") != std::string::npos && log.find(allowed) == std::string::npos, "the empty folder: %s", log.c_str());
+        WIN32_FIND_DATAW fd;
+        int left = 0;
+        HANDLE h = FindFirstFileW(tools::widen(scratch + "\\data\\mcp\\run\\mcp-*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) { do left++; while (FindNextFileW(h, &fd)); FindClose(h); }
+        CHECK(left == 0, "%d temporary folders are left", left);
+        d = server_entry(list, "undeclared");
+        CHECK(d->str_or("state", "") == "failed" && d->str_or("error", "").find("sandbox") != std::string::npos, "%s", d->dump().c_str());
+    }
+    for (const char* n : {"ps", "web", "dir"}) {
         const tj::Value* rv = server_entry(list, n)->get("review");
         std::string id = rv ? rv->str_or("approval_id", "") : "";
         CHECK(route("POST", "/api/mcp/approvals/" + id, "{\"decision\":\"approve\"}").status == 200, "%s", n);
@@ -360,6 +386,7 @@ int main(int argc, char** argv) {
 
     printf("--- stdio calls\n");
     {
+        CHECK(server_entry(list, "dir")->str_or("state", "") == "ready" && inner(call_approved("mcp__dir__count", "{}")) == "2", "after the approval it has the real folder: %s", server_entry(list, "dir")->dump().c_str());
         std::string summary;
         tj::Value r = call_approved("mcp__ps__echo", "{\"text\":\"hi <there>\"}", "allow_once", &summary);
         CHECK(r.str_or("status", "") == "done" && !r.bool_or("is_error", true) && inner(r) == "echo: hi <there> (env v1)", "%s", r.dump().c_str());

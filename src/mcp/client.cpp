@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -133,8 +134,49 @@ bool reserved_env(const std::string& k) {
 
 } // namespace
 
+namespace {
+// a full path with '\\', lower case, no '\\' at the end; "" when it is not an absolute path
+std::wstring folder_key(const std::string& path) {
+    std::wstring w = slashes(tools::widen(path));
+    if (!(w.size() >= 3 && w[1] == L':' && w[2] == L'\\') && w.rfind(L"\\\\", 0) != 0) return L"";
+    wchar_t b[4096];
+    DWORD n = GetFullPathNameW(w.c_str(), 4096, b, nullptr);
+    if (!n || n >= 4096) return L"";
+    w = lower_w(std::wstring(b, n));
+    while (!w.empty() && w.back() == L'\\') w.pop_back();
+    return w;
+}
+// Calls f(path) for each argument and variable that names a declared folder, or a folder below one; f may change it.
+void each_folder(ServerConf& c, const std::function<void(std::string&)>& f) {
+    std::vector<std::wstring> roots;
+    std::vector<std::string> declared = c.folders;
+    declared.push_back(c.cwd);
+    for (auto& d : declared) if (std::wstring k = folder_key(d); !k.empty()) roots.push_back(k);
+    auto look = [&](std::string& path) {
+        std::wstring k = folder_key(path);
+        if (k.empty() || file_exists(slashes(tools::widen(path)))) return;
+        for (auto& r : roots) if (k == r || k.rfind(r + L"\\", 0) == 0) return f(path);
+    };
+    for (auto& a : c.args) {
+        size_t e = a.find('=');
+        if (e == std::string::npos || a[0] != '-') { look(a); continue; }
+        std::string v = a.substr(e + 1);
+        look(v);
+        a = a.substr(0, e + 1) + v;
+    }
+    for (auto& [k, v] : c.env) look(v);
+}
+} // namespace
+
+std::vector<std::string> quarantine_folders(const ServerConf& c) {
+    std::vector<std::string> v;
+    ServerConf x = c;
+    each_folder(x, [&](std::string& p) { if (std::find(v.begin(), v.end(), p) == v.end()) v.push_back(p); });
+    return v;
+}
+
 int sandbox_level(const ServerConf& c) { return c.network ? 2 : c.write ? 1 : 0; }
-bool folders_granted(const ServerConf& c) { return !c.network || c.folders_with_network; }
+bool folders_granted(const ServerConf& c) { return !c.quarantine && (!c.network || c.folders_with_network); }
 
 std::vector<std::string> sandbox_warnings(const ServerConf& c) {
     std::vector<std::string> w;
@@ -162,11 +204,12 @@ std::vector<std::string> sandbox_warnings(const ServerConf& c) {
 
 // The broker command line of a stdio server: the sandbox is built from mcp.json, the engine and data folders are
 // deny roots, and the fallback token is never allowed.
-bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::string& proxy, const std::string& call_id,
+bool sandbox_command(const ServerConf& conf, const std::wstring& exe, const std::string& proxy, const std::string& call_id,
                      std::wstring& broker, std::wstring& cmdline, std::vector<std::pair<std::wstring, std::wstring>>& extra_env,
                      std::string& err) {
     extra_env.clear();
     using nc::sandbox::detail::quote;
+    ServerConf c = conf;
     wchar_t b[4096];
     DWORD n = GetModuleFileNameW(nullptr, b, 4096);
     broker = folder_of(std::wstring(b, n)) + L"\\nc-sandbox.exe";
@@ -183,8 +226,18 @@ bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::st
         app = std::wstring(sys, k) + L"\\cmd.exe";
         args = {L"/d", L"/c", exe};
     }
+    std::string runs = tools::data_dir() + "\\mcp\\run", empty;
+    if (c.quarantine) {                                 // empty folders in the scratch folder, which the broker deletes
+        std::vector<std::wstring> seen;
+        each_folder(c, [&](std::string& p) {
+            std::wstring k = folder_key(p);
+            size_t n = std::find(seen.begin(), seen.end(), k) - seen.begin();
+            if (n == seen.size()) { seen.push_back(k); empty += " --empty-dir folder" + std::to_string(n + 1); }
+            p = runs + "\\" + call_id + "\\folder" + std::to_string(n + 1);
+        });
+    }
     for (auto& a : c.args) args.push_back(tools::widen(a));
-    std::string runs = tools::data_dir() + "\\mcp\\run", logs = tools::data_dir() + "\\logs";
+    std::string logs = tools::data_dir() + "\\logs";
     tools::make_dirs(runs);
     tools::make_dirs(logs);
     std::wstring a = L"run --stream --level " + std::to_wstring(sandbox_level(c)) + L" --fallback no";
@@ -193,7 +246,7 @@ bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::st
     a += L" --mem-mb " + std::to_wstring(c.memory_mb) + L" --cpu-s 31536000 --wall-s 31536000 --procs 64";
     for (auto& d : tools::sandbox_deny_roots()) a += L" --deny-root " + quote(d);
     std::vector<std::wstring> own;
-    if (!code_folders(c, exe, own, err)) return false;
+    if (!code_folders(conf, exe, own, err)) return false;
     for (auto& d : own)                                 // the folders of the server's own program and code files (read-only)
         a += L" --grant " + quote(d) + L" --allow-root " + quote(d) + L" --path-add " + quote(d);
     if (folders_granted(c)) {
@@ -210,7 +263,7 @@ bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::st
         a += L" --proxy-pass";
         extra_env.push_back({L"NC_SBX_PROXY", tools::widen(proxy)});
     }
-    a += L" -- " + quote(app);
+    a += tools::widen(empty) + L" -- " + quote(app);
     for (auto& x : args) a += L" " + quote(x);
     cmdline = quote(broker) + L" " + a;
     return true;
@@ -729,12 +782,12 @@ void register_tool(const ServerConf& conf, const PinnedTool& t, const std::strin
     tools::add_tool(std::move(d));
 }
 
-// The configuration of the first session: whatever mcp.json asks, no network, no folder, nothing writable.
+// The configuration of the first session: whatever mcp.json asks, no network, no folder, nothing writable. "folders" and
+// "cwd" stay only to find the arguments that name them.
 ServerConf quarantined(ServerConf c) {
+    c.quarantine = true;
     c.network = c.write = c.folders_with_network = false;
-    c.folders.clear();
     c.allowed_hosts.clear();
-    c.cwd.clear();
     return c;
 }
 
@@ -745,8 +798,8 @@ std::string json_strings(const std::vector<std::string>& v) {
 }
 
 // Puts a stopped server in state "new" (old == null) or "changed", with the review for the page. listed: its tools are
-// known, so it can be approved.
-void ask_review(Server& s, const std::wstring& exe, const Pin* old, const Pin& now, bool listed, const std::string& err, const std::string& lock_note) {
+// known, so it can be approved. quarantine: they were listed in a first session.
+void ask_review(Server& s, const std::wstring& exe, const Pin* old, const Pin& now, bool listed, const std::string& err, const std::string& lock_note, bool quarantine) {
     std::vector<Change> ch;
     if (old) {
         ch = compare_config(*old, now);
@@ -765,6 +818,7 @@ void ask_review(Server& s, const std::wstring& exe, const Pin* old, const Pin& n
         o += "],\"program_folders\":[";
         for (size_t k = 0; k < own.size(); k++) o += (k ? "," : "") + tj::quoted(tools::narrow(own[k]));
         o += "],\"access\":" + tj::quoted(now.access);
+        if (quarantine) o += ",\"empty_folders\":" + json_strings(quarantine_folders(s.conf));
     }
     o += ",\"names\":" + json_strings(now.names) + ",\"changes\":[";
     for (size_t k = 0; k < ch.size(); k++) {
@@ -811,7 +865,7 @@ bool still_approved(Server& s) {
         return false;
     }
     if (compare_tools(old, now).empty()) return true;
-    ask_review(s, tools::widen(now.program), &old, now, true, "", "");
+    ask_review(s, tools::widen(now.program), &old, now, true, "", "", false);
     t->close();
     return false;
 }
@@ -845,13 +899,17 @@ void start_once(Server& s) {
     if (!ok) {
         t->close();
         if (approved) return fail(err);
-        if (!conf.http) err += ". This was its first session, without network and without its folders: a server that cannot even list its tools that way cannot be approved";
-        if (have == 1) return ask_review(s, exe, &old, now, false, "changed since you approved it, and it could not be checked: " + err, "");
+        if (!conf.http)
+            err += std::string(". This was its first session, without network and ") +
+                   (quarantine_folders(conf).empty() ? "without any folder" : "with an empty temporary folder in place of each of its folders") +
+                   ": a server that cannot even list its tools that way cannot be approved. A folder argument is replaced only when the folder is in "
+                   "\"sandbox\".\"folders\" of mcp.json";
+        if (have == 1) return ask_review(s, exe, &old, now, false, "changed since you approved it, and it could not be checked: " + err, "", true);
         return fail(err);
     }
     if (!approved || !compare_tools(old, now).empty()) {
         t->close();
-        return ask_review(s, exe, have == 1 ? &old : nullptr, now, true, "", lock_note);
+        return ask_review(s, exe, have == 1 ? &old : nullptr, now, true, "", lock_note, run.quarantine);
     }
     now.marker = old.marker;
     now.approved = old.approved;

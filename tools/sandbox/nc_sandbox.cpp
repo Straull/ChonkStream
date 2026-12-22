@@ -616,6 +616,7 @@ struct Opts {
     uint64_t mem_mb = 1024, cpu_s = 30, wall_s = 30, procs = 16, out_max = 1 << 20;
     std::string fallback = "no";                             // no | auto | only
     std::wstring stdin_file;
+    std::vector<std::wstring> empty_dirs;                    // empty folders made in the scratch folder
     bool stdin_fwd = false, keep_scratch = false, log_args = false;
     bool stream = false;                                     // the command uses this program's own standard handles
                                                              // (a long-lived server); the result goes to stderr
@@ -646,6 +647,8 @@ static void usage() {
         "                         (the token gives NO network isolation: see the JSON field network)\n"
         "    --stdin-file NAME    write this program's standard input (at most 16 MB) to the file NAME of the scratch folder\n"
         "                         before the command starts; the command itself reads end of file\n"
+        "    --empty-dir NAME     an empty folder NAME ([A-Za-z0-9_-]{1,40}) in the scratch folder (repeat), made before the\n"
+        "                         command starts, with the same access as the scratch folder and deleted with it\n"
         "    --stdin              forward this program's standard input to the command (else it reads end of file)\n"
         "    --stream             the command gets this program's own stdin, stdout and stderr (a long-lived server\n"
         "                         speaking on its pipes, such as an MCP server); no output cap; the JSON result is\n"
@@ -1050,6 +1053,13 @@ static int run_call(Opts& o, Result& R) {
             return 2;
         }
     }
+    for (auto& d : o.empty_dirs)                             // it inherits the entries of the scratch folder
+        if (!CreateDirectoryW((R.scratch + L"\\" + d).c_str(), nullptr)) {
+            R.refused_reason = "empty_dir_failed";
+            undo();
+            free_sid(); R.granted.clear(); R.scratch.clear();
+            return 2;
+        }
     if (o.test_hold_ms > 0) Sleep(o.test_hold_ms);           // tests: the broker is killed here to leave stale grants
 
     // 4. job object
@@ -1390,6 +1400,7 @@ static int wmain_impl(int argc, wchar_t** argv) {
         }
         else if (a == L"--stdin") o.stdin_fwd = true;
         else if (a == L"--stdin-file") o.stdin_file = need(L"--stdin-file");
+        else if (a == L"--empty-dir") { o.empty_dirs.push_back(need(L"--empty-dir")); if (!valid_id(o.empty_dirs.back())) { fputs("nc-sandbox: bad --empty-dir\n", stderr); return 1; } }
         else if (a == L"--stream") o.stream = true;
         else if (a == L"--keep-scratch") o.keep_scratch = true;
         else if (a == L"--log-args") o.log_args = true;

@@ -5411,6 +5411,7 @@ const I18N = { fr: {
   "New server. Nothing of it works until you approve it.": "Nouveau serveur. Rien n'en fonctionne avant votre accord.",
   "Address:": "Adresse :", "Program:": "Programme :", "Arguments:": "Arguments :", "SHA-256 of the program:": "SHA-256 du programme :", "Code file:": "Fichier de code :",
   "Folders of the program (it always reads them):": "Dossiers du programme (il les lit toujours) :", "Access after your approval:": "Accès après votre accord :",
+  "During this first check it had no network, and an empty temporary folder in place of:": "Pendant ce premier contrôle, il n'avait pas de réseau, et un dossier temporaire vide à la place de :",
   "Headers it receives:": "En-têtes qu'il reçoit :", "Variables it receives:": "Variables qu'il reçoit :",
   "Its tools, as the server describes them": "Ses outils, tels que le serveur les décrit", "It lists no tool.": "Il ne propose aucun outil.",
   "hides text from the reader (removed)": "cache du texte au lecteur (retiré)", "Approve this server": "Approuver ce serveur", "Refuse": "Refuser",
@@ -6758,6 +6759,8 @@ function mcpReviewEl(s) {
     for (const f of arr(r.files)) line("Code file:", (f && f.path) + " · SHA-256 " + (f && f.sha256));
     if (arr(r.program_folders).length) line("Folders of the program (it always reads them):", r.program_folders.join(", "));
     line("Access after your approval:", r.access || "");
+    if (arr(r.empty_folders).length)
+      line("During this first check it had no network, and an empty temporary folder in place of:", r.empty_folders.join(", "));
   }
   if (arr(r.names).length) line(r.url ? "Headers it receives:" : "Variables it receives:", r.names.join(", "));
   for (const c of arr(r.changes)) box.appendChild(mcpDiffEl(c));
