@@ -70,8 +70,7 @@ void   head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr
 void   head2_constants(int cols, int max_exc, float* k1, float* k2, float* kabs, float* bmax);
 // TEST ONLY: the coarse value a_r and bound B_r of every row (2 * rows floats at ab: a then B), one launch
 void   head2_coarse_debug(const Head2Mat& m, dptr x, dptr ab);
-// MEASUREMENT ONLY: the coarse pass over piece i of n (whole thread blocks) of the rows, one launch; U: rows floats,
-// part: head2_scratch_bytes(rows, 1) bytes are enough
-void   head2_coarse_piece(const Head2Mat& m, dptr x, dptr U, dptr part, int i, int n);
+// where head2_select keeps its first pass's partial maxima inside the scratch (rows / 4 u64 fit there)
+dptr   head2_part(dptr scratch);
 
 } // namespace nc::gpu

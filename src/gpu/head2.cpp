@@ -504,19 +504,7 @@ void head2_coarse_debug(const Head2Mat& m, dptr x, dptr ab) {
     release(scr);
 }
 
-void head2_coarse_piece(const Head2Mat& m, dptr x, dptr U, dptr part, int i, int n) {
-    check_x(m, x, "head2_coarse_piece");
-    if (n < 1 || i < 0 || i >= n) die("head2_coarse_piece: piece %d of %d", i, n);
-    h2_init();
-    const size_t R = (size_t)coarse_rows(), nb = part_count(m.rows);
-    const size_t b0 = nb * (size_t)i / (size_t)n, b1 = nb * (size_t)(i + 1) / (size_t)n, r0 = b0 * R, r1 = std::min((size_t)m.rows, b1 * R);
-    if (r1 <= r0) return;
-    Head2Mat p = m;                         // a view of the rows [r0, r1): the exception offsets are absolute
-    p.rows = (int)(r1 - r0);
-    p.H = m.H + r0 * m.hb;
-    p.tab = m.tab + 4 * (dptr)r0;
-    coarse(p, x, U + 4 * (dptr)r0, part + 8 * (dptr)b0, 0);
-}
+dptr head2_part(dptr scratch) { return scratch + 64 + 8 * (dptr)kRedBlocks; }
 
 void head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, int cap2, dptr out, int cap) {
     check_x(m, x, "head2_select");
@@ -524,7 +512,7 @@ void head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, in
     if (cap < 1 || cap2 < 1) die("head2_select: cap = %d, cap2 = %d", cap, cap2);
     if (!(delta <= 0.0f) || !std::isfinite(delta)) die("head2_select: delta = %g must be finite and <= 0", (double)delta);
     h2_init();
-    const dptr part = scratch + 64 + 8 * (dptr)kRedBlocks;
+    const dptr part = head2_part(scratch);
     coarse(m, x, U, part, 0);
     head2_tail(m, x, delta, 0.0f, U, part, (int)part_count(m.rows), scratch, cap2, out, cap);
 }

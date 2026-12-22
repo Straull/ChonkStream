@@ -14,6 +14,9 @@
 //      than cap and more selected rows than cap2 are reported; NaN / inf in x make the selection void.
 //   S4 negative controls: a bound with k1 = 0 (no quantisation term) misses kept rows on the worst-case x; one flipped
 //      L-plane nibble makes head2_full differ from gpu::mv.
+//   S5 the draft head's module (headdraft.h) on 2048 x 3072 matrices with and without exceptions: the certified pass for
+//      four states, run in 9 pieces, bounds every exact logit from above (random, worst-case, denormal, huge x) and gives
+//      the candidates of head2_select; NaN in one state voids that state only; checkpoints restore the saved bytes.
 // Real part (--real: the checkpoint's output.weight, 2.5 GB of VRAM, run under the GPU lock): S1 / S2 / S3 on the
 //   hidden states "h" of the dumps, the distribution of the selected-row counts, and with --bench N a timing of
 //   gpu::mv(p12), head2_full and head2_select (N launches each, GPU events).
@@ -25,6 +28,7 @@
 #include <random>
 
 #include "../src/gpu/head2.h"
+#include "../src/gpu/headdraft.h"
 #include "../src/gpu/small.h"
 #include "../src/load/ckpt.h"
 #include "../src/load/dense.h"
@@ -207,6 +211,81 @@ static std::vector<f32> worst_x(const HostMat& h, int r, u32 seed) {
         x[(size_t)c] = sg * fabsf(x[(size_t)c]);
     }
     return x;
+}
+
+static void draft_module(double frac_exc, bool big) {
+    const int V = 2048, C = 3072, cap = 4096;
+    Pair P;
+    std::string why;
+    if (!make(rand_mat(V, C, 77, 0.02f, frac_exc, big), P, &why)) { check(false, "S5 head2_upload: %s", why.c_str()); return; }
+    gpu::DraftMat d;
+    if (!gpu::draft_upload(P.host, P.h2, d, &why)) { check(false, "S5 draft_upload: %s", why.c_str()); return; }
+    Dev D;
+    D.init(V, C, cap);
+    const int np = gpu::cert_parts(V);
+    const gpu::dptr X4 = gpu::alloc(16 * C), hn = gpu::alloc(16), U4 = gpu::alloc(16 * V), part4 = gpu::alloc(32 * (size_t)np);
+    const u16* W = (const u16*)P.host.w.data();
+    long long low = 0, diff = 0, voids = 0, n = 0;
+    double least = 1e30;
+    for (int rep = 0; rep < 6; rep++) {
+        std::vector<std::vector<f32>> xs;
+        for (int v = 0; v < 4; v++) {
+            std::vector<f32> x = rand_x(C, 1000u + (u32)(4 * rep + v), rep == 4 ? 1e12f : rep == 5 ? 1e-30f : 2.0f, rep == 3 ? 1 : v == 2 ? 2 : 0);
+            if (v == 1)                                     // the quantisation errors of one row all add up
+                for (int c = 0; c < C; c++) {
+                    const u16 b = W[(size_t)(rep * 100) * C + c];
+                    const f32 w = bf((u32)b << 16), q = bf((u32)(u16)((b & 0xFFF0u) | 8u) << 16);
+                    x[(size_t)c] = w >= q ? std::fabs(x[(size_t)c]) : -std::fabs(x[(size_t)c]);
+                }
+            if (rep == 2 && v == 3) x[17] = NAN;
+            xs.push_back(x);
+            gpu::upload(D.x, x.data(), x.size() * 4);
+            gpu::draft_prepare(d, D.x, X4 + 4 * (gpu::dptr)C * v, hn + 4 * (gpu::dptr)v);
+        }
+        gpu::draft_rank(d, D.U, gpu::head2_part(D.scr));    // must launch; its values carry no promise
+        for (int i = 8; i >= 0; i--) gpu::cert_piece(P.h2, d, X4, hn, U4, part4, i, 9);
+        const std::vector<f32> u = gpu::download_vec<f32>(U4, 4 * (size_t)V);
+        for (int v = 0; v < 4; v++) {
+            gpu::upload(D.x, xs[(size_t)v].data(), (size_t)C * 4);
+            gpu::head2_full(P.h2, D.x, D.z);
+            const std::vector<f32> z = gpu::download_vec<f32>(D.z, V);
+            const bool nan = rep == 2 && v == 3;
+            if (!nan) for (int r = 0; r < V; r++) { low += !(u[(size_t)v * V + r] >= z[(size_t)r]); if (rep < 3) least = std::min(least, (double)u[(size_t)v * V + r] - z[(size_t)r]); }
+            for (f32 delta : {0.0f, -0.3f, -5.3f}) {
+                std::vector<u32> h[2];
+                for (int k = 0; k < 2; k++) {
+                    if (k) gpu::head2_select(P.h2, D.x, delta, D.U, D.scr, D.cap2, D.out, cap);
+                    else gpu::head2_tail(P.h2, X4 + 4 * (gpu::dptr)C * v, delta, 0, U4 + 4 * (gpu::dptr)V * v, part4 + 8 * (gpu::dptr)np * v, np, D.scr, D.cap2, D.out, cap);
+                    h[k] = gpu::download_vec<u32>(D.out, gpu::cand_out_bytes(cap) / 4);
+                }
+                n++;
+                if (nan) { voids += h[0][2] == 1 && h[1][2] == 1; continue; }
+                std::vector<std::pair<u32, u32>> q[2];
+                for (int k = 0; k < 2; k++) { for (u32 i = 0; i < h[k][0]; i++) q[k].push_back({h[k][4 + 2 * i], h[k][5 + 2 * i]}); std::sort(q[k].begin(), q[k].end()); }
+                diff += h[0][2] != 0 || h[1][2] != 0 || h[0][1] != h[1][1] || q[0] != q[1];
+            }
+        }
+    }
+    check(low == 0, "S5 exceptions %g: four-state bound >= exact logit on every row (%lld violations, least margin %.4g)", frac_exc, low, least);
+    check(diff == 0 && voids == 3, "S5 candidates of the four-state pass = head2_select on %lld cases (%lld differ); NaN state void %lld of 3", n, diff, voids);
+    // checkpoints
+    std::vector<u8> a(300000), b(48);
+    for (size_t i = 0; i < a.size(); i++) a[i] = (u8)(i * 7 + (i >> 9));
+    for (size_t i = 0; i < b.size(); i++) b[i] = (u8)(200 - i);
+    a.resize(a.size() / 16 * 16);
+    const gpu::dptr da = gpu::upload_new(a), db = gpu::upload_new(b);
+    gpu::StateCopy sc = gpu::state_copy_create({{da, a.size()}, {db, b.size()}});
+    const gpu::dptr blk = gpu::alloc(sc.bytes);
+    gpu::state_copy_run(sc, blk, false);
+    gpu::fill8(da, 0, a.size());
+    gpu::fill8(db, 0, b.size());
+    gpu::state_copy_run(sc, blk, true);
+    check(gpu::download_vec<u8>(da, a.size()) == a && gpu::download_vec<u8>(db, b.size()) == b, "S5 state copy: saved and restored %zu bytes in %d chunks", sc.bytes, sc.chunks);
+    gpu::state_copy_release(sc);
+    for (gpu::dptr p : {X4, hn, U4, part4, da, db, blk}) gpu::release(p);
+    gpu::draft_release(d);
+    D.free();
+    release(P);
 }
 
 int main(int argc, char** argv) {
@@ -396,6 +475,8 @@ int main(int argc, char** argv) {
         }
         release(P);
     }
+    draft_module(0.0, false);
+    draft_module(0.01, true);
     printf("\n%d passed, %d failed\nALL: %s\n", g_pass, g_fail, g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

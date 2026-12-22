@@ -16,6 +16,7 @@
 #include "../gpu/attn.h"
 #include "../gpu/gdp.h"
 #include "../gpu/head2.h"
+#include "../gpu/headdraft.h"
 #include "../gpu/linear.h"
 #include "../gpu/small.h"
 #include "../prefill/prefill.h"
@@ -198,6 +199,13 @@ void print_breakdown(FILE* f, const EngineStats& s, const char* title) {
                 (unsigned long long)s.h2_steps, (double)s.h2_rows / (double)std::max<u64>(1, s.h2_steps - s.h2_full_cap - s.h2_full_flag),
                 (unsigned long long)(s.h2_full_cap + s.h2_full_flag), (unsigned long long)s.h2_full_cap, (unsigned long long)s.h2_full_flag,
                 (unsigned long long)s.h2_verified, (unsigned long long)s.h2_skipped);
+    if (s.dh.steps || s.dh.skipped || s.dh.wide)
+        fprintf(f, "  draft head: %llu steps drafted (%.0f rows scored per step, %llu narrower selections), %llu with too many rows, %llu skipped; %llu certified "
+                "passes (%llu pieces during SSD waits, %llu at the end of a window, %llu whole rows); %llu wrong drafts, %llu returns, %llu steps repeated\n",
+                (unsigned long long)s.dh.steps, (double)s.dh.rows / (double)std::max<u64>(1, s.dh.steps), (unsigned long long)s.dh.retries,
+                (unsigned long long)s.dh.wide, (unsigned long long)s.dh.skipped, (unsigned long long)s.dh.passes, (unsigned long long)s.dh.at_gate,
+                (unsigned long long)s.dh.at_end, (unsigned long long)s.dh.full, (unsigned long long)s.dh.wrong, (unsigned long long)s.dh.restores,
+                (unsigned long long)s.dh.replayed);
     if (s.attn_calls)
         fprintf(f, "  attention blocks (time_attn, synchronised): %.3f ms per token in %.1f attention mixers (projections + core + wo), of which "
                 "attn_step %.3f ms\n", s.attn_mixer_sec * 1e3 / n, (double)s.attn_calls / n, s.attn_core_sec * 1e3 / n);
@@ -343,7 +351,18 @@ struct Engine::Impl {
     bool h2_own_scr = false;
     int h2_cap2 = 0;                   // rows the two-pass selection may hold (more: full pass)
     std::vector<std::pair<u32, u32>> h2_pairs;
-    dptr hd_u = 0;                     // measurement only (Engine::set_head_dummy): bounds + partial maxima
+    // draft head (EngineOptions::draft_head)
+    gpu::DraftMat dm;
+    dptr dh_x4[2] = {0, 0}, dh_hn[2] = {0, 0};     // two banks of four hidden states and their norms
+    dptr dh_u4 = 0, dh_part4 = 0;                  // bounds and partial maxima of the certified pass
+    dptr dh_ck[2] = {0, 0};                        // checkpoints of the mixer states
+    gpu::StateCopy dh_sc;
+    u32* dh_out_h = nullptr; dptr dh_out_d = 0;    // host-mapped candidate records: 0..3 the certified pass, 4 the draft
+    size_t dh_out_n = 0;                           // u32 per record
+    u32* dh_flag_h = nullptr; dptr dh_flag_d = 0;  // completion flags: word 0 the certified pass, word 16 the draft
+    u32 dh_seq = 0, dh_cseq = 0;
+    std::vector<int> ct_id;
+    std::vector<f32> ct_val;
     std::vector<u32> h_cand;
     std::vector<int> cand_id;
     std::vector<f32> cand_val;
@@ -599,6 +618,13 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             else h2_why_ = "not eligible: " + why;
         }
         if (!h2_on_) m.out = gpu::mat_upload(hh.out);
+        if (opt_.draft_head) {
+            dh_why_.clear();
+            dh_on_ = gpu::draft_upload(hh.out, m.h2, m.dm, &dh_why_);
+            if (dh_on_) dh_why_ = "on";
+            if (opt_.verbose)
+                fprintf(stderr, "  head         draft head %s%s\n", dh_why_.c_str(), dh_on_ ? strf(" (%.1f MB, %.2f s)", m.dm.bytes / 1048576.0, m.dm.sec).c_str() : "");
+        }
         if (opt_.verbose && opt_.head2)
             fprintf(stderr, "  head         two-pass head %s%s\n", h2_why_.c_str(),
                     h2_on_ ? strf(" (planes + exception table %.3f GB, %zu exceptions, at most %d in a row, k1 = %.9g, k2 = %.3g)", (double)m.h2.bytes / 1e9,
@@ -699,6 +725,33 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.h2_own_scr = need > gpu::cand_scratch_bytes(c.vocab);
         m.h2_scr = m.h2_own_scr ? gpu::alloc(need) : m.cand_scr;
     }
+    if (dh_on_) {
+        for (int k = 0; k < 2; k++) {
+            m.dh_x4[k] = fl(4 * H);
+            m.dh_hn[k] = fl(4);
+            gpu::fill8(m.dh_x4[k], 0, 16 * H);
+            gpu::fill8(m.dh_hn[k], 0, 16);
+        }
+        m.dh_u4 = fl(4 * (size_t)c.vocab);
+        m.dh_part4 = gpu::alloc(8 * 4 * (size_t)gpu::cert_parts(c.vocab));
+        std::vector<std::pair<dptr, size_t>> st;
+        for (Blk& k : m.blk)
+            if (k.gdp) {
+                const gpu::GdpDims& d = gpu::gdp_dims(k.gdp);
+                const size_t ns = (size_t)d.heads * (size_t)d.dv * (size_t)d.dk;
+                st.push_back({gpu::gdp_S(k.gdp), ns * sizeof(f32)});
+                if (gpu::gdp_state_floats(k.gdp) > ns) st.push_back({gpu::gdp_hist(k.gdp), (gpu::gdp_state_floats(k.gdp) - ns) * sizeof(f32)});
+            }
+        m.dh_sc = gpu::state_copy_create(st);
+        for (int k = 0; k < 2; k++) m.dh_ck[k] = gpu::alloc(m.dh_sc.bytes + 16);
+        m.dh_out_n = (gpu::cand_out_bytes(opt_.cand_cap) + 63) / 64 * 16;
+        m.dh_out_h = (u32*)gpu::alloc_mapped(5 * 4 * m.dh_out_n, &m.dh_out_d);
+        m.dh_flag_h = (u32*)gpu::alloc_mapped(128, &m.dh_flag_d);
+        memset(m.dh_flag_h, 0, 128);
+        m.ct_id.resize((size_t)opt_.cand_cap);
+        m.ct_val.resize((size_t)opt_.cand_cap);
+        if (opt_.verbose) fprintf(stderr, "  head         draft head: two checkpoints of the mixer states, %.1f MB each\n", m.dh_sc.bytes / 1048576.0);
+    }
     gpu::sync();
     vram_dense_ = free0 - gpu::mem_free();
     if (opt_.vram_slots < 0) {
@@ -769,6 +822,10 @@ Engine::~Engine() {
     if (m.out.w) gpu::mat_release(m.out);
     if (m.h2.H) gpu::head2_release(m.h2);
     if (m.h2_own_scr && m.h2_scr) gpu::release(m.h2_scr);
+    gpu::draft_release(m.dm);
+    gpu::state_copy_release(m.dh_sc);
+    for (dptr p : {m.dh_x4[0], m.dh_x4[1], m.dh_hn[0], m.dh_hn[1], m.dh_u4, m.dh_part4, m.dh_ck[0], m.dh_ck[1]}) if (p) gpu::release(p);
+    for (void* p : {(void*)m.dh_out_h, (void*)m.dh_flag_h}) if (p) gpu::free_pinned(p);
     for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
                    m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd, m.brun_d, m.u2b})
         if (p) gpu::release(p);
@@ -826,6 +883,8 @@ void Engine::reset_state() {
     }
     pos_ = 0;
     h2_skip_ = h2_backoff_ = 0;
+    dh_skip_ = dh_backoff_ = 0;
+    cert_abort();
 }
 
 std::vector<gpu::GdpCore*> Engine::gdp_cores() const {
@@ -845,6 +904,8 @@ void Engine::restore_pos(int p) {
     pos_ = p;
     logits_state_ = 0;
     h2_skip_ = h2_backoff_ = 0;
+    dh_skip_ = dh_backoff_ = 0;
+    cert_abort();
     // the rest of what reset() does besides emptying the cores, so that a session can be loaded over a LIVE
     // conversation without a reset() first (session_load verifies the file before it touches a core: a refused file
     // then leaves the running conversation intact): the provider is told that another sequence starts (a no-op right
@@ -959,6 +1020,140 @@ void Engine::borrow_vram_end() {
     gpu::sync();
     regrow_slab();
     if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
+}
+
+// ------------------------------------------------------------------------------------------------ draft head
+// docs/next/head.md. The certified pass of a window of four states is cut into kCertPass pieces of rows and two pieces with
+// the selections (two states each); at most kCertPerGate of them in front of a gate (measured: five cost time).
+static const int kCertPass = 9, kCertPerGate = 3;
+
+// {count, maximum, status, selected}, pairs -> ascending ids. False when they do not decide (status, more than cap)
+static bool read_cands(const u32* rec, int cap, std::vector<std::pair<u32, u32>>& tmp, std::vector<int>& id, std::vector<f32>& val, LogitCands* out) {
+    const u32 total = rec[0];
+    if (rec[2] != 0 || total > (u32)cap) return false;
+    tmp.resize(total);
+    for (u32 i = 0; i < total; i++) tmp[i] = {rec[4 + 2 * (size_t)i], rec[5 + 2 * (size_t)i]};
+    std::sort(tmp.begin(), tmp.end());
+    for (u32 i = 0; i < total; i++) {
+        id[i] = (int)tmp[i].first;
+        memcpy(&val[i], &tmp[i].second, 4);
+    }
+    out->n = (int)total;
+    memcpy(&out->max, &rec[1], 4);
+    out->id = id.data();
+    out->val = val.data();
+    return true;
+}
+
+const LogitCands* Engine::step_draft(int token, f32 delta, int bank, int v, bool* exact) {
+    if (!dh_on_) die("engine: step_draft without the draft head (%s)", dh_why_.c_str());
+    if (bank < 0 || bank > 1 || v < 0 || v > 3 || !(delta <= 0.0f)) die("engine: step_draft(bank %d, state %d, delta %g)", bank, v, (double)delta);
+    dh_bank_ = bank;
+    dh_v_ = v;
+    dh_drafted_ = false;
+    step_impl(token, nullptr, true, true, delta);
+    dh_bank_ = -1;
+    *exact = !dh_drafted_;
+    return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
+}
+
+bool Engine::draft_step_(f32 delta) {
+    Impl& m = *m_;
+    if (dh_v_ == 3) cert_flush();         // the end of the window: its predecessor must be decided now
+    gpu::draft_prepare(m.dm, m.h, m.dh_x4[dh_bank_] + (dptr)dh_v_ * (dptr)cfg_.dim * 4, m.dh_hn[dh_bank_] + 4 * (dptr)dh_v_);
+    if (dh_skip_ > 0) { dh_skip_--; stats_.dh.skipped++; return false; }
+    // rows within the sampler's own window plus a margin for the draft's error; when that holds too many rows, the same
+    // ranking with one and two logits less, then the present head
+    const int kRows = 16384;
+    const f32 w0 = std::max(8.0f, 6.7f - delta);
+    const dptr part = gpu::head2_part(m.h2_scr);
+    gpu::draft_rank(m.dm, m.logits, part);
+    const u32* rec = m.dh_out_h + 4 * m.dh_out_n;
+    for (int t = 0; t < 3; t++) {
+        gpu::head2_tail(m.h2, m.h, delta, w0 - (f32)t, m.logits, part, gpu::draft_parts(cfg_.vocab), m.h2_scr, kRows, m.dh_out_d + 16 * (dptr)m.dh_out_n, opt_.cand_cap);
+        gpu::signal_host(m.dh_flag_d + 64, ++m.dh_seq);
+        gpu::flush();
+        wait_flag(m.dh_flag_h + 16, m.dh_seq);
+        if (rec[2] != 2) break;
+        stats_.dh.retries++;
+    }
+    if (!read_cands(rec, opt_.cand_cap, m.h2_pairs, m.cand_id, m.cand_val, &cands_)) {
+        stats_.dh.wide++;
+        dh_backoff_ = dh_backoff_ ? std::min(2 * dh_backoff_, 32) : 1;
+        dh_skip_ = dh_backoff_;
+        return false;
+    }
+    dh_backoff_ = 0;
+    dh_drafted_ = true;
+    logits_state_ = 2;
+    h2_partial_ = true;                   // the device row holds the draft's values
+    stats_.dh.steps++;
+    stats_.dh.rows += rec[3];
+    return true;
+}
+
+void Engine::cert_start(int bank, int n, f32 delta) {
+    if (cert_left_ > 0) die("engine: cert_start while a certified pass is in progress");
+    cert_bank_ = bank;
+    cert_n_ = n;
+    cert_delta_ = delta;
+    cert_left_ = kCertPass + (n + 1) / 2;
+    stats_.dh.passes++;
+}
+
+void Engine::cert_piece_() {
+    Impl& m = *m_;
+    const int V = cfg_.vocab, np = gpu::cert_parts(V), i = kCertPass + (cert_n_ + 1) / 2 - cert_left_;
+    const dptr X4 = m.dh_x4[cert_bank_];
+    if (i < kCertPass) gpu::cert_piece(m.h2, m.dm, X4, m.dh_hn[cert_bank_], m.dh_u4, m.dh_part4, i, kCertPass);
+    else
+        for (int v = 2 * (i - kCertPass); v < std::min(cert_n_, 2 * (i - kCertPass) + 2); v++)
+            gpu::head2_tail(m.h2, X4 + (dptr)v * (dptr)cfg_.dim * 4, cert_delta_, 0.0f, m.dh_u4 + 4 * (dptr)V * (dptr)v, m.dh_part4 + 8 * (dptr)np * (dptr)v, np, m.h2_scr,
+                            m.h2_cap2, m.dh_out_d + 4 * (dptr)m.dh_out_n * (dptr)v, opt_.cand_cap);
+    if (--cert_left_ == 0) gpu::signal_host(m.dh_flag_d, ++m.dh_cseq);
+}
+
+void Engine::cert_flush() { for (; cert_left_ > 0; stats_.dh.at_end++) cert_piece_(); }
+
+void Engine::cert_wait() {
+    cert_flush();
+    if (*(volatile u32*)m_->dh_flag_h == m_->dh_cseq) { std::atomic_thread_fence(std::memory_order_acquire); return; }
+    gpu::flush();
+    wait_flag(m_->dh_flag_h, m_->dh_cseq);
+}
+
+const LogitCands* Engine::cert_cands(int v) {
+    Impl& m = *m_;
+    return read_cands(m.dh_out_h + (size_t)v * m.dh_out_n, opt_.cand_cap, m.h2_pairs, m.ct_id, m.ct_val, &cert_cands_) ? &cert_cands_ : nullptr;
+}
+
+const f32* Engine::cert_row(int bank, int v) {
+    Impl& m = *m_;
+    gpu::head2_full(m.h2, m.dh_x4[bank] + (dptr)v * (dptr)cfg_.dim * 4, m.logits);
+    gpu::download(m.h_logits.data(), m.logits, (size_t)cfg_.vocab * sizeof(f32));
+    logits_state_ = 0;                    // both logits rows belong to state v now, not to the last step
+    stats_.dh.full++;
+    return m.h_logits.data();
+}
+
+void Engine::ckpt_save(int k) { gpu::state_copy_run(m_->dh_sc, m_->dh_ck[k], false); }
+
+void Engine::ckpt_load(int k, int pos) {
+    gpu::state_copy_run(m_->dh_sc, m_->dh_ck[k], true);
+    for (Blk& b : m_->blk) if (b.att) gpu::attn_truncate(b.att, pos);
+    pos_ = pos;
+    logits_state_ = 0;
+}
+
+void Engine::draft_warm() {
+    if (!dh_on_) return;
+    ckpt_save(0);
+    const int p = pos_;
+    bool ex;
+    step_draft(0, 0.0f, 0, 0, &ex);
+    cert_start(0, 1, 0.0f);
+    cert_wait();
+    ckpt_load(0, p);
 }
 
 const f32* Engine::fetch_logits() {
@@ -1455,8 +1650,9 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 if (!early) prov_->start_y(r_lat, yrow);
                 if (la_on) lookahead_host(b);
                 const auto q0 = now();
-                if (hd_left_ > 0 && prov_->pending_misses() > 0)
-                    for (int i = 0; i < hd_q_ && hd_left_ > 0; i++, hd_gate_++) { hd_left_--; gpu::head2_coarse_piece(m.h2, m.h, m.hd_u, m.hd_u + 4 * (dptr)c.vocab, hd_left_ % 8, 8); }
+                // draft head: pieces of the certified pass run while the gate below waits for an SSD read
+                if (cert_left_ > 0 && prov_->pending_misses() > 0)
+                    for (int i = 0; i < kCertPerGate && cert_left_ > 0; i++, stats_.dh.at_gate++) cert_piece_();
                 const u32 g = ++m.bseq;
                 if (g == 0x7FFFFFFFu) m.bseq = 0;               // 2 g + 1 must not wrap
                 if (gp) gpu::record(m.gap_ev[(size_t)ord].b);
@@ -1646,18 +1842,20 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     const f32* result = nullptr;
     gap_r();
     if (want_logits) {
-        if (hd_p_ > 0 && h2_on_ && ++hd_tok_ % hd_n_ == 0) {      // measurement only
-            if (!m.hd_u) m.hd_u = gpu::alloc(4 * (size_t)c.vocab + gpu::head2_scratch_bytes(c.vocab, 1));
-            for (; hd_left_ > 0; hd_tail_++) { hd_left_--; gpu::head2_coarse_piece(m.h2, m.h, m.hd_u, m.hd_u + 4 * (dptr)c.vocab, hd_left_ % 8, 8); }
-            hd_left_ = hd_p_;
-        }
         h2_partial_ = false;
         bool h2_done = false;
+        if (dh_bank_ >= 0 && cand_mode && !trace) {
+            lap(PH_QUEUE);
+            h2_done = draft_step_(cand_delta);
+            lap(PH_LOGITS);
+        }
         // after a step whose two-pass work was wasted (selection over capacity or void, or more candidates than cand_cap:
         // the full pass ran as well) the coarse pass of the next steps is skipped: 1, 2, 4 .. 32 steps, until a step's
         // candidates come from the two passes again; only which path computes the candidates changes, never the candidates
         if (cand_mode && !trace && h2_on_ && h2_skip_ > 0 && cand_delta != h2_skip_delta_) h2_skip_ = h2_backoff_ = 0;
-        if (cand_mode && !trace && h2_on_ && h2_skip_ > 0) {
+        if (h2_done) {
+            // the draft's candidates
+        } else if (cand_mode && !trace && h2_on_ && h2_skip_ > 0) {
             h2_skip_--;
             stats_.h2_skipped++;
         } else if (cand_mode && !trace && h2_on_) {

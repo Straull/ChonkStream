@@ -139,6 +139,11 @@ struct EngineOptions {
     // check every two-pass step against the full pass (die() on any difference): the re-scored logits bit for bit, the
     // maximum, and that every row the candidate rule keeps on the full row was selected. Slower (one more full pass).
     bool head2_verify = false;
+    // ---- draft head (src/gpu/headdraft.h, src/model/draftgen.h, docs/next/head.md). Allocates what step_draft and the
+    // certified pass for four states need next to the two-pass head (about 165 MB of VRAM: a 1-bit copy of the matrix, two
+    // checkpoints of the mixer states, bounds). Nothing changes for step / step_cands. Without the two-pass head, or for
+    // a matrix of another shape: not available (draft_status()).
+    bool draft_head = false;
     // ---- single-launch FFN (src/gpu/linear.h "SINGLE-LAUNCH FFN"): the second matrix of every FP8 dense FFN and
     // shared expert is uploaded by columns (same VRAM, no second copy) and each such FFN runs as ONE launch that does
     // not read the columns whose hidden unit is +0. Bit-identical outputs (every token, every batch size); the
@@ -249,6 +254,13 @@ struct EngineStats {
     u64 h2_steps = 0, h2_rows = 0, h2_full_cap = 0, h2_full_flag = 0, h2_verified = 0, h2_skipped = 0;
     static constexpr int H2H = 20;
     u64 h2_hist[H2H] = {};
+    // draft head: steps whose candidates came from the draft / that took the present head instead (too many rows; back-off),
+    // selections repeated with a narrower window, rows scored exactly; certified passes, their pieces queued in front of
+    // waiting gates / at the end of a window; proposals that were wrong, engine steps repeated after going back
+    struct DraftStats {
+        u64 steps = 0, wide = 0, skipped = 0, retries = 0, rows = 0, passes = 0, at_gate = 0, at_end = 0, wrong = 0, restores = 0, replayed = 0, full = 0;
+        u64 slot[4] = {};        // the wrong ones by place in their window
+    } dh;
     int sched = 1;
     bool fuse = true, fuse_db = false;
     bool ffn1 = false;                       // some FFN runs as one launch on a column-stored W2 (EngineOptions::ffn1)
@@ -427,6 +439,26 @@ class Engine {
     // do not fit EngineOptions::cand_cap (or in trace mode): then fetch_logits() gives the whole row. Valid until the
     // next step. delta <= 0 (Sampler::cand_delta).
     const LogitCands* step_cands(int token, f32 delta);
+    // ---- draft head (EngineOptions::draft_head). The host logic is DraftGen (draftgen.h); these are its parts.
+    // step_draft: step_cands whose candidates are only PROPOSED (the draft's best rows, with their exact logits) unless
+    // *exact comes back true (the present head ran). The final hidden state is kept as state v (0..3) of bank 0 or 1.
+    const LogitCands* step_draft(int token, f32 delta, int bank, int v, bool* exact);
+    bool draft_ready() const { return dh_on_; }
+    const std::string& draft_status() const { return dh_why_; }
+    // the certified pass over the first n states of a bank: cert_start only makes its pieces available (they are queued in
+    // front of doorbell gates that wait for an SSD read, the rest by cert_flush); cert_wait: everything queued and done.
+    // Then cert_cands(v): what step_cands would have returned for state v (null: not decidable from candidates), and
+    // cert_row(v): its whole logits row. One pass at a time; cert_abort forgets it.
+    void cert_start(int bank, int n, f32 delta);
+    void cert_flush();
+    void cert_wait();
+    void cert_abort() { cert_left_ = 0; }
+    const LogitCands* cert_cands(int v);
+    const f32* cert_row(int bank, int v);
+    // two checkpoints of the sequence state (mixer states; the attention caches only need their length)
+    void ckpt_save(int k);
+    void ckpt_load(int k, int pos);          // pos: what pos() was at the ckpt_save
+    void draft_warm();                       // compiles the kernels (between steps)
     // The whole logits row of the last step (downloaded now if step_cands kept it on the GPU), or nullptr if that step
     // computed no logits.
     const f32* fetch_logits();
@@ -504,11 +536,6 @@ class Engine {
     void set_bell_limit_us(int us);                      // EngineOptions::bell_limit_us (1 .. 100000)
     void set_bell_fault(int mode, double ms, int every);   // EngineOptions::bell_fault* (tests)
     void set_bell_one_submit(bool on) { opt_.bell_one_submit = on; }
-    // MEASUREMENT ONLY (abbench --head-dummy P:Q[:N]): every N tokens (4) a second coarse head pass of P pieces of 1/8, at
-    // most Q of them in front of each doorbell gate that waits for an SSD read, the rest at the end of the window
-    void set_head_dummy(int pieces, int per_gate, int every) { hd_p_ = pieces; hd_q_ = per_gate; hd_n_ = every < 1 ? 4 : every; hd_left_ = 0; hd_tok_ = 0; hd_gate_ = hd_tail_ = 0; }
-    u64 hd_gate_ = 0, hd_tail_ = 0;      // pieces queued in front of gates / at the end of a window
-    int hd_p_ = 0, hd_q_ = 0, hd_n_ = 4, hd_left_ = 0, hd_tok_ = 0;
     void set_bell_blocks(int which) { if (which < 0 || which > 2) die("engine: bell_blocks = %d (0, 1, 2)", which); opt_.bell_blocks = which; }
     void set_gap_probe(bool on);
     // P of the routing lookahead (depth 1), 1 .. the P the engine was built with (its buffers); 0 is not allowed here:
@@ -539,6 +566,8 @@ class Engine {
     const f32* step_impl(int token, const f32* embed_override, bool want_logits, bool cands, f32 delta);
     void head_full_();                  // the logits row of the current hidden state into the device logits buffer
     void h2_verify_(f32 delta);         // EngineOptions::head2_verify
+    bool draft_step_(f32 delta);        // the end of a step_draft: true = cands_ holds the draft's candidates
+    void cert_piece_();                 // queues the next piece of the certified pass
     void tr(const std::string& key, unsigned long long src, size_t n);
     void reset_state();
     void kv_commit(int tokens);                        // commit the caches for `tokens` rows (may hand VRAM over)
@@ -568,6 +597,14 @@ class Engine {
     bool h2_partial_ = false;  // logits_state_ 2 after a two-pass step: the device logits row is NOT computed (fetch_logits runs the full pass)
     int h2_skip_ = 0, h2_backoff_ = 0;   // candidate steps left that skip the coarse pass / the length of the last skip (0, 1, 2 .. 32)
     f32 h2_skip_delta_ = 0.0f;           // the delta those steps were counted for (another delta starts afresh)
+    bool dh_on_ = false;       // draft head available
+    std::string dh_why_ = "off";
+    int dh_bank_ = -1, dh_v_ = 0;        // the state slot of the step in progress (-1: not a draft step)
+    bool dh_drafted_ = false;            // the last step's candidates came from the draft
+    int dh_skip_ = 0, dh_backoff_ = 0;   // as h2_skip_ / h2_backoff_, for the draft
+    int cert_bank_ = 0, cert_n_ = 0, cert_left_ = 0;   // the certified pass in progress: pieces not yet queued
+    f32 cert_delta_ = 0;
+    LogitCands cert_cands_;
     bool in_ingest_ = false;   // inside the pass: a slab hand-over must not happen (dies)
 };
 

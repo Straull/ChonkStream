@@ -20,6 +20,7 @@
 #include "model/engine.h"
 #include "model/npzw.h"
 #include "model/replay.h"
+#include "model/draftgen.h"
 #include "model/sampler.h"
 #include "model/session.h"
 #include "server/api.h"
@@ -196,6 +197,10 @@ static const char* const USAGE =
     "                          only those are re-scored exactly: same tokens, same logits for the rows it returns; every command that\n"
     "                          needs the whole row runs the full pass; default on)  --head2-verify (check every two-pass step\n"
     "                          against the full pass: re-scored logits bit for bit, selection, sampled token; slower)\n"
+    "            --draft-head on|off (with --head2 on: a 1-bit copy of the head proposes each token, the certified head runs once\n"
+    "                          for four tokens, mostly while the engine waits for the SSD, and corrects a wrong proposal before\n"
+    "                          the token is shown: same tokens; takes about 165 MB of VRAM; text appears in groups of up to four\n"
+    "                          tokens; default off)  --draft-fault MODE[:N] (tests: disturbs every N-th proposal)\n"
     "            --ffn1 on|off (dense FFNs and shared experts in ONE launch each, their second matrix stored by columns and the\n"
     "                          columns of hidden units that are exactly +0 not read: bit-identical results; default on)\n"
     "            --no-flush (do not flush the driver queue before CPU work: measurement only)  --quiet (no load log)\n"
@@ -271,7 +276,7 @@ static Args parse_args() {
                                                  "expfile", "expfile-vram", "expfile-spot", "miss-split", "expfile2", "expfile2-spot",
                                                  "ingest", "ingest-min", "ingest-segment", "ingest-seg-max", "gemm-order", "ingest-sets",
                                                  "ingest-source", "ingest-threads", "ingest-io", "ingest-keep-gb",
-                                                 "thread-placement", "page", "early-flush", "gap-probe", "head2", "ffn1", "configs", "order", "convs",
+                                                 "thread-placement", "page", "early-flush", "gap-probe", "head2", "draft-head", "draft-fault", "ffn1", "configs", "order", "convs",
                                                  "bell", "bell-limit-us", "bell-sleep-ns", "bell-fault", "miss-delay-ms", "bell-submit", "bell-blocks",
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir"};
@@ -396,6 +401,8 @@ static const bool kDefaultEarlyFlush = false;
 // generated tokens (proven per step by --head2-verify over 7,600 steps), -0.45 ms per generated token at a 17 GiB arena
 // and -0.42 ms at --ram-gb 21 --vram-reserve-mb 256 (paired series, 8 of 8 pairs each), no VRAM taken from the slab.
 static const bool kDefaultHead2 = true;
+// Draft head (EngineOptions::draft_head, docs/next/head.md): identical tokens; off until its gain is settled.
+static const bool kDefaultDraftHead = false;
 // Single-launch FFN (EngineOptions::ffn1; docs/DESIGN.md, "Single-launch FFN"). Bit-identical either way; on: -0.11 ms per
 // generated token at --ram-gb 17 (8 of 8 pairs; a second series -0.12, 8 of 8) and -0.07 (median) at --ram-gb 21
 // --vram-reserve-mb 256 (8 of 8 pairs; a second series -0.06, se 0.014, 14 of 16 pairs); +0.25 s of load time.
@@ -456,6 +463,19 @@ static std::string expfile_auto_path(std::string* looked) {
 // the same token and the same random draw as the host path on the whole row (tests/t_gsamp.cpp), a few KB downloaded
 // instead of the vocabulary. --gpu-sample off restores the full download.
 static bool g_gpu_sample = true;
+// --draft-head: generation through DraftGen (src/model/draftgen.h) wherever the sampler works from candidates. abbench
+// switches it per configuration; the engine must have been opened with it.
+static bool g_draft_head = false;
+static DraftFault g_draft_fault;
+static DraftFault parse_draft_fault(const std::string& v) {
+    DraftFault f;
+    if (sscanf(v.c_str(), "%d:%d", &f.mode, &f.every) < 1 || f.mode < 0 || f.mode > 6 || f.every < 1) die("--draft-fault MODE[:N], MODE 0..6");
+    return f;
+}
+static std::unique_ptr<DraftGen> draft_gen(Engine& eng, Sampler& smp, f32 delta, int eos) {
+    if (!g_draft_head || !eng.draft_ready() || eng.options().head2_verify) return nullptr;
+    return std::unique_ptr<DraftGen>(new DraftGen(eng, smp, delta, eos, g_draft_fault));
+}
 
 // layer-major ingestion of prompts (Engine::ingest, src/prefill; docs/DESIGN.md section 2, the layer-major ingestion pass). auto: a
 // prompt whose part fed
@@ -609,6 +629,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.early_flush = onoff("early-flush", kDefaultEarlyFlush);
         eo.head2 = onoff("head2", kDefaultHead2);
         eo.head2_verify = a.has("head2-verify");
+        eo.draft_head = g_draft_head = onoff("draft-head", kDefaultDraftHead);
+        g_draft_fault = parse_draft_fault(a.str("draft-fault", "0"));
         eo.ffn1 = onoff("ffn1", kDefaultFfn1);
         eo.gap_probe = onoff("gap-probe", false);
         eo.bell = onoff("bell", kDefaultBell);
@@ -901,6 +923,7 @@ static void warm_up(Session& s, int token, bool cands = false) {
     Timer t;
     if (cands) s.eng->step_cands(token, 0.0f);
     else s.eng->step(token, true);
+    if (cands && g_draft_head) s.eng->draft_warm();
     // the warm-up token is not a conversation of the user's: without this every start of run / bench counted
     // one more "conversation" of the 280 experts the BOS token routes in the usage file (--place-by conv, conv_min)
     if (s.tiers) s.tiers->conversation_abort();
@@ -1028,6 +1051,7 @@ struct GenCtl {
     EngineStats e1;
     Tiers* tiers = nullptr;
     Tiers::Stats t1;
+    std::function<void()> settle;                // set by generate(): call it in after_token before reading the engine's state
     double ttft = -1;                            // seconds from c0 to the first sampled token
 };
 
@@ -1102,13 +1126,19 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         *m = s.misses;
         *l = s.misses + s.pf_used_inflight;
     };
+    // --draft-head: the tokens after the first come certified out of DraftGen, the same ones as from the loop below
+    std::unique_ptr<DraftGen> dg;
+    if (gs && !C.force && max_new > 1) dg = draft_gen(eng, smp, delta, eos);
+    struct Unset { std::function<void()>& f; ~Unset() { f = nullptr; } } unset{C.settle};
+    if (dg) C.settle = [&] { dg->settle(); };
+    int dtok = -1;
     while (g.n_gen < max_new) {
         int tok_ref = -1;
         if (cd && eng.options().head2_verify && eng.head2_active()) {   // the full row's token, from a copy of the sampler
             Sampler ref = smp;
             tok_ref = ref.sample(eng.fetch_logits(), vocab);
         }
-        int tok = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+        int tok = dtok >= 0 ? dtok : cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
         if (tok < 0) {                          // no candidates, or they cannot decide (non-finite maximum): the whole row
             if (!logits) logits = eng.fetch_logits();
             tok = smp.sample(logits, vocab);
@@ -1138,12 +1168,14 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         if (tok == eos) { g.eos = true; break; }
         if (g.n_gen == max_new) break;
         if (C.force && g.n_gen >= (int)C.force->size()) break;
-        if (eng.pos() >= eng.options().max_ctx) { g.ctx_full = true; break; }
+        if ((dg ? dg->pos() : eng.pos()) >= eng.options().max_ctx) { g.ctx_full = true; break; }
         counters(&m0, &l0);
-        step_logits(tok);
+        if (dg) { cd = nullptr; logits = nullptr; dtok = dg->next(tok, max_new - g.n_gen); }
+        else step_logits(tok);
         if (C.fed) C.fed->push_back(tok);
         *unfed = -1;
     }
+    if (dg) dg->settle();
     if (g.n_gen > 0) C.c2 = cpu_snap();         // end of the generation window (the last sample + its on_token)
     return g;
 }
@@ -1479,6 +1511,7 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     cf.boolean("early_cpu", eo.early_cpu);
     cf.boolean("head2", eo.head2);
     cf.boolean("head2_verify", eo.head2_verify);
+    cf.boolean("draft_head", eo.draft_head);
     cf.boolean("ffn1", eo.ffn1);
     cf.boolean("gpu_sample", g_gpu_sample);
     cf.boolean("regrow", eo.regrow);
@@ -1995,6 +2028,7 @@ static int cmd_run(const Args& a_in) {
         if (save_at > 0)
             ctl.after_token = [&](int n) {
                 if (n != save_at) return;
+                if (ctl.settle) ctl.settle();
                 cs.pending = unfed;
                 cs.pending_prompt = false;
                 save_now(strf("at generated token %d", n).c_str());
@@ -2273,11 +2307,12 @@ struct AbRun {
     EngineStats::GapStats gap;
     EngineStats::BellStats bell;
     u64 early = 0;                                    // EngineStats::early_cpu
+    EngineStats::DraftStats dh;
     double ph[PH_COUNT] = {};                         // seconds per phase (EngineStats::sec), all steps of the run
     u64 launches = 0;
     u64 steps = 0;
 };
-const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "head-dummy", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
+const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "draft-head", "draft-fault", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
                                   "threads", "thread-placement"};
 std::string trim(const std::string& s) {
@@ -2414,7 +2449,8 @@ static int cmd_abbench(const Args& a_in) {
     const EngineOptions eo0 = E.options();
     const bool la_on0 = E.lookahead_active();
     const int la_p0 = eo0.lookahead;
-    const bool gs0 = g_gpu_sample;
+    const bool gs0 = g_gpu_sample, dh0 = g_draft_head;
+    const DraftFault df0 = g_draft_fault;
     const f32 pr0 = T.promote_ratio(), pm0 = T.promote_margin();
     const bool dk0 = T.demote_keep();
     const int thr_req0 = a.integer("threads", 0);
@@ -2459,12 +2495,9 @@ static int cmd_abbench(const Args& a_in) {
             if (v != "all" && v != "nomiss" && v != "miss") die("--configs: --bell-blocks must be all, nomiss or miss");
             E.set_bell_blocks(v == "all" ? 0 : v == "nomiss" ? 1 : 2);
         } else E.set_bell_blocks(eo0.bell_blocks);
-        {
-            int dp = 0, dq = 0, dn = 4;           // measurement only
-            if (c.has("head-dummy") && sscanf(c.str("head-dummy").c_str(), "%d:%d:%d", &dp, &dq, &dn) < 2) die("--configs: --head-dummy P:Q[:N]");
-            fprintf(stderr, "head-dummy before: %llu pieces at gates, %llu at window ends\n", (unsigned long long)E.hd_gate_, (unsigned long long)E.hd_tail_);
-            E.set_head_dummy(dp, dq, dn);
-        }
+        g_draft_head = onoff("draft-head", dh0);
+        if (g_draft_head && !E.draft_ready()) die("--configs: --draft-head on needs abbench started with --draft-head on (%s)", E.draft_status().c_str());
+        g_draft_fault = c.has("draft-fault") ? parse_draft_fault(c.str("draft-fault")) : df0;
         E.set_early_cpu(onoff("early-cpu", eo0.early_cpu));
         g_gpu_sample = onoff("gpu-sample", gs0);
         if (c.has("lookahead")) {
@@ -2583,6 +2616,7 @@ static int cmd_abbench(const Args& a_in) {
         r.gap = es.gap;
         r.bell = es.bell;
         r.early = es.early_cpu;
+        r.dh = es.dh;
         for (int ph = 0; ph < PH_COUNT; ph++) r.ph[ph] = es.sec[ph];
         r.launches = es.launches;
         r.la_on = s.tprov->state().tokens_on - pstate.tokens_on;
@@ -2638,6 +2672,13 @@ static int cmd_abbench(const Args& a_in) {
                     printf(" | ms/step: queue %.4f syncA %.4f route %.4f finish %.4f logits %.4f end %.4f launches %.1f", 1e3 * r.ph[PH_QUEUE] / n,
                            1e3 * r.ph[PH_SYNC_A] / n, 1e3 * r.ph[PH_ROUTE] / n, 1e3 * r.ph[PH_FINISH] / n, 1e3 * r.ph[PH_LOGITS] / n, 1e3 * r.ph[PH_END] / n,
                            (double)r.launches / n);
+                    if (r.dh.steps || r.dh.passes)
+                        printf(" | draft: %llu steps %llu wide %llu skipped %llu narrower %.0f rows, %llu passes (%llu pieces at gates, %llu at ends, %llu rows), "
+                               "%llu wrong (%llu %llu %llu %llu by place) %llu returns %llu repeated", (unsigned long long)r.dh.steps, (unsigned long long)r.dh.wide, (unsigned long long)r.dh.skipped,
+                               (unsigned long long)r.dh.retries, (double)r.dh.rows / (double)std::max<u64>(1, r.dh.steps), (unsigned long long)r.dh.passes,
+                               (unsigned long long)r.dh.at_gate, (unsigned long long)r.dh.at_end, (unsigned long long)r.dh.full, (unsigned long long)r.dh.wrong,
+                               (unsigned long long)r.dh.slot[0], (unsigned long long)r.dh.slot[1], (unsigned long long)r.dh.slot[2], (unsigned long long)r.dh.slot[3],
+                               (unsigned long long)r.dh.restores, (unsigned long long)r.dh.replayed);
                     if (r.early) printf(" | early_cpu %.2f/step", (double)r.early / n);
                     if (r.bell.gates) {
                         const EngineStats::BellStats& bs = r.bell;
@@ -3405,6 +3446,10 @@ struct EngineGenerator : Generator {
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st0);
         Timer t_gen;
         bool cancelled = false;
+        // --draft-head: certified tokens from DraftGen (it settles the engine when it goes out of scope, also on an exception)
+        std::unique_ptr<DraftGen> dg;
+        if (gs && r.max_tokens > 1) dg = draft_gen(eng, smp, delta, tok.eos);
+        int dtok = -1;
         for (int k = 0; k < r.max_tokens; k++) {
             if (sink.cancelled()) { cancelled = true; break; }
             int t_ref = -1;
@@ -3412,7 +3457,7 @@ struct EngineGenerator : Generator {
                 Sampler ref = smp;
                 t_ref = ref.sample(eng.fetch_logits(), eng.cfg().vocab);
             }
-            int t = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+            int t = dtok >= 0 ? dtok : cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
             if (t < 0) {
                 if (!logits) logits = eng.fetch_logits();
                 t = smp.sample(logits, eng.cfg().vocab);
@@ -3425,11 +3470,13 @@ struct EngineGenerator : Generator {
             if (was_r || p.state == OutputParser::REASONING) u.reasoning_tokens++;
             emit();
             if (!more) { why = FinishReason::Stop; break; }          // EOS: not fed (the next prompt contains it)
-            if (k + 1 == r.max_tokens || eng.pos() >= ctx) break;     // the last token is not fed either
-            step_logits(t);
+            if (k + 1 == r.max_tokens || (dg ? dg->pos() : eng.pos()) >= ctx) break;     // the last token is not fed either
+            if (dg) { cd = nullptr; logits = nullptr; dtok = dg->next(t, r.max_tokens - k - 1); }
+            else step_logits(t);
             held.push_back(t);
             held_sig.push_back(0);
         }
+        if (dg) dg->settle();
         const double s_gen = t_gen.sec();
         u64 st1[5] = {};
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st1);
