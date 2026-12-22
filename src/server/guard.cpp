@@ -40,6 +40,9 @@ const std::vector<RouteRule>& route_table() {
         {"/api/sessions/{name}", "GET, HEAD, DELETE, OPTIONS", A::Private, P::Server},
         {"/api/sessions/{name}/load", "POST, OPTIONS", A::Private, P::Server},
         {"/api/prompt-cache", "GET, HEAD, DELETE, OPTIONS", A::Private, P::Server},
+        // recordings of the internals API: token ids, thus conversation text
+        {"/api/internals", "GET, HEAD", A::Private, P::Hook},
+        {"/api/internals/{id}", "GET, HEAD, DELETE", A::Private, P::Hook},
         // the workspace
         {"/api/projects", "GET, HEAD, POST, OPTIONS", A::Private, P::Workspace},
         {"/api/projects/{id}", "GET, HEAD, PUT, DELETE, OPTIONS", A::Private, P::Workspace},

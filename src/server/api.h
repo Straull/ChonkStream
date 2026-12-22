@@ -65,6 +65,12 @@
 //   continue            bool (A11): the last message is an assistant message, the partial answer to continue (its
 //                       tool_calls -> 400 not_supported). usage.engine.continue = "state" (exact continuation of the
 //                       answer the engine still holds) or "rendered" (the partial answer rendered open).
+//   internals           object, opt-in (docs/next/internals.md; loopback clients only, the tokens do not change): {"experts",
+//                       "attention","hidden": bool, "top_logits": 0..100, "output": "stream"|"file"}. "stream" (the default
+//                       with stream:true): chunks with "choices":[] and "internals":{"header":{...}}, then one {"index",
+//                       "token_id","record":"<base64>"} per generated token (src/server/internals.h), before its text.
+//                       "file": GET /api/internals/<request id>. The answer (final chunk) gets a top-level "internals"
+//                       summary {"output","records","bytes","truncated","record_ms"}.
 //   no seed             the server draws one in [0, 2^53) and reports it in "recipe" (A12).
 //   session             "NAME" (A13): the snapshot the conversation starts from; it is loaded unless the engine already
 //                       holds it. 404 not_found, 409 session_incompatible, 409 session_mismatch (not a prefix).
@@ -196,6 +202,15 @@ struct Usage {
     bool prompt_cache_hit = false;
     int reproducible = -1;               // A12: -1 = the server decides from the request; 0 / 1 = the generator knows
     std::shared_ptr<const RunTrace> trace;  // filled in when ChatRequest::want_trace
+    std::string internals_json;          // "" = none; else a JSON object: the summary of the recording (InternalsRequest)
+};
+
+// "internals" of a request (opt-in): what to record for every generated token. It never changes a token.
+struct InternalsRequest {
+    bool experts = false, attention = false, hidden = false;
+    int top_logits = 0;                  // 0..100
+    bool file = false;                   // true: written by the generator; false: TokenSink::internals()
+    bool any() const { return experts || attention || hidden || top_logits > 0; }
 };
 
 struct ChatRequest {
@@ -232,6 +247,7 @@ struct ChatRequest {
     bool include_progress = false;       // A4: the sink forwards progress() to the client
     bool incognito = false;              // nothing of it is written to the disk
     std::string conversation;            // the client's conversation id ("" = not given)
+    InternalsRequest internals;
     std::string id;                      // "chatcmpl-..." (for logs)
     // ---- set by the server itself, never from a request body (src/runs)
     bool want_trace = false;             // fill in Usage::trace
@@ -273,6 +289,9 @@ class TokenSink {
     // A8 (only when ChatRequest::logprobs): one generated non-control token of channel 0 (content) or 1 (reasoning),
     // called BEFORE the text of that token is given to content() / reasoning(). Tool-call tokens are not reported.
     virtual void logprob(int channel, const TokenLogprob& lp) { (void)channel; (void)lp; }
+    // InternalsRequest with file false: a JSON object to pass on (the header, then one per generated token, before its
+    // text). May block while the client reads slowly.
+    virtual void internals(std::string json) { (void)json; }
     // A7: the stop string that ended the answer, called just before finish(FinishReason::Stop, ...).
     virtual void stop_matched(std::string_view stop) { (void)stop; }
     // Exactly one of finish() / error() ends a generation; later calls are ignored.

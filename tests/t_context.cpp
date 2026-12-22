@@ -14,6 +14,7 @@
 #include "runs/recorder.h"
 #include "server/freshness.h"
 #include "server/hooks.h"
+#include "server/internals.h"
 #include "server/privacy.h"
 #include "server/reading.h"
 #include "server/reqlog.h"
@@ -183,6 +184,16 @@ static void test_forget(const std::string& data) {
     record(other, "Another answer.", 1);
     std::vector<runs::RunBrief> rb = runs::recorder().briefs();
     CHECK(rb.size() == 2, "%zu runs", rb.size());
+    internals::Store rec;                    // recordings of the internals API: of this conversation, and of none
+    rec.open(data + "\\internals", (u64)2 << 30);
+    rec.add_keeper();
+    for (const char* n : {"chatcmpl-0a", "chatcmpl-0b"}) {
+        int st_ = 0;
+        std::string m;
+        auto w = rec.create(n, st_, m);
+        CHECK(w != nullptr, "recording: %s", m.c_str());
+        if (w) { w->header(internals::header_json({}, n, 5, "m", "", std::string(n) == "chatcmpl-0a" ? id : "")); w->finish(); }
+    }
     Sleep(200);                              // the log has a writer thread
     privacy::start(&snaps, &cache, &log);
 
@@ -195,7 +206,7 @@ static void test_forget(const std::string& data) {
     // ---- the list, then the deletion
     r = call("POST", "/api/privacy/forget", "{\"conversation\":\"" + id + "\"}");
     for (const char* k : {"\"key\":\"snapshot:with-id\"", "\"key\":\"snapshot:old-one\"", "\"key\":\"prompt_cache:0123456789abcdef\"", "\"key\":\"tool_log:lines\"", "\"key\":\"request_log:lines\"",
-                          "\"kind\":\"recorder\"", "\"kind\":\"outside_text\"", "\"kind\":\"copy\"", "\"kind\":\"conversation\"", "\"detail\":\"letter.txt\""})
+                          "\"kind\":\"recorder\"", "\"key\":\"internals:chatcmpl-0a\"", "\"kind\":\"outside_text\"", "\"kind\":\"copy\"", "\"kind\":\"conversation\"", "\"detail\":\"letter.txt\""})
         CHECK(has(r.body, k), "the list lacks %s: %s", k, r.body.c_str());
     CHECK(!has(r.body, "foreign") && has(r.body, "\"kind\":\"tool_log\",\"label\":\"\",\"count\":3"), "only its own data: %s", r.body.c_str());
     CHECK(st->get_conversation(id).status == 200, "listing deletes nothing");
@@ -204,6 +215,7 @@ static void test_forget(const std::string& data) {
     CHECK(st->get_conversation(id).status == 404 && st->get_conversation(fork).status == 404 && st->get_conversation(other).status == 200, "conversations");
     rb = runs::recorder().briefs();
     CHECK(rb.size() == 1 && rb[0].conversation == other, "recorded runs");
+    CHECK(!file_exists(data + "\\internals\\chatcmpl-0a.nci") && file_exists(data + "\\internals\\chatcmpl-0b.nci"), "recordings of the internals API");
     CHECK(!snaps.exists("with-id") && !snaps.exists("old-one") && snaps.exists("foreign") && cache.entries().empty(), "snapshots and cache");
     log.write("{\"ts\":4000000000.5,\"id\":\"d\"}");
     Sleep(200);

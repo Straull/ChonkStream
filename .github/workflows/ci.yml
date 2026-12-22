@@ -190,6 +190,12 @@ jobs:
             foreach ($p in $relay, $mock) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
           }
 
+      - name: Python package against its mock server
+        shell: pwsh
+        run: |
+          python python\tests\test_chonkstream.py
+          if ($LASTEXITCODE -ne 0) { throw "test_chonkstream.py failed ($LASTEXITCODE)" }
+
       - name: Every option of "nc help" is described in docs/USAGE.md
         shell: pwsh
         run: |

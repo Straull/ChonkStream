@@ -8963,7 +8963,7 @@ const FORGET_KINDS = {
   copy: ["Copy or summary, a conversation of its own", "Copie ou résumé, une discussion à part"], snapshot: ["Library snapshot", "Instantané de la bibliothèque"],
   prompt_cache: ["Prompt cache entry, tokens", "Entrée du cache de prompts, jetons"], tool_log: ["Lines of the tool and network logs", "Lignes des journaux d'outils et de réseau"],
   outside_text: ["Record of its outside texts", "Registre de ses textes extérieurs"], request_log: ["Lines of the request log", "Lignes du journal des requêtes"],
-  recorder: ["Recorded run", "Exécution enregistrée"], job: ["Job made from it (fork)", "Tâche tirée d'elle (copie)"], book: ["Book and reading position", "Livre et position de lecture"], unused_file: ["Uploaded files that no chat uses", "Fichiers envoyés qu'aucune discussion n'utilise"] };
+  recorder: ["Recorded run", "Exécution enregistrée"], job: ["Job made from it (fork)", "Tâche tirée d'elle (copie)"], internals: ["Recording of the model's internals", "Enregistrement de l'intérieur du modèle"], book: ["Book and reading position", "Livre et position de lecture"], unused_file: ["Uploaded files that no chat uses", "Fichiers envoyés qu'aucune discussion n'utilise"] };
 const STAY_KINDS = {
   library: ["Library document this conversation started from", "Document de la bibliothèque dont cette discussion est partie"], shared_file: ["Attachment that another chat or a project uses", "Pièce jointe qu'une autre discussion ou un projet utilise"],
   written_file: ["File the model wrote in your folder", "Fichier écrit par le modèle dans votre dossier"], index: ["Search index (made from your folder, not from this chat)", "Index de recherche (fait à partir de votre dossier, pas de cette discussion)"],
@@ -9051,7 +9051,8 @@ async function openRetention() {
     const j = await apiReq("GET", "/api/privacy/retention"), names = {
       conversation: ["Conversations, with all that was made from them (days without a change)", "Discussions, avec tout ce qui en a été tiré (jours sans changement)"], unused_file: FORGET_KINDS.unused_file,
       snapshot: ["Library snapshots (days since they were saved)", "Instantanés de la bibliothèque (jours depuis l'enregistrement)"], prompt_cache: ["Prompt cache (days without use)", "Cache de prompts (jours sans usage)"],
-      tool_log: ["Tool, network and sandbox logs", "Journaux des outils, du réseau et du bac à sable"], request_log: ["Request log", "Journal des requêtes"], recorder: ["Recorded runs", "Exécutions enregistrées"], job: ["Jobs that have ended", "Tâches terminées"] };
+      tool_log: ["Tool, network and sandbox logs", "Journaux des outils, du réseau et du bac à sable"], request_log: ["Request log", "Journal des requêtes"], recorder: ["Recorded runs", "Exécutions enregistrées"], job: ["Jobs that have ended", "Tâches terminées"],
+      internals: ["Recordings of the model's internals", "Enregistrements de l'intérieur du modèle"] };
     const box = $("prv-days");
     box.textContent = "";
     for (const k of Object.keys(names).concat(Object.keys(j.days).filter(x => !names[x]))) {

@@ -51,7 +51,7 @@ The cross in the chat list opens the list of everything that was made from the c
 - its messages in all branches, and its attachments that nothing else uses;
 - the state in the engine's memory, its prompt cache entries, its library snapshots (you can keep one);
 - its lines in the tool log, the network log, the sandbox log and the request log, and the record of its outside texts;
-- its recorded runs;
+- its recorded runs, and its recordings of the internals API when the program named the conversation;
 - not ticked, for you to add: copies (forks, compact copies, summaries), jobs forked from its recorded runs, and the book it is about.
 
 The page also lists what stays: a library document the conversation started from, files shared with another chat, files the model
@@ -79,6 +79,7 @@ Settings, "Privacy and retention...": a number of days per kind of data. 0 means
 | tool, network and sandbox logs; request log | each line |
 | recorded runs | the last step; the run of a job that still works stays |
 | jobs that have ended | their end |
+| recordings of the internals API | the end of the answer |
 
 "What would be deleted now?" shows the effect without deleting. The star in the chat list protects a conversation. The rules run one
 minute after the start of the server, then every six hours. They are kept in `<data>\retention.json`; if that file cannot be

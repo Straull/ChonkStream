@@ -9,6 +9,7 @@
 #include <ctime>
 #include <deque>
 #include <mutex>
+#include <thread>
 
 #include "../load/json.h"
 #include "../vision/img_decode.h"
@@ -476,8 +477,8 @@ const char* chat_page_html() { return kPage; }
 namespace {
 
 struct Ev {
-    enum Kind { CONTENT, REASONING, FINISH, ERROR, TOOL, ARGS, LOGPROB, PROGRESS } k;
-    std::string text;           // CONTENT / REASONING; ERROR message; TOOL name; ARGS piece; LOGPROB / PROGRESS its JSON object;
+    enum Kind { CONTENT, REASONING, FINISH, ERROR, TOOL, ARGS, LOGPROB, PROGRESS, INTERNALS } k;
+    std::string text;           // CONTENT / REASONING; ERROR message; TOOL name; ARGS piece; LOGPROB / PROGRESS / INTERNALS its JSON object;
                                 // FINISH the matched stop string (A7)
     int index = 0;              // TOOL / ARGS: the call index; LOGPROB: 0 content, 1 reasoning
     FinishReason why = FinishReason::Stop;
@@ -621,6 +622,13 @@ struct Job final : TokenSink {
         Ev e{Ev::LOGPROB, std::move(o)};
         e.index = channel;
         push(std::move(e));
+    }
+    // recordings are up to 1000 times larger than the text: the generation waits while the client has 32 MB to read
+    std::atomic<size_t> int_pending{0};
+    void internals(std::string json) override {
+        while (int_pending.load() > ((size_t)32 << 20) && !cancel.load() && !is_closed()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        int_pending += json.size();
+        push({Ev::INTERNALS, std::move(json)});
     }
     std::string stop_hit;                // generation thread; sent with the FINISH event
     void stop_matched(std::string_view s) override { stop_hit.assign(s.data(), s.size()); }
@@ -1617,6 +1625,28 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         if (!v->is_string() || !WorkspaceStore::valid_id(v->as_string())) return B("'conversation' must match ^[A-Za-z0-9_-]{1,64}$", "conversation");
         r.conversation = v->as_string();
     }
+    // the internals API (experimental: an unknown member is an error)
+    if (const Json* v = present("internals")) {
+        if (!v->is_object()) return B("'internals' must be an object", "internals");
+        r.internals.file = !r.stream;
+        for (size_t i = 0; i < v->size(); i++) {
+            const std::string& k = v->key(i);
+            const Json& x = v->at(i);
+            if (k == "experts" || k == "attention" || k == "hidden") {
+                if (!x.is_bool()) return B("'internals." + k + "' must be a boolean", "internals");
+                (k == "experts" ? r.internals.experts : k == "attention" ? r.internals.attention : r.internals.hidden) = x.as_bool();
+            } else if (k == "top_logits") {
+                if (!x.is_int() || x.as_i64() < 0 || x.as_i64() > 100) return B("'internals.top_logits' must be an integer from 0 to 100", "internals");
+                r.internals.top_logits = (int)x.as_i64();
+            } else if (k == "output") {
+                if (!x.is_string() || (x.as_string() != "stream" && x.as_string() != "file")) return B("'internals.output' must be \"stream\" or \"file\"", "internals");
+                if (x.as_string() == "stream" && !r.stream) return B("'internals.output' \"stream\" needs \"stream\": true", "internals");
+                r.internals.file = x.as_string() == "file";
+            } else return B("unknown member '" + k + "' of 'internals'", "internals");
+        }
+        if (!r.internals.any()) return B("'internals' records nothing: set experts, attention, hidden or top_logits", "internals");
+        if (r.incognito && r.internals.file) return B("an incognito request writes nothing to the disk: 'internals.output' must be \"stream\"", "internals");
+    }
     // A12: an unseeded request gets a drawn seed in [0, 2^53) (exact in JavaScript), reported in the recipe
     if (!r.has_seed) {
         const std::string h = hex24(++id_counter);
@@ -1734,6 +1764,8 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     BadParam bad;
     if (!parse_chat(root, job->req, job->include_usage, bad)) return refuse(400, bad.msg, bad.param, bad.code);
     parsed = true;
+    if (job->req.internals.any() && !peer_is_local(rq.peer))
+        return refuse(403, "'internals' is only for programs on this machine", "internals", "local_only");
     root = Json();                  // release the DOM (the prompt is now held once, in job->req)
     std::string why = gen.check(job->req);
     if (!why.empty()) return refuse(400, why, "messages", "invalid_conversation");
@@ -1866,6 +1898,13 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             if (e.k == Ev::PROGRESS) { out += ": progress " + e.text + "\n\n"; continue; }      // A4: an SSE comment
             if (r.stream && !started) out += chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
             started = true;
+            if (e.k == Ev::INTERNALS) {
+                job->int_pending -= e.text.size();
+                if (r.stream)
+                    out += "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
+                           ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[],\"internals\":" + e.text + "}\n\n";
+                continue;
+            }
             if (e.k == Ev::LOGPROB) {
                 std::string& pend = lp_pend[e.index == 1 ? 1 : 0];
                 if (!pend.empty()) pend += ',';
@@ -1904,11 +1943,12 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                      e.usage.completion_tokens, sec, calls.empty() ? "" : strf(", %zu tool call(s)", calls.size()).c_str()));
             record(rid, "chat", "completed", 200, "", job.get(), &r, &e.usage, finish_str(e.why), &content);
             keep(&e.usage, finish_str(e.why), e.text);
+            const std::string int_m = e.usage.internals_json.empty() ? std::string() : ",\"internals\":" + e.usage.internals_json;
             if (r.stream) {
                 std::string ex_m = stop_member(e.text);
                 if (e.usage.reasoning_truncated) ex_m += ",\"reasoning_truncated\":true";
                 if (r.logprobs && (!lp_pend[0].empty() || !lp_pend[1].empty())) ex_m += lp_member(!lp_pend[0].empty(), !lp_pend[1].empty());
-                out += chunk("{}", finish_str(e.why), ex_m, ",\"recipe\":" + recipe_json(r, e.usage, fingerprint()));
+                out += chunk("{}", finish_str(e.why), ex_m, ",\"recipe\":" + recipe_json(r, e.usage, fingerprint()) + int_m);
                 if (job->include_usage)
                     out += "data: {\"id\":\"" + r.id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(job->created) +
                            ",\"model\":" + jq(info.model_id) + fp + ",\"choices\":[],\"usage\":" + usage_json(e.usage) + "}\n\n";
@@ -1930,7 +1970,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 b += "},\"finish_reason\":\"" + std::string(finish_str(e.why)) + "\"" + stop_member(e.text) +
                      (e.usage.reasoning_truncated ? ",\"reasoning_truncated\":true" : "") +
                      (r.logprobs ? lp_member(true, r.include_reasoning) : std::string()) + "}],\"usage\":" + usage_json(e.usage) +
-                     ",\"recipe\":" + recipe_json(r, e.usage, fingerprint()) + "}";
+                     ",\"recipe\":" + recipe_json(r, e.usage, fingerprint()) + int_m + "}";
                 ex.respond(200, "application/json", b, rid_h);
                 return;
             }
