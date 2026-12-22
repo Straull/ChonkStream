@@ -67,6 +67,15 @@ const std::vector<RouteRule>& route_table() {
         {"/api/retrieval/indexes/{name}", "GET, DELETE", A::Private, P::Hook},
         {"/api/retrieval/indexes/{name}/query", "POST", A::Private, P::Hook},
         {"/api/pdf/render", "POST", A::Private, P::Hook},
+        // recorded runs, replay, jobs
+        {"/api/runs", "GET, DELETE", A::Private, P::Hook},
+        {"/api/runs/{id}", "GET, DELETE", A::Private, P::Hook},
+        {"/api/runs/{id}/steps/{n}", "GET", A::Private, P::Hook},
+        {"/api/runs/{id}/fork", "POST", A::Private, P::Hook},
+        {"/api/replay", "GET, POST, DELETE", A::Private, P::Hook},
+        {"/api/jobs", "GET, POST", A::Private, P::Hook},
+        {"/api/jobs/{id}", "GET, DELETE", A::Private, P::Hook},
+        {"/api/jobs/{id}/{action}", "POST", A::Private, P::Hook},
     };
     return t;
 }

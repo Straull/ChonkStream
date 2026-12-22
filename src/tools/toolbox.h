@@ -23,7 +23,24 @@
 
 namespace nc::tools {
 
+// What the user allowed in advance for one job without the user present (src/runs/jobs.cpp). Only these three kinds exist:
+// programs and MCP tools can never be allowed in advance.
+struct Grant {
+    std::string tool;            // a tool that only reads, or:
+    std::string path;            // fs_write: "<folder>/<sub-folder or file>", and everything below it
+    bool overwrite = false;      // fs_write: also mode overwrite and append (default: new files only)
+    std::string host;            // web_fetch: this site; web_search has none (it goes to the search provider)
+};
+// A call made by a job. "Always allow" of the settings does not count; a call without a grant asks, whatever its risk.
+struct JobCall {
+    std::vector<Grant> grants;
+    std::vector<std::string> cards;          // questions of this very call that the user has answered with yes (hashes)
+    std::vector<std::string> hosts, urls;    // ... and what those questions were about (reask_host, reask_url)
+    std::string warning;                     // not empty: the call asks in any case, with this line first on the card
+};
+
 struct CallCtx {
+    bool job = false;               // questions are not kept here: the job keeps them until the user answers
     std::string call_id, conversation_id, project;   // project: "" or the workspace project of the conversation
     std::string approved_host;      // network tools: the host the user approved (or that is allowed)
     std::vector<std::string> approved_hosts;   // more hosts the user approved for this call (redirects)
@@ -74,7 +91,22 @@ std::string tools_list_json();
 // POST /api/tools/call: the body object of the 200 answer. untrusted: [{"kind","source"}] outside text the client knows of
 // (attachments of a chat that is not in the workspace store); it can only make the call stricter.
 std::string tool_call(const std::string& call_id, const std::string& name, const std::string& arguments,
-                      const std::string& conversation_id, const std::string& project = "", const tj::Value* untrusted = nullptr);
+                      const std::string& conversation_id, const std::string& project = "", const tj::Value* untrusted = nullptr,
+                      const JobCall* job = nullptr);
+// With `job`, a needs_approval body has no approval_id; it has "card" (the hash of the question), "reask_host" and
+// "reask_url": the call is made again with them in JobCall once the user has said yes.
+
+// "" if the grant can be given: the tool exists, is enabled and is of a kind that can be allowed in advance.
+std::string grant_error(const Grant& g);
+// The risk of a tool ("" = unknown); `pure` tools never ask.
+std::string tool_risk(const std::string& name, bool* pure = nullptr);
+// The conversation holds text that is private (a file, a program output, ...): not only web pages.
+bool holds_private_text(const std::string& conversation_id);
+
+// Called after every tool call, question and decision with the answer the client gets (flight recorder). Set once,
+// before the server is ready. `decision`: what the user answered, "" for a call.
+struct ToolEvent { std::string call_id, conversation_id, name, arguments, decision; const std::string& body; };
+void set_tool_observer(std::function<void(const ToolEvent&)> f);
 // POST /api/tools/approvals/{id}: sets status (200, 400, 404, 410) and returns the body
 std::string approval_decide(const std::string& approval_id, const std::string& decision, int& status);
 // GET /api/tools/approvals body
