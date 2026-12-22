@@ -115,7 +115,11 @@ def main():
     c = conn(); c.request("GET", "/"); r = c.getresponse(); page = r.read()
     check("GET / serves chat.html", r.status == 200 and b"<title>ChonkStream" in page and b"<script nonce=" in page and b"__NC_" not in page)
     check("page has a CSP without network sources", "connect-src 'self'" in (r.getheader("Content-Security-Policy") or ""))
-    check("page loads nothing from the network", b"http://" not in page.replace(b"http://127.0.0.1:8080/", b"") and b"https://" not in page)
+    # the only addresses the page may contain: two examples on this machine, and the prefix added to a www. link in an answer
+    rest = page
+    for known in (b"http://127.0.0.1:8080/", b'placeholder="http://127.0.0.1:8888"', b'url = "https://" + url;'):
+        rest = rest.replace(known, b"")
+    check("page loads nothing from the network", b"http://" not in rest and b"https://" not in rest)
 
     # Host check (DNS rebinding)
     c = conn(); c.putrequest("GET", "/health", skip_host=True); c.putheader("Host", "evil.example:8090"); c.endheaders()
