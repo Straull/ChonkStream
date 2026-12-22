@@ -262,22 +262,24 @@ size: [PERFORMANCE.md](PERFORMANCE.md#ram-given-to-the-experts).
 
 ## Using all the memory
 
-On a 32 GB machine with nothing else running, the fastest configuration measured with every feature working is:
+On a 32 GB machine with nothing else running, the fastest configuration measured with 1.2.0 is:
 
 ```powershell
-dist\nc.exe run --ram-gb 21 --vram-reserve-mb 256                 # or serve, with the same options
-.\start.bat -RamGB 21 -EngineArgs '--vram-reserve-mb 256'           # the same through start.bat
+dist\nc.exe run --ram-gb 20 --vram-reserve-mb 256                 # or serve, with the same options
+.\start.bat -RamGB 20 -EngineArgs '--vram-reserve-mb 256'           # the same through start.bat
 ```
 
-It gave @@GEN_MAX@@ tokens/s against @@GEN_DEF@@ at default settings (four prompts x 3 runs, learnt statistics:
-[PERFORMANCE.md](PERFORMANCE.md#generation); 1.1.0: 80.65 against 78.50). On such an empty machine the default
-arena is already about 21 GiB, so most of the gain comes from the smaller VRAM reserve: 2,784 experts in VRAM
-instead of 2,528 (1.1.0; the draft head takes the room of about 32).
+It gave 88.93 tokens/s against 87.72 at default settings (four prompts, 12 and 8 runs, learnt statistics:
+[PERFORMANCE.md](PERFORMANCE.md#generation); 1.1.0: 79.60 against 78.50). On such an empty machine the default
+arena is already 20 to 21 GiB, so the gain comes from the smaller VRAM reserve: 2,720 experts in VRAM instead of
+2,496 (1.1.0: 2,784 and 2,528).
 `-EngineArgs` passes any engine options to `start.ps1`'s engine command, split at spaces (no quoted paths).
 
-- **`--ram-gb 21`** fixes the arena instead of letting the engine take the available RAM minus 3 GiB. Close everything
-  first: the 1.0.1 measurements started with 23.3 to 24.5 GiB available. With less, the engine reduces the arena or
+- **`--ram-gb 20`** fixes the arena instead of letting the engine take the available RAM minus 3 GiB. Close everything
+  first: the 1.2.0 measurements started with 23.7 to 24.1 GiB available. With less, the engine reduces the arena or
   stops with the largest `--ram-gb` that would work; use the default instead.
+- **`--ram-gb 21`** was worth 1 token/s more with 1.1.0 (80.65 against 79.60), with 24.5 GiB or more available. 1.2.0
+  was not measured there, because the test machine did not have that much free RAM on that day.
 - **Above 21 GiB** generation gained a little more with 1.0.1 (prompt `code`: 68.99 tokens/s at 22 GiB against 67.42
   at 21 GiB, and 69.81 at 22.5 GiB; 1.1.0 gave 75.43 at 21 GiB and was not measured above), but long prompts can no
   longer count on the full-size reader of the ingestion pass. With 1.0.1 at 22 GiB a 4,113-token prompt still went
@@ -288,8 +290,8 @@ instead of 2,528 (1.1.0; the draft head takes the room of about 32).
 - **`--vram-reserve-mb 256`** leaves 256 MB of VRAM to the rest of the system instead of 1 GB. The graphics card also
   drives the display: lower the reserve only when the engine is the only program using the GPU (no game, video
   editing or playback, other AI tools; browsers use VRAM too) and the display stays stable. On the test machine,
-  whose card drives the desktop, no display or driver event occurred in any run at 256 MB; the smallest free VRAM
-  seen was 0.28 to 0.34 GB. The reserve alone was worth 1.76 tokens/s (prompt `code` at 21 GiB, single runs on
+  whose card drives the desktop, no display or driver event occurred in any run at 256 MB, 1.2.0 included; the smallest
+  free VRAM seen was 0.27 to 0.36 GB. The reserve alone was worth 1.76 tokens/s (prompt `code` at 21 GiB, single runs on
   version 1.0: 64.35 at 1024 MB, 65.22 at 512, 66.11 at 256); below 256 MB nothing more was gained (22 GiB: 67.38 at
   256, 67.43 at 192, 67.29 at 128). Go back to the default at the first flicker or "display driver stopped
   responding" message, and keep it on a machine where other programs may take VRAM while the engine runs: during

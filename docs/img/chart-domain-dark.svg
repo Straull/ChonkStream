@@ -1,35 +1,35 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="t">Generation speed by kind of prompt</title>
-<desc id="d">Generation speed in tokens per second for each prompt: code: 75.43; French: 80.91; story: 84.63; mathematics: 80.38; all prompts: 80.65.</desc>
+<desc id="d">Generation speed in tokens per second for each prompt: code: 83.25; French: 88.85; story: 95.87; mathematics: 89.38; all prompts: 88.93.</desc>
 <rect width="800" height="420" fill="#0d1117"/>
 <text x="24.0" y="34.0" font-size="17" fill="#e6edf3" text-anchor="start" font-weight="600">Generation speed by kind of prompt</text>
-<text x="24.0" y="389.0" font-size="12.5" fill="#9198a1" text-anchor="start">Version 1.1.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; --ram-gb 21 --vram-reserve-mb 256, learnt statistics,</text>
+<text x="24.0" y="389.0" font-size="12.5" fill="#9198a1" text-anchor="start">Version 1.2.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; --ram-gb 20 --vram-reserve-mb 256, learnt statistics,</text>
 <text x="24.0" y="406.0" font-size="12.5" fill="#9198a1" text-anchor="start">256 generated tokens, fixed seeds, median of 3 runs per prompt (all prompts: 12 runs). Higher is better.</text>
 <line x1="124.2" y1="68.0" x2="124.2" y2="329.0" stroke="#4a525c" stroke-width="1" stroke-linecap="butt"/>
 <text x="124.2" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">0</text>
 <line x1="237.4" y1="68.0" x2="237.4" y2="329.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="237.4" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">20</text>
+<text x="237.4" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">25</text>
 <line x1="350.5" y1="68.0" x2="350.5" y2="329.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="350.5" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">40</text>
+<text x="350.5" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">50</text>
 <line x1="463.7" y1="68.0" x2="463.7" y2="329.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="463.7" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">60</text>
+<text x="463.7" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">75</text>
 <line x1="576.8" y1="68.0" x2="576.8" y2="329.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="576.8" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">80</text>
+<text x="576.8" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">100</text>
 <line x1="690.0" y1="68.0" x2="690.0" y2="329.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="690.0" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">100</text>
+<text x="690.0" y="349.0" font-size="12.5" fill="#9198a1" text-anchor="middle">125</text>
 <text x="407.1" y="369.0" font-size="12.5" fill="#9198a1" text-anchor="middle">generation speed (tokens per second)</text>
-<path d="M124.2,93.9 H547.0 a4.0,4.0 0 0 1 4.0,4.0 V113.9 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
+<path d="M124.2,93.9 H497.0 a4.0,4.0 0 0 1 4.0,4.0 V113.9 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
 <text x="112.2" y="110.4" font-size="13.5" fill="#e6edf3" text-anchor="end">code</text>
-<path d="M124.2,157.6 H578.0 a4.0,4.0 0 0 1 4.0,4.0 V177.6 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
+<path d="M124.2,157.6 H522.4 a4.0,4.0 0 0 1 4.0,4.0 V177.6 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
 <text x="112.2" y="174.1" font-size="13.5" fill="#e6edf3" text-anchor="end">French</text>
-<path d="M124.2,221.4 H599.0 a4.0,4.0 0 0 1 4.0,4.0 V241.4 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
+<path d="M124.2,221.4 H554.2 a4.0,4.0 0 0 1 4.0,4.0 V241.4 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
 <text x="112.2" y="237.9" font-size="13.5" fill="#e6edf3" text-anchor="end">story</text>
-<path d="M124.2,285.1 H575.0 a4.0,4.0 0 0 1 4.0,4.0 V305.1 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
+<path d="M124.2,285.1 H524.8 a4.0,4.0 0 0 1 4.0,4.0 V305.1 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#338ced"/>
 <text x="112.2" y="301.6" font-size="13.5" fill="#e6edf3" text-anchor="end">mathematics</text>
-<line x1="580.5" y1="60.0" x2="580.5" y2="329.0" stroke="#9198a1" stroke-width="1.5" stroke-dasharray="6 4" stroke-linecap="butt"/>
-<text x="580.5" y="54.0" font-size="12.5" fill="#9198a1" text-anchor="middle">all prompts: 80.65</text>
-<text x="559.0" y="110.4" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">75.43</text>
-<text x="590.0" y="174.1" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">80.91</text>
-<text x="611.0" y="237.9" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">84.63</text>
-<text x="587.0" y="301.6" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">80.38</text>
+<line x1="526.8" y1="60.0" x2="526.8" y2="329.0" stroke="#9198a1" stroke-width="1.5" stroke-dasharray="6 4" stroke-linecap="butt"/>
+<text x="526.8" y="54.0" font-size="12.5" fill="#9198a1" text-anchor="middle">all prompts: 88.93</text>
+<text x="509.0" y="110.4" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">83.25</text>
+<text x="534.4" y="174.1" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">88.85</text>
+<text x="566.2" y="237.9" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">95.87</text>
+<text x="536.8" y="301.6" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">89.38</text>
 </svg>

@@ -2,13 +2,13 @@
 
 **Run Mistral 5 Nano 95B on a consumer gaming PC.**
 
-**@@GEN_MAX@@ tokens/s · 16 GB VRAM · 32 GB RAM · no draft model**
+**88.9 tokens/s · 16 GB VRAM · 32 GB RAM · no draft model**
 
-@@GEN_MAX@@ tokens/s is the median of 12 runs (four prompts x 3, 256 tokens each) with `--ram-gb 21 --vram-reserve-mb
-256` on a 32 GB machine, one run at a time (version 1.1.0: 80.65); **@@GEN_DEF@@ tokens/s with no option at all**
-(1.1.0: 78.50). [Conditions](#benchmarks).
+88.93 tokens/s is the median of 12 runs (four prompts x 3, 256 tokens each) with `--ram-gb 20 --vram-reserve-mb
+256` on a 32 GB machine, one run at a time (version 1.1.0 at the same setting: 79.60); **87.72 tokens/s with no option
+at all** (median of 8 runs; 1.1.0: 78.50). [Conditions](#benchmarks).
 
-**Only about two thirds of the experts fit in memory, yet @@HITS_MAX@@ of expert lookups need no on-demand SSD read.**
+**Only about two thirds of the experts fit in memory, yet 98.88 % of expert lookups need no on-demand SSD read.**
 
 ChonkStream is a standalone C++20 and CUDA inference engine for Mistral 5 Nano (a 95B-parameter mixture of experts,
 63 GB checkpoint), written from scratch for memory-constrained consumer hardware.
@@ -48,19 +48,29 @@ download them yourself, under the model's own licence.
 
 **Measured on:** RTX 5070 Ti 16 GB (also driving the display; driver 621.47), Ryzen 7 9800X3D (8 cores, AVX-512), 32
 GB DDR5-6000, Sandisk PC SN5100S 1 TB NVMe SSD, Windows 11; `nc.exe` 1.2.0; `bench\run_bench.ps1 -Profile standard`,
-@@BENCH_DATE@@.
+22 December 2026.
 
 **Conditions:** one run at a time, one process per run, model load excluded; both expert files in use; 256 generated
 tokens; fixed prompts and seeds; median (min to max). The suite drops any run during which other programs used more
 than one CPU core. Usage statistics: those that the suite's own 8 short teaching runs produce. **Maximum** = `--ram-gb
-21 --vram-reserve-mb 256`; **default** = no option.
+20 --vram-reserve-mb 256`; **default** = no option (the engine took 20.1 to 20.8 GiB for 1.2.0, 20.5 to 21.1 GiB for
+1.1.0). The 1.1.0 columns are the runs of that version at the same settings. 1.2.0 was not measured at 21 GiB, the
+setting of the 80.65 tokens/s published for 1.1.0: the machine never had the 24.5 GiB of free RAM that it asks for.
 
 | What | 1.2.0: maximum | 1.2.0: default settings | 1.1.0: maximum | 1.1.0: default settings |
 |---|---|---|---|---|
-| Generation, four prompts x 3 runs | **@@GEN_MAX@@ tokens/s** (@@GEN_MAX_RANGE@@) | **@@GEN_DEF@@** (@@GEN_DEF_RANGE@@) | 80.65 (74.30 to 84.68) | 78.50 (73.06 to 83.53) |
-| Time to first token, short prompt (77 to 132 tokens) | @@TTFT_MAX@@ | @@TTFT_DEF@@ | 1.21 (0.86 to 1.74) s | 0.92 (0.88 to 1.84) s |
-| Time to first token, long prompt: 4,113 / 16,394 / 66,066 tokens | @@INGEST_4K@@ / @@INGEST_16K@@ / @@INGEST_64K@@ | not measured | 6.56 / 13.55 / 51.77 s | not measured |
-| Expert lookups without a demand read | @@HITS_MAX@@ (@@MISS_MAX@@ SSD misses per token) | @@HITS_DEF@@ (@@MISS_DEF@@) | 98.76 % (3.48) | 98.72 % (3.60) |
+| Generation, four prompts, tokens/s | **88.93** (82.97 to 96.19), 12 runs | **87.72** (82.47 to 95.37), 8 runs | 79.60 (73.79 to 84.50), 12 runs | 78.50 (73.06 to 83.53), 10 runs |
+| Time to first token, short prompt (77 to 132 tokens) | 1.19 (0.83 to 1.83) s | 1.22 (0.83 to 1.85) s | 1.24 (0.87 to 1.83) s | 0.92 (0.88 to 1.84) s (see below) |
+| Time to first token, long prompt: 4,113 / 16,394 / 66,066 tokens | **5.67 / 10.50 / 40.76 s** | not measured | 6.87 / 13.65 s / not measured (21 GiB: 51.77 s) | not measured |
+| Generation right after those prompts, tokens/s | 58.90 / 74.49 / 65.55 | not measured | 67.32 / 74.92 / not measured (21 GiB: 69.97) | not measured |
+| Expert lookups without a demand read | 98.88 % (3.15 SSD misses per token) | 98.83 % (3.29) | 98.70 % (3.65) | 98.72 % (3.60) |
+
+- **Generation right after a 4K prompt is slower than with 1.1.0**: 58.90 against 67.32 tokens/s over the 128 tokens
+  that follow. The first token comes earlier, so the whole request is still shorter (7.8 s against 8.8 s).
+- The long prompts are one run each.
+- 1.2.0 at default settings: 4 prompts x 2 runs, after two `code` runs were left out and run again (one compiled the
+  GPU kernels, one was disturbed). 1.1.0: 2 of 12 runs left out, both of longer prompts, which lowers its median time
+  to first token; prompt by prompt 1.2.0 is as fast (within 0.01 s) or faster.
 
 A text request gives the same tokens as with 1.1.0 for the same prompt, options and seed
 ([details](docs/CORRECTNESS.md#what-exact-means-here)).
@@ -68,16 +78,20 @@ A text request gives the same tokens as with 1.1.0 for the same prompt, options 
 <!-- BENCH:END -->
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/chart-memory-dark.svg">
-  <img alt="Generation speed against the RAM given to the experts, prompt code, median of 3 runs, two lines and one point: version 1.1.0 34.14 tokens/s at 6 GiB, 52.24 at 12 GiB, 65.44 at 17 GiB (VRAM reserve 1024 MB) and 75.43 at 21 GiB (VRAM reserve 256 MB); version 1.1.0 at default settings (no option: arena chosen by the engine, 21.01 GiB, VRAM reserve 1024 MB, 2 runs) 73.19; version 1.0.1 30.92, 46.16, 58.18 and 67.42 at the same points, then 68.99 at 22 GiB and 69.81 at 22.5 GiB (256 MB)" src="docs/img/chart-memory-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/chart-memory-dark.svg"> <img alt="Generation speed
+  against the RAM given to the experts, prompt code: version 1.2.0 54.97 tokens/s at 12 GiB and 73.62 at 17 GiB (one
+  run each, VRAM reserve 1024 MB), 83.25 at 20 GiB (median of 3 runs, VRAM reserve 256 MB) and 83.02 at default
+  settings (no option: arena of 20.47 and 20.83 GiB chosen by the engine, VRAM reserve 1024 MB, 2 runs); version 1.1.0
+  34.14 at 6 GiB, 52.24 at 12 GiB, 65.44 at 17 GiB (VRAM reserve 1024 MB), 73.96 at 20 GiB and 75.43 at 21 GiB (256
+  MB), median of 3 runs" src="docs/img/chart-memory-light.svg" width="100%">
 </picture>
 
-Speed depends mostly on the RAM given to the experts. The chart shows 1.1.0 and 1.0.1; 1.2.0 was not measured at these
-points. Above 21 GiB a 32 GB machine no longer has enough free RAM for the fast reading of long prompts ([the
-trade-off](docs/PERFORMANCE.md#ram-given-to-the-experts)).
+Speed depends mostly on the RAM given to the experts. Above 21 GiB a 32 GB machine no longer has enough free RAM for
+the fast reading of long prompts ([the trade-off](docs/PERFORMANCE.md#ram-given-to-the-experts)).
 
 **Context window:** 262,144 tokens by default, up to 1,048,576 with `--ctx 1048576`. A prompt of 1,045,097 tokens was
-read in @@INGEST_1M@@, and generation then ran at @@GEN_1M@@ (one run). In one test for each window size, the model
+read in 12.0 minutes, and generation then ran at 30.3 tokens/s over the 44 tokens of the answer (one run, maximum
+configuration). In one test for each window size, the model
 answered five questions out of five about facts spread over the whole context
 ([details](docs/PERFORMANCE.md#contexts-beyond-262144-tokens)).
 
@@ -173,14 +187,13 @@ model reads.
   <img alt="How the 63 GB model is spread over VRAM, pinned RAM and the SSD, and the path of one token through a mixture-of-experts block" src="docs/img/architecture-light.svg" width="100%">
 </picture>
 
-Per token the model reads all of its dense weights (6.1 GB in VRAM once packed) but only 280 of its 14,336 routed
-experts (28 layers x 10 of 512, 3.34 MB each). The dense weights stay in VRAM; the experts are spread over a VRAM
-**slab** (run on the GPU), a pinned RAM **arena** (stored as
-compact records without their all-zero hidden units and run by the AVX-512 kernel) and the NVMe SSD, read on a
-**miss** in about 1 ms.
+Per token the model reads all of its dense weights (6.1 GB in VRAM once packed, 6.3 GB with the draft head) but only
+280 of its 14,336 routed experts (28 layers x 10 of 512, 3.34 MB each). The dense weights stay in VRAM; the experts
+are spread over a VRAM **slab** (run on the GPU), a pinned RAM **arena** (stored as compact records without their
+all-zero hidden units and run by the AVX-512 kernel) and the NVMe SSD, read on a **miss** in about 1 ms.
 
-At the maximum configuration the two memory tiers hold @@HELD_MAX@@ experts, about two thirds, yet only @@MISS_MAX@@
-of the 280 lookups of a token wait for a read from the SSD (@@SPLIT_MAX@@). The figure shows the counts of 1.1.0.
+At the maximum configuration the two memory tiers hold 9,424 experts (2,720 + 6,704), about two thirds, yet only 3.15
+of the 280 lookups of a token wait for a read from the SSD (64.5 % are served from VRAM, 34.4 % from RAM).
 
 While the CPU evaluates its experts, the GPU runs the layer's mixer and shared expert, and the GPU work that needs the
 CPU's results is already queued behind a gate the CPU side opens with one store. Every routed expert is computed in

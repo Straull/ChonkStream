@@ -1,20 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="t">Generation speed against the RAM given to the experts</title>
-<desc id="d">Generation speed in tokens per second for each RAM arena size: 6.00 GiB: 30.92 tokens/s (1.0.1); 6.00 GiB: 34.14 tokens/s (1.1.0); 12.00 GiB: 46.16 tokens/s (1.0.1); 12.00 GiB: 52.24 tokens/s (1.1.0); 17.00 GiB: 58.18 tokens/s (1.0.1); 17.00 GiB: 65.44 tokens/s (1.1.0); 21.00 GiB: 67.42 tokens/s (1.0.1); 21.00 GiB: 75.43 tokens/s (1.1.0); 21.01 GiB (default): 73.19 tokens/s (1.1.0, default settings); 22.00 GiB: 68.99 tokens/s (1.0.1); 22.50 GiB: 69.81 tokens/s (1.0.1).</desc>
+<desc id="d">Generation speed in tokens per second for each RAM arena size: 6.00 GiB: 34.14 tokens/s (1.1.0); 12.00 GiB: 52.24 tokens/s (1.1.0); 12.00 GiB: 54.97 tokens/s (1.2.0); 17.00 GiB: 65.44 tokens/s (1.1.0); 17.00 GiB: 73.62 tokens/s (1.2.0); 20.00 GiB: 73.96 tokens/s (1.1.0); 20.00 GiB: 83.25 tokens/s (1.2.0); 20.65 GiB (default): 83.02 tokens/s (1.2.0, default settings); 21.00 GiB: 75.43 tokens/s (1.1.0).</desc>
 <rect width="800" height="420" fill="#0d1117"/>
 <text x="24.0" y="34.0" font-size="17" fill="#e6edf3" text-anchor="start" font-weight="600">Generation speed against the RAM given to the experts</text>
-<text x="24.0" y="355.0" font-size="12.5" fill="#9198a1" text-anchor="start">RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; prompt code, 256 generated tokens, learnt statistics, median of 3 runs</text>
-<text x="24.0" y="372.0" font-size="12.5" fill="#9198a1" text-anchor="start">(bars: min-max). 6 to 17 GiB: VRAM reserve 1024 MB; 21 GiB and above: 256 MB. Default settings (1.1.0): no option, the</text>
-<text x="24.0" y="389.0" font-size="12.5" fill="#9198a1" text-anchor="start">engine chose a 20.99 to 21.02 GiB arena, VRAM reserve 1024 MB, 2 runs. 1.1.0 was not measured above 21 GiB. Higher is</text>
-<text x="24.0" y="406.0" font-size="12.5" fill="#9198a1" text-anchor="start">better.</text>
+<text x="24.0" y="355.0" font-size="12.5" fill="#9198a1" text-anchor="start">RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; prompt code, 256 generated tokens, learnt statistics. Up to 17 GiB: VRAM</text>
+<text x="24.0" y="372.0" font-size="12.5" fill="#9198a1" text-anchor="start">reserve 1024 MB, median of 3 runs (1.1.0), one run (1.2.0). 20 and 21 GiB: reserve 256 MB, median of 3 runs. Default</text>
+<text x="24.0" y="389.0" font-size="12.5" fill="#9198a1" text-anchor="start">settings: no option, the engine chose a 20.47 and 20.83 GiB arena, reserve 1024 MB, 2 runs. 1.2.0 was not measured at 6 and</text>
+<text x="24.0" y="406.0" font-size="12.5" fill="#9198a1" text-anchor="start">21 GiB. Higher is better.</text>
 <line x1="78.0" y1="295.0" x2="760.0" y2="295.0" stroke="#4a525c" stroke-width="1" stroke-linecap="butt"/>
 <text x="70.0" y="299.5" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">30</text>
-<line x1="78.0" y1="222.0" x2="760.0" y2="222.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="70.0" y="226.5" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">50</text>
-<line x1="78.0" y1="149.0" x2="760.0" y2="149.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="70.0" y="153.5" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">70</text>
+<line x1="78.0" y1="240.2" x2="760.0" y2="240.2" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
+<text x="70.0" y="244.8" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">50</text>
+<line x1="78.0" y1="185.5" x2="760.0" y2="185.5" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
+<text x="70.0" y="190.0" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">70</text>
+<line x1="78.0" y1="130.8" x2="760.0" y2="130.8" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
+<text x="70.0" y="135.2" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">90</text>
 <line x1="78.0" y1="76.0" x2="760.0" y2="76.0" stroke="#262c35" stroke-width="1" stroke-linecap="butt"/>
-<text x="70.0" y="80.5" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">90</text>
+<text x="70.0" y="80.5" font-size="12.5" fill="#9198a1" text-anchor="end" font-variant-numeric="tabular-nums">110</text>
 <line x1="78.0" y1="295.0" x2="78.0" y2="300.0" stroke="#4a525c" stroke-width="1" stroke-linecap="butt"/>
 <text x="78.0" y="315.0" font-size="12.5" fill="#9198a1" text-anchor="middle">0</text>
 <line x1="214.4" y1="295.0" x2="214.4" y2="300.0" stroke="#4a525c" stroke-width="1" stroke-linecap="butt"/>
@@ -29,45 +31,37 @@
 <text x="760.0" y="315.0" font-size="12.5" fill="#9198a1" text-anchor="middle">25</text>
 <text x="78.0" y="64.0" font-size="12.5" fill="#9198a1" text-anchor="start">tokens per second</text>
 <text x="419.0" y="335.0" font-size="12.5" fill="#9198a1" text-anchor="middle">RAM arena given to the experts (--ram-gb, GiB)</text>
-<text x="624.4" y="64.5" font-size="12.5" fill="#e6edf3" text-anchor="start">1.1.0, default settings</text>
+<text x="624.4" y="64.5" font-size="12.5" fill="#e6edf3" text-anchor="start">1.2.0, default settings</text>
 <path d="M612.4,54.1 L618.2,60.0 L612.4,65.8 L606.5,60.0 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
-<text x="559.6" y="64.5" font-size="12.5" fill="#e6edf3" text-anchor="start">1.1.0</text>
+<text x="559.6" y="64.5" font-size="12.5" fill="#e6edf3" text-anchor="start">1.2.0</text>
 <rect x="543.4" y="55.7" width="8.5" height="8.5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
-<text x="494.9" y="64.5" font-size="12.5" fill="#e6edf3" text-anchor="start">1.0.1</text>
+<text x="494.9" y="64.5" font-size="12.5" fill="#e6edf3" text-anchor="start">1.1.0</text>
 <circle cx="482.9" cy="60.0" r="4.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
-<polyline fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="241.7,291.6 405.4,236.0 541.8,192.2 650.9,158.4 678.2,152.7 691.8,149.7"/>
-<polyline fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="241.7,279.9 405.4,213.8 541.8,165.6 650.9,129.2"/>
-<line x1="241.7" y1="291.7" x2="241.7" y2="291.6" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
-<circle cx="241.7" cy="291.6" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
-<line x1="241.7" y1="280.3" x2="241.7" y2="279.2" stroke="#e76624" stroke-width="1.5" stroke-linecap="butt"/>
-<rect x="236.5" y="274.7" width="10.4" height="10.4" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
-<line x1="405.4" y1="236.4" x2="405.4" y2="235.9" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
-<circle cx="405.4" cy="236.0" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
-<line x1="405.4" y1="214.0" x2="405.4" y2="213.8" stroke="#e76624" stroke-width="1.5" stroke-linecap="butt"/>
-<rect x="400.1" y="208.6" width="10.4" height="10.4" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
-<line x1="541.8" y1="192.4" x2="541.8" y2="191.3" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
-<circle cx="541.8" cy="192.2" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
-<line x1="541.8" y1="166.2" x2="541.8" y2="165.5" stroke="#e76624" stroke-width="1.5" stroke-linecap="butt"/>
-<rect x="536.5" y="160.4" width="10.4" height="10.4" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
-<line x1="650.9" y1="162.6" x2="650.9" y2="158.3" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
-<circle cx="650.9" cy="158.4" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
-<line x1="650.9" y1="133.3" x2="650.9" y2="128.9" stroke="#e76624" stroke-width="1.5" stroke-linecap="butt"/>
-<rect x="645.7" y="124.0" width="10.4" height="10.4" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
-<line x1="651.1" y1="137.8" x2="651.1" y2="136.9" stroke="#00a888" stroke-width="1.5" stroke-linecap="butt"/>
-<path d="M651.1,130.2 L658.2,137.3 L651.1,144.5 L643.9,137.3 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
-<line x1="678.2" y1="153.3" x2="678.2" y2="152.5" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
-<circle cx="678.2" cy="152.7" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
-<line x1="691.8" y1="150.2" x2="691.8" y2="149.6" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
-<circle cx="691.8" cy="149.7" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
-<text x="701.8" y="154.7" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">69.81</text>
-<text x="678.2" y="178.7" font-size="13.5" fill="#e6edf3" text-anchor="middle" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">68.99</text>
-<text x="663.1" y="137.3" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">73.19 (default)</text>
-<text x="640.9" y="117.2" font-size="13.5" fill="#e6edf3" text-anchor="end" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">75.43</text>
-<text x="640.9" y="180.4" font-size="13.5" fill="#e6edf3" text-anchor="end" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">67.42</text>
-<text x="531.8" y="153.6" font-size="13.5" fill="#e6edf3" text-anchor="end" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">65.44</text>
-<text x="551.8" y="212.2" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">58.18</text>
-<text x="395.4" y="201.8" font-size="13.5" fill="#e6edf3" text-anchor="end" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">52.24</text>
-<text x="415.4" y="256.0" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">46.16</text>
-<text x="251.7" y="267.9" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">34.14</text>
-<text x="251.7" y="311.6" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">30.92</text>
+<polyline fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="241.7,283.7 405.4,234.1 541.8,198.0 623.6,174.7 650.9,170.6"/>
+<polyline fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="405.4,226.6 541.8,175.6 623.6,149.2"/>
+<line x1="241.7" y1="284.0" x2="241.7" y2="283.2" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="241.7" cy="283.7" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<line x1="405.4" y1="234.2" x2="405.4" y2="234.1" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="405.4" cy="234.1" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<rect x="400.1" y="221.4" width="10.4" height="10.4" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<line x1="541.8" y1="198.4" x2="541.8" y2="197.9" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="541.8" cy="198.0" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<rect x="536.5" y="170.4" width="10.4" height="10.4" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<line x1="623.6" y1="175.1" x2="623.6" y2="174.3" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="623.6" cy="174.7" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<line x1="623.6" y1="150.0" x2="623.6" y2="148.9" stroke="#e76624" stroke-width="1.5" stroke-linecap="butt"/>
+<rect x="618.4" y="144.0" width="10.4" height="10.4" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<line x1="641.3" y1="151.4" x2="641.3" y2="148.3" stroke="#00a888" stroke-width="1.5" stroke-linecap="butt"/>
+<path d="M641.3,142.7 L648.5,149.8 L641.3,157.0 L634.2,149.8 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<line x1="650.9" y1="173.7" x2="650.9" y2="170.4" stroke="#338ced" stroke-width="1.5" stroke-linecap="butt"/>
+<circle cx="650.9" cy="170.6" r="5.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="662.9" y="175.6" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">75.43</text>
+<text x="653.3" y="154.8" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">83.02 (default)</text>
+<text x="613.6" y="137.2" font-size="13.5" fill="#e6edf3" text-anchor="end" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">83.25</text>
+<text x="619.6" y="198.7" font-size="13.5" fill="#e6edf3" text-anchor="middle" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">73.96</text>
+<text x="531.8" y="163.6" font-size="13.5" fill="#e6edf3" text-anchor="end" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">73.62</text>
+<text x="551.8" y="218.0" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">65.44</text>
+<text x="395.4" y="214.6" font-size="13.5" fill="#e6edf3" text-anchor="end" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">54.97</text>
+<text x="415.4" y="254.1" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">52.24</text>
+<text x="251.7" y="303.7" font-size="13.5" fill="#e6edf3" text-anchor="start" font-weight="600" stroke="#0d1117" stroke-width="4" stroke-linejoin="round" paint-order="stroke">34.14</text>
 </svg>

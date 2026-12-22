@@ -1,11 +1,12 @@
 # Changes
 
-## 1.2.0 (not released yet)
+## 1.2.0 (2026-12-22)
 
 Faster generation and much faster reading of very long prompts, with the same tokens for the same text request;
 contexts up to 1,048,576 tokens; a new chat page with tools, images, documents and jobs; an API with tool calls.
-Generation speed at `--ram-gb 21 --vram-reserve-mb 256`: @@GEN_MAX@@ tokens/s (1.1.0: 80.65), four prompts x 3 runs
-([PERFORMANCE.md](docs/PERFORMANCE.md#generation)); at default settings @@GEN_DEF@@ tokens/s (1.1.0: 78.50).
+Generation speed at `--ram-gb 20 --vram-reserve-mb 256`: 88.93 tokens/s (1.1.0 at the same setting: 79.60), four
+prompts x 3 runs ([PERFORMANCE.md](docs/PERFORMANCE.md#generation)); at default settings 87.72 tokens/s, 8 runs (1.1.0:
+78.50). The 80.65 tokens/s of the 1.1.0 entry below were measured at 21 GiB, which was not possible this time.
 
 Much of what is new around the engine was tested once, on one PC. [What was tested only
 lightly](docs/CORRECTNESS.md#what-120-tested-only-lightly).
@@ -15,7 +16,8 @@ lightly](docs/CORRECTNESS.md#what-120-tested-only-lightly).
 - **Speed.** A [draft head](docs/HOW-IT-WORKS.md#the-draft-head) lets the engine go on before the exact output head
   has finished; weights are [read ahead](docs/HOW-IT-WORKS.md#weights-read-ahead-on-the-gpu) on the GPU; [better
   rules](docs/HOW-IT-WORKS.md#what-moves-between-the-tiers) decide which experts stay in memory.
-- **Contexts up to 1,048,576 tokens** (`--ctx`; the default stays 262,144). Reading 1,045,097 tokens took @@INGEST_1M@@.
+- **Contexts up to 1,048,576 tokens** (`--ctx`; the default stays 262,144). Reading 1,045,097 tokens took
+  12.0 minutes. The first token after a 64K prompt comes after 40.76 s (1.1.0: 51.77 s).
 - **A new chat page**: conversations kept on the disk as a tree with edits and branches, projects, search, a context
   meter, a live view of the reasoning, presets, comparison of two answers, a recipe to repeat an answer exactly,
   folders and documents, English and French.
@@ -57,8 +59,10 @@ lightly](docs/CORRECTNESS.md#what-120-tested-only-lightly).
 - **The server can end with exit code 3** when the GPU is lost; `start.ps1` starts it again.
 - **Defaults that changed**, none of which changes a token: `--promote-margin` 10 (was 3), `--ingest-heat auto` (was
   `legacy`), and the new `--evict-by use`, `--promote-stream on`, `--promote-tail on`, `--host-trim on`, `--gpu-ahead
-  21`, `--ingest-park auto`, `--ingest-vacate drop`, `--ingest-refill after`. The last one makes a short pause (0.2 to
-  0.35 s) after the second token that follows a long prompt; the first token comes earlier by more than that.
+  21`, `--ingest-park auto`, `--ingest-vacate drop`, `--ingest-refill after`. The last one makes a short pause (0.29
+  to 0.42 s) after the second token that follows a long prompt; the first token comes earlier by more than that.
+- **Generation right after a prompt of about 4,000 tokens is slower than in 1.1.0**: 58.90 against 67.32 tokens/s over
+  the next 128 tokens (one run each). The whole request is still shorter, 7.8 s against 8.8 s.
 - The expert files of 1.1.0 stay valid. Session files of 1.1.0 load. Snapshots of the server fit only the build that
   wrote them. The GPU kernels are compiled again at the first start.
 

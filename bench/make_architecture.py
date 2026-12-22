@@ -33,18 +33,18 @@ THEMES = {
 }
 
 TITLE = "ChonkStream: how a 63 GB model runs in 16 GB of VRAM and 32 GB of RAM"
-DESC = ("Diagram. Top: where the weights live. The graphics card (16 GB) holds the dense weights (6.1 GB), an expert "
-        "slab of 2,784 experts (9.3 GB) evaluated on the GPU, and 256 MB left to the desktop; attention caches grow into "
-        "the slab. The RAM (32 GB) holds a pinned arena of 7,039 experts at 21 GiB, stored as compact records and evaluated "
+DESC = ("Diagram. Top: where the weights live. The graphics card (16 GB) holds the dense weights (6.3 GB), an expert "
+        "slab of 2,720 experts (9.1 GB) evaluated on the GPU, and 256 MB left to the desktop; attention caches grow into "
+        "the slab. The RAM (32 GB) holds a pinned arena of 6,704 experts at 20 GiB, stored as compact records and evaluated "
         "by an AVX-512 kernel on the processor, and the 1.6 GB embedding table. The NVMe SSD holds the two expert files "
         "with every expert: 46.5 GB of compact records and 49.6 GB of full records. "
-        "A miss reads one expert of 3.3 MB or less in about 1 ms into a free RAM slot or the slot of the coldest RAM expert; between tokens "
+        "A miss reads one expert of 3.3 MB or less in about 1 ms into a free RAM slot or the slot of the least used RAM expert; between tokens "
         "the hottest RAM experts are promoted to VRAM, 2 per token or 4 when misses are many, and the coldest VRAM "
         "expert is evicted, back to the SSD by default. Bottom: in each of the 28 mixture-of-experts blocks, the GPU "
         "computes router scores, the processor picks 10 of 512 experts and splits them by tier, VRAM experts run on the "
         "GPU, RAM experts and misses on the processor while the GPU runs the mixer and shared expert, and one kernel "
-        "adds the 10 outputs in router order. 280 experts per token, 3.48 misses on average at a 21 GiB arena with a 256 MB "
-        "VRAM reserve: 98.76 % of the expert lookups are served without a demand read from the SSD.")
+        "adds the 10 outputs in router order. 280 experts per token, 3.15 misses on average at a 20 GiB arena with a 256 MB "
+        "VRAM reserve: 98.88 % of the expert lookups are served without a demand read from the SSD.")
 
 
 def esc(s):
@@ -105,15 +105,15 @@ def draw(theme):
     d.lines(40, y + 48, ["graphics card, 16 GB", "experts run on", "the GPU"], 16, "ink2", lh=21)
     s = BW / 16.0
     x = BX
-    d.rect(x, y, 6.1 * s, 48, "dense_f", "dense_s", r=4)
-    d.text(x + 10, y + 30, "dense weights 6.1 GB", 16)
-    x += 6.1 * s
-    d.rect(x + 2, y, 9.3 * s - 2, 48, "vram_f", "vram_s", r=4)
-    d.text(x + 12, y + 30, "expert slab: 2,784 experts", 16, bold=True)
-    x += 9.3 * s
+    d.rect(x, y, 6.3 * s, 48, "dense_f", "dense_s", r=4)
+    d.text(x + 10, y + 30, "dense weights 6.3 GB", 16)
+    x += 6.3 * s
+    d.rect(x + 2, y, 9.1 * s - 2, 48, "vram_f", "vram_s", r=4)
+    d.text(x + 12, y + 30, "expert slab: 2,720 experts", 16, bold=True)
+    x += 9.1 * s
     d.rect(x + 2, y, 0.25 * s - 2, 48, "free_f", "dense_s", r=4, dash="3 3")
-    d.lines(BX, y + 74, ["Dense weights: all 40 blocks and the output head, used by",
-                         "every token. Slab: 9.3 GB. Attention caches (FP8) grow into",
+    d.lines(BX, y + 74, ["Dense weights: 40 blocks, output head and its 1-bit copy, used",
+                         "by every token. Slab: 9.1 GB. Attention caches (FP8) grow into",
                          "the slab. Dashed: 256 MB left to the desktop (default: 1 GB)."], N, "ink2", lh=20)
 
     # ---------------------------------------------------------------- RAM row
@@ -122,15 +122,15 @@ def draw(theme):
     d.lines(40, y + 48, ["32 GB, pinned arena", "experts run on the", "CPU (AVX-512)"], 16, "ink2", lh=21)
     s = BW / 32.0
     x = BX
-    arena = 21 * 1.073741824
+    arena = 20 * 1.073741824
     d.rect(x, y, arena * s, 48, "ram_f", "ram_s", r=4)
-    d.text(x + 10, y + 30, "arena 21 GiB: 7,039 experts", 16, bold=True)
+    d.text(x + 10, y + 30, "arena 20 GiB: 6,704 experts", 16, bold=True)
     x += arena * s
     d.rect(x + 2, y, 1.6 * s - 2, 48, "dense_f", "dense_s", r=4)
     x += 1.6 * s
     d.rect(x + 2, y, BX + BW - x - 2, 48, "free_f", "dense_s", r=4, dash="3 3")
     d.text(x + 14, y + 30, "Windows", 16, "ink2")
-    d.lines(BX, y + 74, ["21 GiB: the headline setting; the default is the available",
+    d.lines(BX, y + 74, ["20 GiB: the headline setting; the default is the available",
                          "RAM minus 3 GiB. Grey: the embedding table, 1.6 GB. Compact",
                          "records (all-zero hidden units dropped) fit more experts."], N, "ink2", lh=20)
 
@@ -150,15 +150,15 @@ def draw(theme):
             N, "ink", lh=20)
     d.arrow([(ax, 466 - 4), (ax, 296 + 52)], "ssd_s", sw=2.5)
     d.lines(ax + 18, 376, ["miss: one read of up to", "3.3 MB, about 1 ms, into", "a free RAM slot or the",
-                           "coldest RAM expert's"], N, "ink", lh=20)
+                           "least used RAM expert's"], N, "ink", lh=20)
     ex = 1160
     d.arrow([(BX + BW + 4, 104 + 24), (ex, 104 + 24), (ex, 466 + 24), (BX + BW + 4, 466 + 24)], "arrow", dash="6 4")
     # both lines of the label above the dashed line, so it does not read as split
     d.text(ex - 12, 104 - 6, "evict: the coldest VRAM expert,", N, "ink", anchor="end")
     d.text(ex - 12, 104 + 15, "back to the SSD", N, "ink", anchor="end")
 
-    d.lines(40, 604, ["Bars are to scale within each device; the SSD bar shows the expert files only. At 21 GiB, VRAM and RAM",
-                      "hold 68.52 % of the experts and serve 98.76 % of the expert lookups without a demand read."], N, "ink2", lh=20)
+    d.lines(40, 604, ["Bars are to scale within each device; the SSD bar shows the expert files only. At 20 GiB, VRAM and RAM",
+                      "hold 65.74 % of the experts and serve 98.88 % of the expert lookups without a demand read."], N, "ink2", lh=20)
     d.p.append('<line x1="40" y1="642" x2="1160" y2="642" stroke="%s" stroke-width="1"/>' % d.c["line"])
 
     # ---------------------------------------------------------------- one token
@@ -193,8 +193,8 @@ def draw(theme):
     d.arrow([(bx4 + 180, by + 56), (bx4 + 204, by + 56)])
     d.lines(bx4 + 210, by + 28, ["after 28", "blocks: output", "head, sampling"], 16, lh=22)
 
-    d.lines(40, 912, ["Per token: 28 x 10 = 280 experts (0.94 GB). At a 21 GiB arena 3.48 of them are misses on average:",
-                      "98.76 % of the lookups need no demand read from the SSD."], 16, "ink", lh=22)
+    d.lines(40, 912, ["Per token: 28 x 10 = 280 experts (0.94 GB). At a 20 GiB arena 3.15 of them are misses on average:",
+                      "98.88 % of the lookups need no demand read from the SSD."], 16, "ink", lh=22)
     return d.svg()
 
 

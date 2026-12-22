@@ -94,7 +94,8 @@ usage file decides which ones are worth memory.
 
 - **GPU (16 GB):** the dense weights of all 40 blocks and the output head (6.1 GB), the expert slab (on the tested
   card 2,528 slots, 8.45 GB, when 1 GB is left to the desktop, the default; 2,784 slots, 9.3 GB, with
-  `--vram-reserve-mb 256`), and the attention caches, which grow with the context.
+  `--vram-reserve-mb 256`; 2,496 and 2,720 since 1.2.0, whose [draft head](#the-draft-head) takes some of the room), and
+  the attention caches, which grow with the context.
 - **CPU and RAM:** routing, sampler, tokenizer and scheduler; the arena (by default the available RAM minus 3 GB)
   with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores;
   the embedding table. 1.1.0 holds [compact records](#compact-expert-records) there, so more experts fit in the same
@@ -103,7 +104,13 @@ usage file decides which ones are worth memory.
 - **NVMe SSD:** `experts2.ncx` and `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one
   read of 3.3 MB or less.
 
-With a 21 GiB arena and a 256 MB VRAM reserve, 2,784 experts live in VRAM and
+With 1.2.0, a 20 GiB arena and a 256 MB VRAM reserve, 2,720 experts live in VRAM and 6,704 in RAM: 65.74 % of the
+experts. A generated token had 3.15 misses on average among its 280 routed experts: 98.88 % of the expert lookups were
+served without a demand read from the SSD (64.51 % from VRAM, 34.35 % from RAM; at default settings 98.83 % and 3.29
+misses). 1.1.0 at the same setting held 9,488 experts, with 3.65 misses and 98.70 %: the new rules of
+[what moves between the tiers](#what-moves-between-the-tiers) miss less often with fewer experts in memory.
+
+With 1.1.0, a 21 GiB arena and a 256 MB VRAM reserve, 2,784 experts lived in VRAM and
 7,039 in RAM: 68.52 % of the experts, but the ones that carry most of the
 traffic. In the benchmark's generation runs at that setting a generated token had 3.48 misses on
 average among its 280 routed experts: 98.76 % of the expert lookups were served without a demand read
@@ -341,7 +348,8 @@ state ([the bound](CORRECTNESS.md#the-bound-of-the-draft-heads-certified-pass)).
 **This is not a draft model.** Every token still goes through all 40 blocks with the full weights; only the last
 matrix product is anticipated. The model's multi-token-prediction block is not used.
 
-**What it costs.** About 165 MB of VRAM, 32 experts fewer in the measured set-up. Text arrives in groups of up to four
+**What it costs.** About 165 MB of VRAM: 32 experts fewer in VRAM at the default reserve, 64 fewer with
+`--vram-reserve-mb 256`. Text arrives in groups of up to four
 tokens, and the second token of an answer appears about eight steps after the first. A wrong proposal costs about 90
 ms. None appeared by itself in the runs made during development, about 11,000 drafted tokens; the tests force them.
 After two wrong proposals within 64 tokens the next 128 tokens are generated without the draft.
@@ -424,7 +432,7 @@ equal segments.
   experts give up their slots, and the slab fills again during generation. Since 1.2.0 these experts are simply left
   to the SSD (`--ingest-vacate drop`), because the pass reads every expert once anyway: moving them into the RAM arena
   took 0.34 to 0.60 s and pushed as many others out of it. The slots are filled again in one go at the end of the
-  second token step, behind the first token (`--ingest-refill after`): a pause of 0.2 to 0.35 s after the second
+  second token step, behind the first token (`--ingest-refill after`): a pause of 0.29 to 0.42 s after the second
   token, and a first token that comes that much earlier. On the host the pass plans 0.7 to 0.9 GB (pinned read buffers and routing tables) and runs only when at least
   `--ingest-keep-gb` (1.5 GB) of RAM stays available after that. When it does not, 1.1.0 first tries smaller SSD
   readers ([below](#the-graded-ingestion-reader)); only when none fits does the prompt go through token steps, with

@@ -193,7 +193,8 @@ two independent programs). The start-up processor check was exercised by simulat
   cover it.
 - **Generation right after a long prompt is slower for the first tokens** (the pass borrows the expert slab's
   VRAM): a speed matter, not a correctness one ([PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion)).
-- Contexts of 262,144 to 1,048,576 tokens were tried once for each window, with one prompt and one question
+- Contexts of 262,144 to 1,048,576 tokens were tried with one prompt and one question for each window (the largest one
+  again on the final build)
   ([PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens)); reproducibility at those lengths was checked on
   one case only.
 - One machine: no other processor, GPU or driver was tested, and no processor without the required instruction sets.
@@ -213,7 +214,7 @@ edges here:
 - **Images**: the encoder's results were not compared with the vendor's implementation, and the quality of answers
   about images was not scored.
 - **The draft head**: about 11,000 drafted tokens over eight texts, plus forced faults. It was not compared on and off
-  at 21 GiB, nor on contexts of tens of thousands of tokens.
+  with a 256 MB VRAM reserve, nor on contexts of tens of thousands of tokens.
 - **Game mode** by hand gave the reference tokens in one run and worked once in the server. The automatic switch was
   tried once with a simulated full-screen program (`NC_GAME_MODE_TEST=FILE`, for tests only: one "runs" while FILE
   exists), never with a real game.

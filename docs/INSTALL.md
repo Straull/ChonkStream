@@ -162,7 +162,7 @@ Then your browser opens the chat page. Type a message and press Enter.
 | Stop an answer | **Stop** button, or **Esc** |
 | Chat without the browser | `.\start.bat -Console` (`/reset` = new conversation, `/exit` or an empty line = quit) |
 | Give the experts less RAM (to keep RAM for other programs) | `.\start.bat -RamGB 12` (default: free RAM minus 3 GB; less is slower) |
-| Use all the memory (nothing else running) | `.\start.bat -RamGB 21 -EngineArgs '--vram-reserve-mb 256'`: read [USAGE.md, Using all the memory](USAGE.md#using-all-the-memory) first |
+| Use all the memory (nothing else running) | `.\start.bat -RamGB 20 -EngineArgs '--vram-reserve-mb 256'`: read [USAGE.md, Using all the memory](USAGE.md#using-all-the-memory) first |
 | Use another port | `.\start.bat -Port 8090` |
 | Keep your options in a file | [`nc.toml`](USAGE.md#a-configuration-file), and `.\start.bat -Profile NAME` |
 | Turn on MCP servers | `.\start.bat -EngineArgs '--mcp on'` ([MCP servers](USAGE.md#mcp-servers)) |
