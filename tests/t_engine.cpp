@@ -69,6 +69,16 @@ static void test_route() {
             ok = ok && ids[(size_t)i] == idx[(size_t)i] && (w[(size_t)i] == wi || (wi != wi && w[(size_t)i] != w[(size_t)i]));
         }
         for (int e = 0; e < n; e++) ok = ok && keys[(size_t)e] == key[(size_t)e];
+        // the prefiltered search: near-ties (keys a few ulp apart) too
+        if (n % 8 == 0) {
+            if (it % 2) for (int e = 1; e < n; e += 2) lg[(size_t)e] = std::nextafterf(lg[(size_t)(e - 1)], (f32)(it % 4 == 1 ? 100 : -100));
+            const f32* bp = it % 13 == 0 ? nullptr : bias.data();
+            std::vector<int> i1((size_t)k), i2((size_t)k);
+            std::vector<f32> w1((size_t)k), w2((size_t)k);
+            route_topk(lg.data(), bp, n, k, 3.16f, score, i1.data(), w1.data(), nullptr, true);
+            route_topk(lg.data(), bp, n, k, 3.16f, score, i2.data(), w2.data(), nullptr, false);
+            ok = ok && i1 == i2 && !memcmp(w1.data(), w2.data(), (size_t)k * sizeof(f32));
+        }
         cases++;
         if (!ok) bad++;
     }

@@ -74,6 +74,23 @@ struct EngineOptions {
     int lookahead = 0;         // P for the next MoE block (1 MoE block ahead); 0 = off; at most n_experts
     int lookahead_depth = 1;   // 1 or 2: also predict the MoE block after the next one
     int lookahead2 = -1;       // P for the second MoE block ahead (depth 2); -1 = same as lookahead
+    // the last MoE block(s) also predict the first MoE block(s) of the NEXT token, so that its speculative reads run
+    // during the output head; placement only; Engine::set_lookahead_wrap
+    bool lookahead_wrap = false;
+    // 1: the first MoE block predicted is not the next one but the one after it: the same cost, one more block of lead
+    // for the speculative read. 0: the next one. Engine::set_lookahead_skip
+    int lookahead_skip = 0;
+    // rows of the token embedding kept in host memory, so that a token does not begin with a file read: the rows of the
+    // first emb_cache token ids (byte tokens and the earliest, most frequent merges) are read at the first step, and up to
+    // as many others as they are used. Same bytes, same conversion. 0: every row is read from the checkpoint file
+    int emb_cache = 0;
+    // engine thread: the router's top k from approximate keys and the exact keys of the few candidates (same ids, same
+    // weights: route_topk), the predicted keys approximate too, and the lookahead's recall statistics counted when the
+    // block's CPU experts are done. Time only.
+    bool host_trim = true;
+    // schedule D: the router output is read back in front of the lookahead's gate mat-vecs, the predicted logits after
+    // them with a flag of their own, so that the routing does not wait for the prediction; same values
+    bool lookahead_split = false;
     // ---- self-test of the CHECKER only (never set in production): one deliberately wrong constant in block
     // fault_block, applied once at load (no cost in step()). `nc check` / tests/t_engine.cpp must then report the
     // first divergence at that block and at the stated key:
@@ -200,9 +217,10 @@ struct LogitCands {
 //   key[e] = sigmoid(logit[e]) + bias[e]   (score space)   or   logit[e] + bias[e]   (logit space); NaN key -> +inf
 //   ids    = the k largest keys in descending order, the LOWER index first among equal keys
 //   w[i]   = sigmoid(logit[ids[i]]) / (sum of the k sigmoids, added in that order) * routed_scale
-// bias may be null (= zeros). keys_out, if not null, receives the n keys.
+// bias may be null (= zeros). keys_out, if not null, receives the n keys. prefilter: the same ids and weights, found from
+// approximate keys and the exact keys of the few experts near the top (engine.cpp, route_prefilter); time only.
 void route_topk(const f32* logits, const f32* bias, int n, int k, f32 routed_scale, bool score_space, int* ids, f32* w,
-                f32* keys_out = nullptr);
+                f32* keys_out = nullptr, bool prefilter = true);
 
 enum Phase {
     PH_EMBED,      // embedding row read (host, positional file read) + upload (also absorbs a queued tail of the previous token)
@@ -544,6 +562,14 @@ class Engine {
     // set_lookahead(false) pauses it. The second prediction's P (lookahead_depth 2) stays the lookahead2 given at
     // construction, or follows p when none was given (< 0), whatever calls came before
     void set_lookahead_p(int p);
+    // EngineOptions::lookahead_wrap / lookahead_skip / lookahead_split / lookahead_depth (at most the depth at
+    // construction), between tokens (no-op without the lookahead)
+    void set_lookahead_wrap(bool on);
+    void set_lookahead_skip(int skip);
+    void set_emb_cache(int rows) { opt_.emb_cache = rows < 0 ? 0 : rows; }      // EngineOptions::emb_cache
+    void set_lookahead_split(bool on) { opt_.lookahead_split = on; }
+    void set_host_trim(bool on) { opt_.host_trim = on; }
+    void set_lookahead_depth(int depth);
     int  lookahead_p_max() const;
     // brings the expert slab to exactly n slots (a chunk boundary, at most its size at construction): vacated and released
     // as by a hand-over, or grown while vram_reserve stays free (then the provider takes the new slots: set_vram_grow).
@@ -581,6 +607,8 @@ class Engine {
     gpu::ExpertSlab* slab_ = nullptr;
     Impl* m_ = nullptr;
     int n_run_ = 0, pos_ = 0;
+    int la_depth_built_ = 0;             // EngineOptions::lookahead_depth at construction (sizes of the prediction buffers)
+    void la_retarget_();                 // the lookahead targets of every block, after a change of depth / wrap / skip
     bool la_enabled_ = true;
     EngineStats stats_;
     double load_sec_ = 0;

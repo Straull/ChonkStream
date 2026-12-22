@@ -43,3 +43,130 @@ These numbers decide which of the planned optimisations are built. All on the of
   before the first token. At 16K and 64K the reads are hidden.
 - Expert records: the 4-bit codes carry 3.89 bits each (11.66 bits per group of three), so lossless entropy coding
   would save under 3 %. The output head is already stored packed.
+
+## Stage 2: SSD reads and expert placement
+
+All numbers: official checkpoint and expert files, `--ram-gb 17`, 1,024 MB VRAM reserve, 500 generated tokens, paired
+runs of `nc abbench` on one loaded engine unless stated. "Clean" pairs are those abbench did not mark as disturbed by
+other programs. A negative difference is faster. None of these options changes a token: every configuration below gave the
+reference ids of its conversation (`127858a998403ae7`, `18987368ad747b4e`, `807ddd7f8bb1604a`, `0039b0ee6327c38d`), and
+with the final defaults the teacher-forced logits (rows 480 to 599 of a 600-token text) are byte-identical to the previous
+build. They decide where an expert is held and when its bytes are read, never what is computed.
+
+| Option | Difference, ms per token | Pairs | Default |
+|---|---|---|---|
+| `--promote-margin 10` (was 3) | median -0.36 (-0.45 to -0.07) | 9 clean, all negative; 10 of 15 disturbed ones | **on (10)** |
+| `--promote-stream on --promote-tail on` | mean -0.14 (-0.36 to -0.05) | 5 clean, all negative; 13 of 15 disturbed ones | **on** |
+| `--ingest-heat auto` (was legacy) | after 64K: +2.2 tokens/s; after 16K: +0.9 | 2 and 2, separate runs, 3 of 4 faster | **auto** |
+| `--emb-cache 5120` | about -0.03 | 10 clean, 7 negative | 0 (off) |
+| `--ram-classes 3` | under 0.05 (see below) | separate processes | 1 (off) |
+| `--lookahead-wrap on` | -0.03 | 8 clean, 5 negative | off |
+| `--lookahead-split on` | +0.08 | 4 disturbed, all positive | off |
+| lookahead always on, split, one more block ahead, 16 experts | +2.2 | 3 clean, all positive | off |
+| `--pf-prio low` | +4.2 | 3 clean, all positive | normal |
+| `--miss-io ring` | -0.01 | 4 clean, 2 negative | port |
+| `--demote ram` | +0.21 (margin 3) | 3 pairs | off |
+
+### Stricter promotions: `--promote-margin 10`
+
+An expert moves from RAM to VRAM when its heat exceeds 1.5 times that of the coldest VRAM expert plus a margin. With the
+old margin of 3 many promotions swapped experts of nearly equal use, and the expert pushed out of VRAM returns to the SSD:
+some of those swaps came back as misses. With 10, misses per token fall (3.33 to 2.98, 5.36 to 5.10, 5.35 to 5.31, 4.83 to
+4.70 on the four conversations), and so does the wait for the router. After a 64K prompt it is not slower: 62.9 and 63.6
+tokens/s against 54.7 and 63.1 with 3 (257 tokens, order 3, 10, 10, 3), although fewer requests hit the VRAM (55 against
+58 %). Not measured: a conversation that changes subject half-way. `--promote-margin 3` restores the previous behaviour.
+
+### Promotions off the critical path: `--promote-stream`, `--promote-tail`
+
+Before, a promotion was prepared at the end of the token and its copy went on the engine's main GPU stream, in front of the
+first kernels of the next token. Now the preparation runs while the GPU computes the output head (tail) and the copy goes on
+a stream of its own (stream). The expert stays a RAM resident until the host has seen the copy finish, and only then moves
+to its VRAM slot, so no kernel can read a slot that is still being written.
+
+### Heat after a long prompt: `--ingest-heat auto`
+
+`auto` uses the `mix` weighting (`--ingest-heat-alpha`, 0.75) after prompts of at least `--ingest-heat-tokens` tokens
+(default 16,384) and `legacy` after shorter ones; with a RAM arena below 19 GiB it uses `mix` after every prompt, because
+there `mix` was faster after 4K prompts too. Measured at 17 GiB, 257 tokens after the prompt, order legacy, auto, auto,
+legacy: 16K: 66.2 and 65.0 against 65.9 and 67.1 tokens/s, VRAM hits 60 to 63 %; 64K: 58.4 and 57.2 against 62.0 and 58.0
+tokens/s, VRAM hits 50 to 58 %, misses 2.57 to 2.29 %.
+
+### What makes the slowest tokens slow
+
+`nc abbench` now prints, per run, an `abbench p99` line on stderr that compares the slowest 1 % of tokens with all of them.
+The slowest tokens (20 to 35 ms) have 18 to 34 SSD misses against 3 to 5 on average and wait 9 to 18 ms for reads. They have
+the same two promotions as any other token, which cost 0.04 ms of host time. The tail is bursts of misses, not promotions.
+
+### Options kept, off
+
+- `--emb-cache N`: the embedding rows of the first N token ids and of up to N others stay in RAM, instead of one 6 KB file
+  read at the start of each token. The runs above had every row in the Windows file cache already; a row read for the
+  first time costs more, so a new text may gain more than this shows. 5,120 rows take 31 MB.
+- `--ram-classes N`: the compact RAM arena gets slots of N sizes instead of one size for the largest record. 3 sizes hold 60
+  more experts in the same bytes (5,758 against 5,698) and save 0.06 to 0.12 misses per token. Between processes the time
+  moved by -0.1 ms in one series and by less than 0.05 ms in the second.
+- `--lookahead-wrap on`: the last MoE block predicts the first MoE block of the next token, so its speculative reads run
+  during the output head. Misses do not change.
+- `--lookahead-split on`: the router output is read back before the prediction is computed. `--lookahead-skip 1`: predict
+  one block further ahead. Forcing the lookahead on with 16 experts and 4 reads in flight lowers the
+  misses (3.3 to 1.5 and 4.8 to 3.0 per token), but the extra reads delay the needed ones: +1.1 to +2.9 ms per token.
+- `--pf-prio low`: speculative reads carry the Windows low I/O priority hint. This is much slower, because an expert
+  that turns out to be needed is then waited for at low priority: the slowest 1 % of tokens go from 26-30 to 81-100 ms.
+- `--miss-io ring`: needed reads go through a Windows 11 I/O ring. With the arena registered as ring buffers, tokens took
+  23 to 39 ms, so it is not registered; without that, the ring is as fast as the completion port and no faster.
+
+## Processor side and eviction
+
+Same setup as above: official files, `--ram-gb 17`, 500 tokens, the four reference conversations, `nc abbench`, pairs that
+other programs disturbed left out. Negative is faster. The logits (600 ids, rows 480 to 599) are byte-identical to the
+earlier binary and every configuration generated the reference ids.
+
+| Option | ms per token, paired | Clean pairs | Default |
+|---|---|---|---|
+| `--evict-by use` (was: by heat) | median -0.30 (code, math), -0.20 (French, story); -0.37 to +0.26 | 7, 6 negative | **use** |
+| `--host-trim on` | median -0.06 (code, math), -0.03 (French, story); -0.20 to -0.02 | 6, all negative | **on** |
+| both, against the previous defaults | median -0.25 (-0.43 to -0.14) | 5, all negative | |
+| `--pool-tail on` | median +0.08 and -0.03 (-0.18 to +0.14) | 6, 3 negative | off |
+| `--l2-entry on` | median -0.02 and -0.02 (-0.18 to +0.57) | 7, 5 negative | off |
+
+### Eviction by the use of this conversation: `--evict-by use`
+
+When an expert is read from the SSD, one RAM resident leaves. It used to be the one with the lowest heat, and the heat
+contains the counts of the usage file: an expert that earlier conversations used a lot stayed although this one never asked
+for it. Now a second counter decides, with the same decay but without the usage file: it starts below half a use, by the
+rank of the initial placement, so experts this conversation has not used leave first, the least likely of them before the
+others. Promotions to the VRAM still follow the heat. Misses over all steps: code 3,121 to 2,951, French 2,799 to 2,735,
+story 1,623 to 1,424, math 2,785 to 2,538. After a 16K prompt there is no difference (68.3 and 69.0 tokens/s against 69.0
+and 69.2; the same share of misses). `--evict-by heat` restores the previous rule.
+
+With this rule, `--promote-margin 3` is still slower than 10 (median +0.20 ms, 5 of 7 pairs) and `--demote ram` still costs
+time (+0.17 ms, 7 of 7 pairs) although it removes 0.2 to 0.3 misses per token.
+
+### Less work on the engine thread: `--host-trim`
+
+- Routing: the 512 sigmoids are computed approximately, 8 at a time (`src/model/sigmoid_approx.h`), and only the experts
+  that can be among the top 10 get their exact key. The approximation is within 1.2e-7 of the exact function for every
+  float; the bound used is 1e-6. A NaN or infinite value takes the old path. The ids and the weights are the same.
+- The predicted keys of the lookahead use the approximation too (they only choose what to read ahead), and its recall
+  statistics are counted after the block's CPU experts instead of before them.
+- The input of the CPU experts is quantised with AVX-512 instead of a scalar loop: 3.2 microseconds less per call, the same
+  digits for every input (480,000 blocks compared with the reference, NaN, infinities and subnormals included).
+
+The small GPU kernels no longer build their option strings on every launch (no option, not measured on its own).
+
+### Options kept, off
+
+- `--pool-tail on`: at the end of a CPU expert call a task waits for a free thread instead of being claimed in advance, and
+  an expert's partial sums are added as soon as its own tasks are done. up to 1.3 microseconds less per call in a benchmark with
+  cold records (`t_compact --bench --real <version-1 expert file>`); nothing measurable per token.
+- `--l2-entry on`: the 12-bit mat-vecs prefetch their first weight row into the GPU's L2 before they read the input.
+
+### Tried and removed, or not built
+
+- One W2 pass for 3, 5, 6 or 7 columns, and passes of up to 16 columns: 0.3 to 2.3 microseconds per call SLOWER on cold records
+  than the passes of 8, 4, 2 and 1 (16 columns: 27.3 to 27.7, 69.2 to 70.5 and 111.2 to 113.5 for 1, 3 and 5 experts). Removed.
+- Digits kept from one wave of a block to the next: with the vectorised loop the
+  estimated gain is about a microsecond per token. Not built.
+- Keeping reused experts in the L3, non-temporal reads of the others and an L3 pre-touch: not built. At most about 28 of the
+  130 RAM evaluations of a token could find their record in the L3, which bounds the gain at about 0.16 ms.
+- Large pages for the RAM arena: they need the Windows right "Lock pages in memory", which the process does not have.

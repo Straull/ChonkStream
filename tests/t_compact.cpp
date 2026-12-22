@@ -15,6 +15,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -204,6 +205,53 @@ static int count_diff(const u8* a, const u8* b, const float* x, Pools& P, float*
     return !same_bits(ya, yb, ek::NO);
 }
 
+// --bench: time of evaluate_each on compact records of the version-1 file that are not in the caches (48 records in turn),
+// with the time-only switches of the pool. Random inputs: about half of the hidden units are active.
+static void run_bench(const std::string& real) {
+    HANDLE f = CreateFileA(real.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+    if (f == INVALID_HANDLE_VALUE || !g_kern) { printf("bench: %s not found or no AVX-512\n", real.c_str()); return; }
+    const int R = 48;
+    u8* raw = valloc(ek::RECORD_BYTES);
+    u8* rec = valloc((size_t)R * cx::MAX_BYTES);
+    for (int i = 0; i < R; i++) {
+        LARGE_INTEGER off; off.QuadPart = 1048576 + (long long)(i * 293 % 14336) * (long long)ek::RECORD_BYTES;
+        SetFilePointerEx(f, off, nullptr, FILE_BEGIN);
+        DWORD got = 0;
+        if (!ReadFile(f, raw, (DWORD)ek::RECORD_BYTES, &got, nullptr) || got != ek::RECORD_BYTES) { printf("bench: read failed\n"); CloseHandle(f); return; }
+        cx::encode(raw, rec + (size_t)i * cx::MAX_BYTES);
+    }
+    CloseHandle(f);
+    ek::Pool::Options po;
+    po.leave_first_core = true;
+    ek::Pool P(po);
+    std::vector<float> x(ek::NI), y(10 * ek::NO);
+    std::vector<u8> alt(10, 1);
+    LARGE_INTEGER fq, a, b;
+    QueryPerformanceFrequency(&fq);
+    struct Cfg { const char* name; bool quant, tail; } cf[4] = {{"none", false, false}, {"quant", true, false}, {"tail", false, true}, {"both", true, true}};
+    for (int n : {1, 3, 5}) {
+        std::vector<std::vector<double>> t(4);
+        int r = 0;
+        for (int it = 0; it < 1200; it++) {
+            const int c = it % 8 < 4 ? it % 8 : 7 - it % 8;
+            P.tuning.vec_quant = cf[c].quant; P.tuning.tail = cf[c].tail;
+            Rng rng(it / 8);
+            for (float& v : x) v = (float)((double)(rng.next() % 20001) / 10000.0 - 1.0);
+            const u8* rr[10]; float* oo[10];
+            for (int i = 0; i < n; i++) { rr[i] = rec + (size_t)(r++ % R) * cx::MAX_BYTES; oo[i] = y.data() + i * ek::NO; }
+            QueryPerformanceCounter(&a);
+            P.evaluate_each(x.data(), rr, alt.data(), cx::alt_kernel(), n, oo);
+            QueryPerformanceCounter(&b);
+            t[(size_t)c].push_back(1e6 * (double)(b.QuadPart - a.QuadPart) / (double)fq.QuadPart);
+        }
+        printf("bench: %d expert(s) per call, %d threads, median us per call:", n, P.threads());
+        for (int c = 0; c < 4; c++) { std::sort(t[(size_t)c].begin(), t[(size_t)c].end()); printf("  %s %.1f", cf[c].name, t[(size_t)c][t[(size_t)c].size() / 2]); }
+        printf("\n");
+    }
+    VirtualFree(raw, 0, MEM_RELEASE);
+    VirtualFree(rec, 0, MEM_RELEASE);
+}
+
 int main(int argc, char** argv) {
     std::string real;
     bool no_real = false, bench = false;
@@ -216,6 +264,7 @@ int main(int argc, char** argv) {
     g_kern = nc::cpu_use_avx512();
     printf("raw kernel %s; compact-record kernel: %s\n", nc::cpu_kernel_name(),
            g_kern ? "AVX-512" : "SKIPPED (it needs AVX-512; only the checks that do not use it run)");
+    if (bench) { run_bench(real); return 0; }
     u8* raw = valloc(ek::RECORD_BYTES);
     int nontrivial = 0, evals = 0;
     int widths1[9] = {}, widths2[9] = {};
@@ -439,7 +488,6 @@ int main(int argc, char** argv) {
     }
     printf("evaluations in which a dead unit had a non-zero activation: %d of %d\n", nontrivial, evals);
     check(nontrivial > 0, "the comparisons are not trivial (dead units with non-zero activations occur)");
-    (void)bench;
     VirtualFree(raw, 0, MEM_RELEASE);
     printf("%d checks passed, %d failed\n", g_pass, g_fail);
     puts(g_fail ? "ALL: FAIL" : "ALL: PASS");

@@ -17,7 +17,7 @@
 // queues the expert kernels right after begin() returns). Re-using a slot LATER is safe only through an operation
 // that is ORDERED BEHIND those kernels on the engine's stream: the synchronous slab_upload, or a copy queued on the
 // same (default) stream (slab_upload_async, the tier manager's promotions). Never from another stream (DESIGN.md "One
-// stream"). In schedule D a synchronous upload inside begin() also waits for the mixer queued before it: correct, slow.
+// stream"; the one exception waits on the host for the copy's completion: TierOptions::promote_stream). In schedule D a synchronous upload inside begin() also waits for the mixer queued before it: correct, slow.
 //
 // Global expert id = moe_ord * n_experts + e (moe_ord 0..n_moe-1 in block order; n_moe = the MTP block).
 #pragma once
@@ -49,6 +49,9 @@ struct ExpertProvider {
     // nothing for the lookahead during that token and does not call prefetch(). Never changes a result.
     virtual bool wants_prefetch() const { return true; }
     virtual void end_token() {}                       // called once per token (statistics, rebalancing)
+    // Called once per token in schedule D, right after the last MoE block's experts are complete: the CPU experts are idle
+    // until the next token (the dense tail of the step and the output head follow). Work of end_token may start here.
+    virtual void moe_done() {}
     virtual void sequence_reset() {}                  // Engine::reset(): a new conversation starts (placement statistics)
     virtual std::string stats_line() const { return ""; }
 

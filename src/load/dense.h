@@ -86,6 +86,7 @@ HeadHost load_head(const Checkpoint&);
 std::vector<ExpertLoc> expert_locs(const Checkpoint&, int moe_ord);
 size_t expert_bytes(const ModelConfig&);                            // 3,342,336 for Nano
 void read_embedding(const Checkpoint&, int token, f32* dst);        // one row of tok_embeddings, BF16 -> fp32
+void read_embedding_rows(const Checkpoint&, int first, int n, u16* dst);      // n rows of tok_embeddings from `first` on, as stored (BF16)
 
 // MTP head (spec 06 §2-3). blk is the single '*E' block of mtp_layers.0 with spec = {'*', 'E', -1, -1, -1, n_att, n_moe}.
 // The head has ONE residual stream and no connection tensors; blk.c_mix, blk.c_ffn and blk.r_sc are set to

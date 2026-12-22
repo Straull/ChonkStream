@@ -206,6 +206,7 @@
 // 5,799 (about +0.3 GiB of raw capacity more, 0.1 ms per token by the measured price curve) at the cost of separate pools
 // whose evictions are no longer the global coldest. The CPU kernel evaluates a compact record directly
 // (cx::alt_kernel() on the raw kernel's pool, CpuExperts::evaluate_each_alt).
+// TierOptions::ram_classes > 1 builds the slots in that many sizes (see there); everything below holds for them too.
 //   Reads: a miss, a speculative read and the start-up fill of the arena read the record straight into its slot (one
 //   unbuffered read of the record's length rounded up to a sector, split as SPLIT READS says), and the I/O thread runs
 //   cx::validate on it (3 us: a compact record holds offsets, so a damaged one could make the kernel read outside its slot)
@@ -335,6 +336,10 @@ struct TierOptions {
     double half_life_tokens = 2000;  // half-life of the decayed usage counter, in tokens
     f32 promote_ratio = 1.5f;        // rebalance hysteresis: heat(RAM) > ratio * heat(VRAM) + margin
     f32 promote_margin = 3.0f;
+    // which RAM resident leaves for a new one. false: the one with the lowest heat (usage file and this conversation, decayed).
+    // true: the one this conversation used least (the same decayed counter without the usage file); among experts it has not
+    // used, the last in the order of the initial placement. Promotions always follow the heat. Placement only.
+    bool evict_by_use = false;
     bool demote_keep = false;        // promote_async: the displaced VRAM expert is downloaded (async) into the promoted
                                      // expert's old RAM slot (true) or simply dropped to the SSD (false). Measured (
                                      // 4 conversations, 6 and 14 GB arenas): keeping it does not reduce the misses
@@ -355,6 +360,20 @@ struct TierOptions {
     bool prefetch_offload = true;    // hand the ReadFile call of a speculative read to an I/O thread (false: measurement only)
     bool prefetch_arm = true;        // with prefetch_yield: prepare one speculative read while real reads are in flight; the
                                      // I/O thread that completes the last real read starts it (measured: better than without)
+    bool prefetch_low_prio = false;  // speculative reads of the expert files go through second handles with the low I/O
+                                     // priority hint (demand reads keep the normal handles); placement only (nc --pf-prio)
+    // demand reads (the misses of a step) from the compact file go through a Windows I/O ring: one submission call per
+    // step, completions taken by the engine thread without an I/O thread in between. Needs Windows 11; anything missing
+    // falls back to the completion port. Same bytes, same checks (nc --miss-io ring|port). The arena is not registered
+    // with the ring: with registered buffers the submission call blocked for milliseconds (measured)
+    bool miss_ring = false;
+    // compact arena: slots of up to this many sizes instead of one (nc --ram-classes). A record goes into any slot that is
+    // large enough: a miss evicts the coldest resident among those slots. 1 = one size, the global coldest
+    int ram_classes = 1;
+    // promotions into the VRAM are copied on a stream of their own, so that the first kernels of the next token do not
+    // wait behind them; the promoted expert stays a RAM resident until the host has seen its copy complete
+    // (nc --promote-stream). Not with demote_keep.
+    bool promote_stream = false;
     bool verbose = true;             // progress line of load_initial() and warnings on stderr
     bool debug_no_ws_grow = false;   // tests only: do not raise the working-set quota, so that VirtualLock really
                                      // fails and the "cannot pin" fallback is exercised
@@ -445,6 +464,12 @@ class Tiers {
     // queued ones). Not allowed between begin() and finish().
     void prefetch_wait();
     int  prefetch_outstanding() const;   // predictions queued + speculative reads not yet seen complete by the engine thread
+    // TierOptions of the same names, switched between tokens with nothing outstanding (nc abbench)
+    void set_prefetch_low_prio(bool on);
+    void set_miss_ring(bool on);
+    void set_prefetch_limits(int inflight, int queue);        // TierOptions::prefetch_inflight (at most its value at construction) / prefetch_queue
+    void set_promote_stream(bool on);
+    void set_evict_by_use(bool on);
 
     // At most max_moves promotions (see "rebalance"). Returns the number of moves made. Not allowed while
     // has_cpu_work(). Synchronises with the GPU (download + upload of 3.3 MB per swap): call it between tokens.
@@ -506,7 +531,8 @@ class Tiers {
     // set_heat(heat[n_managed()]): replaces every expert's decayed counter by the given value, in "uses" as heat_of()
     // returns it (finite, >= 0); totals, conversation counts and the tiers are untouched. Between steps (dies inside a
     // pending step).
-    void set_heat(const f32* heat);
+    // use: the same for the counter of TierOptions::evict_by_use (use_of); null: it takes the values of heat.
+    void set_heat(const f32* heat, const f32* use = nullptr);
     // The current conversation is over (Engine::reset -> ExpertProvider::sequence_reset): the next routing starts a new
     // one for the conversation counts.
     void conversation_end();
@@ -595,6 +621,7 @@ class Tiers {
         u64 promo_free = 0;          // issued into a free VRAM slot (no victim)
         u64 demote_ram = 0, demote_ssd = 0;            // victims kept in RAM (downloaded) / dropped to the SSD
         u64 promo_settled = 0;       // a demoting victim routed before its record was ready: begin() waited for it
+        u64 ring_reads = 0;          // misses read through the I/O ring (TierOptions::miss_ring)
         double ms_promo = 0;         // engine thread inside promote_async / promote_drain
         double ms_promo_settle = 0;  // engine thread waiting in begin() for demoting victims
         u64 bytes_read = 0;          // bytes requested from the SSD by misses (sector-aligned supersets)
@@ -652,6 +679,7 @@ class Tiers {
     int  slot_of(int g) const;       // slot in its tier, -1 on SSD
     u64  total_of(int g) const;
     f32  heat_of(int g) const;       // decayed counter in "uses"
+    f32  use_of(int g) const;        // the same without the usage file (TierOptions::evict_by_use)
     int  pending_cpu() const;        // CPU experts (RAM hits + misses) of the pending step; 0 when none is pending
     const ExpertLoc& loc_of(int g) const;
 

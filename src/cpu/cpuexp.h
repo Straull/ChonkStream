@@ -59,6 +59,8 @@ struct CpuExperts {
     // thread, which becomes the pool's caller (pinned) as with the constructor. Between calls only (no evaluate running);
     // a no-op on the generic path. Measurement (`nc abbench`: thread placement on / off on a loaded engine).
     void   reset_pool(int threads, bool leave_first_core);
+    // ek::Tuning::vec_quant / tail of the pool, between calls; kept by reset_pool. Same rows, bit for bit; time only.
+    void   set_pool_tuning(bool vec_quant, bool tail);
     size_t record_bytes() const { return rec_bytes_; }    // == expert_bytes(cfg) on both paths
 
     // canonical -> record. Returns the number of scale bytes equal to 255 (see above; always counted).

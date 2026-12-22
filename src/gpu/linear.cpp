@@ -173,6 +173,13 @@ extern "C" __global__ void mvp(const unsigned char* __restrict__ W, const u32* _
     const size_t cols = (size_t)nbt * 32;
     const bool active = tid < nb;
     const size_t tb = (size_t)tb0 + tid;
+#if L2PRE
+    if (active) {                                      // the first row of this thread block; loads only
+        const size_t off = (size_t)(blockIdx.x * R) * (size_t)rb;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(W + 32 * tb + off));
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(W + cols + 16 * tb + off));
+    }
+#endif
     float xr[NBATCH][32];
     for (int bb = 0; bb < NBATCH; ++bb) {
         if (active) {
@@ -810,13 +817,14 @@ const KFn& mv_fn(MatKind kind, int B, int ru, bool act) {
     return f;
 }
 
-KFn g_mvp[kMaxB + 1][3][2][2];               // packed-12 kernel: [B][RU][act][prefetch variant]
+KFn g_mvp[kMaxB + 1][3][2][2][2];            // packed-12 kernel: [B][RU][act][prefetch variant][L2 prefetch at entry]
 Fn g_mvx[kMaxB + 1];                         // benchmark-only separate exception kernel
 const KFn& mvp_fn(int B, int ru, bool act, bool xpre = false) {
-    KFn& f = g_mvp[B][ru][act ? 1 : 0][xpre ? 1 : 0];
+    const bool l2 = linear_tune.p12_l2pre;
+    KFn& f = g_mvp[B][ru][act ? 1 : 0][xpre ? 1 : 0][l2 ? 1 : 0];
     if (!f.f) {
-        Module* m = compile(strf("mvp12_b%d_u%d%s%s", B, ru, act ? "_act" : "", xpre ? "_xpre" : "").c_str(), MVP_SRC,
-                            {strf("NBATCH=%d", B), strf("RU=%d", ru), strf("ACT=%d", act ? 1 : 0), strf("XPRE=%d", xpre ? 1 : 0)});
+        Module* m = compile(strf("mvp12_b%d_u%d%s%s%s", B, ru, act ? "_act" : "", xpre ? "_xpre" : "", l2 ? "_l2" : "").c_str(), MVP_SRC,
+                            {strf("NBATCH=%d", B), strf("RU=%d", ru), strf("ACT=%d", act ? 1 : 0), strf("XPRE=%d", xpre ? 1 : 0), strf("L2PRE=%d", l2 ? 1 : 0)});
         f = make_kfn(m, "mvp");
         if (!g_mvx[B]) g_mvx[B] = function(m, "mvx");
     }

@@ -143,6 +143,9 @@ struct Tuning {                      // defaults are the measured optimum on the
     int  blocks_per_task  = 2;       // 32-hidden-unit blocks per task (1..8): W1 for them, then W2 for the same columns
     bool touch_w2         = true;    // pull the needed W2 lines into L1/L2 with a dense pass of plain loads before decoding
     int  next_w1_prefetch = 8192;    // bytes of the NEXT task's W1 stream software-prefetched while W2 is decoded (0 = off)
+    bool vec_quant        = true;    // evaluate_each: quantise the input with the vectorised loop where the kernel has one (same bits)
+    bool tail             = false;   // evaluate_each: the last tasks of a call are claimed only by a thread that is free to run them,
+                                     // and an expert's partials are added as soon as ITS tasks are complete (same order, same bits)
     int  w1_kernel        = 1;       // 1 = integer VNNI on 3 base-256 digits of x ("i24", default), 0 = fp32 (vpermps + FMA)
 };
 // The input x split into 3 balanced base-256 digits per 32-input block (the i24 W1 kernel). evaluate_each fills it with

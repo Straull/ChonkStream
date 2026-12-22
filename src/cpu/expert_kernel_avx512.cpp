@@ -221,7 +221,44 @@ void reduce_eval_avx512(Worker* workers, int nthreads, float* out, Stats& st) {
     for (int c = 0; c < NO / 16; c++) _mm512_storeu_ps(out + 16 * c, acc[c]);
 }
 
-const KernelOps kOpsAvx512 = {task_w1_avx512, task_w2_avx512, reduce_each_avx512, reduce_eval_avx512};
+// canon::quant_block for the 24 blocks of an input, bit-identical for every input (tests/t_avx2): the maximum over
+// |x| > 0 drops NaN; k and the half step are exact powers of two (getexp / scalef); scalef + round to nearest even is
+// ldexp + rint; NaN goes to -QMAX through the ordered compare, +-inf to +-QMAX; digit t of X is the signed low byte, and
+// (X - digit) >> 8 == (X + 128) >> 8.
+void quantise_p2_avx512(const float* x, XDigits& q) {
+    const __m512 Q = _mm512_set1_ps(8355711.0f), nQ = _mm512_set1_ps(-8355711.0f);
+    const __m512i c128 = _mm512_set1_epi32(128);
+    for (int b = 0; b < NB1; b++) {
+        const __m512 xa = _mm512_loadu_ps(x + 32 * b), xb = _mm512_loadu_ps(x + 32 * b + 16);
+        // MAXPS returns its second operand when the first is NaN
+        const float m = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(xb), _mm512_max_ps(_mm512_abs_ps(xa), _mm512_setzero_ps())));
+        float k = 0.0f;
+        if (m > 0.0f && m <= 3.4028234663852886e38f) {
+            const __m128 ms = _mm_set_ss(m);
+            k = 22.0f - _mm_cvtss_f32(_mm_getexp_ss(ms, ms));
+            if (_mm_cvtss_f32(_mm_scalef_ss(ms, _mm_set_ss(k))) > 8355711.0f) k -= 1.0f;
+        }
+        const __m512 kv = _mm512_set1_ps(k);
+        auto digits = [&](__m512 v0) {
+            __m512 v = _mm512_roundscale_ps(_mm512_scalef_ps(v0, kv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            v = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v, nQ, _CMP_GT_OQ), nQ, v);
+            return _mm512_cvtps_epi32(_mm512_min_ps(v, Q));
+        };
+        __m512i Xa = digits(xa), Xb = digits(xb);
+        for (int t = 0; t < 3; t++) {
+            _mm_storeu_si128((__m128i*)(q.d[t] + 32 * b), _mm512_cvtepi32_epi8(Xa));
+            _mm_storeu_si128((__m128i*)(q.d[t] + 32 * b + 16), _mm512_cvtepi32_epi8(Xb));
+            const __m512i Ya = _mm512_srai_epi32(_mm512_add_epi32(Xa, c128), 8), Yb = _mm512_srai_epi32(_mm512_add_epi32(Xb, c128), 8);
+            // sum of the digits = sum X - 256 sum Y
+            const __m512i s = _mm512_sub_epi32(_mm512_add_epi32(Xa, Xb), _mm512_slli_epi32(_mm512_add_epi32(Ya, Yb), 8));
+            q.corr[t][b] = -12 * _mm512_reduce_add_epi32(s);
+            Xa = Ya; Xb = Yb;
+        }
+        q.half_step[b] = _mm_cvtss_f32(_mm_scalef_ss(_mm_set_ss(1.0f), _mm_set_ss(-k - 1.0f)));
+    }
+}
+
+const KernelOps kOpsAvx512 = {task_w1_avx512, task_w2_avx512, reduce_each_avx512, reduce_eval_avx512, quantise_p2_avx512};
 
 } // namespace
 

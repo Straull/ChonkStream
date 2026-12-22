@@ -144,7 +144,7 @@ static const char* const USAGE =
     "                          rate and its threshold; --rebalance-starved 0 = fixed rate)  --no-lock (do not pin the arena)\n"
     "                          --rebalance-every N (promotions every N tokens, default 1)  --rebalance-sync (synchronous promotions on the\n"
     "                          engine thread, the earlier behaviour; default: prepared on an I/O thread, copied asynchronously)\n"
-    "                          --promote-ratio X --promote-margin X (hysteresis: heat(RAM) > X * heat(VRAM) + margin; default 1.5, 3)\n"
+    "                          --promote-ratio X --promote-margin X (hysteresis: heat(RAM) > X * heat(VRAM) + margin; default 1.5, 10)\n"
     "                          --demote ram|ssd (the displaced VRAM expert: downloaded back into RAM, or dropped; default ssd;\n"
     "                          always kept in RAM while VRAM + RAM hold every expert; not used by --rebalance-sync, which swaps)\n"
     "                          --first-placement id|interleave (without usage history: blocks in ascending order, default, or an even share\n"
@@ -175,11 +175,29 @@ static const char* const USAGE =
     "            --lookahead P (routing lookahead: predict the next MoE block's routing at every MoE block and prefetch its top-P\n"
     "                          experts from the SSD; 0 = off; default 6)  --lookahead-depth 1|2 (2: also predict the block after the next;\n"
     "                          default 1)  --lookahead-p2 P (P of the second block ahead, default = P)\n"
+    "                          --lookahead-wrap on|off (the last MoE block also predicts the first MoE block of the next token: its\n"
+    "                          speculative reads run during the output head; default off)\n"
+    "                          --lookahead-skip 0|1 (1: predict from the MoE block after the next one on: one more block of lead for\n"
+    "                          the read; default 0)  --lookahead-split on|off (read the router back before the prediction is computed)\n"
     "                          --lookahead-min X (the lookahead pauses while fewer than X experts per token are loaded from the SSD,\n"
     "                          moving average, and resumes above X + 2; default 5; 0 = never pause)\n"
     "                          measurement knobs: --pf-inflight N (speculative reads in flight, default 1)  --pf-queue N (predictions\n"
     "                          queued, default 8)  --pf-yield (speculative reads only while no real miss is being read)\n"
     "                          --pf-no-offload (issue speculative reads on the engine thread)  --pf-no-arm (with --pf-yield)\n"
+    "                          --pf-prio normal|low (low: speculative reads go through file handles with the low I/O priority hint,\n"
+    "                          so the demand reads of a step pass them in the storage queue; default normal)\n"
+    "                          --miss-io ring|port (reads of routed experts from the compact file: a Windows 11 I/O ring, or\n"
+    "                          the completion port; default port)  --promote-stream on|off (promotions into the VRAM are\n"
+    "                          copied on a stream of their own)  --promote-tail on|off (promotions are prepared and issued during the\n"
+    "                          output head instead of at the end of the token)\n"
+    "                          --emb-cache N (embedding rows of the N first token ids, and of up to N others once used, stay in\n"
+    "                          RAM; 0: every token reads its row from the file)\n"
+    "                          --evict-by heat|use (the RAM resident that leaves for a new expert: the one with the lowest heat, usage\n"
+    "                          file included, or the one this conversation used least)\n"
+    "                          --host-trim, --pool-tail, --l2-entry on|off (time only, for comparisons: engine-thread\n"
+    "                          work, end of a CPU expert call, L2 prefetch in the GPU mat-vecs)\n"
+    "                          --ram-classes N (slots of N sizes in a compact RAM arena: a few more records in the same bytes;\n"
+    "                          default 1)\n"
     "            CPU threads: --threads N (CPU expert threads, the engine thread included; tier provider: default one per\n"
     "                          usable physical core minus one, see --thread-placement; direct provider: default 4)\n"
     "                          --thread-placement on|off (tier provider; on: the usable cores are taken from the process affinity\n"
@@ -256,7 +274,9 @@ static const char* const USAGE =
     "                          --ingest-heat legacy|exact|mix (how the prompt's routing counts in the expert placement used after the\n"
     "                          pass: legacy = two counted blocks, exact = the decay of token steps applied to every prompt token, mix =\n"
     "                          exact blended with the prompt's flat counts by --ingest-heat-alpha X in [0, 1], default 0.75; the\n"
-    "                          generated tokens do not depend on it; default legacy)  --heat-snapshot FILE (diagnostic: the placement\n"
+    "                          generated tokens do not depend on it; auto = mix after prompts of at least --ingest-heat-tokens N\n"
+    "                          tokens (default 16384; 0 when the RAM arena is below 19 GiB), legacy after shorter ones;\n"
+    "                          default auto)  --heat-snapshot FILE (diagnostic: the placement\n"
     "                          and heat before the refill of every pass, overwritten each time)\n"
     "            configuration: --config FILE|off (default nc.toml in the root folder: the folder of nc.exe, or its parent\n"
     "                          when that folder is named build; read when it exists; off = none)  --profile NAME (a [profile.NAME]\n"
@@ -320,7 +340,11 @@ static Args parse_args() {
                                                  // 1.2 (every lane; options of features absent from a build are accepted and unused)
                                                  "data-dir", "sessions-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
                                                  "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
-                                                 "vram-test"};
+                                                 "vram-test",
+                                                 // 1.2, speed of the generation
+                                                 "ingest-heat-tokens", "pf-prio", "lookahead-wrap",
+                                                 "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
+                                                 "evict-by", "host-trim", "pool-tail", "l2-entry"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
                                                 "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
@@ -482,8 +506,33 @@ static const bool kDefaultIngestGraded = true;
 // at --ram-gb 21 --vram-reserve-mb 256 neither exact nor mix 0.75 is a gain on every document (256 tokens generated after
 // 4K and 16K prompts of three texts, paired: mix 0.75 -0.35 tok/s on one 4K prompt, -0.02 on average at 4K, +0.26 at
 // 16K; exact -0.34 at 4K, -0.44 at 16K); mix 0.75 pays at --ram-gb 17 (+0.57 at 4K, +0.62 at 16K).
-static const char* const kDefaultIngestHeat = "legacy";
+// auto applies this rule: mix for prompts of at least kDefaultIngestHeatTokens tokens, legacy below; mix after every
+// prompt when the RAM arena is smaller than kIngestHeatSmallArenaGib. It is the default: at --ram-gb 17 the VRAM hits of
+// the 256 tokens after a prompt went from 60 to 63 % (16K) and from 50 to 58 % (64K, +2.2 tokens/s on average of 2 pairs).
+static const char* const kDefaultIngestHeat = "auto";
 static const double kDefaultIngestHeatAlpha = 0.75;
+static const int kDefaultIngestHeatTokens = 16384;
+// SSD reads and placement: timing only, the tokens never depend on these. Each was measured with paired runs; only the
+// promotion stream and its place in the token were a gain.
+static const bool kDefaultLookaheadSplit = false;
+static const int  kDefaultLookaheadSkip = 0;
+static const bool kDefaultMissRing = false;
+static const bool kDefaultPromoteStream = true;      // with promote-tail: about -0.14 ms per token at --ram-gb 17 (all 5 undisturbed pairs)
+static const bool kDefaultPromoteTail = true;
+static const double kDefaultPromoteMargin = 10.0;    // against 3 (the default until 1.1.0): median -0.36 ms per token at --ram-gb 17 (all 9 undisturbed pairs)
+static const int  kDefaultRamClasses = 1;            // 3 sizes: 60 more records, under 0.05 ms per token
+static const int  kDefaultEmbCache = 0;              // 5120: about -0.03 ms per token, below what is kept as a default
+static const char* const kDefaultEvictBy = "use";
+// time on the processor and the GPU, same values bit for bit
+static const bool kDefaultHostTrim = true;
+static const bool kDefaultPoolTail = false;
+static const bool kDefaultL2Entry = false;
+static bool on_off(const Args& a, const char* k, bool def) {
+    const std::string v = a.str(k, def ? "on" : "off");
+    if (v != "on" && v != "off") die("--%s must be on or off", k);
+    return v == "on";
+}
+static const double kIngestHeatSmallArenaGib = 19.0;
 
 // --expfile auto: the environment variable NC_EXPFILE if it is set (a path, or "off"), else the first file that exists
 // of <directory of nc.exe>\..\data\experts.ncx (the project layout: build\nc.exe, data\experts.ncx) and
@@ -763,6 +812,18 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
     eo.lookahead = a.integer("lookahead", tier && (a.cmd == "run" || a.cmd == "bench") ? kDefaultLookahead : 0);
     eo.lookahead_depth = a.integer("lookahead-depth", 1);
     eo.lookahead2 = a.integer("lookahead-p2", -1);
+    {
+        const std::string lw = a.str("lookahead-wrap", "off");
+        if (lw != "on" && lw != "off") die("--lookahead-wrap must be on or off");
+        eo.lookahead_wrap = lw == "on";
+        eo.lookahead_split = on_off(a, "lookahead-split", kDefaultLookaheadSplit);
+        eo.lookahead_skip = a.integer("lookahead-skip", kDefaultLookaheadSkip);
+        eo.emb_cache = a.integer("emb-cache", kDefaultEmbCache);
+        eo.host_trim = on_off(a, "host-trim", kDefaultHostTrim);
+        gpu::linear_tune.p12_l2pre = on_off(a, "l2-entry", kDefaultL2Entry);
+        if (eo.emb_cache < 0 || eo.emb_cache > 65536) die("--emb-cache must be in [0, 65536]");
+        if (eo.lookahead_skip < 0 || eo.lookahead_skip > 1) die("--lookahead-skip must be 0 or 1");
+    }
     if (eo.lookahead < 0) die("--lookahead must be >= 0");
     if (eo.vram_slots < 0) die("--gpu-experts must be >= 0");
     if (tier && !a.has("gpu-experts")) {
@@ -809,6 +870,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             s.thread_placement = tp == "on";
             s.n_experts = n_exp;
             s.cpu.reset(new CpuExperts(c, a.integer("threads", 0), s.thread_placement));
+            s.cpu->set_pool_tuning(eo.host_trim, on_off(a, "pool-tail", kDefaultPoolTail));
             if (eo.verbose && s.cpu->fast())
                 fprintf(stderr, "cpu experts (%s): %s\n", s.cpu->kernel_name(), s.cpu->placement().c_str());
         }
@@ -832,8 +894,19 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         to.prefetch_yield = a.has("pf-yield");
         to.prefetch_offload = !a.has("pf-no-offload");
         to.prefetch_arm = !a.has("pf-no-arm");
+        {
+            const std::string pp = a.str("pf-prio", "normal");
+            if (pp != "normal" && pp != "low") die("--pf-prio must be normal or low");
+            to.prefetch_low_prio = pp == "low";
+            const std::string mi = a.str("miss-io", kDefaultMissRing ? "ring" : "port");
+            if (mi != "ring" && mi != "port") die("--miss-io must be ring or port");
+            to.miss_ring = mi == "ring";
+            to.promote_stream = on_off(a, "promote-stream", kDefaultPromoteStream);
+            to.ram_classes = a.integer("ram-classes", kDefaultRamClasses);
+            if (to.ram_classes < 1 || to.ram_classes > 8) die("--ram-classes must be in [1, 8]");
+        }
         to.promote_ratio = (f32)a.num("promote-ratio", to.promote_ratio);
-        to.promote_margin = (f32)a.num("promote-margin", to.promote_margin);
+        to.promote_margin = (f32)a.num("promote-margin", kDefaultPromoteMargin);
         {
             const std::string dm = a.str("demote", kDefaultDemote);
             if (dm != "ram" && dm != "ssd") die("--demote must be ram or ssd");
@@ -844,6 +917,9 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             const std::string pb = a.str("place-by", kDefaultPlaceBy);
             if (pb != "conv" && pb != "uses") die("--place-by must be conv or uses");
             to.place_by_conv = pb == "conv";
+            const std::string eb = a.str("evict-by", kDefaultEvictBy);
+            if (eb != "heat" && eb != "use") die("--evict-by must be heat or use");
+            to.evict_by_use = eb == "use";
         }
         {
             const std::string fp = a.str("first-placement", "id");
@@ -920,6 +996,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         // lookahead gate (tprov.h): measured, the lookahead costs 3.6-4.4 % when nothing is loaded from the SSD
         const double la_min = a.num("lookahead-min", kDefaultLookaheadMin);
         if (la_min < 0) die("--lookahead-min must be >= 0");
+        tpo.promote_tail = on_off(a, "promote-tail", kDefaultPromoteTail);
         tpo.lookahead_off_loads = la_min;
         tpo.lookahead_on_loads = la_min > 0 ? la_min + 2.0 : 0.0;
         tpo.refill_per_token = a.integer("refill", tpo.refill_per_token);
@@ -932,8 +1009,14 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             if (hm == "legacy") tpo.heat_mode = IngestHeat::legacy;
             else if (hm == "exact") tpo.heat_mode = IngestHeat::exact;
             else if (hm == "mix") tpo.heat_mode = IngestHeat::mix;
-            else die("--ingest-heat must be legacy, exact or mix");
-            if (a.has("ingest-heat-alpha") && tpo.heat_mode != IngestHeat::mix) die("--ingest-heat-alpha applies to --ingest-heat mix only");
+            else if (hm == "auto") tpo.heat_mode = IngestHeat::automatic;
+            else die("--ingest-heat must be legacy, exact, mix or auto");
+            if (a.has("ingest-heat-alpha") && tpo.heat_mode != IngestHeat::mix && tpo.heat_mode != IngestHeat::automatic)
+                die("--ingest-heat-alpha applies to --ingest-heat mix or auto only");
+            // auto: mix after prompts of at least N tokens (default 16384), and after every prompt when the RAM arena is
+            // below kIngestHeatSmallArenaGib (mix measured positive there at 4K and 16K)
+            tpo.heat_auto_tokens = a.integer("ingest-heat-tokens", (double)to.ram_bytes < kIngestHeatSmallArenaGib * gib ? 0 : kDefaultIngestHeatTokens);
+            if (tpo.heat_auto_tokens < 0) die("--ingest-heat-tokens must be >= 0");
             tpo.heat_alpha = a.num("ingest-heat-alpha", kDefaultIngestHeatAlpha);
             if (!(tpo.heat_alpha >= 0.0 && tpo.heat_alpha <= 1.0)) die("--ingest-heat-alpha must be in [0, 1]");
             tpo.heat_snapshot = a.str("heat-snapshot", "");
@@ -1022,6 +1105,9 @@ struct GenStats {
 struct TokLog {
     std::vector<double> ms;
     std::vector<double> misses, loads;
+    // per token as well (p99 attribution, abbench): promotions issued, VRAM fills uploaded, ms waited for reads, ms in
+    // promote_async, speculative reads completed
+    std::vector<double> promos, fills, wait, promo_ms, pf;
     Tiers* tiers = nullptr;
 };
 
@@ -1188,7 +1274,9 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
     if (C.tiers) C.t1 = C.tiers->stats();
     C.c2 = C.c1;
     t.reset();
-    if (tl) { tl->ms.clear(); tl->misses.clear(); tl->loads.clear(); }
+    if (tl) { tl->ms.clear(); tl->misses.clear(); tl->loads.clear(); tl->promos.clear(); tl->fills.clear(); tl->wait.clear(); tl->promo_ms.clear(); tl->pf.clear(); }
+    Tiers::Stats tp0;
+    if (tl && tl->tiers) tp0 = tl->tiers->stats();
     double t_prev = 0;
     u64 m0 = 0, l0 = 0;
     auto counters = [&](u64* m, u64* l) {
@@ -1231,7 +1319,18 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
             counters(&m1, &l1);
             tl->misses.push_back((double)(m1 >= m0 ? m1 - m0 : m1));      // the counters may have been reset in between
             tl->loads.push_back((double)(l1 >= l0 ? l1 - l0 : l1));
-        }
+            if (tl->tiers) {
+                const Tiers::Stats s1 = tl->tiers->stats();
+                auto du = [](u64 b, u64 a) { return (double)(b >= a ? b - a : b); };
+                auto dd = [](double b, double a) { return b >= a ? b - a : b; };
+                tl->promos.push_back(du(s1.promotions, tp0.promotions));
+                tl->fills.push_back(du(s1.fills, tp0.fills));
+                tl->wait.push_back(dd(s1.ms_wait, tp0.ms_wait));
+                tl->promo_ms.push_back(dd(s1.ms_promo, tp0.ms_promo));
+                tl->pf.push_back(du(s1.pf_reads, tp0.pf_reads));
+                tp0 = s1;
+            }
+        } else if (tl && tl->tiers) tp0 = tl->tiers->stats();
         t_prev = g.t_gen;
         *unfed = tok;
         on_token(tok);
@@ -1598,7 +1697,8 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     cf.str("ingest_budget", g_ing.io.io_graded ? "graded" : "fixed");
     cf.str("ingest_io", strf("%d,%d,%d", g_ing.io.io_inflight, g_ing.io.io_buffers, g_ing.io.io_run_records));
     if (tier) {
-        cf.str("ingest_heat", s.tpo.heat_mode == IngestHeat::legacy ? "legacy" : s.tpo.heat_mode == IngestHeat::exact ? "exact" : "mix");
+        cf.str("ingest_heat", s.tpo.heat_mode == IngestHeat::legacy ? "legacy" : s.tpo.heat_mode == IngestHeat::exact ? "exact"
+                              : s.tpo.heat_mode == IngestHeat::mix ? "mix" : "auto");
         cf.num("ingest_heat_alpha", s.tpo.heat_alpha);
     }
     cf.str("effort", r.effort);
@@ -2416,7 +2516,9 @@ struct AbRun {
 };
 const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "draft-head", "draft-fault", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
-                                  "threads", "thread-placement"};
+                                  "threads", "thread-placement", "lookahead-wrap", "pf-prio", "lookahead-skip", "lookahead-split",
+                                  "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "pf-inflight", "pf-queue", "emb-cache",
+                                  "evict-by", "host-trim", "pool-tail", "l2-entry"};
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && isspace((unsigned char)s[a])) a++;
@@ -2555,6 +2657,7 @@ static int cmd_abbench(const Args& a_in) {
     const DraftFault df0 = g_draft_fault;
     const f32 pr0 = T.promote_ratio(), pm0 = T.promote_margin();
     const bool dk0 = T.demote_keep();
+    const bool lp0 = a.str("pf-prio", "normal") == "low";
     const int thr_req0 = a.integer("threads", 0);
     const bool tp0 = s.thread_placement;
     int thr_req_now = thr_req0;
@@ -2614,6 +2717,35 @@ static int cmd_abbench(const Args& a_in) {
             E.set_lookahead(la_on0);
             if (la_p0 > 0) E.set_lookahead_p(la_p0);
         }
+        E.set_lookahead_wrap(onoff("lookahead-wrap", eo0.lookahead_wrap));
+        E.set_lookahead_split(onoff("lookahead-split", eo0.lookahead_split));
+        E.set_lookahead_skip(c.integer("lookahead-skip", eo0.lookahead_skip));
+        E.set_emb_cache(c.integer("emb-cache", eo0.emb_cache));
+        E.set_host_trim(onoff("host-trim", eo0.host_trim));
+        s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), onoff("pool-tail", on_off(a, "pool-tail", kDefaultPoolTail)));
+        gpu::linear_tune.p12_l2pre = onoff("l2-entry", on_off(a, "l2-entry", kDefaultL2Entry));
+        {
+            const std::string v = c.str("evict-by", s.to.evict_by_use ? "use" : "heat");
+            if (v != "heat" && v != "use") die("--configs: --evict-by must be heat or use");
+            T.set_evict_by_use(v == "use");
+        }
+        E.set_lookahead_depth(c.integer("lookahead-depth", eo0.lookahead_depth));
+        {
+            const std::string v = c.str("miss-io", s.to.miss_ring ? "ring" : "port");
+            if (v != "ring" && v != "port") die("--configs: --miss-io must be ring or port");
+            T.set_miss_ring(v == "ring");
+            T.set_prefetch_limits(c.integer("pf-inflight", s.to.prefetch_inflight), c.integer("pf-queue", s.to.prefetch_queue));
+        }
+        T.set_promote_stream(onoff("promote-stream", s.to.promote_stream));
+        {
+            bool lp = lp0;
+            if (c.has("pf-prio")) {
+                const std::string v = c.str("pf-prio");
+                if (v != "normal" && v != "low") die("--configs: --pf-prio must be normal or low");
+                lp = v == "low";
+            }
+            T.set_prefetch_low_prio(lp);
+        }
         TierProviderOptions o = tpo0;
         if (c.has("lookahead-min")) {
             const double x = c.num("lookahead-min", 0);
@@ -2621,6 +2753,7 @@ static int cmd_abbench(const Args& a_in) {
             o.lookahead_off_loads = x;
             o.lookahead_on_loads = x > 0 ? x + 2.0 : 0.0;
         }
+        o.promote_tail = onoff("promote-tail", tpo0.promote_tail);
         if (c.has("rebalance")) { o.rebalance_moves = c.integer("rebalance", 0); o.rebalance_moves_starved = 0; }
         if (c.has("rebalance-starved")) o.rebalance_moves_starved = c.integer("rebalance-starved", 0);
         if (c.has("starved-loads")) o.rebalance_starved_loads = c.num("starved-loads", 20);
@@ -2728,6 +2861,27 @@ static int cmd_abbench(const Args& a_in) {
             r.lat_p50 = v[v.size() / 2];
             r.lat_p99 = v[std::min(v.size() - 1, (size_t)((double)v.size() * 0.99))];
             r.lat_max = v.back();
+            // p99 attribution: the slowest 1 % of the tokens (at least 3) against all tokens of the run
+            if (tl.promos.size() == tl.ms.size() && tl.ms.size() >= 50) {
+                std::vector<size_t> ix(tl.ms.size());
+                for (size_t i = 0; i < ix.size(); i++) ix[i] = i;
+                std::sort(ix.begin(), ix.end(), [&](size_t x, size_t y) { return tl.ms[x] > tl.ms[y]; });
+                const size_t ns = std::max<size_t>(3, ix.size() / 100);
+                auto mean = [&](const std::vector<double>& f, bool slow) {
+                    double sum = 0;
+                    const size_t n = slow ? ns : f.size();
+                    for (size_t i = 0; i < n; i++) sum += f[slow ? ix[i] : i];
+                    return n ? sum / (double)n : 0.0;
+                };
+                fprintf(stderr, "abbench p99: %s/%s slowest %zu tokens vs all %zu: ms %.2f/%.2f, misses %.2f/%.2f, loads %.2f/%.2f, promotions %.2f/%.2f, "
+                                "fills %.2f/%.2f, read wait ms %.2f/%.2f, promote_async ms %.2f/%.2f, speculative reads %.2f/%.2f; slow token indices",
+                        cfgs[(size_t)ci].name.c_str(), cv.name.c_str(), ns, tl.ms.size(), mean(tl.ms, true), mean(tl.ms, false), mean(tl.misses, true),
+                        mean(tl.misses, false), mean(tl.loads, true), mean(tl.loads, false), mean(tl.promos, true), mean(tl.promos, false),
+                        mean(tl.fills, true), mean(tl.fills, false), mean(tl.wait, true), mean(tl.wait, false), mean(tl.promo_ms, true),
+                        mean(tl.promo_ms, false), mean(tl.pf, true), mean(tl.pf, false));
+                for (size_t i = 0; i < ns; i++) fprintf(stderr, " %zu", ix[i]);
+                fprintf(stderr, "\n");
+            }
         }
     };
 
