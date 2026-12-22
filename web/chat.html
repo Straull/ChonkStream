@@ -1337,6 +1337,29 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 .att-ctl select, .att-ctl button { font-size: 11px; padding: 1px 4px; }
 .pill.bundle { font-size: 10.5px; }
 .sb-new #btn-library { margin-top: 6px; }
+/* jobs and recorded runs */
+.h-title { min-width: 0; overflow: hidden; }       /* a full header cuts the Vision mark, it does not run under the controls */
+#btn-runs.warn { color: var(--warn); border-color: var(--warn); }
+.rn-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.rn-tabs .btn[aria-selected="true"] { border-color: var(--acc); color: var(--acc); font-weight: 600; }
+#rn-new { display: flex; flex-direction: column; gap: 8px; }
+#rn-new[hidden] { display: none; }
+#rn-body { display: flex; flex-direction: column; gap: 6px; }
+#rn-body > .btn { align-self: flex-start; }
+.rn-row { border: 1px solid var(--bd); border-radius: 9px; padding: 8px 11px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.rn-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.rn-top .spacer { flex: 1; }
+.rn-top b { overflow-wrap: anywhere; }
+.rn-q { border: 1px solid var(--warn); border-radius: 8px; padding: 8px 11px; display: flex; flex-direction: column; gap: 6px; }
+.pill.rn-waiting, .pill.rn-stopped, .pill.rn-paused { color: var(--warn); border-color: var(--warn); }
+.pill.rn-running, .pill.rn-queued { color: var(--acc); border-color: var(--acc); }
+.pill.rn-done { color: var(--ok); border-color: var(--ok); }
+.pill.rn-failed { color: var(--err); border-color: var(--err); }
+.rn-msg { border-left: 3px solid var(--bd2); padding: 2px 0 2px 10px; font-size: 12.5px; min-width: 0; }
+.rn-msg pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; margin: 2px 0 0; max-height: 300px; overflow: auto; }
+.rn-q textarea { width: 100%; font-family: var(--mono); font-size: 12px; }
+.jn-tool { display: grid; grid-template-columns: minmax(120px, 1fr) auto auto 2fr; gap: 4px 12px; align-items: center; font-size: 12.5px; padding: 3px 0; border-bottom: 1px solid var(--bd); }
+.jn-tool input[type="text"] { min-width: 0; width: 100%; font-size: 12px; }
 .tel-item[hidden], .sb-new button[hidden], .h-controls button[hidden] .field[hidden], .field-row[hidden], .modal-body div[hidden] { display: none; }
 </style>
 </head>
@@ -1402,6 +1425,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
         </select>
         <button class="btn" id="btn-rpane" aria-pressed="false" aria-controls="rpane" title="Show the reasoning in a side pane, live while the model thinks">Reasoning</button>
         <button class="btn" id="btn-tools" hidden aria-pressed="false" title="Tools, web access and MCP: settings and approvals">Tools</button>
+        <button class="btn" id="btn-runs" hidden title="Jobs that run without this page, recorded runs, replay">Runs <span id="rn-mini"></span></button>
         <button class="btn" id="btn-engine" title="Engine status: build, GPU temperature and power, game mode, queue">Engine <span id="eng-mini"></span></button>
         <button class="icon" id="btn-keys" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
         <button class="icon" id="btn-settings" title="Settings" aria-label="Settings">&#9881;</button>
@@ -2083,6 +2107,46 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
       <div id="eng-queue"></div>
     </div>
     <div class="modal-foot"><div class="spacer"></div><button class="btn" id="eng-done">Close</button></div>
+  </div>
+</div>
+
+<!-- Jobs and recorded runs -->
+<div class="modal" id="runs-modal" role="dialog" aria-modal="true" aria-labelledby="rn-title">
+  <div class="modal-card" style="width:820px;">
+    <div class="modal-head">
+      <span id="rn-title">Jobs and recorded runs</span>
+      <button class="icon" id="rn-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body" id="rn-scroll">
+      <div class="rn-tabs" role="tablist" aria-label="Jobs and recorded runs">
+        <button class="btn" role="tab" id="rn-t-jobs">Jobs</button>
+        <button class="btn" role="tab" id="rn-t-new">New job</button>
+        <button class="btn" role="tab" id="rn-t-rec">Recorded runs</button>
+      </div>
+      <div id="rn-new" hidden>
+        <span class="hint-txt">A job works without this page, also after a restart of the server, and gives way to your chats. What you did not allow here waits for your answer.</span>
+        <div class="field"><label for="jn-title">Title (optional)</label><input type="text" id="jn-title" maxlength="200" autocomplete="off"></div>
+        <div class="field"><label for="jn-prompt">Task</label><textarea id="jn-prompt" rows="5"></textarea></div>
+        <label class="tl-w"><input type="checkbox" id="jn-batch"> One job per line (batch)</label>
+        <h4 class="tl-h">Tools</h4>
+        <span class="hint-txt">Offered: the model may ask for the tool. Without asking: this job may use it while you are away. Programs and MCP tools always wait for you, and so does a site once the job has read a file.</span>
+        <div id="jn-tools"></div>
+        <h4 class="tl-h">When it may work</h4>
+        <div class="fl-opts">
+          <label>Hours <input type="text" id="jn-hours" placeholder="22:00-07:00" size="11" autocomplete="off"></label>
+          <label>After <input id="jn-idle" type="number" min="0" max="1440" value="0" style="width:64px"> min without keyboard and mouse</label>
+          <label><input type="checkbox" id="jn-game" checked> Not while a full-screen program or the game mode is on</label>
+        </div>
+        <h4 class="tl-h">Limits</h4>
+        <div class="fl-opts">
+          <label>Steps <input id="jn-steps" type="number" min="1" max="1000" value="30" style="width:72px"></label>
+          <label>Minutes of work (0 = none) <input id="jn-minutes" type="number" min="0" value="120" style="width:80px"></label>
+        </div>
+        <div><button class="primary" id="jn-go">Start the job</button> <span class="hint-txt" id="jn-status" role="status"></span></div>
+      </div>
+      <div id="rn-body"></div>
+    </div>
+    <div class="modal-foot"><span class="hint-txt" id="rn-note"></span><div class="spacer"></div><button class="btn" id="rn-done">Close</button></div>
   </div>
 </div>
 
@@ -5315,7 +5379,116 @@ const I18N = { fr: {
   "Tab and Shift+Tab move between controls; Enter or Space activates them.": "Tab et Maj+Tab passent d'une commande à l'autre ; Entrée ou Espace les activent.",
   "Open the prompt library (also /prompts)": "Ouvrir la bibliothèque de prompts (aussi /prompts)", "Prompt library (/prompts)": "Bibliothèque de prompts (/prompts)",
   "Keyboard shortcuts (?)": "Raccourcis clavier (?)", "Reasoning (thinking budget reached)": "Raisonnement (budget de réflexion atteint)", "now": "à l'instant", "Message": "Message", "Commands": "Commandes",
-  "The language changes when the page is reloaded.": "La langue change au prochain chargement de la page.", "Search all": "Tout chercher", "math (TeX)": "maths (TeX)", "code": "code"
+  "The language changes when the page is reloaded.": "La langue change au prochain chargement de la page.", "Search all": "Tout chercher", "math (TeX)": "maths (TeX)", "code": "code",
+  "Jobs and recorded runs": "Tâches et exécutions enregistrées",
+  "Jobs": "Tâches",
+  "New job": "Nouvelle tâche",
+  "Recorded runs": "Exécutions enregistrées",
+  "Runs": "Tâches",
+  "Jobs that run without this page, recorded runs, replay": "Tâches qui tournent sans cette page, exécutions enregistrées, rejeu",
+  "A job works without this page, also after a restart of the server, and gives way to your chats. What you did not allow here waits for your answer.": "Une tâche travaille sans cette page, aussi après un redémarrage du serveur, et laisse passer vos discussions. Ce que vous n'avez pas autorisé ici attend votre réponse.",
+  "Title (optional)": "Titre (facultatif)",
+  "Task": "Tâche",
+  "One job per line (batch)": "Une tâche par ligne (lot)",
+  "Offered: the model may ask for the tool. Without asking: this job may use it while you are away. Programs and MCP tools always wait for you, and so does a site once the job has read a file.": "Proposé : le modèle peut demander l'outil. Sans demander : cette tâche peut l'utiliser en votre absence. Les programmes et les outils MCP vous attendent toujours, et un site aussi dès que la tâche a lu un fichier.",
+  "offered": "proposé",
+  "without asking": "sans demander",
+  "always waits for you": "vous attend toujours",
+  "only this site: example.org": "seulement ce site : example.org",
+  "only below: folder/sub-folder (new files)": "seulement sous : dossier/sous-dossier (nouveaux fichiers)",
+  "When it may work": "Quand elle peut travailler",
+  "Hours": "Heures",
+  "After": "Après",
+  "min without keyboard and mouse": "min sans clavier ni souris",
+  "Not while a full-screen program or the game mode is on": "Pas pendant un programme en plein écran ou le mode jeu",
+  "Limits": "Limites",
+  "Steps": "Étapes",
+  "Minutes of work (0 = none)": "Minutes de travail (0 = sans limite)",
+  "Start the job": "Lancer la tâche",
+  "Write the task first.": "Écrivez d'abord la tâche.",
+  "Give the site that web_fetch may read without asking.": "Indiquez le site que web_fetch peut lire sans demander.",
+  "Give the folder in which fs_write may make files without asking.": "Indiquez le dossier où fs_write peut créer des fichiers sans demander.",
+  "No tool is enabled: the job only writes an answer.": "Aucun outil n'est activé : la tâche écrit seulement une réponse.",
+  "Not started: ": "Non lancée : ",
+  "Not done: ": "Non effectué : ",
+  "Could not be read: ": "Lecture impossible : ",
+  "queued": "en file",
+  "running": "en cours",
+  "waiting": "attend",
+  "paused": "en pause",
+  "stopped": "arrêtée",
+  "done": "terminée",
+  "failed": "échouée",
+  "cancelled": "annulée",
+  "steps": "étapes",
+  "step": "étape",
+  "generated": "généré",
+  "read": "lu",
+  "Pause": "Pause",
+  "Go on": "Reprendre",
+  "Continue this job; a job at its limit gets more": "Continuer cette tâche ; une tâche à sa limite en reçoit davantage",
+  "Cancel this job?": "Annuler cette tâche ?",
+  "The job waits for your answer": "La tâche attend votre réponse",
+  "Allow for this job": "Autoriser pour cette tâche",
+  "Back": "Retour",
+  "No job yet. A job is a task that runs without this page.": "Aucune tâche pour l'instant. Une tâche tourne sans cette page.",
+  "Model": "Modèle",
+  "Tool result": "Résultat d'outil",
+  "characters": "caractères",
+  "Shortened here; the file has all of it.": "Raccourci ici ; le fichier contient tout.",
+  "Recorded run": "Exécution enregistrée",
+  "Open as a chat": "Ouvrir comme discussion",
+  "Copy this conversation into a new chat": "Copier cette conversation dans une nouvelle discussion",
+  "Wait for the running answer first.": "Attendez d'abord la fin de la réponse en cours.",
+  "Allowed without asking: ": "Autorisé sans demander : ",
+  "by you": "par vous",
+  "Replay": "Rejouer",
+  "tokens": "jetons",
+  "The tokens differ at step ": "Les jetons diffèrent à l'étape ",
+  ", token ": ", jeton ",
+  "Identical tokens in every step replayed": "Jetons identiques à chaque étape rejouée",
+  "Step ": "Étape ",
+  " not replayed: ": " non rejouée : ",
+  "recorded: ": "enregistré : ",
+  "now: ": "maintenant : ",
+  "No step could be compared.": "Aucune étape n'a pu être comparée.",
+  "The run was recorded with another build or model: different tokens are possible.": "L'exécution vient d'une autre version ou d'un autre modèle : des jetons différents sont possibles.",
+  "Kept on this computer only, in clear text: ": "Gardées sur cet ordinateur seulement, en clair : ",
+  "Recording is off (--record off).": "L'enregistrement est coupé (--record off).",
+  "No recorded run. A chat with tools and every job is recorded.": "Aucune exécution enregistrée. Chaque discussion avec outils et chaque tâche est enregistrée.",
+  "Delete all recorded runs": "Supprimer toutes les exécutions",
+  "Delete all recorded runs? This cannot be undone.": "Supprimer toutes les exécutions enregistrées ? C'est définitif.",
+  "Delete this recorded run?": "Supprimer cette exécution enregistrée ?",
+  "chat": "discussion",
+  "job": "tâche",
+  "fork": "copie",
+  "Generate every step again from the recorded prompts and compare the tokens; no tool is called": "Générer de nouveau chaque étape depuis les prompts enregistrés et comparer les jetons ; aucun outil n'est appelé",
+  "Fork of ": "Copie de ",
+  "seed": "graine",
+  "Fork here": "Bifurquer ici",
+  "Run again from this step, with an edited message or tool result": "Reprendre depuis cette étape, avec un message ou un résultat d'outil modifié",
+  "asked": "question posée",
+  "no question needed": "sans question",
+  "allowed for the job": "autorisé pour la tâche",
+  "recorded result": "résultat enregistré",
+  "allowed once": "autorisé une fois",
+  "always allowed": "toujours autorisé",
+  "denied": "refusé",
+  "error": "erreur",
+  "Cannot be replayed: ": "Ne peut pas être rejouée : ",
+  "the answer was stopped before its end": "la réponse a été arrêtée avant sa fin",
+  "the prompt has images, and their contents are not recorded": "le prompt contient des images, dont le contenu n'est pas enregistré",
+  "Fork: change one message, then the model goes on from here": "Bifurquer : modifiez un message, puis le modèle continue d'ici",
+  "Message to change": "Message à modifier",
+  "New text": "Nouveau texte",
+  "Run the fork": "Lancer la copie",
+  "It becomes a job. Recorded results answer the same calls again; any other call waits for you. The seeds are the recorded ones.": "Elle devient une tâche. Les résultats enregistrés répondent aux mêmes appels ; tout autre appel vous attend. Les graines sont celles de l'enregistrement.",
+  "another request has the engine": "une autre requête occupe le moteur",
+  "it gave way to a request of a client; the step is done again": "elle a laissé passer une requête ; l'étape est refaite",
+  "a full-screen program or the game mode is on": "un programme en plein écran ou le mode jeu est actif",
+  "the answer reached max_tokens": "la réponse a atteint sa limite de longueur",
+  "The server stopped while this call was running. It may already have been done, in whole or in part. Yes runs it again.": "Le serveur s'est arrêté pendant cet appel. Il a peut-être déjà été fait, en tout ou en partie. Oui le relance.",
+  "Start a job that runs without this page": "Lancer une tâche qui tourne sans cette page"
 } };
 const I18N_RX = { fr: [
   [/^(?:([\d,\u202f ]+) reused · )?([\d,\u202f ]+) to read(?: · about (.+))?$/, (_, r, n, t2) => (r ? r + " réutilisés · " : "") + n + " à lire" + (t2 ? " · environ " + t2 : "")],
@@ -5328,6 +5501,10 @@ const I18N_RX = { fr: [
   [/^Fork: (.*)$/, "Copie : $1"], [/^Open (.*)$/, "Ouvrir $1"], [/^Rename (.*)$/, "Renommer $1"], [/^Delete (.*)$/, "Supprimer $1"],
   [/^Remove (.*)$/, "Retirer $1"], [/^Preview (.*)$/, "Aperçu $1"], [/^Enlarge image (.*)$/, "Agrandir l'image $1"],
   [/^Chat (.*)$/, "Discussion $1"], [/^File (.*)$/, "Fichier $1"], [/^Variables: (.*)$/, "Variables : $1"],
+  [/^outside its hours \((.*)\)$/, "hors de ses heures ($1)"],
+  [/^the PC is in use \(it waits for (\d+) min without keyboard and mouse\)$/, "le PC est utilisé (elle attend $1 min sans clavier ni souris)"],
+  [/^your answer is needed for the tool (.+)$/, "votre réponse est nécessaire pour l'outil $1"], [/^the limit of (\d+) steps is reached$/, "la limite de $1 étapes est atteinte"],
+  [/^the limit of (\d+) minutes of work is reached$/, "la limite de $1 minutes de travail est atteinte"],
   [/^The command \/(.+) is already used\.$/, "La commande /$1 est déjà utilisée."],
   [/^Delete the prompt "(.*)"\?$/, "Supprimer le prompt « $1 » ?"],
   [/^Could not save the prompt: (.*)$/, "Impossible d'enregistrer le prompt : $1"],
@@ -7130,6 +7307,7 @@ function engUpdate(j) {
   $("btn-library").hidden = !j.features || !j.features.sessions;
   $("btn-tools").hidden = !toolsAvailable();
   retrSyncBtn();
+  rnSync(j);
   $("btn-tools").setAttribute("aria-pressed", state.toolsOn && toolsAvailable() ? "true" : "false");
   if ($("eng-modal").classList.contains("show")) engFill();
 }
@@ -7458,7 +7636,7 @@ $("pdf-cancel").onclick = pdfClose;
     else if (e.key === "ArrowUp" && bs.length) { e.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); }
   });
 }
-for (const id of ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal"]) $(id).addEventListener("click", e => { if (e.target === $(id)) closeModal(id); });
+for (const id of ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "runs-modal"]) $(id).addEventListener("click", e => { if (e.target === $(id)) closeModal(id); });
 SLASH_BUILTINS.push(
   { cmd: "folder", desc: "Load a folder or files with a token budget", run: () => openFolderLoader("attach") },
   { cmd: "library", desc: "Open the library of read documents", run: () => openShelf() },
@@ -7570,7 +7748,313 @@ $("rt-close").onclick = $("rt-cancel").onclick = () => closeModal("retr-modal");
 $("rt-build").onclick = () => retrBuild();
 $("rt-use").onchange = () => { state.retrUse = $("rt-use").value; lsWrite("nc.retr", state.retrUse); retrSyncBtn(); };
 $("retr-modal").addEventListener("click", e => { if (e.target === $("retr-modal")) closeModal("retr-modal"); });
-const STAGE4_MODALS = ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "pdf-modal", "apr-modal", "crop-modal", "retr-modal"];
+// ================================================================== Jobs, recorded runs, replay, fork (docs/next/runs.md)
+// Texts of the model and of the tools are shown as plain text, never as markup.
+const RN_ADVANCE = ["fs_list", "fs_read", "fs_search", "retrieval_search", "calculator", "fs_write", "web_fetch", "web_search"];
+const RN_ROLE = { system: "System", user: "You", assistant: "Model", tool: "Tool result" };
+const RN_BY = { policy: "no question needed", job_grant: "allowed for the job", recorded: "recorded result", user_allow_once: "allowed once",
+                user_allow_always: "always allowed", user_deny: "denied" };
+state.rn = { tab: "jobs", job: "", run: "", runData: null, key: "", timer: 0, edit: false };
+function rnSync(j) {
+  const k = j.jobs || {}, n = (k.running || 0) + (k.queued || 0);
+  $("btn-runs").hidden = !(j.features && j.features.runs);
+  $("btn-runs").classList.toggle("warn", k.waiting > 0);
+  $("rn-mini").textContent = k.waiting > 0 ? "· " + k.waiting + " ?" : n > 0 ? "· " + n : "";
+}
+function openRuns(tab) {
+  openModalEl("runs-modal", "rn-close");
+  rnTab(tab || (state.rn.tab === "new" ? "jobs" : state.rn.tab));
+  clearInterval(state.rn.timer);
+  state.rn.timer = setInterval(() => {
+    if (!$("runs-modal").classList.contains("show")) { clearInterval(state.rn.timer); return; }
+    rnRender(false);
+  }, 1500);
+}
+function rnTab(tab) {
+  Object.assign(state.rn, { tab, job: "", run: "", runData: null, key: "", edit: false });
+  for (const x of ["jobs", "new", "rec"]) $("rn-t-" + x).setAttribute("aria-selected", x === tab ? "true" : "false");
+  $("rn-new").hidden = tab !== "new";
+  $("rn-body").textContent = "";
+  $("rn-note").textContent = "";
+  if (tab === "new") rnNewTools(); else rnRender(true);
+}
+function rnGo(o) { Object.assign(state.rn, { key: "", edit: false }, o); $("rn-scroll").scrollTop = 0; rnRender(true); }
+async function rnAct(fn) {
+  try { await fn(); } catch (e) { alert(t("Not done: ") + e.message); }
+  state.rn.key = "";
+  rnRender(true);
+  pollHealth();
+}
+async function rnRender(force) {
+  const r = state.rn, box = $("rn-body"), at = r.tab + r.job + r.run;
+  if (r.tab === "new" || r.edit) return;
+  let data, rp = null;
+  try {
+    if (r.tab === "jobs") data = await apiReq("GET", "/api/jobs" + (r.job ? "/" + r.job : ""));
+    else {
+      data = r.run && r.runData && !force ? r.runData : await apiReq("GET", "/api/runs" + (r.run ? "/" + r.run : ""));
+      rp = await apiReq("GET", "/api/replay");
+    }
+  } catch (e) { box.textContent = ""; r.key = ""; box.appendChild(el("div", "msg-note bad", t("Could not be read: ") + e.message)); return; }
+  if (at !== r.tab + r.job + r.run || r.edit) return;           // another view was opened meanwhile
+  if (r.run) r.runData = data;
+  const key = JSON.stringify([at, r.run ? 0 : data, rp]);
+  if (key === r.key) return;
+  const open = new Set(Array.from(box.querySelectorAll("details[open]")).map(d => d.dataset.k)), top = $("rn-scroll").scrollTop;
+  r.key = key;
+  box.textContent = "";
+  if (r.tab === "jobs") { if (r.job) rnJobView(box, data); else rnJobList(box, data.data || []); }
+  else if (r.run) rnRunView(box, data, rp);
+  else rnRunList(box, data);
+  for (const d of box.querySelectorAll("details")) if (d.dataset.k && open.has(d.dataset.k)) d.open = true;
+  $("rn-scroll").scrollTop = top;
+}
+// ---- jobs
+function rnTimes(j) {
+  const p = [t("steps") + " " + j.steps + "/" + j.limits.steps];
+  if (j.active_ms > 999) p.push(fmtSec(j.active_ms / 1000));
+  if (j.window.hours) p.push(j.window.hours);
+  if (j.busy && j.progress.prompt) p.push(j.progress.generated ? t("generated") + " " + fmtInt(j.progress.generated) : t("read") + " " + fmtInt(j.progress.read) + "/" + fmtInt(j.progress.prompt));
+  return p.join(" · ");
+}
+function rnJobButtons(row, j) {
+  const post = a => rnAct(() => apiReq("POST", "/api/jobs/" + j.id + "/" + a, {}));
+  if (j.state === "queued" || j.state === "running") row.appendChild(btn("Pause", () => post("pause"), "", "btn"));
+  if (["paused", "stopped", "failed"].includes(j.state)) row.appendChild(btn("Go on", () => post("resume"), "Continue this job; a job at its limit gets more", "btn"));
+  if (["done", "failed", "cancelled"].includes(j.state)) row.appendChild(btn("Remove", () => rnAct(async () => { await apiReq("DELETE", "/api/jobs/" + j.id); state.rn.job = ""; }), "", "btn danger"));
+  else row.appendChild(btn("Cancel", () => { if (confirm(t("Cancel this job?"))) post("cancel"); }, "", "btn danger"));
+}
+function rnQuestion(j) {
+  const q = j.question, box = el("div", "rn-q"), row = el("div", "rn-top");
+  box.appendChild(el("b", "", "The job waits for your answer"));
+  box.appendChild(el("span", "no-i18n", (q.tool || "?") + " · " + (q.risk || "")));
+  for (const w of q.warnings || []) box.appendChild(el("div", "msg-note bad no-i18n", t(String(w))));
+  if (q.untrusted) box.appendChild(untrustedCardEl(q.untrusted));
+  box.appendChild(el("pre", "apr-summary", q.summary || ""));
+  const ans = d => rnAct(() => apiReq("POST", "/api/jobs/" + j.id + "/decide", { call_id: q.call_id, card: q.card, decision: d }));
+  row.appendChild(btn("Deny", () => ans("deny"), "", "btn"));
+  row.appendChild(btn("Allow once", () => ans("allow_once"), "", q.tier === "strict" ? "btn" : "primary"));
+  if (q.risk === "read") row.appendChild(btn("Allow for this job", () => ans("allow_job"), "", "btn"));
+  box.appendChild(row);
+  return box;
+}
+function rnJobRow(j) {
+  const row = el("div", "rn-row"), top = el("div", "rn-top"), why = j.reason || j.blocked;
+  top.appendChild(el("span", "pill rn-" + j.state, t(j.state)));
+  top.appendChild(el("b", "no-i18n", j.title || j.id));
+  top.appendChild(el("span", "spacer"));
+  row.appendChild(top);
+  row.appendChild(el("span", "hint-txt no-i18n", rnTimes(j)));
+  if (why) row.appendChild(el("span", "hint-txt", why));
+  return { row, top };
+}
+function rnJobList(box, list) {
+  if (!list.length) box.appendChild(el("div", "hint-txt", "No job yet. A job is a task that runs without this page."));
+  for (const j of list.slice().reverse()) {
+    const { row, top } = rnJobRow(j);
+    top.appendChild(btn("Open", () => rnGo({ job: j.id }), "", "btn"));
+    rnJobButtons(top, j);
+    if (j.question) row.appendChild(rnQuestion(j));
+    box.appendChild(row);
+  }
+}
+function rnMsg(m, k) {
+  const box = el("div", "rn-msg"), text = typeof m.content === "string" ? m.content : JSON.stringify(m.content === undefined ? "" : m.content);
+  const more = (key, label, node) => { const d = el("details"); d.dataset.k = key + k; d.appendChild(el("summary", "no-i18n", label)); d.appendChild(node); box.appendChild(d); };
+  box.appendChild(el("b", "no-i18n", t(RN_ROLE[m.role] || m.role) + (m.name ? ": " + m.name : "")));
+  if (m.reasoning_content) more("r", t("Reasoning"), el("pre", "", m.reasoning_content));
+  if (m.role === "tool") more("t", fmtInt(text.length) + " " + t("characters"), untrustedTextEl(text));
+  else if (text) box.appendChild(el("pre", "", text));
+  if (m.truncated) box.appendChild(el("div", "hint-txt", "Shortened here; the file has all of it."));
+  if (m.tool_calls && m.tool_calls.length) box.appendChild(toolCallsEl(m.tool_calls));
+  return box;
+}
+function rnJobView(box, j) {
+  box.appendChild(btn("Back", () => rnGo({ job: "" }), "", "btn"));
+  const { row, top } = rnJobRow(j);
+  if (j.run) top.appendChild(btn("Recorded run", () => { rnTab("rec"); rnGo({ run: j.run }); }, "", "btn"));
+  top.appendChild(btn("Open as a chat", () => rnToChat(j), "Copy this conversation into a new chat", "btn"));
+  rnJobButtons(top, j);
+  if (j.allow.length) row.appendChild(el("span", "hint-txt no-i18n", t("Allowed without asking: ") + j.allow.map(g => g.tool + (g.host ? " " + g.host : "") + (g.path ? " " + g.path : "")).join(", ")));
+  for (const n of j.notes) row.appendChild(el("span", "hint-txt", n));
+  if (j.question) row.appendChild(rnQuestion(j));
+  box.appendChild(row);
+  j.messages.forEach((m, k) => box.appendChild(rnMsg(m, k)));
+}
+async function rnToChat(j) {
+  if (state.ctl) { alert(t("Wait for the running answer first.")); return; }
+  await startNewChat();
+  const c = state.activeConv;
+  c.title = j.title || "Job";
+  let parent = null;
+  for (const m of j.messages) {
+    if (m.role === "system") { c.system_prompt = m.content; continue; }
+    const n = { id: uid("n"), role: m.role, content: m.content || "", created: Date.now() };
+    if (m.reasoning_content) n.reasoning = m.reasoning_content;
+    if (m.tool_calls) n.tool_calls = m.tool_calls;
+    if (m.role === "tool") Object.assign(n, { tool_call_id: m.tool_call_id || "", name: m.name || "", untrusted: [{ kind: "tool", source: "job, tool " + (m.name || "?") }] });
+    parent = addNode(c, n, parent).id;
+  }
+  await persistConv(c);
+  closeModal("runs-modal");
+  renderChat({ bottom: true });
+}
+// ---- the form
+async function rnNewTools() {
+  const box = $("jn-tools"), keep = lsRead("nc.job", null);
+  $("jn-status").textContent = "";
+  if (keep) {
+    $("jn-hours").value = keep.hours || ""; $("jn-idle").value = keep.idle || 0; $("jn-game").checked = keep.game !== false;
+    $("jn-steps").value = keep.steps || 30; $("jn-minutes").value = keep.minutes ?? 120;
+  }
+  const defs = await loadToolDefs(true);
+  box.textContent = "";
+  if (!defs.length) { box.appendChild(el("div", "hint-txt", "No tool is enabled: the job only writes an answer.")); return; }
+  for (const d of defs) {
+    const name = d.function.name, pure = name === "calculator", adv = RN_ADVANCE.includes(name), row = el("div", "jn-tool");
+    const check = (cls, text) => { const l = el("label", "tl-w"), i = el("input", cls); i.type = "checkbox"; l.appendChild(i); l.appendChild(el("span", "", text)); row.appendChild(l); return i; };
+    row.dataset.tool = name;
+    row.appendChild(el("span", "no-i18n", name));
+    const o = check("jn-o", "offered"), g = check("jn-g", "without asking");
+    g.disabled = !adv || pure;
+    g.checked = pure;
+    g.onchange = () => { if (g.checked) o.checked = true; };
+    if (name === "web_fetch" || name === "fs_write") {
+      const x = el("input", "jn-x");
+      x.type = "text";
+      x.placeholder = t(name === "web_fetch" ? "only this site: example.org" : "only below: folder/sub-folder (new files)");
+      x.setAttribute("aria-label", x.placeholder);
+      x.oninput = () => { if (x.value.trim()) g.checked = o.checked = true; };
+      row.appendChild(x);
+    } else row.appendChild(el("span", "hint-txt", adv ? "" : "always waits for you"));
+    box.appendChild(row);
+  }
+}
+async function rnCreate() {
+  const text = $("jn-prompt").value, st = $("jn-status"), s = samplerFromFields();
+  const list = $("jn-batch").checked ? lines(text) : [text.trim()].filter(Boolean);
+  if (!list.length) { st.textContent = "Write the task first."; $("jn-prompt").focus(); return; }
+  const tools = [], allow = [];
+  for (const r of document.querySelectorAll("#jn-tools .jn-tool")) {
+    const name = r.dataset.tool, x = r.querySelector(".jn-x"), v = x ? x.value.trim() : "";
+    if (r.querySelector(".jn-o").checked) tools.push(name);
+    if (!r.querySelector(".jn-g").checked || name === "calculator") continue;
+    if (x && !v) {
+      st.textContent = name === "web_fetch" ? "Give the site that web_fetch may read without asking." : "Give the folder in which fs_write may make files without asking.";
+      x.focus();
+      return;
+    }
+    allow.push(name === "web_fetch" ? { tool: name, host: v } : name === "fs_write" ? { tool: name, path: v } : { tool: name });
+  }
+  const b = { title: $("jn-title").value.trim(), prompts: list, tools, allow, reasoning_effort: s.reasoning_effort, temperature: s.temperature, top_p: s.top_p, min_p: s.min_p,
+              max_tokens: Math.max(s.max_tokens, 4096),
+              window: { hours: $("jn-hours").value.trim(), idle_minutes: numOrNull($("jn-idle").value) || 0, not_in_game: $("jn-game").checked },
+              limits: { steps: numOrNull($("jn-steps").value) || 30, minutes: numOrNull($("jn-minutes").value) || 0 } };
+  if (s.top_k > 0) b.top_k = s.top_k;
+  if (s.seed !== null && s.seed !== undefined) b.seed = s.seed;
+  if (s.max_reasoning_tokens) b.max_reasoning_tokens = s.max_reasoning_tokens;
+  try { await apiReq("POST", "/api/jobs", b); } catch (e) { st.textContent = t("Not started: ") + e.message; return; }
+  lsWrite("nc.job", { hours: b.window.hours, idle: b.window.idle_minutes, game: b.window.not_in_game, steps: b.limits.steps, minutes: b.limits.minutes });
+  $("jn-prompt").value = $("jn-title").value = "";
+  rnTab("jobs");
+}
+// ---- recorded runs
+function rnReplayEl(p) {
+  const box = el("div", "rn-row"), top = el("div", "rn-top"), run = p.state === "running", steps = p.steps || [], d = p.first_divergence;
+  const same = steps.filter(s => s.result === "identical").length;
+  top.appendChild(el("b", "", "Replay"));
+  top.appendChild(el("span", "no-i18n", run ? t("step") + " " + p.step + " / " + p.to + (p.progress.generated ? " · " + fmtInt(p.progress.generated) + " " + t("tokens") : "")
+    : d ? t("The tokens differ at step ") + d.step + t(", token ") + fmtInt(d.token) + "."
+    : p.state === "done" ? (same ? t("Identical tokens in every step replayed") + " (" + same + ")." : t("No step could be compared.")) : p.message || t(p.state)));
+  if (run) { top.appendChild(el("span", "spacer")); top.appendChild(btn("Stop", () => rnAct(() => apiReq("DELETE", "/api/replay")), "", "btn")); }
+  box.appendChild(top);
+  if (d) box.appendChild(el("pre", "tool-out", "..." + d.before + "\n" + t("recorded: ") + JSON.stringify(d.recorded && d.recorded.text) + "\n" + t("now: ") + JSON.stringify(d.now && d.now.text)));
+  for (const s of steps) if (s.result === "skipped") box.appendChild(el("span", "hint-txt no-i18n", t("Step ") + s.step + t(" not replayed: ") + t(s.why)));
+  if (!p.same_build) box.appendChild(el("span", "msg-note", "The run was recorded with another build or model: different tokens are possible."));
+  return box;
+}
+function rnRunList(box, d) {
+  const list = d.data || [];
+  $("rn-note").textContent = d.recording ? t("Kept on this computer only, in clear text: ") + fmtBytes(d.used_bytes) + " / " + fmtBytes(d.quota_bytes) : t("Recording is off (--record off).");
+  if (!list.length) { box.appendChild(el("div", "hint-txt", "No recorded run. A chat with tools and every job is recorded.")); return; }
+  box.appendChild(btn("Delete all recorded runs", () => { if (confirm(t("Delete all recorded runs? This cannot be undone."))) rnAct(() => apiReq("DELETE", "/api/runs")); }, "", "btn danger"));
+  for (const r of list) {
+    const row = el("div", "rn-row"), top = el("div", "rn-top");
+    top.appendChild(el("span", "pill no-i18n", t(r.source)));
+    top.appendChild(el("b", "no-i18n", r.title || r.id));
+    top.appendChild(el("span", "spacer"));
+    top.appendChild(btn("Open", () => rnGo({ run: r.id, runData: null }), "", "btn"));
+    row.appendChild(top);
+    row.appendChild(el("span", "hint-txt no-i18n", new Date(r.updated * 1000).toLocaleString() + " · " + t("steps") + " " + r.steps + " · " + fmtBytes(r.bytes)));
+    box.appendChild(row);
+  }
+}
+function rnRunView(box, d, rp) {
+  const id = d.id, top = el("div", "rn-top");
+  top.appendChild(btn("Back", () => rnGo({ run: "", runData: null }), "", "btn"));
+  top.appendChild(btn("Replay", () => rnAct(() => apiReq("POST", "/api/replay", { run: id })), "Generate every step again from the recorded prompts and compare the tokens; no tool is called", "primary"));
+  top.appendChild(el("span", "spacer"));
+  top.appendChild(btn("Delete", () => { if (confirm(t("Delete this recorded run?"))) rnAct(async () => { await apiReq("DELETE", "/api/runs/" + id); Object.assign(state.rn, { run: "", runData: null }); }); }, "", "btn danger"));
+  box.appendChild(top);
+  box.appendChild(el("b", "no-i18n", d.title));
+  if (d.parent) box.appendChild(el("span", "hint-txt no-i18n", t("Fork of ") + d.parent + ", " + t("step") + " " + d.parent_step));
+  if (rp && rp.run === id && rp.state !== "none") box.appendChild(rnReplayEl(rp));
+  for (const s of d.steps) {
+    const row = el("div", "rn-row"), h = el("div", "rn-top");
+    h.appendChild(el("b", "no-i18n", t("Step ") + s.n));
+    h.appendChild(el("span", "hint-txt no-i18n", fmtInt(s.prompt_tokens) + " + " + fmtInt(s.output_tokens) + " " + t("tokens") + " · " + t("seed") + " " + (s.params.seed ?? "") + (s.outcome !== "completed" ? " · " + t("stopped") : "")));
+    h.appendChild(el("span", "spacer"));
+    h.appendChild(btn("Fork here", () => rnForkForm(row, id, s.n), "Run again from this step, with an edited message or tool result", "btn"));
+    row.appendChild(h);
+    for (const m of s.messages) row.appendChild(rnMsg(m, s.n + "." + m.index));
+    row.appendChild(rnMsg({ role: "assistant", content: s.content, reasoning_content: s.reasoning, tool_calls: s.tool_calls }, s.n + ".a"));
+    for (const e of s.tools)
+      row.appendChild(el("span", "hint-txt no-i18n", e.name + " · " + (e.status === "needs_approval" ? t("asked") : t(e.status || "")) + (e.by ? " · " + t(RN_BY[e.by] || e.by) : "") + (e.is_error ? " · " + t("error") : "")));
+    if (!s.replayable) row.appendChild(el("span", "hint-txt no-i18n", t("Cannot be replayed: ") + t(s.why_not)));
+    box.appendChild(row);
+  }
+}
+async function rnForkForm(row, id, n) {
+  if (state.rn.edit) return;
+  state.rn.edit = true;                     // the view is not drawn again while the form is open
+  let s;
+  try { s = await apiReq("GET", "/api/runs/" + id + "/steps/" + n); } catch (e) { state.rn.edit = false; alert(e.message); return; }
+  const box = el("div", "rn-q"), sel = el("select"), ta = el("textarea"), st = el("span", "hint-txt"), acts = el("div", "rn-top");
+  box.appendChild(el("b", "", "Fork: change one message, then the model goes on from here"));
+  s.messages.forEach((m, k) => {
+    if (typeof m.content !== "string") return;
+    const o = el("option", "no-i18n", (k + 1) + ". " + t(RN_ROLE[m.role] || m.role) + (m.name ? ": " + m.name : ""));
+    o.value = k;
+    sel.appendChild(o);
+  });
+  sel.setAttribute("aria-label", t("Message to change"));
+  ta.rows = 8;
+  ta.setAttribute("aria-label", t("New text"));
+  const fill = () => { ta.value = sel.value === "" ? "" : s.messages[Number(sel.value)].content; };
+  sel.onchange = fill;
+  sel.selectedIndex = sel.options.length - 1;
+  fill();
+  acts.appendChild(btn("Cancel", () => { state.rn.edit = false; box.remove(); }, "", "btn"));
+  acts.appendChild(btn("Run the fork", async () => {
+    const k = Number(sel.value), edits = sel.value !== "" && ta.value !== s.messages[k].content ? [{ index: k, content: ta.value }] : [];
+    try { await apiReq("POST", "/api/runs/" + id + "/fork", { step: n, edits }); } catch (e) { st.textContent = t("Not started: ") + e.message; return; }
+    rnTab("jobs");
+  }, "", "primary"));
+  acts.appendChild(st);
+  for (const x of [sel, ta, el("span", "hint-txt", "It becomes a job. Recorded results answer the same calls again; any other call waits for you. The seeds are the recorded ones."), acts]) box.appendChild(x);
+  row.insertBefore(box, row.children[1] || null);
+  ta.focus();
+}
+$("btn-runs").onclick = () => openRuns(state.health && state.health.jobs && state.health.jobs.waiting > 0 ? "jobs" : "");
+$("rn-close").onclick = $("rn-done").onclick = () => closeModal("runs-modal");
+$("rn-t-jobs").onclick = () => rnTab("jobs");
+$("rn-t-new").onclick = () => rnTab("new");
+$("rn-t-rec").onclick = () => rnTab("rec");
+$("jn-go").onclick = rnCreate;
+SLASH_BUILTINS.push({ cmd: "job", desc: "Start a job that runs without this page", run: () => { if (state.features.runs) openRuns("new"); } },
+                    { cmd: "runs", desc: "Jobs and recorded runs", run: () => { if (state.features.runs) openRuns(""); } });
+
+const STAGE4_MODALS = ["runs-modal", "tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "pdf-modal", "apr-modal", "crop-modal", "retr-modal"];
 function stage4Esc() {
   // true when Esc was used by a stage-4 dialog
   if ($("apr-modal").classList.contains("show")) { if (state.aprResolve) state.aprResolve("deny"); return true; }

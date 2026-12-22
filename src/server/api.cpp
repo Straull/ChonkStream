@@ -165,6 +165,38 @@ void json_quote(std::string& out, std::string_view s) {
 }
 static std::string jq(std::string_view s) { std::string r; json_quote(r, s); return r; }
 
+// ================================================================================================ traces
+void feed_add(std::vector<FeedSeg>& f, char how, int n) {
+    if (n <= 0) return;
+    if (how == 's' && !f.empty() && f.back().how == 's') f.back().n += n;
+    else f.push_back({how, n});
+}
+bool feed_is_prefix(const std::vector<FeedSeg>& a, const std::vector<FeedSeg>& b) {
+    if (a.size() > b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (a[i].how != b[i].how || a[i].how == '?') return false;
+        if (a[i].n != b[i].n && !(a[i].how == 's' && i + 1 == a.size() && a[i].n < b[i].n)) return false;
+    }
+    return true;
+}
+std::string feed_text(const std::vector<FeedSeg>& f) {
+    std::string o;
+    for (const FeedSeg& x : f) o += x.how + std::to_string(x.n);
+    return o;
+}
+bool feed_parse(std::string_view s, std::vector<FeedSeg>& f) {
+    f.clear();
+    for (size_t i = 0; i < s.size();) {
+        const char how = s[i++];
+        long long n = 0;
+        const size_t a = i;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9' && n < 1000000000) n = n * 10 + (s[i++] - '0');
+        if ((how != 's' && how != 'p' && how != '?') || i == a || n < 1 || n >= 1000000000) { f.clear(); return false; }
+        f.push_back({how, (int)n});
+    }
+    return true;
+}
+
 // ================================================================================================ JSON validation
 namespace {
 struct Validator {
@@ -465,6 +497,8 @@ struct Job final : TokenSink {
     std::atomic<int> state{0};
     std::atomic<int> c_prompt{0}, c_cached{0}, c_ingested{0}, c_generated{0}, c_reasoning{0};
     bool detached = false;                // queued by hooks::request_vram(): no client waits for it
+    bool low = false;                     // local_chat(): gives way to every other job
+    std::atomic<bool> yielded{false};     // ... and has done so (cancel is set too)
     std::atomic<bool> api_cancel{false};  // POST /v1/requests/<id>/cancel (cancel is set too)
 
     std::mutex m;
@@ -750,11 +784,20 @@ struct ApiServer::Impl {
     void metrics(http::Exchange& ex);
     void admin(http::Request& rq, http::Exchange& ex);
     void queue_vram(const std::string& mode, double gb);
-    // qm held: no room for one more client job (the jobs of request_vram() do not count)
+    // qm held: no room for one more client job (the jobs of request_vram() and local_chat() do not count)
     bool queue_full() const {
-        const int n = (int)std::count_if(queue.begin(), queue.end(), [](const std::shared_ptr<Job>& j) { return !j->detached; });
-        return stopping || n >= std::max(opt.max_queue, 0) + (current ? 0 : 1);
+        const int n = (int)std::count_if(queue.begin(), queue.end(), [](const std::shared_ptr<Job>& j) { return !j->detached && !j->low; });
+        return stopping || n >= std::max(opt.max_queue, 0) + (current && !current->low ? 0 : 1);
     }
+    // qm held, a job of a client was queued: the background job that runs gives way
+    void yield_low() {
+        if (!current || !current->low || current->cancel) return;
+        current->yielded = true;
+        current->cancel = true;
+    }
+    std::atomic<long long> t_client{0};      // when the last job of a client ended (steady clock, ms; 0 = none yet)
+    static long long steady_ms() { return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
+    LocalAnswer local_chat(const LocalChat& q);
     // The end of a job: token counters and the request log. sent = the HTTP status (499: the client had left); r = the
     // request once it was parsed (chat); u = the usage of a finished answer, else the live counts of the job are taken.
     void record(const std::string& id, const char* kind, const char* outcome, int sent, const std::string& code = "", const Job* j = nullptr,
@@ -1108,6 +1151,7 @@ void ApiServer::Impl::queue_vram(const std::string& mode, double gb) {
         if (stopping) return;
         queue.erase(std::remove_if(queue.begin(), queue.end(), [](const std::shared_ptr<Job>& j) { return j->detached; }), queue.end());
         queue.push_front(job);
+        yield_low();
     }
     qcv.notify_all();
 }
@@ -1566,6 +1610,31 @@ static std::string short_float(float f) {
     }
     return strf("%.9g", (double)f);
 }
+// The sampling options as members of a chat request that repeats this one (flight recorder): the values as floats, the
+// seed as it was used. logprobs is left out: it does not change the tokens.
+static std::string params_json(const ChatRequest& r, const Usage* u) {
+    std::string o = "{\"reasoning_effort\":" + jq(r.reasoning_effort) + ",\"temperature\":" + short_float(r.temperature) + ",\"top_p\":" + short_float(r.top_p) +
+                    ",\"min_p\":" + short_float(r.min_p) + ",\"top_k\":" + std::to_string(r.top_k) + ",\"max_tokens\":" + std::to_string(r.max_tokens) +
+                    ",\"seed\":" + std::to_string((long long)(u && u->seed_known ? u->seed_used : r.seed));
+    if (r.max_reasoning_tokens > 0) o += ",\"max_reasoning_tokens\":" + std::to_string(r.max_reasoning_tokens);
+    if (!r.include_reasoning) o += ",\"include_reasoning\":false";
+    if (r.presence_penalty != 0.0f) o += ",\"presence_penalty\":" + short_float(r.presence_penalty);
+    if (r.frequency_penalty != 0.0f) o += ",\"frequency_penalty\":" + short_float(r.frequency_penalty);
+    if (!r.logit_bias.empty()) {
+        o += ",\"logit_bias\":{";
+        for (size_t i = 0; i < r.logit_bias.size(); i++) o += (i ? ",\"" : "\"") + std::to_string(r.logit_bias[i].first) + "\":" + short_float(r.logit_bias[i].second);
+        o += "}";
+    }
+    if (!r.stop.empty()) {
+        o += ",\"stop\":[";
+        for (size_t i = 0; i < r.stop.size(); i++) o += (i ? "," : "") + jq(r.stop[i]);
+        o += "]";
+    }
+    if (r.tool_choice_none) o += ",\"tool_choice\":\"none\"";
+    if (r.cont) o += ",\"continue\":true";
+    return o + "}";
+}
+
 // A12: the answer recipe (top-level "recipe" of the JSON answer and of the final chunk)
 static std::string recipe_json(const ChatRequest& r, const Usage& u, const std::string& fingerprint) {
     auto str_or_null = [](const std::string& s) { std::string o; if (s.empty()) o = "null"; else json_quote(o, s); return o; };
@@ -1621,12 +1690,16 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     job->req.id = rid;
     job->created = (long long)std::time(nullptr);
     job->peer = rq.peer;
+    // the flight recorder keeps the requests with tools
+    const bool rec = opt.on_step && ((!job->req.tools_json.empty() && !job->req.tool_choice_none) ||
+                                     std::any_of(job->req.messages.begin(), job->req.messages.end(), [](const ChatMessage& m) { return m.role == "tool"; }));
+    job->req.want_trace = rec;
     // ---- queue
     bool full;
     {
         std::lock_guard<std::mutex> g(qm);
         full = queue_full();
-        if (!full) queue.push_back(job);
+        if (!full) { queue.push_back(job); yield_low(); }
     }
     if (full) {
         n_busy++;
@@ -1670,6 +1743,13 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
         auto it = std::find(queue.begin(), queue.end(), job);
         if (it != queue.end()) queue.erase(it);
     };
+    auto keep = [&](const Usage* u, const char* fin, const std::string& hit) {
+        if (!rec) return;
+        StepRecord s{r, u, rid, "", "chat", u ? "completed" : "cancelled", content, reasoning, fin ? fin : "", hit, {}, params_json(r, u),
+                     is_ready() ? version_final : opt.version_json};
+        for (const Call& c : calls) s.calls.push_back({c.id, c.name, c.args});
+        opt.on_step(s);
+    };
     std::deque<Ev> evs;
     auto last_probe = Clock::now();
     while (!ended) {
@@ -1701,6 +1781,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             (lost ? n_err : n_cancel)++;
             log(strf("%s %s %s", r.id.c_str(), job->peer.c_str(), lost ? "failed: the GPU was lost" : "cancelled through the API"));
             record(rid, "chat", lost ? "errors" : "cancelled", ex.streaming() ? 200 : st, code, job.get(), &r);
+            keep(nullptr, nullptr, "");
             if (!ex.streaming()) return fail(st, msg, "", code);
             ex.send_chunk("data: " + err_body(msg, err_type(st), "", code) + "\n\ndata: [DONE]\n\n");
             ex.end_stream();
@@ -1746,7 +1827,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 if (r.stream)
                     out += chunk(std::string(c ? "{\"content\":" : "{\"reasoning_content\":") + jq(e.text) + "}", nullptr,
                                  r.logprobs ? lp_member(c, !c) : std::string());
-                if (!r.stream || (c && opt.log_content)) (c ? content : reasoning) += e.text;
+                if (!r.stream || rec || (c && opt.log_content)) (c ? content : reasoning) += e.text;
                 continue;
             }
             if (e.k == Ev::TOOL) {
@@ -1761,7 +1842,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 if (e.index < 0 || e.index >= (int)calls.size()) continue;
                 if (r.stream)
                     out += chunk(strf("{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":", e.index) + jq(e.text) + "}}]}", nullptr);
-                else calls[(size_t)e.index].args += e.text;
+                if (!r.stream || rec) calls[(size_t)e.index].args += e.text;
                 continue;
             }
             // FINISH
@@ -1772,6 +1853,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                      r.stream ? "stream" : "json", r.messages.size(), finish_str(e.why), e.usage.prompt_tokens, e.usage.cached_tokens,
                      e.usage.completion_tokens, sec, calls.empty() ? "" : strf(", %zu tool call(s)", calls.size()).c_str()));
             record(rid, "chat", "completed", 200, "", job.get(), &r, &e.usage, finish_str(e.why), &content);
+            keep(&e.usage, finish_str(e.why), e.text);
             if (r.stream) {
                 std::string ex_m = stop_member(e.text);
                 if (e.usage.reasoning_truncated) ex_m += ",\"reasoning_truncated\":true";
@@ -1816,11 +1898,109 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             n_cancel++;
             log(strf("%s %s client disconnected: generation cancelled", r.id.c_str(), job->peer.c_str()));
             record(rid, "chat", "cancelled", 499, "", job.get(), &r);
+            keep(nullptr, nullptr, "");
         }
         ex.close_after();
         // the client is gone: whatever is attempted here fails silently; it only keeps the HTTP layer from adding a 500
         if (!ex.responded()) ex.respond(503, "application/json", err_body("client disconnected", "server_error"), rid_h);
     }
+}
+
+// ================================================================================================ requests of the server itself
+LocalAnswer ApiServer::Impl::local_chat(const LocalChat& q) {
+    LocalAnswer a;
+    auto fail = [&](int status, const std::string& msg, const std::string& code) {
+        a.outcome = "error";
+        a.status = status;
+        a.message = msg;
+        a.code = code;
+        return a;
+    };
+    if (!is_ready()) { a.outcome = "busy"; return a; }
+    auto job = std::make_shared<Job>();
+    {
+        const std::string verr = json_validate(q.body, 64, (size_t)4 << 20);
+        if (!verr.empty()) return fail(400, "malformed request: " + verr, "invalid_json");
+        Json root = Json::parse(q.body.data(), q.body.size());
+        BadParam bad;
+        if (!parse_chat(root, job->req, job->include_usage, bad)) return fail(400, bad.msg, bad.code.empty() ? bad.param : bad.code);
+    }
+    if (!q.forced)
+        if (const std::string why = gen.check(job->req); !why.empty()) return fail(400, why, "invalid_conversation");
+    job->req.id = a.id = new_id();
+    job->req.want_trace = true;
+    job->req.background = true;
+    job->req.forced = q.forced;
+    job->req.state_file = q.state_file;
+    job->req.save_to = q.save_to;
+    job->kind = q.kind;
+    job->low = true;
+    job->created = (long long)std::time(nullptr);
+    job->peer = "engine";
+    {
+        std::lock_guard<std::mutex> g(qm);
+        if (stopping) { a.outcome = "shutdown"; return a; }
+        const long long t = t_client.load();
+        if (current || !queue.empty() || (t && q.quiet_ms > 0 && steady_ms() - t < q.quiet_ms)) { a.outcome = "busy"; return a; }
+        queue.push_back(job);
+    }
+    qcv.notify_all();
+    const ChatRequest& r = job->req;
+    bool ended = false;
+    while (!ended) {
+        std::deque<Ev> evs;
+        {
+            std::unique_lock<std::mutex> lk(job->m);
+            job->cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return !job->evs.empty(); });
+            evs.swap(job->evs);
+        }
+        for (Ev& e : evs) {
+            if (e.k == Ev::CONTENT) a.content += e.text;
+            else if (e.k == Ev::REASONING) a.reasoning += e.text;
+            else if (e.k == Ev::TOOL) { if (e.index == (int)a.calls.size()) a.calls.push_back({"call_" + hex24(++id_counter), e.text, ""}); }
+            else if (e.k == Ev::ARGS) { if (e.index >= 0 && e.index < (int)a.calls.size()) a.calls[(size_t)e.index].arguments += e.text; }
+            else if (e.k == Ev::ERROR) {
+                bool down = hooks::device_lost().load();
+                { std::lock_guard<std::mutex> g(qm); down = down || stopping; }
+                if (down) { a.outcome = "shutdown"; return a; }
+                n_err++;
+                record(a.id, q.kind.c_str(), "errors", e.status, e.code, job.get(), &r);
+                return fail(e.status, e.text, e.code);
+            } else if (e.k == Ev::FINISH) {
+                ended = true;
+                a.outcome = "completed";
+                a.finish = finish_str(e.why);
+                a.usage = e.usage;
+                record(a.id, q.kind.c_str(), "completed", 200, "", job.get(), &r, &e.usage, a.finish.c_str(), &a.content);
+                if (q.record && opt.on_step) {
+                    StepRecord s{r, &a.usage, a.id, q.run, q.kind, "completed", a.content, a.reasoning, a.finish, e.text, a.calls, params_json(r, &a.usage), version_final};
+                    opt.on_step(s);
+                }
+                break;
+            }
+        }
+        if (ended) break;
+        const char* why = nullptr;
+        if (hooks::device_lost().load()) why = "shutdown";
+        else if (job->yielded) why = "yielded";
+        else if (job->api_cancel) why = "cancelled";
+        else if (q.stop && q.stop()) why = "stopped";
+        {
+            std::lock_guard<std::mutex> g(qm);
+            if (stopping) why = "shutdown";
+            if (why) {
+                job->cancel = true;
+                if (auto it = std::find(queue.begin(), queue.end(), job); it != queue.end()) queue.erase(it);
+            }
+        }
+        if (why) {
+            a.outcome = why;
+            record(a.id, q.kind.c_str(), "cancelled", 409, why, job.get(), &r);
+            return a;
+        }
+        if (q.progress) q.progress(job->c_prompt, job->c_cached + job->c_ingested, job->c_generated);
+    }
+    return a;
 }
 
 // ================================================================================================ Workspace /api/*
@@ -1854,7 +2034,7 @@ void ApiServer::Impl::run_job(http::Request& rq, http::Exchange& ex, const char*
     {
         std::lock_guard<std::mutex> g(qm);
         full = queue_full();
-        if (!full) queue.push_back(job);
+        if (!full) { queue.push_back(job); yield_low(); }
     }
     const std::string& jid = job->req.id;
     if (full) {
@@ -2068,6 +2248,8 @@ std::string ApiServer::start() {
 
 int ApiServer::port() const { return m_->http->port(); }
 const std::string& ApiServer::token() const { return m_->token; }
+LocalAnswer ApiServer::local_chat(const LocalChat& q) { return m_->local_chat(q); }
+std::string ApiServer::build_json() const { return m_->is_ready() ? m_->version_final : m_->opt.version_json; }
 
 void ApiServer::set_ready(const std::string& version_json, const std::string& fingerprint) {
     if (m_->is_ready()) return;
@@ -2090,8 +2272,10 @@ void ApiServer::run() {
                 m_->current.reset();
                 return;
             }
-            j = m_->queue.front();
-            m_->queue.pop_front();
+            auto it = std::find_if(m_->queue.begin(), m_->queue.end(), [](const std::shared_ptr<Job>& x) { return !x->low; });
+            if (it == m_->queue.end()) it = m_->queue.begin();       // background work only when nobody else waits
+            j = *it;
+            m_->queue.erase(it);
             m_->current = j;
         }
         j->t_start = Clock::now();
@@ -2115,7 +2299,8 @@ void ApiServer::run() {
         {
             std::lock_guard<std::mutex> g(m_->qm);
             m_->current.reset();
-            idle = m_->queue.empty() && !m_->stopping;
+            if (!j->low && !j->detached) m_->t_client = Impl::steady_ms();
+            idle = m_->queue.empty() && !m_->stopping && !j->low;
         }
         if (idle && !hooks::device_lost().load()) {
             try { m_->gen.idle(); } catch (const std::exception& e) { m_->log(std::string("idle work failed: ") + e.what()); }
