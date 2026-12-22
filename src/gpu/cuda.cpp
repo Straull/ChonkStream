@@ -56,6 +56,8 @@ CU_FN(CUresult, cuMemcpyDtoDAsync_v2, dptr, dptr, size_t, CUstream);
 CU_FN(CUresult, cuMemsetD8Async, dptr, unsigned char, size_t, CUstream);
 CU_FN(CUresult, cuMemHostAlloc, void**, size_t, unsigned);
 CU_FN(CUresult, cuMemHostGetDevicePointer_v2, dptr*, void*, unsigned);
+CU_FN(CUresult, cuMemHostRegister_v2, void*, size_t, unsigned);
+CU_FN(CUresult, cuMemHostUnregister, void*);
 static thread_local CUstream g_cur = nullptr;     // the calling thread's current stream (cuda.h); 0 = default stream
 static bool g_async_ok = false;                    // every symbol above was found
 
@@ -228,6 +230,7 @@ void init(const char* nvrtc_dll) {
         ok &= opt("cuMemsetD8Async", cuMemsetD8Async); ok &= opt("cuMemHostAlloc", cuMemHostAlloc);
         ok &= opt("cuMemHostGetDevicePointer_v2", cuMemHostGetDevicePointer_v2);
         g_async_ok = ok;
+        opt("cuMemHostRegister_v2", cuMemHostRegister_v2); opt("cuMemHostUnregister", cuMemHostUnregister);
     }
 
     std::string path = (nvrtc_dll && *nvrtc_dll) ? nvrtc_dll : "";
@@ -713,6 +716,12 @@ void* alloc_mapped(size_t bytes, dptr* dev, bool write_combined) {
     CK(cuMemHostGetDevicePointer_v2(dev, p, 0));
     return p;
 }
+
+bool host_register(void* p, size_t bytes) {
+    if (!cuMemHostRegister_v2 || !cuMemHostUnregister || !p || !bytes) return false;
+    return cuMemHostRegister_v2(p, bytes, 0) == 0;
+}
+void host_unregister(void* p) { CK(cuMemHostUnregister(p)); }
 
 static thread_local dptr g_run_if = 0;
 void set_run_if(dptr p) { g_run_if = p; }

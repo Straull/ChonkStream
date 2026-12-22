@@ -790,6 +790,7 @@ struct AttCore {
     CacheArr arr[3];
     int narr = 0;
     dptr K = 0, V = 0, IK = 0, qnw = 0, qnb = 0, knw = 0, knb = 0;   // FP8: K == V == the KV rows, IK == the IK rows
+    const AttCore* lent = nullptr;   // attn_lend: the core whose cache memory K / V / IK point to
 };
 
 static bool (*g_hook)(size_t, void*) = nullptr;
@@ -840,6 +841,18 @@ static void arr_grow(AttCore* a, CacheArr& r, int rows) {
         r.chunks.push_back({r.committed, step, h});
         r.committed += step;
     }
+}
+
+// what arr_grow(r, rows) would commit (same steps)
+static size_t arr_grow_bytes(const AttCore* a, const CacheArr& r, int rows) {
+    const size_t need = (size_t)rows * r.stride, gran = vmm_granularity();
+    size_t c = r.committed;
+    while (c < need) {
+        const size_t step = std::min(std::max(a->chunk, c / 8 / gran * gran), r.reserved - c);
+        NC_ASSERT(step > 0);
+        c += step;
+    }
+    return c - r.committed;
 }
 
 static void arr_release_from(CacheArr& r, size_t keep_chunks) {
@@ -1010,6 +1023,7 @@ dptr attn_qn_w(AttCore* a) { return a->qnw; }
 dptr attn_qn_b(AttCore* a) { return a->qnb; }
 
 void attn_reserve(AttCore* a, int tokens) {
+    if (a->lent) die("attn_reserve: the core uses lent cache memory (attn_lend)");
     if (tokens < 0 || tokens > a->max_ctx) die("attn_reserve: %d tokens outside 0..max_ctx=%d", tokens, a->max_ctx);
     if (!a->progressive) return;
     for (int x = 0; x < a->narr; x++) arr_grow(a, a->arr[x], tokens);
@@ -1021,6 +1035,7 @@ void attn_dbg_set_len(AttCore* a, int len) {
 }
 
 void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0) {
+    if (a->lent) die("attn_step: the core uses lent cache memory (attn_lend)");
     const AttDims& d = a->d;
     AttShared* s = a->sh;
     if (B < 1 || B > NC_MAX_B) die("attn_step: B=%d outside 1..%d", B, NC_MAX_B);
@@ -1087,6 +1102,7 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
 }
 
 void attn_reset(AttCore* a) {
+    if (a->lent) die("attn_reset: the core uses lent cache memory (attn_lend)");
     a->len = 0;
     if (!a->progressive) return;
     bool extra = false;
@@ -1137,6 +1153,7 @@ AttCacheLayout attn_cache_layout(const AttCore* a) {
 void attn_export(AttCore* a, int row0, int n, void* const* dst) {
     if (row0 < 0 || n < 0 || (long long)row0 + n > a->len)
         die("attn_export: rows [%d, %lld) outside the %d cached rows", row0, (long long)row0 + n, a->len);
+    if (a->lent) die("attn_export: the core uses lent cache memory (attn_lend)");
     if (n == 0) return;
     if (!dst) die("attn_export: null destination list");
     for (int x = 0; x < a->narr; x++) {
@@ -1149,6 +1166,7 @@ void attn_import(AttCore* a, int row0, int n, const void* const* src) {
     if (row0 < 0 || n < 0 || row0 > a->len)
         die("attn_import: row0=%d but the cache holds %d rows (rows must be imported without a gap)", row0, a->len);
     if ((long long)row0 + n > a->max_ctx) die("attn_import: context %lld exceeds max_ctx=%d", (long long)row0 + n, a->max_ctx);
+    if (a->lent) die("attn_import: the core uses lent cache memory (attn_lend)");
     if (n > 0 && !src) die("attn_import: null source list");
     for (int x = 0; x < a->narr && n > 0; x++)
         if (!src[x]) die("attn_import: null source for array %d", x);
@@ -1175,12 +1193,33 @@ void attn_part_geometry(const AttCore* a, int* jmax, int* nblkmax, int* nblk_tar
 dptr attn_kn_w(AttCore* a) { return a->knw; }
 dptr attn_kn_b(AttCore* a) { return a->knb; }
 void attn_cache_ptrs(AttCore* a, dptr* K, dptr* V, dptr* IK) { *K = a->K; *V = a->V; *IK = a->IK; }
+size_t attn_reserve_bytes(const AttCore* a, int tokens) {
+    size_t n = 0;
+    if (a->progressive) for (int x = 0; x < a->narr; x++) n += arr_grow_bytes(a, a->arr[x], tokens);
+    return n;
+}
+void attn_release_memory(AttCore* a) {
+    if (!a->progressive) die("attn_release_memory: the caches of this core do not grow on demand");
+    sync();
+    for (int x = 0; x < a->narr; x++) arr_release_from(a->arr[x], 0);
+}
+void attn_lend(AttCore* a, const AttCore* w) {
+    const AttCore* o = w ? w : a;
+    if (w && (w->narr != a->narr || w->o.fp8 != a->o.fp8 || w->max_ctx != a->max_ctx)) die("attn_lend: cores of different shapes");
+    for (int x = 0; x < a->narr; x++) if (w && w->arr[x].stride != a->arr[x].stride) die("attn_lend: cores of different shapes");
+    a->lent = w;
+    if (a->o.fp8) { a->K = a->V = o->arr[0].p; a->IK = o->arr[1].p; }
+    else { a->K = o->arr[0].p; a->V = o->arr[1].p; a->IK = o->arr[2].p; }
+}
+dptr attn_array_ptr(const AttCore* a, int x) { return (a->lent ? a->lent : a)->arr[x].p; }
 void attn_begin_append(AttCore* a, int pos0, int n) {
     if (n < 1) die("attn_begin_append: n=%d", n);
     if (pos0 < 0 || pos0 > a->len) die("attn_begin_append: pos0=%d but the cache holds %d rows (rows must be appended without a gap)", pos0, a->len);
     if ((long long)pos0 + n > a->max_ctx) die("attn_begin_append: context %lld exceeds max_ctx=%d", (long long)pos0 + n, a->max_ctx);
     a->len = pos0;                                       // rows >= pos0 are replaced (as attn_step)
-    if (a->progressive) for (int x = 0; x < a->narr; x++) arr_grow(a, a->arr[x], pos0 + n);
+    if (a->lent) {
+        if (attn_capacity(a->lent) < pos0 + n) die("attn_begin_append: %d + %d rows do not fit the lent caches (%d rows)", pos0, n, attn_capacity(a->lent));
+    } else if (a->progressive) for (int x = 0; x < a->narr; x++) arr_grow(a, a->arr[x], pos0 + n);
     a->len = pos0 + n;
 }
 

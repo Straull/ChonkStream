@@ -466,6 +466,45 @@ int main(int argc, char** argv) {
                   rs == ri ? "identical to" : "DIFFERENT from");
         }
 
+        // ---------------------------------------------------------------- I9 parked attention caches
+        printf("I9 parked attention caches (IngestOptions::park = every '*' block):\n");
+        for (const Mode& md : modes) {
+            const int n = variant ? 60 : 100, n1 = 17;
+            std::vector<int> ids = rand_ids(n + K_CONT, V, 9009);
+            const int nv = std::max(4, n_exp / 3 / 4 * 4), nr = std::max(2 * c.top_k + 4, n_exp / 2);
+            Rig a(dir, md, false);
+            IngestOptions io;
+            IngestStats st;
+            a.eng->ingest(ids.data(), n, io, &st);
+            const std::vector<u8> s0 = state_bytes(*a.eng);
+            auto c0 = a.steps(ids, (size_t)n, n);
+            for (int tiered = 0; tiered < 2; tiered++) {
+                Rig b(dir, md, tiered != 0, nv, nr);
+                IngestOptions ip;
+                ip.park = 8;                                  // clamped to the number of attention blocks
+                ip.segment = 7;
+                IngestStats s1, s2;
+                const bool ran = b.eng->ingest(ids.data(), n1, ip, &s1) == n1 && b.eng->ingest(ids.data() + n1, n - n1, ip, &s2) == n - n1;
+                const std::vector<u8> s = state_bytes(*b.eng);
+                std::string why;
+                const bool tab = !tiered || tiers_ok(*b.tiers, *b.eng, &why);
+                auto cc = b.steps(ids, (size_t)n, n);
+                check(ran && s1.parked == 2 && s2.parked == 2 && s2.park_bytes > 0 && s == s0 && cc == c0 && tab,
+                      "%s caches, %s: calls of %d + %d tokens in segments of 7 with %d caches parked: state bytes and continuation %s%s", md.name,
+                      tiered ? "tier manager (RAM slots lent)" : "no tiers (page-locked memory)", n1, n - n1, s2.parked, s == s0 && cc == c0 ? "identical" : "DIFFER",
+                      tab ? "" : (", tier tables: " + why).c_str());
+                // cancelled in the middle, then a normal pass
+                b.eng->reset();
+                int polls = 0;
+                ip.cancel = [&polls] { return ++polls >= 9; };
+                const int got = b.eng->ingest(ids.data(), n, ip, &s1);
+                IngestStats s3;
+                b.eng->ingest(ids.data(), n, io, &s3);
+                check(got == -1 && s3.parked == 0 && state_bytes(*b.eng) == s0, "   cancelled with parked caches, then a normal pass: state %s",
+                      state_bytes(*b.eng) == s0 ? "identical" : "DIFFERS");
+            }
+        }
+
         // ---------------------------------------------------------------- I8 graded SSD reader
         printf("I8 graded SSD reader (IngestOptions::io_graded; available RAM given by debug_ram_avail_gb):\n");
         {

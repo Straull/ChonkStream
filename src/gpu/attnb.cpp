@@ -14,13 +14,21 @@
 //   R(0, 1) (fp32 addition is commutative, so the lane that holds the sum in the butterfly does not matter).
 //   Tiles in shared memory hold the keys / queries permuted so that the dims of one lane partial are contiguous
 //   (float4 loads), with an XOR swizzle of the 16-byte chunks by (row & 7) against bank conflicts.
+//   With FP8 keys of the SCAN8 shape a key word (4 codes) is one float4 chunk, so the tiles are filled word by word.
+// ab_sample / ab_thr / ab_emit / ab_pick — the fused search: the same scores, but instead of storing a row's L scores and
+//   scanning them five times, a threshold T0 is read off a sample of the keys (every 16th), the score tiles emit only the
+//   (position, key) pairs with key >= T0 (about 1.45 x idx_topk of them), and one block per row selects from that list.
+//   Exact because a list of at least idx_topk candidates contains every candidate with key >= Tk (ab_pick); T0 is a
+//   guess that only decides how long the list is. A list too short or too long is detected and its row searched again
+//   the plain way (thousands of equal scores, for instance).
 // ab_part / ab_comb — attn_part / attn_comb with J chosen per row by attn_step's rule for B = 1, and the rows read from
-//   the cache (attn_append has written them before). Same arithmetic, line for line.
+//   the cache (attn_append has written them before). Same arithmetic, line for line. ab_part8 — the same values by tiles.
 // ab_hist1 — the level-1 histogram that attn_score builds on the fly in attn_step (top 11 bits of the score keys).
 // ab_q8    — FP8 indexer query (AttOpts::fp8_query), exactly as attn_score quantises its shared copy.
 #include "attnb.h"
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <map>
 
 namespace nc::gpu {
@@ -104,28 +112,49 @@ __device__ __forceinline__ void ab_node(const float4* __restrict__ sQ, const flo
 
 // Scores of the queries [q0, q0+SQ) x keys [k0, k0+SK) of one pass. Query qi of the pass: iq row qi, ikw row qi,
 // context L = Lfirst + qi, score row qi of `score` (row stride ld). Only keys j < L are written.
-extern "C" __global__ void __launch_bounds__(ATHR) ab_score(const float* __restrict__ iq, const float* __restrict__ ikw,
-                                                          const cache_t* __restrict__ IK, float* __restrict__ score,
-                                                          int nq, int Lfirst, int ld)
+// MODE 0: ab_score as described. MODE 1 (ab_sample): the "keys" are the sample j = STRIDE * x, x in [0, Lfirst), of the
+// cache rows, the same for every row; score[qi * ld + x]. MODE 2 (ab_emit): nothing is stored but the pairs whose key is
+// >= T0[qi]: (j, key) goes to list[qi * CAP + n] with n from an atomic counter (entries beyond CAP are only counted).
+__device__ __forceinline__ void ab_push(int qi, int j, unsigned key, const unsigned* __restrict__ T0, unsigned* __restrict__ cnt, uint2* __restrict__ list) {
+    if (key < T0[qi]) return;
+    const unsigned n = atomicAdd(&cnt[qi], 1u);
+    if (n < CAP) list[(size_t)qi * CAP + n] = make_uint2((unsigned)j, key);
+}
+template <int MODE>
+__device__ __forceinline__ void ab_tile(const float* __restrict__ iq, const float* __restrict__ ikw,
+                                        const cache_t* __restrict__ IK, float* __restrict__ score,
+                                        const unsigned* __restrict__ T0, unsigned* __restrict__ cnt, uint2* __restrict__ list,
+                                        int nq, int Lfirst, int ld, int stride)
 {
-    const int k0 = blockIdx.x * SK, q0 = blockIdx.y * SQ, t = threadIdx.x;
+    // grid (key tiles of a chunk, query tiles, chunks): every query of the pass reads a chunk of keys before the next one,
+    // so its rows come from the L2 cache for all but the first (the keys of a million tokens do not fit in it)
+    const int k0 = (blockIdx.z * gridDim.x + blockIdx.x) * SK, q0 = blockIdx.y * SQ, t = threadIdx.x;
     const int qlast = (q0 + SQ < nq ? q0 + SQ : nq) - 1;
-    const int Lmax = Lfirst + qlast;                     // largest context in the tile
+    const int Lmax = MODE == 1 ? Lfirst : Lfirst + qlast;    // largest context in the tile
     if (k0 >= Lmax) return;
     __shared__ float4 sQ[SQ * ARC];
     __shared__ float4 sK[SK * ARC];
     float* fK = (float*)sK;
     float* fQ = (float*)sQ;
     // keys, permuted: element (l, e) of row r holds dim ADIM(l, e) (0 for the padding)
+#if SCAN8
+    for (int x = t; x < SK * ARC; x += ATHR) {           // a key word of 4 codes is one float4 chunk
+        const int r = x / ARC, c = x - r * ARC, l = c / IDW, w = c - l * IDW;
+        const int j = k0 + r;
+        const unsigned u = j < Lmax ? *(const unsigned*)(IK + (size_t)j * (MODE == 1 ? stride : 1) * IK8STR + 4 * (l + 8 * w)) : 0u;
+        sK[SWZ(r, c)] = make_float4(dec8(u), dec8(u >> 8), dec8(u >> 16), dec8(u >> 24));
+    }
+#else
     for (int x = t; x < SK * ARL; x += ATHR) {
         const int r = x / ARL, idx = x - r * ARL, l = idx / ANEP, e = idx - l * ANEP;
         const int d = ADIM(l, e);
         const int j = k0 + r;
         float v = 0.0f;
-        if (e < ANE && d < ID && j < Lmax) v = ab_key(IK, (size_t)j, d);
+        if (e < ANE && d < ID && j < Lmax) v = ab_key(IK, (size_t)j * (MODE == 1 ? stride : 1), d);
         const int c = idx >> 2;
         fK[4 * SWZ(r, c) + (idx & 3)] = v;
     }
+#endif
     const int tq = t / TKT, tk = t - tq * TKT;
     float sc[4][4];
 #pragma unroll
@@ -134,6 +163,13 @@ extern "C" __global__ void __launch_bounds__(ATHR) ab_score(const float* __restr
         for (int b = 0; b < 4; b++) sc[a][b] = 0.0f;
     for (int g = 0; g < IH; g++) {
         __syncthreads();                                 // previous head done with sQ
+#if SCAN8
+        for (int x = t; x < SQ * ARC; x += ATHR) {
+            const int r = x / ARC, c = x - r * ARC, l = c / IDW, w = c - l * IDW;
+            const float* p = iq + (size_t)(q0 + r) * IH * ID + g * ID + 4 * (l + 8 * w);
+            sQ[SWZ(r, c)] = q0 + r < nq ? make_float4(p[0], p[1], p[2], p[3]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#else
         for (int x = t; x < SQ * ARL; x += ATHR) {
             const int r = x / ARL, idx = x - r * ARL, l = idx / ANEP, e = idx - l * ANEP;
             const int d = ADIM(l, e);
@@ -142,6 +178,7 @@ extern "C" __global__ void __launch_bounds__(ATHR) ab_score(const float* __restr
             const int c = idx >> 2;
             fQ[4 * SWZ(r, c) + (idx & 3)] = v;
         }
+#endif
         __syncthreads();
         float s[4][4];
         ab_node<0, 1>(sQ, sK, tq, tk, s);
@@ -161,19 +198,136 @@ extern "C" __global__ void __launch_bounds__(ATHR) ab_score(const float* __restr
         const int j = k0 + tk + TKT * b;
         if (j >= Lmax) continue;
 #if FP8
-        const float ks = scale_of(IK[(size_t)j * IK8STR + ID4]);
+        const float ks = scale_of(IK[(size_t)j * (MODE == 1 ? stride : 1) * IK8STR + ID4]);
 #endif
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             const int qi = q0 + 4 * tq + a;
-            if (qi >= nq || j >= Lfirst + qi) continue;
+            if (qi >= nq || j >= (MODE == 1 ? Lfirst : Lfirst + qi)) continue;
             float v = sc[a][b];
 #if FP8
             v *= ks;
 #endif
             v = v + 0.0f;                                // -0 -> +0
-            score[(size_t)qi * ld + j] = v;
+            if (MODE == 2) ab_push(qi, j, fkey(__float_as_uint(v)), T0, cnt, list);
+            else score[(size_t)qi * ld + j] = v;
         }
+    }
+}
+extern "C" __global__ void __launch_bounds__(ATHR) ab_score(const float* __restrict__ iq, const float* __restrict__ ikw,
+                                                          const cache_t* __restrict__ IK, float* __restrict__ score,
+                                                          int nq, int Lfirst, int ld)
+{ ab_tile<0>(iq, ikw, IK, score, 0, 0, 0, nq, Lfirst, ld, 1); }
+extern "C" __global__ void __launch_bounds__(ATHR) ab_sample(const float* __restrict__ iq, const float* __restrict__ ikw,
+                                                           const cache_t* __restrict__ IK, float* __restrict__ score,
+                                                           int nq, int ns, int ld, int stride)
+{ ab_tile<1>(iq, ikw, IK, score, 0, 0, 0, nq, ns, ld, stride); }
+extern "C" __global__ void __launch_bounds__(ATHR) ab_emit(const float* __restrict__ iq, const float* __restrict__ ikw,
+                                                         const cache_t* __restrict__ IK, const unsigned* __restrict__ T0,
+                                                         unsigned* __restrict__ cnt, uint2* __restrict__ list, int nq, int Lfirst)
+{ ab_tile<2>(iq, ikw, IK, 0, T0, cnt, list, nq, Lfirst, 0, 1); }
+
+// T0[row] = key of the R-th largest of the row's ns sample scores (R <= ns): MSB-first radix select, 4 x 8 bits.
+extern "C" __global__ void ab_thr(const unsigned* __restrict__ score, unsigned* __restrict__ T0, int ns, int ld, int R)
+{
+    const int t = threadIdx.x;
+    const unsigned* sc = score + (size_t)blockIdx.x * ld;
+    __shared__ unsigned sHist[256];
+    __shared__ unsigned sPrefix, sRem;
+    if (t == 0) { sPrefix = 0u; sRem = (unsigned)R; }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (t < 256) sHist[t] = 0u;
+        __syncthreads();
+        const unsigned prefix = sPrefix;
+        for (int j = t; j < ns; j += AT) {
+            const unsigned k = fkey(sc[j]);
+            if (shift == 24 || (k >> (shift + 8)) == prefix) atomicAdd(&sHist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            unsigned rem = sRem;
+            int b = 255;
+            while (b > 0 && sHist[b] < rem) { rem -= sHist[b]; b--; }
+            sPrefix = (prefix << 8) | (unsigned)b;
+            sRem = rem;
+        }
+        __syncthreads();
+    }
+    if (t == 0) T0[blockIdx.x] = sPrefix;
+}
+
+// The exact top-TOPK of a row from its list (every candidate with key >= T0): positions ascending, ties to the lower
+// position. If the list holds at least TOPK candidates, the TOPK-th largest key Tk of the whole context is >= T0, so every
+// candidate with key >= Tk, ties included, is in the list and the selection from the list is the selection from the
+// context. Fewer than TOPK, or more than CAP (some were dropped): flag = 1 and a placeholder list; the caller redoes the row.
+extern "C" __global__ void ab_pick(const unsigned* __restrict__ cntp, const uint2* __restrict__ list, int* __restrict__ sel, int* __restrict__ flag)
+{
+    const int t = threadIdx.x, i = blockIdx.x;
+    const int n = (int)(cntp[i] < 0x7fffffffu ? cntp[i] : 0x7fffffffu);
+    int* out = sel + (size_t)i * TOPK;
+    const bool bad = n < TOPK || n > CAP;
+    if (t == 0) flag[i] = bad ? 1 : 0;
+    if (bad) { for (int x = t; x < TOPK; x += AT) out[x] = x; return; }
+    const uint2* in = list + (size_t)i * CAP;
+    __shared__ unsigned sP[CAP], sK[CAP];
+    __shared__ unsigned sHist[256];
+    __shared__ unsigned sPrefix, sRem;
+    __shared__ int s0[AT], s1[AT];
+    // sort the list by position (bitonic): position << LCAP | place in the list
+    int N = 2;
+    while (N < n) N <<= 1;
+    for (int x = t; x < N; x += AT) sP[x] = x < n ? (in[x].x << LCAP) | (unsigned)x : 0xffffffffu;
+    __syncthreads();
+    for (int k = 2; k <= N; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const bool first = j == (k >> 1);
+            for (int x = t; x < N / 2; x += AT) {
+                const int lo = ((x & ~(j - 1)) << 1) | (x & (j - 1));
+                const int hi = first ? (lo ^ (k - 1)) : lo + j;
+                const unsigned a = sP[lo], b = sP[hi];
+                if (a > b) { sP[lo] = b; sP[hi] = a; }
+            }
+            __syncthreads();
+        }
+    for (int x = t; x < n; x += AT) sK[x] = in[sP[x] & (CAP - 1)].y;
+    // key Tk of the TOPK-th largest and how many candidates with that key are taken
+    if (t == 0) { sPrefix = 0u; sRem = (unsigned)TOPK; }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (t < 256) sHist[t] = 0u;
+        __syncthreads();
+        const unsigned prefix = sPrefix;
+        for (int x = t; x < n; x += AT) {
+            const unsigned k = sK[x];
+            if (shift == 24 || (k >> (shift + 8)) == prefix) atomicAdd(&sHist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (t == 0) {
+            unsigned rem = sRem;
+            int b = 255;
+            while (b > 0 && sHist[b] < rem) { rem -= sHist[b]; b--; }
+            sPrefix = (prefix << 8) | (unsigned)b;
+            sRem = rem;
+        }
+        __syncthreads();
+    }
+    const unsigned Tk = sPrefix;
+    const int rem = (int)sRem;
+    const int per = (n + AT - 1) / AT;
+    const int a = (t * per < n) ? t * per : n, b = (a + per < n) ? a + per : n;
+    int ne = 0;
+    for (int x = a; x < b; x++) ne += sK[x] == Tk ? 1 : 0;
+    const int eb = bscan(ne, s0, s1, false);
+    int ns = 0, er = eb;
+    for (int x = a; x < b; x++) {
+        if (sK[x] > Tk) ns++;
+        else if (sK[x] == Tk) { if (er < rem) ns++; er++; }
+    }
+    int w = bscan(ns, s0, s1, false);
+    er = eb;
+    for (int x = a; x < b; x++) {
+        bool take = sK[x] > Tk;
+        if (sK[x] == Tk) { take = er < rem; er++; }
+        if (take) out[w++] = (int)(sP[x] >> LCAP);
     }
 }
 
@@ -309,6 +463,151 @@ extern "C" __global__ void ab_part(const float* __restrict__ qkv, const cache_t*
     }
 }
 
+// ---- ab_part by tiles (FP8 caches, head_dim a multiple of 128, heads a multiple of 8): the same values, bit for bit.
+//   logits : attn_part's lane l sums its dims KDIM(l, e) in order, then wsum adds the 32 partials as a butterfly
+//            (xor 16, 8, 4, 2, 1). Here 4 threads share a tile of 4 heads x 4 context rows; thread `sid` evaluates
+//            R(sid, 4) = the subtree of the lanes sid + 4k depth-first (R(l, 16) = P(l) + P(l + 16), R(l, o) = R(l, 2o) +
+//            R(l + o, 2o)), and two shuffles (xor 2, xor 1) finish the tree. fp32 addition is commutative: same sums.
+//   softmax: attn_part's code (one warp per head, lane = jj mod 32).
+//   acc    : one chain per (head, dim) over the block's rows in order, as attn_part; a thread owns 8 heads x 4 dims.
+//   K, then V, of the block's rows are decoded once into shared memory; the query is read through the L1 cache.
+#if FP8 && (HD % 128) == 0 && (NH % 8) == 0 && (JMAX % 4) == 0 && JMAX * HD <= 8192
+#define PART8 1
+#define P8T  (NH * JMAX / 4)                             /* threads: NH/4 head groups x JMAX/4 row groups x 4 */
+#define P8N  ((JMAX * (HD / 4) + P8T - 1) / P8T)         /* float4 chunks a thread decodes */
+#define HDC  (HD / 4)                                    /* float4 chunks of a row */
+#define P8SW(r, c) ((r) * HDC + ((c) ^ ((r) & 7)))
+template <int O>
+__device__ __forceinline__ void p8_node(const float4* __restrict__ q, const float4* __restrict__ sX, int rg, int l, float (&p)[4][4]) {
+    if constexpr (O == 32) {
+#pragma unroll
+        for (int a = 0; a < 4; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) p[a][b] = 0.0f;
+#pragma unroll
+        for (int w = 0; w < HD / 128; w++) {
+            const int c = l + 32 * w;
+            float4 qv[4];
+#pragma unroll
+            for (int a = 0; a < 4; a++) qv[a] = q[a * HDC + c];
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const float4 k = sX[P8SW(rg + (JMAX / 4) * b, c)];
+#pragma unroll
+                for (int a = 0; a < 4; a++) { p[a][b] += k.x * qv[a].x; p[a][b] += k.y * qv[a].y; p[a][b] += k.z * qv[a].z; p[a][b] += k.w * qv[a].w; }
+            }
+        }
+    } else {
+        float y[4][4];
+        p8_node<2 * O>(q, sX, rg, l, p);
+        p8_node<2 * O>(q, sX, rg, l + O, y);
+#pragma unroll
+        for (int a = 0; a < 4; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) p[a][b] += y[a][b];
+    }
+}
+extern "C" __global__ void __launch_bounds__(P8T) ab_part8(const float* __restrict__ qkv, const cache_t* __restrict__ K, const cache_t* __restrict__ V,
+                                    const int* __restrict__ sel, float* __restrict__ part,
+                                    int pos0, int row0, int sel_row0, int ntarget)
+{
+    const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rb = row0 + i;
+    const int L = pos0 + rb + 1;
+    const int n = L < TOPK ? L : TOPK;
+    const int J = ab_J(n, ntarget);
+    const int nblk = (n + J - 1) / J;
+    if (c >= nblk) return;
+    const int* srow = L > TOPK ? sel + (size_t)(rb - sel_row0) * TOPK : 0;
+    const int j0 = c * J;
+    const int cnt = (n - j0 < J) ? n - j0 : J;
+    __shared__ float4 sX[JMAX * HDC];
+    __shared__ float4 sLg4[JMAX * NH / 4];               // [jj][h] logits, then weights
+    float* sLg = (float*)sLg4;
+    // every word and scale byte of K and V this thread decodes is requested at once: the rows lie anywhere in the cache,
+    // so the block waits for the memory latency once
+    unsigned kw[P8N], vw[P8N], ks[P8N], vs[P8N];
+#pragma unroll
+    for (int e = 0; e < P8N; e++) {
+        const int x = t + P8T * e, jj = x / HDC, ch = x - jj * HDC;
+        const int jr = jj < cnt ? jj : 0, cr = jj < JMAX ? ch : 0;
+        const u8* rp = K + (size_t)(srow ? srow[j0 + jr] : j0 + jr) * KVSTR;
+        kw[e] = *(const unsigned*)(rp + 4 * cr);
+        vw[e] = *(const unsigned*)(rp + HD4 + 4 * cr);
+#if NG == 2
+        const unsigned sw = *(const unsigned*)(rp + 2 * HD4);    // K, K, V, V
+        ks[e] = sw >> (8 * (cr >> 5));
+        vs[e] = 0u;
+#else
+        ks[e] = rp[2 * HD4 + (cr >> 5)];
+        vs[e] = rp[2 * HD4 + NG + (cr >> 5)];
+#endif
+    }
+#define P8_FILL(W, S) \
+    _Pragma("unroll") for (int e = 0; e < P8N; e++) { \
+        const int x = t + P8T * e, jj = x / HDC, ch = x - jj * HDC; \
+        if (jj < JMAX) { \
+            const float sc = jj < cnt ? scale_of((S) & 255u) : 0.0f; \
+            sX[P8SW(jj, ch)] = make_float4(dec8(W[e]) * sc, dec8(W[e] >> 8) * sc, dec8(W[e] >> 16) * sc, dec8(W[e] >> 24) * sc); \
+        } \
+    }
+    P8_FILL(kw, ks[e])
+    __syncthreads();
+    {
+        const float scale = 1.0f / sqrtf((float)HD);
+        const int sid = t & 3, g = t >> 2, hg = g / (JMAX / 4), rg = g - hg * (JMAX / 4);
+        float s[4][4];
+        p8_node<4>((const float4*)(qkv + (size_t)rb * QSTR) + 4 * hg * HDC, sX, rg, sid, s);
+#pragma unroll
+        for (int a = 0; a < 4; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                float v = s[a][b];
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if (sid == a) sLg[(rg + (JMAX / 4) * b) * NH + 4 * hg + a] = v * scale;
+            }
+    }
+    __syncthreads();
+#if NG == 2
+    P8_FILL(vw, ks[e] >> 16)
+#else
+    P8_FILL(vw, vs[e])
+#endif
+    float* P = part + ((size_t)i * NBLKMAX + c) * PSTR;
+    for (int h = warp; h < NH; h += P8T / 32) {
+        float m = -3.0e38f;
+        for (int jj = lane; jj < cnt; jj += 32) m = fmaxf(m, sLg[jj * NH + h]);
+        m = wmax(m);
+        float s = 0.0f;
+        for (int jj = lane; jj < cnt; jj += 32) {
+            const float w = expf(sLg[jj * NH + h] - m);
+            sLg[jj * NH + h] = w;
+            s += w;
+        }
+        s = wsum(s);
+        if (lane == 0) { P[h] = m; P[NH + h] = s; }
+    }
+    __syncthreads();
+    for (int x = t; x < (NH / 8) * HDC; x += P8T) {
+        const int hg = x / HDC, ch = x - hg * HDC;
+        float4 acc[8];
+#pragma unroll
+        for (int h = 0; h < 8; h++) acc[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int jj = 0; jj < cnt; jj++) {
+            const float4 v = sX[P8SW(jj, ch)];
+            const float4 w0 = *(sLg4 + jj * (NH / 4) + 2 * hg), w1 = sLg4[jj * (NH / 4) + 2 * hg + 1];
+#define P8_ACC(h, wt) acc[h].x += wt * v.x; acc[h].y += wt * v.y; acc[h].z += wt * v.z; acc[h].w += wt * v.w;
+            P8_ACC(0, w0.x) P8_ACC(1, w0.y) P8_ACC(2, w0.z) P8_ACC(3, w0.w)
+            P8_ACC(4, w1.x) P8_ACC(5, w1.y) P8_ACC(6, w1.z) P8_ACC(7, w1.w)
+#undef P8_ACC
+        }
+#pragma unroll
+        for (int h = 0; h < 8; h++) *(float4*)(P + 2 * NH + (8 * hg + h) * HD + 4 * ch) = acc[h];
+    }
+}
+#endif
+
 // Block (h, i): attn_comb for batch row row0 + i with its own J.
 extern "C" __global__ void ab_comb(const float* __restrict__ part, float* __restrict__ o, int pos0, int row0, int ntarget)
 {
@@ -356,13 +655,23 @@ static const int SBMAX_ = 256;          // SBMAX of attn.cpp (scoring / selectio
 struct AbMod {
     Fn append = nullptr, sel_hist = nullptr, sel_count = nullptr, sel_write = nullptr;
     Fn score = nullptr, hist1 = nullptr, q8 = nullptr, part = nullptr, comb = nullptr;
+    Fn sample = nullptr, thr = nullptr, emit = nullptr, pick = nullptr;
+    std::map<const AttCore*, int> skip; // calls left on the plain search after one with many redone rows (speed only)
+    int cap = 0;                        // CAP of the fused search (0: this shape has none)
+    int part_thr = 256;                 // threads per block of `part` (ab_part, or ab_part8 where the shape allows it)
     int sq = 0, sk = 0, athr = 0;
     int jmax = 0, nblkmax = 0, ntarget = 0;
     // scratch
-    dptr dscore = 0, dsel = 0, dhist = 0, dst = 0, dcnt = 0, dq8 = 0, dpart = 0;
+    dptr dscore = 0, dsel = 0, dhist = 0, dst = 0, dcnt = 0, dq8 = 0, dpart = 0, dflag = 0;
     size_t score_bytes = 0;
-    int qmax = 0, prows = 0;
+    int qmax = 0, prows = 0, nflag = 0;
 };
+
+static int lcap_of(int cap) { int l = 0; while ((1 << l) < cap) l++; return l; }
+static const int KEY_CHUNK_ = 131072;   // keys of one chunk of the score tiles (17 MB of FP8 keys)
+// default AttbOpts::fused_from. Measured, scores + selection, us per token and layer, plain / fused: 1.4 / 2.0 at 16,384,
+// 6.2 / 5.1 at 65,536, 109 / 68 at 1,048,576.
+static const int FUSED_FROM_ = 32768;
 
 static std::map<std::string, AbMod*>& mods() { static std::map<std::string, AbMod*> m; return m; }
 static AttbProfile* g_prof = nullptr;
@@ -400,6 +709,13 @@ static AbMod* get_mod(AttCore* a) {
     if ((size_t)(sq + sk) * rl * 4 > 49152) die("attnb: indexer key of %d values (permuted %d) too large for the score tiles", d.idx_dim, rl);
     defs.push_back(strf("SQ=%d", sq));
     defs.push_back(strf("SK=%d", sk));
+    // lists of the fused search: 2 x idx_topk entries, a power of two; position << LCAP must fit 32 bits for every position
+    int lcap = 1;
+    while ((1 << lcap) < 2 * d.idx_topk) lcap++;
+    const bool fused = lcap <= 12;
+    if (!fused) lcap = 12;
+    defs.push_back(strf("LCAP=%d", lcap));
+    defs.push_back(strf("CAP=%d", 1 << lcap));
     std::string key;
     for (auto& s : defs) key += s + ";";
     auto& m = mods();
@@ -415,10 +731,20 @@ static AbMod* get_mod(AttCore* a) {
     s->score = function(mod, "ab_score");
     s->hist1 = function(mod, "ab_hist1");
     s->q8 = function(mod, "ab_q8");
+    s->sample = function(mod, "ab_sample");
+    s->thr = function(mod, "ab_thr");
+    s->emit = function(mod, "ab_emit");
+    s->pick = function(mod, "ab_pick");
+    s->cap = fused ? 1 << lcap : 0;
     s->part = function(mod, "ab_part");
     s->comb = function(mod, "ab_comb");
     s->sq = sq; s->sk = sk; s->athr = (sq / 4) * (sk / 4);
     attn_part_geometry(a, &s->jmax, &s->nblkmax, &s->ntarget);
+    // the condition of PART8 in the source above
+    if (attn_opts(a).fp8 && d.head_dim % 128 == 0 && d.heads % 8 == 0 && s->jmax % 4 == 0 && s->jmax * d.head_dim <= 8192) {
+        s->part = function(mod, "ab_part8");
+        s->part_thr = d.heads * s->jmax / 4;
+    }
     if (def_int(defs, "AT") != AT_THREADS || def_int(defs, "SBMAX") != SBMAX_) die("attnb: attn.cpp's AT / SBMAX changed");
     m[key] = s;
     return s;
@@ -448,9 +774,9 @@ size_t attnb_scratch_bytes(const AttCore* a, const AttbOpts& o) {
 
 static void free_scratch(AbMod* s) {
     if (s->dpart) sync();     // kernels of an earlier attn_prefill may still be queued on the scratch (the header promises the wait)
-    for (dptr* p : {&s->dscore, &s->dsel, &s->dhist, &s->dst, &s->dcnt, &s->dq8, &s->dpart})
+    for (dptr* p : {&s->dscore, &s->dsel, &s->dhist, &s->dst, &s->dcnt, &s->dq8, &s->dpart, &s->dflag})
         if (*p) { release(*p); *p = 0; }
-    s->score_bytes = 0; s->qmax = 0; s->prows = 0;
+    s->score_bytes = 0; s->qmax = 0; s->prows = 0; s->nflag = 0;
 }
 
 void attnb_release_scratch() {
@@ -502,6 +828,13 @@ static void lnch(Fn f, u32 gx, u32 gy, u32 bx, void** args) {
     if (g_prof) g_prof->launches++;
 }
 
+// score tiles: gx key tiles x gy query tiles, the key tiles in chunks (ab_tile)
+static void lnch_tiles(AbMod* s, Fn f, u32 gx, u32 gy, void** args) {
+    const u32 cx = std::min(gx, (u32)(KEY_CHUNK_ / s->sk));
+    launch(f, cx, gy, (gx + cx - 1) / cx, (u32)s->athr, 1, 1, 0, args);
+    if (g_prof) g_prof->launches++;
+}
+
 // attention of the batch rows [r0, r1) (positions pos0 + r) through sel rows (row - sel_row0) when sparse
 static void attend_rows(AbMod* s, AttCore* a, dptr qkv, dptr o, int pos0, int r0, int r1, dptr sel, int sel_row0, dptr K, dptr V) {
     const AttDims& d = attn_dims(a);
@@ -509,7 +842,7 @@ static void attend_rows(AbMod* s, AttCore* a, dptr qkv, dptr o, int pos0, int r0
         const int n = std::min(s->prows, r1 - c0);
         int row0 = c0, nt = s->ntarget;
         void* pargs[] = {&qkv, &K, &V, &sel, &s->dpart, &pos0, &row0, &sel_row0, &nt};
-        lnch(s->part, (u32)s->nblkmax, (u32)n, (u32)AT_THREADS, pargs);
+        lnch(s->part, (u32)s->nblkmax, (u32)n, (u32)s->part_thr, pargs);
         void* cargs[] = {&s->dpart, &o, &pos0, &row0, &nt};
         lnch(s->comb, (u32)d.heads, (u32)n, (u32)AT_THREADS, cargs);
     }
@@ -546,10 +879,12 @@ void attn_prefill(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int po
     }
     // 3. sparse rows in passes
     const size_t iqb = (size_t)d.iq_cols() * 4, ikb = (size_t)d.ikw_cols() * 4;
-    for (int r0 = ndense; r0 < M;) {
+    const bool nq8 = attn_opts(a).fp8_query;
+    auto scan_rows = [&](int from, int to) {
+    for (int r0 = from; r0 < to;) {
         const int Lfirst = pos0 + r0 + 1;
         // nq rows such that nq * ld floats fit the budget, ld = L of the last row rounded up to 4
-        int nq = std::min({M - r0, s->qmax});
+        int nq = std::min(to - r0, s->qmax);
         auto ld_of = [&](int n) { return (int)(((long long)Lfirst + n - 1 + 3) / 4 * 4); };
         while (nq > 1 && (size_t)nq * ld_of(nq) * 4 > s->score_bytes) nq = std::max(1, std::min(nq - 1, (int)(s->score_bytes / 4 / ld_of(nq))));
         if ((size_t)nq * ld_of(nq) * 4 > s->score_bytes)
@@ -567,15 +902,16 @@ void attn_prefill(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int po
             }
             const u32 gx = (u32)((Lmax + s->sk - 1) / s->sk), gy = (u32)((nq + s->sq - 1) / s->sq);
             void* sargs[] = {&iqp, &ikwp, &IK, &s->dscore, &nq, (void*)&Lfirst, &ld};
-            lnch(s->score, gx, gy, (u32)s->athr, sargs);
+            lnch_tiles(s, s->score, gx, gy, sargs);
         }
         {
             Phase ph(2);
             // candidates per selection block: at most SBMAX blocks per row (attn.cpp's per-row counters), and about
-            // opts.sel_blocks blocks in all (each block re-derives its row's histogram buckets: few, fat blocks are
+            // AttbOpts::sel_blocks blocks in all (each block re-derives its row's histogram buckets: few, fat blocks are
             // cheaper once the rows themselves give the parallelism). The selection is exact for any split.
             const long long tot = (long long)Lmax * nq;
-            int SJ = (int)std::max<long long>((Lmax + SBMAX_ - 1) / SBMAX_, (tot + opts.sel_blocks - 1) / std::max(1, opts.sel_blocks));
+            const int sblk = opts.sel_blocks > 0 ? opts.sel_blocks : Lmax < 40960 ? 1024 : Lmax < 163840 ? 4096 : 8192;
+            int SJ = (int)std::max<long long>((Lmax + SBMAX_ - 1) / SBMAX_, (tot + sblk - 1) / sblk);
             SJ = std::max(8, (SJ + 7) / 8 * 8);
             const u32 nsb = (u32)((Lmax + SJ - 1) / SJ);
             NC_ASSERT(nsb <= (u32)SBMAX_);
@@ -604,6 +940,80 @@ void attn_prefill(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int po
             attend_rows(s, a, qkv, o, pos0, r0, r0 + nq, s->dsel, r0, K, V);
         }
         r0 += nq;
+    }
+    };
+
+    // 3a. fused search: a threshold per row from a sample of the keys, one pass over the keys that keeps the candidates at
+    //     or above it, the exact top idx_topk of those lists; rows whose list is too short or too long go to scan_rows.
+    const int from = opts.fused_from < 0 ? INT_MAX : opts.fused_from ? opts.fused_from : FUSED_FROM_;
+    int& skip = s->skip[a];
+    const bool fused = s->cap && ndense < M && pos0 + ndense + 1 >= from && !g_cap_sc && (attn_max_ctx(a) - 1) >> (32 - lcap_of(s->cap)) == 0 &&
+                       (skip == 0 || opts.fused_from > 0);
+    if (!fused) {
+        if (skip > 0 && ndense < M) skip--;
+        scan_rows(ndense, M);
+    } else {
+        if (s->nflag < M) { if (s->dflag) release(s->dflag); s->dflag = alloc_n<i32>(M); s->nflag = M; }
+        if (g_prof) g_prof->fused_rows += M - ndense;
+        for (int r0 = ndense; r0 < M;) {
+            const int Lfirst = pos0 + r0 + 1;
+            // sample: every stride-th position below Lfirst, idx_topk * 1.45 of the whole context expected at or above T0
+            int stride = Lfirst >= 32768 ? 16 : Lfirst >= 8192 ? 8 : 1;
+            if (opts.fused_stride > 0) stride = opts.fused_stride;
+            int ns = (Lfirst + stride - 1) / stride;
+            const int R = std::clamp((int)std::ceil(d.idx_topk * 1.45 / stride), 1, ns);
+            const size_t rowb = std::max((size_t)(ns + 3) / 4 * 16, (size_t)s->cap * 8);
+            const int nq = (int)std::min<size_t>({(size_t)(M - r0), (size_t)s->qmax, s->score_bytes / rowb});
+            if (nq < 1) { scan_rows(r0, M); fill8(s->dflag + (size_t)r0 * 4, 0, (size_t)(M - r0) * 4); break; }
+            int ld = (ns + 3) / 4 * 4, rank = R, rows = nq;
+            const int Lmax = Lfirst + nq - 1;
+            dptr iqp = iq + (size_t)r0 * iqb, ikwp = ikw + (size_t)r0 * ikb, flag = s->dflag + (size_t)r0 * 4, cnt = s->dcnt, T0 = s->dst;
+            if (g_prof) g_prof->passes++;
+            const u32 gy = (u32)((nq + s->sq - 1) / s->sq);
+            {
+                Phase ph(2);
+                if (nq8) {
+                    void* qargs[] = {&iqp, &s->dq8};
+                    lnch(s->q8, (u32)nq, 1, (u32)AT_THREADS, qargs);
+                    iqp = s->dq8;
+                }
+                void* sargs[] = {&iqp, &ikwp, &IK, &s->dscore, &rows, &ns, &ld, &stride};
+                lnch_tiles(s, s->sample, (u32)((ns + s->sk - 1) / s->sk), gy, sargs);
+                void* targs[] = {&s->dscore, &T0, &ns, &ld, &rank};
+                lnch(s->thr, (u32)nq, 1, (u32)AT_THREADS, targs);
+                fill8(cnt, 0, (size_t)nq * 4);
+            }
+            {
+                Phase ph(1);                                 // dscore now holds the lists
+                void* eargs[] = {&iqp, &ikwp, &IK, &T0, &cnt, &s->dscore, &rows, (void*)&Lfirst};
+                lnch_tiles(s, s->emit, (u32)((Lmax + s->sk - 1) / s->sk), gy, eargs);
+            }
+            {
+                Phase ph(2);
+                void* pargs[] = {&cnt, &s->dscore, &s->dsel, &flag};
+                lnch(s->pick, (u32)nq, 1, (u32)AT_THREADS, pargs);
+                if (g_cap) copy(g_cap + (size_t)r0 * d.idx_topk * 4, s->dsel, (size_t)nq * d.idx_topk * 4);
+            }
+            {
+                Phase ph(3);
+                attend_rows(s, a, qkv, o, pos0, r0, r0 + nq, s->dsel, r0, K, V);
+            }
+            r0 += nq;
+        }
+        // the rows to redo (rare): the only synchronisation of the call
+        std::vector<i32> bad((size_t)M);
+        download(bad.data() + ndense, s->dflag + (size_t)ndense * 4, (size_t)(M - ndense) * 4);
+        long long nbad = 0;
+        for (int r = ndense; r < M;) {
+            if (!bad[r]) { r++; continue; }
+            int e = r + 1, last = r + 1;                     // runs less than a score tile apart are redone together
+            while (e < M && e < last + s->sq) { if (bad[e]) last = e + 1; e++; }
+            scan_rows(r, last);
+            for (int x = r; x < last; x++) nbad += bad[x] != 0;
+            r = last;
+        }
+        if (g_prof) g_prof->redone_rows += nbad;
+        if (nbad * 4 > M - ndense) skip = 15;                // e.g. thousands of equal scores: the plain search for a while
     }
     if (g_prof) {
         sync();

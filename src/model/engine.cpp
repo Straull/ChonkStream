@@ -2191,6 +2191,73 @@ double avail_gb() {
     GlobalMemoryStatusEx(&ms);
     return (double)ms.ullAvailPhys / 1073741824.0;
 }
+// Attention caches parked in host memory during a pass (IngestOptions::park): rows [0, len) of every parked core live at
+// `host`, core after core, array after array, and all of them use the device cache memory of the first one (attn_lend).
+struct ParkedCaches : prefill::CachePark {
+    static constexpr size_t PIECE = (size_t)256 << 20;      // registered (page-locked) piece by piece; a copy stays inside one
+    std::vector<gpu::AttCore*> cores;
+    gpu::AttCacheLayout lay;
+    u8* host = nullptr;
+    size_t bytes = 0, core_bytes = 0;
+    size_t off[3] = {0, 0, 0};
+    bool own = false;                                        // host is alloc_pinned memory (else borrowed from the provider)
+    std::vector<u8*> reg;
+    std::vector<std::pair<gpu::Event, gpu::Event>> ev;       // timing events around the copies of the pass
+    u64 copied = 0;
+    static size_t host_bytes(const gpu::AttCore* a, int n_cores, int rows) {
+        const gpu::AttCacheLayout l = gpu::attn_cache_layout(a);
+        size_t b = 0;
+        for (int x = 0; x < l.n_arrays; x++) b += ((size_t)rows * l.stride[x] + 4095) / 4096 * 4096;
+        return b * (size_t)n_cores;
+    }
+    void init(std::vector<gpu::AttCore*> c, int rows, u8* mem, bool own_mem) {
+        cores = std::move(c);
+        lay = gpu::attn_cache_layout(cores[0]);
+        for (int x = 0; x < lay.n_arrays; x++) { off[x] = core_bytes; core_bytes += ((size_t)rows * lay.stride[x] + 4095) / 4096 * 4096; }
+        bytes = core_bytes * cores.size();
+        host = mem;
+        own = own_mem;
+        if (!own)                                            // refused: the copies go through the driver's staging buffers
+            for (size_t o = 0; o < bytes; o += PIECE) {
+                if (!gpu::host_register(host + o, std::min(PIECE, bytes - o))) { unregister(); break; }
+                reg.push_back(host + o);
+            }
+    }
+    void unregister() {
+        for (u8* p : reg) gpu::host_unregister(p);
+        reg.clear();
+    }
+    int index(const gpu::AttCore* a) const { return (int)(std::find(cores.begin(), cores.end(), a) - cores.begin()); }
+    bool parked(const gpu::AttCore* a) const override { return index(a) < (int)cores.size(); }
+    // queues the copy of rows [row0, row0 + n) of core j
+    void copy(int j, int row0, int n, bool to_device) {
+        for (int x = 0; x < lay.n_arrays && n > 0; x++) {
+            const size_t st = lay.stride[x];
+            size_t h = (size_t)j * core_bytes + off[x] + (size_t)row0 * st, left = (size_t)n * st;
+            gpu::dptr d = gpu::attn_array_ptr(cores[(size_t)j], x) + (size_t)row0 * st;
+            while (left) {
+                const size_t k = std::min(left, PIECE - h % PIECE);
+                if (to_device) gpu::upload_async(d, host + h, k);
+                else gpu::download_async(host + h, d, k);
+                h += k; d += k; left -= k; copied += k;
+            }
+        }
+    }
+    void timed(int j, int row0, int n, bool to_device) {
+        ev.push_back({gpu::event_create(false, true), gpu::event_create(false, true)});
+        gpu::record(ev.back().first);
+        copy(j, row0, n, to_device);
+        gpu::record(ev.back().second);
+    }
+    void load(gpu::AttCore* a, int rows) override { timed(index(a), 0, rows, true); }
+    void store(gpu::AttCore* a, int row0, int n) override { timed(index(a), row0, n, false); }
+    double copy_seconds() {                                  // after a gpu::sync()
+        double ms = 0;
+        for (auto& e : ev) { ms += gpu::event_ms(e.first, e.second); gpu::event_destroy(e.first); gpu::event_destroy(e.second); }
+        ev.clear();
+        return ms / 1e3;
+    }
+};
 double commit_margin_gb() {
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof ms;
@@ -2229,10 +2296,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     // 1. nothing in flight: the last step's tail, the provider's asynchronous work
     gpu::sync();
     if (prov_) prov_->ingest_begin();
-    // 2. caches for the whole prompt now (may hand slab chunks over through the allocation hook; before the plan, since
-    //    a hand-over changes what the slab holds, and never inside the pass)
-    if (opt_.kv_grow) kv_commit(pos_ + n);
-    // 3. the model as the pass sees it: the engine's own device weights and cores
+    // 2. the model as the pass sees it: the engine's own device weights and cores
     prefill::ModelRef R;
     R.cfg = &cfg_;
     R.blk.reserve(m.blk.size());
@@ -2273,7 +2337,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     po.io_buffers = o.io_buffers;
     po.io_run_records = o.io_run_records;
     po.verbose = o.verbose;
-    // 4. segment (never the module's automatic one), plan, slab shrink, plan again; smaller segments when it does not fit
+    // 3. segment (never the module's automatic one)
     const int seg_max = std::max(1, o.seg_max);
     int T = o.segment > 0 ? std::min(o.segment, n) : n <= seg_max ? n : (n + (n + seg_max - 1) / seg_max - 1) / ((n + seg_max - 1) / seg_max);
     // the GDP prefill kernels are compiled NOW (NVRTC: up to seconds at their first use), not between the
@@ -2296,6 +2360,107 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
         return q.pinned + (size_t)q.segment * ((size_t)c.n_experts * 4 + (size_t)c.top_k * 8) + (hook_ ? (size_t)n * (size_t)c.n_moe * (size_t)(c.top_k + 1) * 4 : 0) +
                ((size_t)64 << 20);
     };
+    // 4. caches for the whole prompt now (may hand slab chunks over through the allocation hook; before the plan, since
+    //    a hand-over changes what the slab holds, and never inside the pass). When they leave no room for the wanted
+    //    segment: the lower reserve of a long pass (IngestOptions::long_reserve), then parked caches.
+    const int rows = pos_ + n;
+    std::unique_ptr<ParkedCaches> park;
+    // gives the parked cores their own memory back; keep = with their rows (false: the caller resets the sequence)
+    auto unpark = [&](bool keep) {
+        if (!park) return;
+        Timer t;
+        gpu::sync();
+        for (gpu::AttCore* a : park->cores) gpu::attn_lend(a, nullptr);
+        if (keep) {
+            for (size_t j = 0; j < park->cores.size(); j++) {
+                gpu::attn_reserve(park->cores[j], gpu::attn_len(park->cores[j]));
+                park->copy((int)j, 0, gpu::attn_len(park->cores[j]), true);
+            }
+            gpu::sync();
+        }
+        park->unregister();
+        if (park->own) gpu::free_pinned(park->host);
+        else prov_->ingest_return_ram();
+        park.reset();
+        st.sec_park_out = t.sec();
+    };
+    auto end_provider = [&]() {          // nothing was ingested
+        if (!prov_) return;
+        prov_->ingest_end(nullptr, 0, nullptr, 0);
+        prov_->ingest_refill_ram();
+    };
+    if (opt_.kv_grow && kv_progressive()) {
+        std::vector<gpu::AttCore*> att = attn_cores();
+        prefill::Options pd = po;
+        pd.segment = T;
+        pd.bank_sets = 1;
+        prefill::Prefill q(ck_, R, &src, pd);
+        // the largest segment (steps of 256 tokens, at most T) whose plan fits in `avail` bytes; 0 = not even min(T, 2048)
+        auto best_seg = [&](long long avail) {
+            auto ok = [&](int t) {
+                q.options().segment = t;
+                return (long long)(q.plan(n, pos_).vram_total + po.vram_reserve + margin + ((size_t)16 << 20)) <= avail;
+            };
+            if (ok(T)) return T;
+            int lo = std::min(T, 2048), hi = T;
+            if (lo == T || !ok(lo)) return 0;
+            while (hi - lo > 256) { const int mid = lo + (hi - lo) / 512 * 256; if (ok(mid)) lo = mid; else hi = mid; }
+            return lo;
+        };
+        const long long have = (long long)gpu::mem_free() + (long long)(slab_ && (!prov_seen_ || vacate_) ? gpu::slab_bytes(slab_) : 0);
+        long long grow_all = 0;
+        for (gpu::AttCore* a : att) grow_all += (long long)gpu::attn_reserve_bytes(a, rows);
+        int t0 = best_seg(have - grow_all);
+        if (t0 < T && o.long_reserve > 0 && o.long_reserve < po.vram_reserve) {
+            po.vram_reserve = o.long_reserve;
+            gpu::attn_set_alloc_headroom(std::min(opt_.vram_headroom, o.long_reserve));
+            t0 = best_seg(have - grow_all);
+        }
+        const int N = (int)att.size();
+        int parked = 0, t1 = 0;
+        if (o.park > 0 && N >= 2) parked = std::clamp(o.park, 2, N);
+        else if (o.park < 0 && N >= 2 && n >= o.park_min_tokens && t0 < T) {
+            // the last P cores are parked; the first of those keeps its memory and lends it to all of them
+            for (int P = 2; P <= N && t1 < T; P++) {
+                long long mem = have - (long long)gpu::attn_reserve_bytes(att[(size_t)(N - P)], rows);
+                for (int i = 0; i < N - P; i++) mem -= (long long)gpu::attn_reserve_bytes(att[(size_t)i], rows);
+                for (int i = N - P + 1; i < N; i++) mem += (long long)gpu::attn_bytes_committed(att[(size_t)i]);
+                const int t = best_seg(mem);
+                if (t > t1) { t1 = t; parked = P; }
+            }
+            if ((long long)t1 * 4 < (long long)t0 * 5) parked = 0;
+        }
+        if (parked) {
+            Timer t;
+            const size_t bytes = ParkedCaches::host_bytes(att[0], parked, rows);
+            u8* mem = prov_ ? prov_->ingest_borrow_ram(bytes) : nullptr;
+            const bool own = mem == nullptr;
+            if (own && avail_gb() - (double)bytes / 1073741824.0 >= o.host_keep_ram_gb + 1.0 &&
+                commit_margin_gb() - (double)bytes / 1073741824.0 >= o.host_keep_commit_gb + 1.0) mem = (u8*)gpu::alloc_pinned(bytes);
+            if (mem) {
+                park.reset(new ParkedCaches);
+                park->init(std::vector<gpu::AttCore*>(att.end() - parked, att.end()), rows, mem, own);
+                for (int j = 0; j < parked; j++) park->copy(j, 0, gpu::attn_len(park->cores[(size_t)j]), false);
+                gpu::sync();
+                for (int j = 1; j < parked; j++) gpu::attn_release_memory(park->cores[(size_t)j]);
+                for (int i = 0; i <= N - parked; i++) gpu::attn_reserve(att[(size_t)i], rows);
+                for (gpu::AttCore* a : park->cores) gpu::attn_lend(a, park->cores[0]);
+                po.park = park.get();
+                park->copied = 0;
+                st.parked = parked;
+                st.park_host = park->bytes;
+                st.sec_park_in = t.sec();
+            }
+            if (opt_.verbose)
+                fprintf(stderr, "ingest: %d of %d attention caches %s (%.0f MB of %s, %s): segments of up to %d tokens instead of %d; %.2f s\n", parked, N,
+                        mem ? "parked in RAM during the pass" : "could not be parked in RAM", bytes / 1048576.0, own ? "page-locked memory" : "RAM lent by the experts",
+                        !mem ? "refused" : own || !park->reg.empty() ? "page-locked for the GPU" : "copied through the driver's buffers", t1, t0, t.sec());
+        }
+        if (!park) kv_commit(rows);
+    }
+    st.vram_reserve = po.vram_reserve;
+    auto reserve_back = [&]() { if (po.vram_reserve != opt_.vram_reserve) gpu::attn_set_alloc_headroom(opt_.vram_headroom); };
+    // 5. plan, slab shrink, plan again; smaller segments when it does not fit
     prefill::Plan p;
     std::unique_ptr<prefill::Prefill> pf;
     // SSD reader (IngestOptions::io_graded). The levels differ only in the host reader (reads in flight, pinned buffers,
@@ -2338,8 +2503,10 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                 st.host_planned = host_need(p);
                 st.ram_avail_gb = av;
                 const bool shrunk = slab_slots() < st.slab_before;
+                reserve_back();
+                unpark(true);
                 if (shrunk) regrow_slab();
-                if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
+                end_provider();
                 st.slab_after = slab_slots();
                 return refuse(strf("host memory: even the smallest SSD reader (%s) needs %.2f GB, %.2f GB of RAM available (keeps %.1f GB)%s",
                                    reader_text().c_str(), (double)st.host_planned / 1073741824.0, av, o.host_keep_ram_gb,
@@ -2358,7 +2525,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
             if (av - need0 < o.host_keep_ram_gb) {
                 st.host_planned = host_need(p);
                 st.ram_avail_gb = av;
-                if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
+                reserve_back();
+                unpark(true);
+                end_provider();
                 st.slab_after = slab_slots();
                 return refuse(strf("host memory: the pass needs %.2f GB, %.2f GB of RAM available (keeps %.1f GB); the slab was not touched", need0, av, o.host_keep_ram_gb));
             }
@@ -2371,7 +2540,19 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
         if (fits) break;
         if (po.bank_sets == 2) { po.bank_sets = 1; continue; }
         if (T <= 2048) break;
-        T = std::max(2048, T / 2);
+        // the largest segment that fits what is free now (the slab has given what it can), in steps of 256 tokens, then
+        // equal segments: as many passes, a little less memory. (The segment never changes the results.)
+        {
+            const size_t fr = gpu::mem_free();
+            int lo = 2048, hi = T;
+            while (hi - lo > 256) {
+                const int mid = lo + (hi - lo) / 512 * 256;
+                pf->options().segment = mid;
+                if (pf->plan(n, pos_).vram_needed + margin <= fr) lo = mid; else hi = mid;
+            }
+            T = lo;
+            if (o.segment == 0) { const int ns = (n + T - 1) / T; T = std::max(std::min(2048, T), (n + ns - 1) / ns); }
+        }
     }
     st.vram_needed = p.vram_needed;
     st.segment = p.segment;
@@ -2379,8 +2560,10 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.bank_sets = p.bank_sets;
     st.slab_during = slab_slots();
     if (!fits) {
+        reserve_back();
+        unpark(true);
         regrow_slab();
-        if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
+        end_provider();
         st.slab_after = slab_slots();
         return refuse(strf("the plan does not fit: %.0f MB of free VRAM needed (+ %.0f MB of margin), %.0f MB free with the slab at %d slots", p.vram_needed / 1048576.0,
                            margin / 1048576.0, gpu::mem_free() / 1048576.0, slab_slots()));
@@ -2394,8 +2577,10 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
         const bool host_ok = select_level(st.ram_avail_gb, true, cm);
         st.host_planned = host_need(p);
         if (!host_ok || !fits_now(p)) {
+            reserve_back();
+            unpark(true);
             regrow_slab();
-            if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
+            end_provider();
             st.slab_after = slab_slots();
             if (host_ok)
                 return refuse(strf("the free VRAM changed before the pass: %.0f MB needed (+ %.0f MB of margin), %.0f MB free", p.vram_needed / 1048576.0,
@@ -2411,8 +2596,10 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.ram_avail_gb = graded ? st.ram_avail_gb : ram_avail();
     const double need_gb = (double)st.host_planned / 1073741824.0;
     if (!graded && (st.ram_avail_gb - need_gb < o.host_keep_ram_gb || commit_margin_gb() - need_gb < o.host_keep_commit_gb)) {
+        reserve_back();
+        unpark(true);
         regrow_slab();
-        if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
+        end_provider();
         st.slab_after = slab_slots();
         return refuse(strf("host memory: the pass needs %.2f GB, %.2f GB of RAM available and %.2f GB of commit left (keeps %.1f / %.1f GB)", need_gb,
                            st.ram_avail_gb, commit_margin_gb(), o.host_keep_ram_gb, o.host_keep_commit_gb));
@@ -2422,7 +2609,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.ram_avail_min_gb = st.ram_avail_gb;
     st.sec_prepare = t_all.sec();
 
-    // 5. the pass
+    // 6. the pass
     const int recent = prov_ ? std::max(0, std::min(n, prov_->ingest_recent_tokens())) : 0;
     const size_t nm = (size_t)std::max(c.n_moe, 1) * (size_t)c.n_experts;
     std::vector<u32> cnt_old(nm, 0), cnt_new(nm, 0);
@@ -2486,13 +2673,20 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.segment = ps.segment;
     st.bank_sets = ps.bank_sets;
     Timer t_after;
+    reserve_back();
+    if (park) {
+        gpu::sync();
+        st.sec_park_copy = park->copy_seconds();
+        st.park_bytes = park->copied;
+    }
+    unpark(!ps.cancelled);
     if (ps.cancelled) {
         // the cores hold an undefined intermediate state (some blocks saw more tokens than others): start over
         reset_state();
         logits_state_ = 0;
         if (opt_.kv_reserve > 0) kv_commit(opt_.kv_reserve);
         regrow_slab();
-        if (prov_) { prov_->ingest_end(nullptr, 0, nullptr, 0); prov_->sequence_reset(); }
+        if (prov_) { end_provider(); prov_->sequence_reset(); }
         st.status = -1;
         st.note = "cancelled";
         st.slab_after = slab_slots();
@@ -2505,9 +2699,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     }
     pos_ += n;
     logits_state_ = 0;
-    // 6. the slab grows back (empty slots), the provider sees the prompt's routing and refills them
+    // 7. the slab grows back (empty slots), the provider sees the prompt's routing and refills them
     regrow_slab();
-    if (prov_) prov_->ingest_end(cnt_old.data(), n - recent, cnt_new.data(), recent);
+    if (prov_) { prov_->ingest_end(cnt_old.data(), n - recent, cnt_new.data(), recent); prov_->ingest_refill_ram(); }
     if (hook_)
         for (int t = 0; t < n; t++)
             for (int i = 0; i < n_moe_run; i++) {
@@ -2525,6 +2719,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                 n, st.sec, n / std::max(1e-9, st.sec), st.sec_pass, st.sec_prepare, st.sec_after, st.segments, st.segment, st.bank_sets,
                 (unsigned long long)st.rec_vram, (unsigned long long)st.rec_ram, (unsigned long long)st.rec_ssd, st.bytes_read / 1e9, st.sec_wait_reads,
                 st.sec_gpu_idle_reads, st.sec_decode, st.sec_route, st.sec_host, st.slab_before, st.slab_during, st.slab_after, st.vram_min_free / 1e9);
+    if (opt_.verbose && st.parked)
+        fprintf(stderr, "ingest: %d parked attention caches: %.2f GB copied in %.2f s of GPU time (%.1f GB/s); parked in %.2f s, brought back in %.2f s\n", st.parked,
+                st.park_bytes / 1e9, st.sec_park_copy, st.park_bytes / 1e9 / std::max(1e-9, st.sec_park_copy), st.sec_park_in, st.sec_park_out);
     return n;
 }
 

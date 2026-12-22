@@ -197,6 +197,17 @@ void attn_part_geometry(const AttCore*, int* jmax, int* nblkmax, int* nblk_targe
 dptr attn_kn_w(AttCore*);  dptr attn_kn_b(AttCore*);           // device copies of the indexer k_norm
 // The raw cache arrays as attn_step passes them to its kernels: K, V, IK (fp32 caches) or KV8, KV8, IK8 (FP8 caches).
 void attn_cache_ptrs(AttCore*, dptr* K, dptr* V, dptr* IK);
+// ---- one cache memory lent to several cores (the ingestion pass of a very long prompt: Engine::ingest "parked caches")
+// Device memory that attn_reserve(a, tokens) would still commit now, growth steps included (0: nothing to do).
+size_t attn_reserve_bytes(const AttCore* a, int tokens);
+// Progressive cores: gives back all the memory of the caches; attn_len() is kept, so the caller must hold a copy of the
+// rows (attn_export or its own copies) and write them back before the core is used on its own memory again. Syncs.
+void attn_release_memory(AttCore* a);
+// a uses the cache memory of w (same shape and cache mode; w may be a itself) until attn_lend(a, nullptr). While it is
+// lent, only attn_cache_ptrs, attn_array_ptr, attn_begin_append, attn_len and the options / dims accessors may be used on
+// a; the rows must fit attn_capacity(w) (nothing grows). The caller copies the rows in and out.
+void attn_lend(AttCore* a, const AttCore* w);
+dptr attn_array_ptr(const AttCore* a, int x);         // device address of cache array x (AttCacheLayout order), lent or own
 // Validates an append of n rows at pos0 exactly as attn_step does (pos0 <= attn_len(), pos0 + n <= max_ctx; rows >=
 // pos0 dropped first), commits the memory the rows need (AttOpts::grow; may call the allocation hook, may die), and
 // sets attn_len() = pos0 + n. The caller then queues the kernels that write the rows. n >= 1.
