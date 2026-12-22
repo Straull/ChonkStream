@@ -283,7 +283,7 @@ rejected), the attention step (so the partial sums are cut by that row's own con
 outputs and their sum, and the output head. The experts of all rows are one step for the tier manager, so their SSD reads are
 in flight together. Checked: all four reference conversations give their reference ids with every next token proposed
 correctly, with every one proposed wrongly, and with lookup drafts of 1 and 3 tokens. The three copying conversations also give
-the same ids with and without it. Contexts longer than about 2,500 tokens were not tried.
+the same ids with and without it. Contexts longer than about 3,200 tokens were not tried.
 
 Measured: `--ram-gb 17`, paired `nc abbench`, median, ms per generated token.
 
