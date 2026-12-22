@@ -1,0 +1,485 @@
+# The API of nc serve
+
+Every route of the local server, the fields of a chat request and of its answer, and what a client must do to reuse a
+conversation. How to start the server and what it is for: [USAGE.md](USAGE.md#the-local-server). What protects it:
+[SECURITY-MODEL.md](SECURITY-MODEL.md#the-local-server).
+
+The API was tested with the project's own test programs, chat page and Python package. No OpenAI client library and no
+third-party chat client was tried.
+
+## Contents
+
+- [Access](#access)
+- [Routes](#routes)
+- [A chat request](#a-chat-request)
+- [The answer](#the-answer)
+- [Reuse of a conversation](#reuse-of-a-conversation)
+- [Tool calls](#tool-calls)
+- [Images](#images)
+- [Stop sequences](#stop-sequences)
+- [Log probabilities](#log-probabilities)
+- [Penalties and logit_bias](#penalties-and-logit_bias)
+- [Thinking budget and hidden reasoning](#thinking-budget-and-hidden-reasoning)
+- [Continue a cut answer](#continue-a-cut-answer)
+- [The recipe](#the-recipe)
+- [Snapshots](#snapshots)
+- [The prompt cache on the disk](#the-prompt-cache-on-the-disk)
+- [Progress of a long prompt](#progress-of-a-long-prompt)
+- [Tokens](#tokens)
+- [Requests, queue and cancel](#requests-queue-and-cancel)
+- [Health and live statistics](#health-and-live-statistics)
+- [Metrics and the request log](#metrics-and-the-request-log)
+- [Administration](#administration)
+- [The tools of the server](#the-tools-of-the-server)
+- [MCP routes](#mcp-routes)
+- [Search indexes](#search-indexes)
+- [Recorded runs and jobs](#recorded-runs-and-jobs)
+- [Privacy, books and changed files](#privacy-books-and-changed-files)
+- [Internals](#internals)
+
+## Access
+
+- With `--api-key`, every route under `/v1/` and `/api/`, and `/metrics`, needs `Authorization: Bearer <key>`.
+- Every `/api/` route also needs the header `X-NC-Token` with the token of the running server (403 `invalid_token`
+  otherwise). The chat page has it. A script reads it from `<data>\run\server-<port>.json` while the server runs.
+  `/v1/` needs no token.
+- A request that a browser marks as coming from another web site gets 403 `foreign_origin`, on every route. A `Host`
+  header that does not name this machine gets 403 `host_not_allowed` (`--allow-host NAME` adds a name).
+- The body of a POST or PUT must be `application/json`, in UTF-8.
+
+`<data>` is the data folder: `data` next to `nc.exe`, so `dist\data` in an installed copy, or the folder given with
+`--data-dir`.
+
+```powershell
+$s = Get-Content dist\data\run\server-8080.json -Raw | ConvertFrom-Json
+Invoke-RestMethod "$($s.url)/api/tools" -Headers @{ $s.header = $s.token }
+```
+
+## Routes
+
+| Route | What it does |
+|---|---|
+| `GET /` | the chat page |
+| `GET /health` | state, load progress, version, features, statistics; no key needed |
+| `GET /metrics` | counters in the Prometheus text format |
+| `GET /v1/models`, `GET /v1/models/<id>` | the model, with `context_length`, `vision`, `system_fingerprint` |
+| `POST /v1/chat/completions` | one chat answer, as JSON or as server-sent events |
+| `POST /v1/tokenize`, `POST /v1/detokenize` | exact token counts of a text or a conversation; ids to text |
+| `GET /v1/requests`, `POST /v1/requests/<id>/cancel` | the running and waiting jobs; cancels one |
+| `GET`, `POST /api/sessions`; `GET`, `DELETE /api/sessions/<name>`; `POST /api/sessions/<name>/load` | snapshots |
+| `GET`, `DELETE /api/prompt-cache` | lists or wipes the prompt cache |
+| `POST /api/admin/vram`, `POST /api/admin/shutdown` | game mode; stops the server |
+| `/api/projects`, `/api/conversations`, `/api/files`, `/api/files/<id>/meta` | the workspace of the chat page |
+| `/api/prompts`, `/api/presets`, `GET /api/search?q=&limit=` | prompt library, sampler presets, text search |
+| `GET /api/tools`, `GET`, `PUT /api/tools/settings`, `POST /api/tools/call` | [the server's tools](#the-tools-of-the-server) |
+| `GET /api/tools/approvals`, `POST /api/tools/approvals/<id>` | questions that wait for the user |
+| `GET /api/tools/untrusted/<conversation>`, `GET /api/tools/audit?limit=N` | outside text of a conversation; the audit log |
+| `GET /api/mcp/servers`, `POST /api/mcp/approvals/<id>` | [MCP servers](#mcp-routes) |
+| `/api/retrieval/indexes`, `/api/retrieval/indexes/<name>`, `.../query` | [search indexes](#search-indexes) |
+| `/api/runs`, `/api/replay`, `/api/jobs` | [recorded runs and jobs](#recorded-runs-and-jobs) |
+| `/api/privacy/*`, `/api/books`, `/api/context/*` | [forget, retention, books, changed files](#privacy-books-and-changed-files) |
+| `GET /api/internals`, `GET`, `DELETE /api/internals/<id>` | [recordings](#internals) |
+| `POST /api/pdf/render` | 501 `not_implemented`: this build cannot render PDF pages |
+
+Errors are `{"error":{"message","type","param","code"}}`. A prompt longer than the context gives 400
+`context_length_exceeded`.
+
+**While the model loads** the port is already open. `/health`, the page and the workspace routes answer; `/v1/` routes
+answer 503 `model_loading` with `Retry-After: 2`. The log line `serve: http://127.0.0.1:8080/ ...` still means that the
+model is ready.
+
+## A chat request
+
+`POST /v1/chat/completions`. A request without the fields of the second table gets the tokens of version 1.1.0.
+
+| Field | Accepted |
+|---|---|
+| `messages` | required; roles `system` (or `developer`), `user`, `assistant`, `tool`. `content` is a string, null, or an array of text and [image](#images) parts. An assistant message may carry `reasoning_content` and `tool_calls` |
+| `max_tokens`, `max_completion_tokens` | integer >= 1; capped by the context |
+| `temperature`, `top_p`, `min_p`, `top_k` | 0 to 2 (default 1.0); above 0 up to 1 (1.0); `min_p` (0.005) and `top_k` (0 = off) are extensions |
+| `seed` | integer. Without it the server draws one and reports it in the [recipe](#the-recipe) |
+| `stream`, `stream_options.include_usage` | booleans |
+| `reasoning_effort` | `low`, `high` (default), `max` |
+| `n`, `response_format` | only their neutral value; otherwise 400 |
+
+| Field, new in 1.2.0 | Meaning | Changes the tokens |
+|---|---|---|
+| `tools`, `tool_choice` | [tool calls](#tool-calls) | the tools are part of the prompt; `"none"` forbids calls |
+| `stop` | up to 4 [stop strings](#stop-sequences) | no, the answer ends earlier |
+| `logprobs`, `top_logprobs` | [log probabilities](#log-probabilities) | no |
+| `presence_penalty`, `frequency_penalty`, `logit_bias` | [penalties and biases](#penalties-and-logit_bias) | yes |
+| `max_reasoning_tokens` | [thinking budget](#thinking-budget-and-hidden-reasoning) | yes, once the budget is reached |
+| `include_reasoning` | `false`: the reasoning is not sent | no |
+| `continue` | [goes on with a cut answer](#continue-a-cut-answer) | not when the engine still holds the state |
+| `session` | starts from a [snapshot](#snapshots) | no |
+| `save_prompt_state` | keeps the state after the prompt in the [prompt cache](#the-prompt-cache-on-the-disk) | no |
+| `stream_options.include_progress` | [progress](#progress-of-a-long-prompt) while the prompt is read | no |
+| `internals` | [records what the engine chose](#internals) | no |
+| `incognito` | `true`: nothing about the request is written to the disk | no |
+| `conversation` | names the conversation in what is saved from it, so that "forget this" finds it | no |
+
+## The answer
+
+The layout is OpenAI's: `choices[0].message.content`, `reasoning_content` when the model reasoned, `tool_calls` when it
+called tools. `finish_reason` is `stop`, `length` or `tool_calls`. `usage` gives `prompt_tokens`, `completion_tokens`,
+`prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens`.
+
+Since 1.2.0 every answer also has:
+
+- `system_fingerprint`: `nc-<version>-<commit>-<kernel hash>-<kv>`. Two answers with the same fingerprint, request,
+  seed and cache state come from the same build, checkpoint and cache format;
+- `recipe` ([below](#the-recipe));
+- the header `X-Request-Id`, on errors too. It is the `id` of the completion;
+- `usage.engine`: [the statistics of the answer](#health-and-live-statistics).
+
+With the [draft head](HOW-IT-WORKS.md#the-draft-head) (on by default) the text of a stream arrives in groups of up to
+four tokens.
+
+Windows PowerShell 5.1 misreads accents with `Invoke-RestMethod`; decode the bytes as in
+[this example](USAGE.md#a-request-from-powershell).
+
+## Reuse of a conversation
+
+The server keeps the state of the last conversation. A request that extends it pays only for the new tokens. The state
+of the recurrent layers cannot be rolled back, so there are exactly two cases:
+
+- the token ids that the engine holds are a prefix of the new prompt, or
+- the request is the previous conversation, then the answer the server gave, then one user message or one or more tool
+  messages.
+
+For the second case the client must send back `reasoning_content` and `tool_calls` unchanged, with the same `tools` and
+`reasoning_effort`. Call ids are not compared. A client that drops the reasoning, or edits an earlier message, gets a
+correct answer but pays for the whole prompt again, unless the [prompt cache](#the-prompt-cache-on-the-disk) holds a
+state that fits. `/v1/tokenize` tells beforehand how many tokens can be reused.
+
+## Tool calls
+
+On `/v1/chat/completions` **the client runs the tools**. The server only passes the definitions to the model and returns
+the calls.
+
+- `tools`: at most 128 entries `{"type":"function","function":{"name","description"?,"parameters"?}}`. The name must
+  match `^[A-Za-z0-9_-]{1,64}$`. Anything else gives 400 `invalid_tools`. The list is written into the prompt in one
+  canonical form with the key order kept: **send your tools in a stable order**, or the state cannot be reused.
+- `tool_choice`: `"auto"` (default) or `"none"`, which keeps the tools in the prompt and forbids calls. `"required"`
+  and a named function give 400 `not_supported`, because they need constrained decoding. `parallel_tool_calls` is
+  ignored: the model may make several calls.
+- `message.tool_calls`: one entry per call, with an id made by the server. `arguments` is the generated text without the
+  white space around it. It is never repaired, so it may not be valid JSON.
+- A call cut by `max_tokens` gives `finish_reason` `length` and the partial call.
+- Send the results as `{"role":"tool","tool_call_id":...,"content":...}` after the assistant message with the calls. The
+  chat template has no call ids, so the order of the results matters, not their id.
+- When streaming, a call begins with its id and name, then come pieces of `arguments`.
+
+When the model writes a call although the request had no tools, 1.2.0 reports it as `tool_calls`; 1.1.0 dropped that
+text.
+
+## Images
+
+A user message may hold parts `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`. Only `data:` URLs
+are accepted: nothing is fetched from the network.
+
+- PNG, JPEG, GIF, BMP and WebP, recognised by their first bytes and decoded by Windows. At most 24 MB per image and 16
+  images per request.
+- An image is resized to at most 1540 pixels a side. It costs 272 tokens at 448 pixels and 3,080 at 1540 pixels.
+- Encoding takes about 1 to 2 s at 448 pixels and about 45 s at 1540 pixels on the test machine, plus the reading of the
+  tokens. The encoder borrows its VRAM from the experts and holds none between requests; when it cannot get any, the
+  answer is 503 `vision_vram_unavailable`.
+- Encoded images are kept in memory for follow-up questions: at most 16, and at most 256 MB.
+
+A request without an image does not use any of this.
+
+## Stop sequences
+
+- `stop` is a string or an array of at most 4 strings of 1 to 256 bytes. `""`, `[]` and `null` mean none.
+- Only the text of the answer is compared: never the reasoning, never a tool call.
+- The answer ends just before the earliest match. `finish_reason` is `stop` and the choice has
+  `"stop_reason":"<matched string>"` (null when the answer ended another way; absent when the request had no `stop`).
+- Text that could be the start of a stop string is held back until this is clear, so a stop string is never streamed.
+- After a match the engine holds text that the client never saw. The next request reads the conversation again unless
+  the prompt cache holds the state after the prompt, which such a request saves by itself.
+
+## Log probabilities
+
+`"logprobs": true` adds `choices[0].logprobs = {"content":[...],"reasoning_content":[...]}`; `top_logprobs` (0 to 20)
+adds the most likely alternatives.
+
+- An entry is `{"token","logprob","bytes","top_logprobs":[...]}`. `bytes` holds the exact bytes of the token.
+- The values are the log-softmax of the raw logits: temperature 1, before `min_p`, `top_k`, `top_p` and the penalties.
+  They describe the model, not the sampler. Minus infinity is written as -9999.0.
+- Control tokens and the tokens of tool calls have no entry.
+- The tokens do not change, but every step reads the whole row of logits, so generation is slower.
+
+## Penalties and logit_bias
+
+These change the tokens. With their neutral values (absent, 0, `{}`) the normal path runs.
+
+- `presence_penalty` and `frequency_penalty` take values in [-2, 2]. `presence * [c > 0] + frequency * c` is
+  subtracted from the logit of every token generated `c > 0` times in this request, reasoning included.
+- `logit_bias` is `{"<token id>": bias}`, at most 1,024 entries, each in [-100, 100]. It is added after the penalties.
+  -100 bans the token.
+
+## Thinking budget and hidden reasoning
+
+- `max_reasoning_tokens` (integer >= 1): when that many reasoning tokens were generated and the model still thinks,
+  the end of the reasoning is forced and the answer begins. The choice then has `"reasoning_truncated": true`.
+- `"include_reasoning": false`: the model thinks as usual but `reasoning_content` is not sent. The usage still counts
+  it. The server remembers the reasoning of the last answer, so the next turn continues from the state. After another
+  conversation or a restart that reasoning is lost, and the model no longer sees it.
+
+## Continue a cut answer
+
+After `finish_reason` `length`, send the same conversation with the partial answer as the last message, exactly as
+received, and `"continue": true`. The response holds only the new text. `usage.engine.continue` says how it was done:
+
+- `"state"`: the engine still held the cut answer. The tokens are those of one uncut answer with the same sampling
+  options, and `seed` is ignored. Checked once: 200 + 300 tokens gave the same text as 500, greedy and seeded.
+- `"rendered"`: another request came in between, the text was edited, or the server restarted. The partial answer is
+  part of the prompt and the model goes on from there, but not exactly as an uncut answer would.
+
+An answer that stopped at a stop string or inside a tool call cannot use the state. A partial answer with tool calls
+gives 400 `not_supported`.
+
+## The recipe
+
+Every answer has a top-level `recipe` (when streaming, in the chunk with the `finish_reason`):
+
+```json
+{"seed":101,"temperature":1,"top_p":1,"min_p":0.005,"top_k":0,"reasoning_effort":"high","max_tokens":500,
+ "max_reasoning_tokens":null,"penalties":false,"system_fingerprint":"nc-...","prompt_tokens":54,"cached_tokens":0,
+ "ingest":"token_steps","prompt_ids_hash":"bee831b813d69311","output_ids_hash":"127858a998403ae7","reproducible":true}
+```
+
+Send the seed back to get the same answer again with the same build, request and cache state. `output_ids_hash` is the
+same hash as the line `generated ids hash` of `nc run`. `reproducible` is true when the request was greedy or had a
+seed and no rendered `continue` was used.
+
+## Snapshots
+
+A snapshot is the state of a conversation, kept as a file: a long document is read once and asked about for days. It
+takes about 32 MB plus 5.2 KB per token (1.4 GB at 262,144 tokens) in `<data>\sessions\`. `--sessions-gb` limits the
+total size (default 64, 0 = off).
+
+| Request | What it does |
+|---|---|
+| `GET /api/sessions` | the list, with `compatible`, `quota_bytes`, `used_bytes` |
+| `GET /api/sessions/<name>` | its description, messages included |
+| `POST /api/sessions` `{"name","title"?,"overwrite"?}` | saves the state that the engine holds now |
+| `POST /api/sessions` `{"name","messages":[...],"reasoning_effort"?,"tools"?,"sources_json"?}` | reads these messages and saves the state. The last one must be a system or assistant message; put documents in the system message. No images |
+| `POST /api/sessions/<name>/load` | restores the state |
+| `DELETE /api/sessions/<name>` | deletes it |
+
+- A name has 1 to 64 characters of `A-Z a-z 0-9 . _ -`.
+- The chat field `"session":"<name>"` starts from the snapshot. Send the same first messages, `tools` and
+  `reasoning_effort`; otherwise 409 `session_mismatch` and nothing is generated.
+- **A snapshot only fits the build that wrote it**: same version, commit, GPU kernels, checkpoint and `--kv`. After an
+  update, read the document again.
+- Errors: 404 `not_found`; 409 `no_state`, `name_taken`, `session_incompatible`, `session_busy`; 507 `storage_quota`
+  (the quota, or less than 1 GB would stay free); 501 when snapshots are off.
+
+## The prompt cache on the disk
+
+Off by default. With `--prompt-cache-gb N` the server keeps conversation states in `<data>\prompt-cache\` and loads
+the longest one that a request extends, when the engine holds less. A conversation then also survives a restart: send
+it again. **The files hold your conversations in clear text.**
+
+- A state is saved after an answer when nobody waits, if the conversation has at least `--prompt-cache-min` tokens
+  (4,096) and has grown by as many since the last save. A save that has begun is finished first, about one second per
+  GB.
+- `"save_prompt_state": true` saves the state after the prompt. Regenerating the answer then reads one token.
+- `usage.engine.prompt_cache` is `hit`, `miss` or `off`, with `prompt_cache_tokens` and `prompt_cache_load_ms`.
+- At the quota, the least recently used states are deleted. `DELETE /api/prompt-cache` deletes all of them.
+
+## Progress of a long prompt
+
+With `"stream": true` and `"stream_options": {"include_progress": true}` the stream holds comment lines, at most two
+per second, which standard clients ignore: `: progress
+{"phase":"ingest","done":61440,"total":140213,"elapsed_ms":41000}`. `total` counts the prompt tokens that were not
+cached. `done` is an estimate during the ingestion pass.
+
+## Tokens
+
+`POST /v1/tokenize` takes one of `text`, `texts` (at most 4,096 strings) or `messages`. It never waits for a generation.
+
+- `{"text":"Hello"}` gives `{"object":"tokenize","count":1}`; `"return_ids": true` adds the ids.
+- With `messages` (and `tools`, `reasoning_effort`, `continue` as in a chat request) it counts the whole prompt exactly:
+
+```json
+{"object":"tokenize","count":1873,"context_length":262144,"reusable_tokens":1650,"cache_hit_tokens":0,
+ "breakdown":{"header":13,"tools":0,"system":1290,"messages":[{"index":1,"role":"user","tokens":542,"reasoning_tokens":0,"image_tokens":0}]}}
+```
+
+`reusable_tokens` is what the engine would not compute again; `cache_hit_tokens` is the longest fitting state in the
+prompt cache.
+
+`POST /v1/detokenize` `{"ids":[1,22,333],"keep_special":false}` gives the text.
+
+## Requests, queue and cancel
+
+The engine works on one request at a time; `--queue` limits how many may wait. `GET /v1/requests` lists the running job
+(`position` 0) and the waiting ones with `state` (`queued`, `ingesting`, `generating`, `running`), `prompt_tokens`,
+`cached_tokens`, `ingested_tokens`, `generated_tokens` and `reasoning_tokens`. Its `kind` is `chat`, `session_save`,
+`session_load`, `vram`, `replay` or `job`.
+
+`POST /v1/requests/<id>/cancel` removes a waiting request or stops the running one before its next token. Its client
+gets 409 `cancelled`, or an error event on a stream that has begun. Closing the connection cancels too, before the
+next token or the next block of an ingestion. A cancelled ingestion resets the conversation state.
+
+## Health and live statistics
+
+`GET /health`:
+
+- `status`: `loading`, `ok`, `error` or `device_lost`. While loading, `loading` has the phase (`starting`, `checkpoint`,
+  `experts`, `tiers`, `kernels`, `warmup`, `ready`), the progress and the elapsed time. After a load error the server
+  answers for 5 seconds, then ends with exit code 1.
+- `model`, `busy`, `queued`, `vision`, `workspace`, `context_length`, `version`, and `features`: which parts this
+  server has (`tokenize`, `sessions`, `prompt_cache`, `tools`, `mcp`, `retrieval`, `pdf`, `runs`, `recorder`, `books`,
+  `privacy`, `context_check`, `internals`, `gpu_status`, `keep_awake`, `game_mode`).
+- `gpu`: temperature, power, fan, clock, use, and what limits the clock (`throttle`). Read through NVML, which only
+  reads. A value that the board does not report is left out.
+- `vram`: the memory mode ([game mode](USAGE.md#game-mode)). `power`: whether a request keeps the PC awake, and the
+  times of the last sleep and wake-up. `mcp`, `jobs`, `config`: the state of these parts.
+- `engine`: counters since the start, in this order: `uptime_ms`, `tokens_generated`, `expert_lookups`, `vram_hits`,
+  `ram_hits`, `ssd_loads`, `ssd_bytes_read`, `experts_in_vram`, `experts_in_ram`, `experts_total`, `vram_used_bytes`,
+  `vram_total_bytes`, `ram_experts_bytes`. They are published after every token, so `uptime_ms` does not advance while
+  the engine is idle or reads a prompt.
+
+`usage.engine` of an answer has `prompt_ms`, `generation_ms`, `tokens_per_second` (completion tokens minus one,
+divided by the generation time), `ingest` (`pass`, `token_steps` or `not_run`, the last with `ingest_note`), the
+expert counters of this generation and the sizes of the tiers. Depending on the request it also has `session`,
+`prompt_cache`, `prompt_state`, `continue`, `vision_ms` and `vision_images`.
+
+The share of experts served from memory is `(vram_hits + ram_hits) / expert_lookups`. Reading the counters costs nothing
+measurable ([PERFORMANCE.md](PERFORMANCE.md#thread-placement-and-live-statistics)).
+
+## Metrics and the request log
+
+`GET /metrics` gives Prometheus counters (`nc_requests_total`, `nc_prompt_tokens_total`, `nc_cached_tokens_total`,
+`nc_generated_tokens_total`, `nc_reasoning_tokens_total`, `nc_prompt_cache_hits_total`, `nc_expert_lookups_total`,
+`nc_vram_hits_total`, `nc_ram_hits_total`, `nc_ssd_loads_total`, `nc_ssd_bytes_read_total`) and gauges (`nc_busy`,
+`nc_queue_depth`, `nc_context_tokens`, `nc_uptime_seconds`, `nc_info`, `nc_gpu_temperature_celsius`,
+`nc_gpu_power_watts`, `nc_gpu_throttle`). Nothing is sent anywhere: a program on this machine has to ask.
+
+`<data>\logs\requests.jsonl` gets one line per finished job: counts, times, seed, hashes, outcome. **It holds no
+text.** `--log-content` adds the messages and answers in clear text, and the server says so when it starts.
+`--request-log FILE` moves the file, `off` turns it off. It is rotated at 16 MB, 5 files are kept.
+
+## Administration
+
+- `POST /api/admin/vram` `{"mode":"reduced","vram_gb":4}`, `{"mode":"freed"}` or `{"mode":"normal"}`: [game
+  mode](USAGE.md#game-mode). The change waits for the running answer.
+- `POST /api/admin/shutdown` `{}`: cancels the running answer, saves the usage statistics and ends the server. Only
+  from this machine, also with `--allow-remote`.
+- **When the GPU is lost** (a driver reset, for example) `/health` says `device_lost`, requests fail with 503
+  `device_lost`, and after 2 s the server ends with exit code 3. `start.ps1` then starts it again. The usage
+  statistics of that run are not saved.
+
+## The tools of the server
+
+The server has [tools of its own](USAGE.md#tools). They are reached through these routes; the loop runs in the client:
+
+1. `GET /api/tools` gives `{"tools":[...],"meta":{...}}`. Send `tools` unchanged in the chat request. `meta` says for
+   each tool its `risk` and whether it asks (`never`, `always`, `unless_allowed`).
+2. Post each call of the model: `POST /api/tools/call`
+   `{"call_id"?,"name":"fs_read","arguments":"{...}","conversation_id"?,"project_id"?,"untrusted"?}`.
+3. The answer is `{"status":"done","content","is_error","untrusted","duration_ms"}`, or a question:
+   `{"status":"needs_approval","approval_id","tool","summary","risk","host","can_always","warnings","tier","untrusted","expires_in":300}`.
+   Show the summary, the warnings and the outside passages as plain text.
+4. Answer the question: `POST /api/tools/approvals/<id>` `{"decision":"allow_once"|"allow_always"|"deny"}`. The reply
+   is the result, `denied`, or a second question for the same call (a redirect to another site), so ask in a loop. An
+   approval works once and expires after 5 minutes (404 `approval_not_found`, 410 `approval_expired`).
+5. Send the `content` back as a `tool` message.
+
+`untrusted` in a request names outside text that the client knows of; it can only make the call stricter. Wrong
+arguments or an unknown tool give `done` with `is_error`, so that the model can react. `GET` and `PUT
+/api/tools/settings` always carry the whole [settings object](USAGE.md#tool-settings).
+
+## MCP routes
+
+`GET /api/mcp/servers` gives for each server of `mcp.json` its `transport`, `state` (`starting`, `ready`, `new`,
+`changed`, `failed`, `disabled`), `error`, `tools`, `approved` and `review`. A file that cannot be read adds
+`config_error`.
+
+In the states `new` and `changed`, `review` holds what the user must see, all of it as plain text: the program or
+address, its arguments and files with their hashes, its access, its tools with their full descriptions, what changed,
+and passages that look like orders to the model. `POST /api/mcp/approvals/<id>` `{"decision":"approve"|"deny"}`
+answers it.
+
+## Search indexes
+
+| Request | What it does |
+|---|---|
+| `POST /api/retrieval/indexes` `{"name","folder","sub"?,"globs"?}` | builds or rebuilds an index of a folder of the tool settings: 202 |
+| `GET /api/retrieval/indexes`, `GET .../<name>` | state (`building`, `ready`, `failed`), files, chunks, bytes, `snapshot` |
+| `DELETE .../<name>` | stops a build and removes the files |
+| `POST .../<name>/query` `{"query","k"?:8,"max_tokens"?:24000}` | the best passages: `results` with path and lines, and `context`, the text to put into the message |
+
+`k` is 1 to 50, `max_tokens` 200 to 1,000,000. Passages that do not fit are counted in `omitted`; passages whose file
+changed since the build are left out and counted in `stale`.
+
+## Recorded runs and jobs
+
+| Request | What it does |
+|---|---|
+| `GET`, `DELETE /api/runs` | the recorded runs, newest first; deletes all |
+| `GET`, `DELETE /api/runs/<id>`; `GET /api/runs/<id>/steps/<n>` | the steps; one step with all its messages |
+| `POST /api/runs/<id>/fork` | `{"step":2,"edits":[{"index":2,"content":"..."}],"seed"?,"title"?,"allow"?,"window"?,"limits"?}`: a job that goes on from there |
+| `POST /api/replay` `{"run","from"?,"to"?}` | generates the steps again and compares; `GET` shows the progress and the result, `DELETE` stops it |
+| `GET`, `POST /api/jobs`; `GET`, `DELETE /api/jobs/<id>` | the jobs; a new job or a batch; one job with its open question |
+| `POST /api/jobs/<id>/pause`, `/cancel`, `/resume` | `resume` takes new limits `{"steps"?,"minutes"?}` |
+| `POST /api/jobs/<id>/decide` | `{"call_id","card","decision":"allow_once"\|"allow_job"\|"deny"}` |
+
+```json
+{"title":"Weekly notes","prompt":"...","system":"...","tools":["fs_write"],
+ "allow":[{"tool":"fs_read"},{"tool":"fs_write","path":"notes/out","overwrite":false},{"tool":"web_fetch","host":"example.org"}],
+ "window":{"hours":"22:00-07:00","idle_minutes":10,"not_in_game":true},"limits":{"steps":30,"minutes":120},
+ "reasoning_effort":"high","temperature":0.7,"max_tokens":4096,"seed":1}
+```
+
+`"prompts":["..",".."]` makes one job for each; `messages` starts from a conversation of texts. The states are
+`queued`, `running`, `waiting`, `paused`, `stopped` (a limit), `done`, `failed` and `cancelled`; `reason` and
+`blocked` say why.
+
+## Privacy, books and changed files
+
+| Request | What it does |
+|---|---|
+| `POST /api/privacy/forget` `{"conversation":ID}` | lists everything made from the conversation; with `"delete":true` deletes it. `skip` and `also` are lists of item keys |
+| `POST /api/privacy/release` `{}` | the engine drops an incognito conversation now |
+| `GET`, `PUT /api/privacy/retention`, `POST /api/privacy/retention/run` | the retention rules; `{"dry_run":true}` deletes nothing |
+| `/api/books`, `/api/books/<id>`, `/api/books/<id>/text?from=&to=` | books, the reader's position, the text up to it (403 `after_position` beyond) |
+| `POST /api/context/locate`, `check`, `read` | loaded files compared with the folders of the tool settings |
+
+`DELETE /api/conversations/<id>` deletes only the conversation and its attachments.
+
+## Internals
+
+A recording holds, for every generated token, what the engine chose. It is meant for research and teaching. The format
+is experimental: `version` in its header changes when it changes. The tokens are the same with and without it.
+
+```json
+"internals": {"experts": true, "attention": false, "hidden": false, "top_logits": 0, "output": "stream"}
+```
+
+| Member | Recorded for every generated token | Bytes per token | Time per token |
+|---|---|---|---|
+| `experts` | the 10 experts of each of the 28 expert blocks: id, gate weight, tier (VRAM, RAM, SSD) | 1,992 | 0.02 ms |
+| `attention` | the 2,048 positions read by each of the 8 attention blocks; nothing up to 2,048 tokens of context, where every position is read | 65,536 | 0.1 ms |
+| `hidden` | the final hidden state, 3,072 floats | 12,288 | with `top_logits` |
+| `top_logits` | the N highest raw logits, 0 to 100 | 8 N | 2.3 ms, with `hidden` |
+
+The times were measured once with a 12 GiB arena.
+
+- `output` is `"stream"` or `"file"`. A stream carries one chunk with the header, then one record per token in base64.
+  If the client reads slowly, the generation waits once 32 MB are pending.
+- A file is written to `<data>\internals\<request id>.nci`. `GET /api/internals` lists them, `GET
+  /api/internals/<id>?offset=N&length=M` reads at most 16 MB. `--internals-gb` limits their size (default 2 GB, 0 = no
+  files). An incognito request can only stream.
+- A record describes the pass that produced the token, so it reads the token before it. The prompt is not recorded.
+  The tier depends on what ran before; the ids and weights do not. An attended position was read; that is not a reason
+  for the token.
+- Only clients on this machine may ask (403 `local_only`). **A recording is conversation data**: it holds the token
+  ids, reasoning included.
+- The answer has a summary: `"internals": {"output","id","file_bytes","records","bytes","truncated","record_ms"}`.
+
+The byte layout is described in `src/server/internals.h`. The [Python package](../python/README.md) reads it into
+arrays.

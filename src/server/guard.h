@@ -1,5 +1,5 @@
 // guard.h - who may call which route of nc serve: the table of all routes with their class, and the checks that run
-// before any route. The attacker is a web page open in the user's browser (docs/next/security.md): it can send requests
+// before any route. The attacker is a web page open in the user's browser (docs/SECURITY-MODEL.md): it can send requests
 // to 127.0.0.1, but it cannot choose its Origin, its Sec-Fetch-* headers or the Host its name stands for, and it cannot
 // read an answer of this server.
 //

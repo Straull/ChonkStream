@@ -1,5 +1,104 @@
 # Changes
 
+## 1.2.0 (not released yet)
+
+Faster generation and much faster reading of very long prompts, with the same tokens for the same text request;
+contexts up to 1,048,576 tokens; a new chat page with tools, images, documents and jobs; an API with tool calls.
+Generation speed at `--ram-gb 21 --vram-reserve-mb 256`: @@GEN_MAX@@ tokens/s (1.1.0: 80.65), four prompts x 3 runs
+([PERFORMANCE.md](docs/PERFORMANCE.md#generation)); at default settings @@GEN_DEF@@ tokens/s (1.1.0: 78.50).
+
+Much of what is new around the engine was tested once, on one PC. [What was tested only
+lightly](docs/CORRECTNESS.md#what-120-tested-only-lightly).
+
+### What you gain
+
+- **Speed.** A [draft head](docs/HOW-IT-WORKS.md#the-draft-head) lets the engine go on before the exact output head
+  has finished; weights are [read ahead](docs/HOW-IT-WORKS.md#weights-read-ahead-on-the-gpu) on the GPU; [better
+  rules](docs/HOW-IT-WORKS.md#what-moves-between-the-tiers) decide which experts stay in memory.
+- **Contexts up to 1,048,576 tokens** (`--ctx`; the default stays 262,144). Reading 1,045,097 tokens took @@INGEST_1M@@.
+- **A new chat page**: conversations kept on the disk as a tree with edits and branches, projects, search, a context
+  meter, a live view of the reasoning, presets, comparison of two answers, a recipe to repeat an answer exactly,
+  folders and documents, English and French.
+- **Images** as input, in the page and in the API.
+- **Tools.** The model can read your folders, write files, fetch web pages, search a local index, and run PowerShell
+  or Python scripts, each only if you turn it on. Programs run in a [sandbox](docs/SECURITY-MODEL.md) without network.
+  Every web request goes through one checked exit. Risky calls ask you first.
+- **MCP servers**, local or over HTTP, approved once and stopped when they change. `nc mcp` offers the local model to
+  other MCP clients.
+- **Jobs** that work without the page, survive a restart and wait for your permission. **Recorded runs** that can be
+  replayed token by token or continued differently from any step.
+- **Privacy controls**: incognito conversations, "Forget this" for everything made from a chat, and retention rules.
+- **The API**: tool calls, stop strings, log probabilities, penalties and `logit_bias`, a thinking budget, `continue`,
+  exact token counts, snapshots of a conversation, a prompt cache on the disk, progress of a long prompt, cancel,
+  metrics ([API.md](docs/API.md)). A Python package is in `python\`.
+- **Game mode** gives most of the VRAM back while you play.
+- **Upkeep**: `update.ps1` with checksum and rollback, `uninstall.ps1`, a bug-report script that shows what it writes,
+  a storage report, a hardware check, and an optional notification-area icon.
+
+### Know this before you update
+
+- **Chats are now stored on your disk**, in clear text, in `data\workspace` next to `nc.exe`. `--workspace-dir off`
+  keeps them in the browser as before. The page imports the old chat once.
+- **Requests that offer tools are recorded** by default, with everything the tools read (`data\runs`, 2 GB; `--record
+  off`). A request log without any text is on too (`--request-log off`).
+- **Text appears in groups of up to four tokens**, and the draft head takes about 165 MB of VRAM. `--draft-head off`
+  returns to the head of 1.1.0.
+- **`nc-sandbox.exe` must lie next to `nc.exe`**, or scripts and local MCP servers are refused.
+- **The server opens its port before the model is ready.** `/health` then says `"status":"loading"` and `/v1/` routes
+  answer 503. A script that waited for any answer must wait for `"status":"ok"`. The line `serve: http://...` still
+  means ready.
+- **Requests from web pages of other sites are refused** on every route, also from browser extensions that send an
+  `Origin` header. Another host name needs `--allow-host`.
+- **A page of your own** (`--page FILE`) needs a nonce on its script and style tags
+  ([how](docs/SECURITY-MODEL.md#the-local-server)).
+- `stop`, `logprobs`, `presence_penalty`, `frequency_penalty`, `logit_bias` and `tools` are now honoured; 1.1.0
+  refused other values than the neutral ones. `/v1/models` and answers have new members (`system_fingerprint`,
+  `recipe`). A tool call that the model writes without being offered tools is now reported.
+- **The server can end with exit code 3** when the GPU is lost; `start.ps1` starts it again.
+- **Defaults that changed**, none of which changes a token: `--promote-margin` 10 (was 3), `--ingest-heat auto` (was
+  `legacy`), and the new `--evict-by use`, `--promote-stream on`, `--promote-tail on`, `--host-trim on`, `--gpu-ahead
+  21`, `--ingest-park auto`.
+- The expert files of 1.1.0 stay valid. Session files of 1.1.0 load. Snapshots of the server fit only the build that
+  wrote them. The GPU kernels are compiled again at the first start.
+
+### Engine
+
+- **Draft head** (`--draft-head on|off`): a 1-bit copy of the output matrix proposes each token. The certified
+  two-pass head checks four tokens at a time, mostly while the GPU would wait for the SSD, and every draw is repeated
+  on its candidates before the token is shown. `--draft-fault` forces wrong proposals for tests.
+- **Weights read ahead** into the GPU's L2 cache by small kernels that wait anyway (`--gpu-ahead`,
+  `--gpu-ahead-mix-mb`, `--gpu-ahead-min-cpu`).
+- **Placement**: the expert that leaves RAM is the one this conversation used least (`--evict-by`), promotions need a
+  clearer advantage and are copied on a GPU stream of their own, and the heat after a long prompt weighs the whole
+  prompt.
+- **Less work on the engine thread** (`--host-trim`): vectorised routing keys and quantisation, with the same results.
+- **Ingestion of long prompts**: the largest segment that fits, attention caches parked in RAM (`--ingest-park`), a
+  fused exact search of the attended positions, a faster attention kernel, faster dense products in the same summation
+  order, and reads handed over by a thread of their own. [Why each is exact](docs/HOW-IT-WORKS.md#very-long-prompts).
+- **Vision encoder** for images, compiled and loaded only when an image arrives.
+- **Options kept but off**, because they gave no measured gain: `--emb-cache`, `--ram-classes`, `--lookahead-wrap`,
+  `--lookahead-skip`, `--lookahead-split`, `--miss-io`, `--pf-prio`, `--pool-tail`, `--l2-entry`, `--ffn1-w2pre`,
+  `--expert-geo`, `--ingest-long-reserve-mb`.
+- **Measurement**: `NC_KPROBE=1` times every GPU kernel; `nc abbench` prints what the slowest tokens have in common.
+
+### Server and operation
+
+- `nc.toml` with profiles, `nc config`, `nc --version`; `/health` with version, load progress, GPU status and
+  features; `/metrics` for Prometheus.
+- One check of address, origin, key and token before every route, made before the body is read.
+- Windows is kept awake while a request is worked on.
+- `POST /api/pdf/render` exists but answers 501: this build cannot render PDF pages.
+
+### Build, tests and documents
+
+- `build.ps1` also builds `nc-sandbox.exe` (with `nc`) and `nc_tray.exe`. New test programs cover the tools, the
+  sandbox, the network exit, the page's stores, jobs and the server's access rules
+  ([CORRECTNESS.md](docs/CORRECTNESS.md#test-programs)).
+- Pull requests are checked by a CI job that builds the engine and runs the tests that need neither a GPU nor the
+  model. [CONTRIBUTING.md](CONTRIBUTING.md) has the GPU and real-model checks and the exactness rule.
+- New documents: [API.md](docs/API.md) and [SECURITY-MODEL.md](docs/SECURITY-MODEL.md). [USAGE.md](docs/USAGE.md) now
+  describes every option.
+
 ## 1.1.0 (2026-12-21)
 
 Faster generation, the same tokens: every change to the engine below gives logits byte-identical to those of 1.0.1
@@ -35,12 +134,13 @@ and the same generated tokens for the same prompt, options and seed. Generation 
   bit-identical results ([details](docs/HOW-IT-WORKS.md#dense-feed-forward-layers-in-one-launch)).
 - **The engine's own kernel cache** (`--kernel-cache auto|driver|DIR`, default `auto`; environment variable
   `NC_KERNEL_CACHE`). The compiled GPU kernels are kept in `kernel-cache\` next to `nc.exe` (else
-  `ChonkStream\kernel-cache` in the local application-data folder of the Windows account, at most 512 MB) instead of the driver's folder shared by every CUDA
-  program, and their compile no longer depends on the folder `nc.exe` is started from (the run-time compiler now
-  always runs from one fixed folder, so its cache entries are the same for every start). In 1.0.1 every first start
-  from a new folder compiled the kernels again (6 to 7 s more on its first long prompt); in 1.1.0 they are compiled
-  once after installation or an update (about 3 s more at start-up and about 8.6 s more on the first 4,113-token
-  prompt, measured at `--ram-gb 17`; a later start from another folder compiles nothing) ([details](docs/HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache)).
+  `ChonkStream\kernel-cache` in the local application-data folder of the Windows account, at most 512 MB) instead of
+  the driver's folder shared by every CUDA program, and their compile no longer depends on the folder `nc.exe` is
+  started from (the run-time compiler now always runs from one fixed folder, so its cache entries are the same for
+  every start). In 1.0.1 every first start from a new folder compiled the kernels again (6 to 7 s more on its first
+  long prompt); in 1.1.0 they are compiled once after installation or an update (about 3 s more at start-up and about
+  8.6 s more on the first 4,113-token prompt, measured at `--ram-gb 17`; a later start from another folder compiles
+  nothing) ([details](docs/HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache)).
 - **Graded ingestion reader** (`--ingest-budget graded|fixed`, default graded). When the RAM available does not
   leave `--ingest-keep-gb` next to the default SSD reader of the layer-major pass, three smaller readers are tried
   before the prompt is fed token by token (about ten times slower). Same results; the run report records the reader
@@ -50,20 +150,22 @@ and the same generated tokens for the same prompt, options and seed. Generation 
   counts in the expert placement for the generation after it. The default is 1.0.1's rule; the generated tokens do
   not depend on the choice.
 - **Early start of the CPU experts** (`--early-cpu on|off`, default on): in a layer with experts in RAM, the CPU
-  threads start on them right after the routing, before the GPU experts are queued; identical results (no separate speed figure is published: the
-  generation figures above include it).
-  **Early flush** (`--early-flush on|off`, default off, superseded by the doorbell) is kept for comparison.
-  `--gap-probe on|off` measures the GPU idle time around the kernels after the CPU experts.
+  threads start on them right after the routing, before the GPU experts are queued; identical results (no separate
+  speed figure is published: the generation figures above include it). **Early flush** (`--early-flush on|off`,
+  default off, superseded by the doorbell) is kept for comparison. `--gap-probe on|off` measures the GPU idle time
+  around the kernels after the CPU experts.
 - **`nc abbench`**: paired timing of several option sets on one loaded engine. The state of the tiers is saved after
   a warm-up and restored before every run, so each run replays the same conversation from the same state; runs
   disturbed by other processes are left out ([USAGE.md](docs/USAGE.md#other-commands)).
-- The run report adds `effective.compact_arena`, `effective.expfile2_in_use`, `effective.kernel_cache_dir`, the two-pass head's state
-  and the ingestion reader; `status` is `degraded` when a second expert file was found but is not in use.
+- The run report adds `effective.compact_arena`, `effective.expfile2_in_use`, `effective.kernel_cache_dir`, the
+  two-pass head's state and the ingestion reader; `status` is `degraded` when a second expert file was found but is
+  not in use.
 - **`xf_expfile2.exe`** (`& .\build.ps1 xf_expfile2`; commands `build`, `verify`, `info`, `open`, `selftest`, `bench`,
   `sizes`, `poke`): builds, checks and describes the second expert file. `build` is resumable and works for a limited
   time per run (exit code 3: run it again). `verify` checks every record against the first file; on a processor
   without AVX-512 (or with `NC_CPU_KERNEL=avx2`) it skips only the comparison of the two fast CPU kernels, says so in
-  one line and runs every other check. `selftest` needs no AVX-512 and no model ([EXPFILE.md](docs/EXPFILE.md#94-tool-xf_expfile2exe--buildps1-xf_expfile2)).
+  one line and runs every other check. `selftest` needs no AVX-512 and no model
+  ([EXPFILE.md](docs/EXPFILE.md#94-tool-xf_expfile2exe--buildps1-xf_expfile2)).
 - **Tests.** New test programs `t_compact`, `t_cxadv`, `t_cxtier` (compact records), `t_belladv` (doorbell),
   `t_earlyadv` (early start of the CPU experts), `t_ffn1`, `t_ffn1adv` (single-launch feed-forward layers), `t_head2`,
   `t_h2adv` (two-pass output head), `t_ingadv` (heat weighting and graded reader), `t_tsnap`, `t_abadv` (the state
@@ -103,7 +205,8 @@ and the same generated tokens for the same prompt, options and seed. Generation 
   use compact records. `-SkipExpertFile2` skips it (remembered; a later `-ExpertFile2` asks for it again),
   `-ExpertFile2 PATH` places it elsewhere, and `start.bat -ExpertFile2 PATH` passes it to the engine. `start.ps1`
   passes `--expfile2 auto` when it gives the engine the first file by its path, so an installed second file is used.
-  Disk: about 225 GB free to start on one drive, about 160 GB used afterwards ([INSTALL.md](docs/INSTALL.md#what-you-need)).
+  Disk: about 225 GB free to start on one drive, about 160 GB used afterwards
+  ([INSTALL.md](docs/INSTALL.md#what-you-need)).
 - **No Python required for end users (`tools\get_nvrtc.ps1`).** Downloads NVIDIA's `nvidia-cuda-nvrtc-cu12==12.9.86`
   wheel directly in Windows PowerShell 5.1, verifies its pinned SHA-256, and extracts `nvrtc64_120_0.dll` and
   `nvrtc-builtins64_129.dll` via .NET `System.IO.Compression`. `tools\setup_toolchain.ps1` also verifies the pinned

@@ -247,7 +247,7 @@ class Stdio : public Transport {
         if (exe.empty()) { err = "cannot find the program \"" + c_.command + "\" (give a full path, or put it on PATH)"; return false; }
         tools::sandbox_cleanup_once();
         // level 2: an egress proxy of its own, with the hosts of mcp.json. It is advice: the sandboxed process may
-        // ignore it, and an AppContainer cannot even reach 127.0.0.1 (see docs/next/security.md)
+        // ignore it, and an AppContainer cannot even reach 127.0.0.1 (see docs/SECURITY-MODEL.md)
         std::string proxy;
         if (c_.network) {
             net::Policy pp;

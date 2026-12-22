@@ -1,4 +1,4 @@
-// reading.h - the reading companion: a book, its chapters, and how far its reader is (docs/next/context.md).
+// reading.h - the reading companion: a book, its chapters, and how far its reader is (docs/USAGE.md).
 //
 // The text after the reader's position is never given to the page, so it can be in no prompt, no summary and no search: the
 // server answers 403 for it. The page puts the slices up to the position in the messages of a conversation; when the position

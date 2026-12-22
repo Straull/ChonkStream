@@ -17,7 +17,7 @@
 //     output capped.
 // Levels: 0 = read the grants, no network capability; 1 = level 0 + write the scratch folder; 2 = level 1 + the
 // internetClient capability and the proxy variables (direct connections to public addresses are NOT blocked: see
-// docs/next/sandbox.md).
+// docs/SECURITY-MODEL.md).
 //
 // The result is one JSON object on stdout; one JSON line per call is appended to --log. Exit code of this program:
 // 0 = the command ran (its own exit code is in the JSON), 2 = refused (nothing ran), 3 = internal error, 1 = usage.

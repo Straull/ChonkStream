@@ -7966,7 +7966,7 @@ $("rt-close").onclick = $("rt-cancel").onclick = () => closeModal("retr-modal");
 $("rt-build").onclick = () => retrBuild();
 $("rt-use").onchange = () => { state.retrUse = $("rt-use").value; lsWrite("nc.retr", state.retrUse); retrSyncBtn(); };
 $("retr-modal").addEventListener("click", e => { if (e.target === $("retr-modal")) closeModal("retr-modal"); });
-// ================================================================== Jobs, recorded runs, replay, fork (docs/next/runs.md)
+// ================================================================== Jobs, recorded runs, replay, fork (docs/USAGE.md)
 // Texts of the model and of the tools are shown as plain text, never as markup.
 const RN_ADVANCE = ["fs_list", "fs_read", "fs_search", "retrieval_search", "calculator", "fs_write", "web_fetch", "web_search"];
 const RN_ROLE = { system: "System", user: "You", assistant: "Model", tool: "Tool result" };
@@ -8291,7 +8291,7 @@ function stage4Esc() {
 }
 
 // ================================================================== Incognito, changed files, reading companion, forgetting
-// (docs/next/context.md)
+// (docs/USAGE.md)
 function L2(en, fr) { return LANG === "fr" ? fr : en; }       // sentences with values in them; fixed texts are in I18N
 Object.assign(I18N.fr, {
   "Incognito": "Incognito", "Reading": "Lecture", "Read a book up to where you are": "Lire un livre jusqu'où vous en êtes",

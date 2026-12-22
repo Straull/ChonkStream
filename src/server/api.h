@@ -65,7 +65,7 @@
 //   continue            bool (A11): the last message is an assistant message, the partial answer to continue (its
 //                       tool_calls -> 400 not_supported). usage.engine.continue = "state" (exact continuation of the
 //                       answer the engine still holds) or "rendered" (the partial answer rendered open).
-//   internals           object, opt-in (docs/next/internals.md; loopback clients only, the tokens do not change): {"experts",
+//   internals           object, opt-in (docs/API.md; loopback clients only, the tokens do not change): {"experts",
 //                       "attention","hidden": bool, "top_logits": 0..100, "output": "stream"|"file"}. "stream" (the default
 //                       with stream:true): chunks with "choices":[] and "internals":{"header":{...}}, then one {"index",
 //                       "token_id","record":"<base64>"} per generated token (src/server/internals.h), before its text.

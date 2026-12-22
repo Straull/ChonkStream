@@ -28,7 +28,7 @@
 //   * a content-type allow-list for what is returned as text;
 //   * a ledger: one JSON line per request, local, rotated, path without query string, never a body.
 //
-// What it cannot do: see docs/next/egress.md (inside TLS the proxy sees only host, port and byte counts).
+// What it cannot do: see docs/SECURITY-MODEL.md (inside TLS the proxy sees only host, port and byte counts).
 #pragma once
 #include <atomic>
 #include <cstdint>

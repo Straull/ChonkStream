@@ -76,6 +76,6 @@ r.save("sky.nci")                   # read it again with chonkstream.Recording.o
 The tokens are the same as without `internals`. With attention a token takes about 65 KB. For long answers let the server write
 a file: `internals={"attention": True, "output": "file"}`, then `client.download_internals(answer.id, "a.nci")`.
 Without numpy, `r[i].expert_ids` and the others are memoryviews with the same shape (`.tolist()`).
-`docs/next/internals.md` explains what is recorded and what it costs.
+[docs/API.md](../docs/API.md#internals) explains what is recorded and what it costs.
 
 Examples: `examples/chat.py`, `tools.py`, `experts.py`, `attention.py`. Tests: `python -m unittest discover -s tests`.

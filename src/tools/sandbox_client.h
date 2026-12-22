@@ -41,7 +41,7 @@ struct Request {
     std::wstring scratch_base, state_dir, log_file, proxy, call_id;
     unsigned mem_mb = 1024, cpu_s = 30, wall_s = 30, procs = 16;
     uint64_t out_max = 1 << 20;
-    std::string fallback = "no";                             // no | auto | only (see docs/next/sandbox.md)
+    std::string fallback = "no";                             // no | auto | only (see docs/SECURITY-MODEL.md)
     bool send_stdin = false;                                 // give stdin_data to the command (else it reads end of file)
     std::string stdin_data;
     std::wstring stdin_file;                                 // when set, stdin_data becomes this file of the scratch folder instead
