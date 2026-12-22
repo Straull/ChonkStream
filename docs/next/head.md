@@ -1,18 +1,19 @@
-# Draft head (`--draft-head on`)
+# Draft head (`--draft-head`)
 
-Status: complete, **off by default**. The generated tokens are the same with it on or off.
+Status: complete, **on by default** in `nc run`, `nc bench`, `nc serve` and `nc abbench`. The generated tokens are the same
+with it on or off.
 
 ## For users
 
-`nc run`, `nc serve` and `nc abbench` accept `--draft-head on|off` (default off). With it on:
+`--draft-head off` goes back to the head of 1.1.0. With the draft head (the default):
 
 - a small 1-bit copy of the output matrix proposes each token and the engine goes on at once;
 - the exact, certified head then checks four tokens at a time, mostly while the engine waits for the SSD anyway;
 - a token is shown, or used to stop, only after that check. A wrong proposal is replaced and the engine goes back to the
   last checkpoint, so the text is exactly the one of `--draft-head off`.
 
-What changes: about 0.87 ms less per generated token on the same engine (68.3 to 73.0 tokens/s, medians of four texts, 17 GiB
-of RAM); about 0.65 ms less once the VRAM it takes is counted.
+What changes: about 0.7 ms less per generated token, 5 % more tokens per second (72.6 to 76.5 over four texts, 17 GiB of RAM),
+with the VRAM it takes counted.
 It takes about 165 MB of VRAM (32 experts fewer stay there in the measured set-up), and the text arrives in groups of up to four tokens; the
 second token of an answer appears about eight steps after the first.
 
@@ -51,8 +52,11 @@ Rules for code that uses `DraftGen` (the header has the full contract):
   In `generate()`, an `after_token` callback calls `GenCtl::settle`. The destructor settles as well.
 - Feeding another token than the one handed out is allowed (for example a forced end of thinking): the drafts behind it are
   dropped. It costs up to seven repeated steps.
-- **Penalties, logit bias or logprobs** must keep the present path, or be given to both draws with the token history of each
-  position; `DraftGen` knows only the sampler and its random state.
+- **Penalties, logit bias, a banned token or logprobs** need the whole row, so the server creates no `DraftGen` for them (`gs` is
+  false in `chat()`): they run at the speed of 1.1.0. `DraftGen` knows only the sampler and its random state.
+- **A forced token** (the end of thinking when `max_reasoning_tokens` is spent) draws nothing: put back the random state saved
+  before the last `next()`, call `settle()`, then feed the forced token, as `chat()` does. The budget given to `next()` stops
+  at that point too, so nothing is drafted past it.
 
 ## Tests
 
@@ -62,26 +66,48 @@ Rules for code that uses `DraftGen` (the header has the full contract):
   end of text, 4 `settle()` after every N tokens, 5 whole row instead of candidates, 6 = 1 + 4 + 5, 7 = 1 with
   the pause of 128 tokens after two wrong drafts (the other modes never pause). The ids must not change.
 - `nc abbench --draft-head on --configs "A: --draft-head off; B: --draft-head on; C: --draft-fault 1:11"` compares them on one
-  engine, which must be started with `--draft-head on`. The run lines count the wrong drafts by place in the window: a period
+  engine, which must not be started with `--draft-head off`. The run lines count the wrong drafts by place in the window: a period
   of 11, 13 or 9 reaches all four places, 5 only two of them.
 
-## Results (RTX 5070 Ti, official checkpoint, one run each)
+## Results (RTX 5070 Ti, official checkpoint)
 
-Speed, 17 GiB of RAM, four reference texts of 400 tokens, order ABBA, runs disturbed by other programs left out:
+Speed of the build that has it on by default, 17 GiB of RAM, the four reference texts, 500 tokens each, runs disturbed by
+other programs left out. "Without" is an engine started with `--draft-head off`: it keeps 32 more experts in VRAM.
 
-| Comparison | ms per generated token |
-|---|---|
-| on - off, same engine (5 undisturbed pairs of 8) | median -0.87, mean -0.89, all between -0.80 and -1.03 |
-| on - an engine started without it (32 more experts in VRAM), two texts with undisturbed runs | -0.65 and -0.68 |
+| Text | without, ms per token (1 run) | with, ms per token (runs) | difference | tokens/s |
+|---|---|---|---|---|
+| code1 | 14.60 | 13.86 (1) | -0.75 | 68.5 to 72.2 |
+| fr1 | 14.26 | 13.61 (2) | -0.65 | 70.1 to 73.5 |
+| story1 | 12.33 | 11.59 (2) | -0.74 | 81.1 to 86.2 |
+| math1 | 13.93 | 13.22 (2) | -0.71 | 71.8 to 75.6 |
+| mean | 13.78 | 13.07 | **-0.71** | 72.6 to 76.5 |
 
+- Switched on and off inside one engine (both sides pay for the VRAM): median -0.80, mean -0.78, all between -0.70 and -0.81
+  (6 undisturbed pairs of 8, order AB then BA). Repeats of the same text differ by up to 0.10 ms.
+- An earlier build, 400 tokens per text: -0.87 (median of 5 undisturbed pairs of 8) inside one engine, -0.65 and -0.68 against an
+  engine without it (two texts).
+- One travel chat of 2,000 sampled tokens: same ids; 13.09 to 12.17 ms per token inside one engine, but other programs were
+  busy during both runs.
 - Not measured with 21 GiB of RAM, where fewer blocks wait for the SSD and more of the certified pass is paid in full.
-- No wrong draft came up by itself in these runs (seven texts, about 2,900 tokens). A forced one costs about 90 ms.
+- No wrong draft came up by itself in any of these runs (eight texts, about 11,000 drafted tokens, repeats included). A forced
+  one costs about 90 ms.
+- The four references of 500 tokens give the ids hashes of 1.1.0 with it on and off: 127858a998403ae7, 18987368ad747b4e,
+  807ddd7f8bb1604a, 0039b0ee6327c38d.
+- `nc serve`, on against off, same ids and same texts: two parallel tool calls and the answer to their results, a stop string and the
+  same request after it, a thinking budget of 40 and of 41 tokens, an answer cut at 61 tokens and its `continue` on the kept state,
+  penalties, logprobs.
 - Same ids with the option off, on, and with every kind of disturbance, on code, mathematics, JSON, French and chat texts,
   two of which end by themselves; also with a context that fills up.
 - A session saved in the middle of an answer, after nine wrong drafts, holds the same state bit for bit as without the
   draft head (only the creation time and the checksums that depend on it differ).
 - `nc serve`: same answers for a full answer, a second turn on the kept context, a request after a cancelled one, budgets of 7
   and 2 tokens, min_p 0, temperature 0, and temperature 1.5 with top_p 0.9 and top_k 40.
+
+## Measurements still missing
+
+21 GiB of RAM; long contexts (tens of thousands of tokens); speed on very open text (high temperature with a small min_p), where the
+present head serves more of the tokens.
+
 ## Measurements before it was built (RTX 5070 Ti, official checkpoint)
 
 States: 4,678 final hidden states of 10 sampled conversations (temperature 1, min_p 0.005; code, French, a story, a poem,

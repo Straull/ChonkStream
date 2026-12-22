@@ -229,7 +229,7 @@ static const char* const USAGE =
     "            --draft-head on|off (with --head2 on: a 1-bit copy of the head proposes each token, the certified head runs once\n"
     "                          for four tokens, mostly while the engine waits for the SSD, and corrects a wrong proposal before\n"
     "                          the token is shown: same tokens; takes about 165 MB of VRAM; text appears in groups of up to four\n"
-    "                          tokens; default off)  --draft-fault MODE[:N] (tests: disturbs every N-th proposal)\n"
+    "                          tokens; default on)  --draft-fault MODE[:N] (tests: disturbs every N-th proposal)\n"
     "            --ffn1 on|off (dense FFNs and shared experts in ONE launch each, their second matrix stored by columns and the\n"
     "                          columns of hidden units that are exactly +0 not read: bit-identical results; default on)\n"
     "            --no-flush (do not flush the driver queue before CPU work: measurement only)  --quiet (no load log)\n"
@@ -458,8 +458,9 @@ static const bool kDefaultEarlyFlush = false;
 // generated tokens (proven per step by --head2-verify over 7,600 steps), -0.45 ms per generated token at a 17 GiB arena
 // and -0.42 ms at --ram-gb 21 --vram-reserve-mb 256 (paired series, 8 of 8 pairs each), no VRAM taken from the slab.
 static const bool kDefaultHead2 = true;
-// Draft head (EngineOptions::draft_head, docs/next/head.md): identical tokens; off until its gain is settled.
-static const bool kDefaultDraftHead = false;
+// Draft head (EngineOptions::draft_head, docs/next/head.md) for run / bench / serve / abbench: identical tokens, 0.71 ms less per token
+// than an engine without it (17 GiB of RAM, the experts it displaces from the VRAM counted; every pair negative).
+static const bool kDefaultDraftHead = true;
 // Single-launch FFN (EngineOptions::ffn1; docs/DESIGN.md, "Single-launch FFN"). Bit-identical either way; on: -0.11 ms per
 // generated token at --ram-gb 17 (8 of 8 pairs; a second series -0.12, 8 of 8) and -0.07 (median) at --ram-gb 21
 // --vram-reserve-mb 256 (8 of 8 pairs; a second series -0.06, se 0.014, 14 of 16 pairs); +0.25 s of load time.
@@ -687,7 +688,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.early_flush = onoff("early-flush", kDefaultEarlyFlush);
         eo.head2 = onoff("head2", kDefaultHead2);
         eo.head2_verify = a.has("head2-verify");
-        eo.draft_head = g_draft_head = onoff("draft-head", kDefaultDraftHead);
+        eo.draft_head = g_draft_head = onoff("draft-head", (a.cmd == "run" || a.cmd == "bench") && kDefaultDraftHead);
         g_draft_fault = parse_draft_fault(a.str("draft-fault", "0"));
         eo.ffn1 = onoff("ffn1", kDefaultFfn1);
         eo.gap_probe = onoff("gap-probe", false);
