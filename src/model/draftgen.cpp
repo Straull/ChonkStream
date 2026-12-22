@@ -88,7 +88,7 @@ void DraftGen::step_(int tok) {
         const bool now = ++n_draft_ % (u64)fault_.every == 0;
         const int was = s.out;
         if (now && fault_.mode == 2) s.out = eos_;
-        if ((now && (fault_.mode == 1 || fault_.mode == 3 || fault_.mode == 6)) || (fault_.mode == 3 && s.out == eos_)) s.out = s.out ? s.out - 1 : 1;
+        if ((now && (fault_.mode == 1 || fault_.mode == 3 || fault_.mode >= 6)) || (fault_.mode == 3 && s.out == eos_)) s.out = s.out ? s.out - 1 : 1;
         if (s.out != was || fault_.mode == 5) s.exact = false;
     }
 }
@@ -119,7 +119,7 @@ void DraftGen::verify_() {
         eng_.stats().dh.wrong++;
         eng_.stats().dh.slot[i]++;
         // two of them within 64 tokens: the draft does not suit this text, the next 128 tokens go without it
-        if (!fault_.mode && wrong_at_ != ~0ull && n_out_ - wrong_at_ < 64) plain_ = 128;
+        if ((!fault_.mode || fault_.mode == 7) && wrong_at_ != ~0ull && n_out_ - wrong_at_ < 64) plain_ = 128;
         wrong_at_ = n_out_;
         return;
     }

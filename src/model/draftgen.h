@@ -24,7 +24,8 @@ namespace nc {
 
 // tests: deliberate disturbances; none may change the tokens handed out. Every `every`-th drafted token (or token handed
 // out, mode 4): 1 = another token is proposed; 2 = the end-of-text token is proposed; 3 = 1, and a proposed end of text is
-// always replaced (missed end); 4 = settle(); 5 = the certified candidates are ignored (whole row); 6 = 1 + 4 + 5
+// always replaced (missed end); 4 = settle(); 5 = the certified candidates are ignored (whole row); 6 = 1 + 4 + 5; 7 = 1 with
+// the pause of 128 tokens after two wrong drafts (the other modes never pause)
 struct DraftFault { int mode = 0, every = 7; };
 
 class DraftGen {

@@ -469,7 +469,7 @@ static bool g_draft_head = false;
 static DraftFault g_draft_fault;
 static DraftFault parse_draft_fault(const std::string& v) {
     DraftFault f;
-    if (sscanf(v.c_str(), "%d:%d", &f.mode, &f.every) < 1 || f.mode < 0 || f.mode > 6 || f.every < 1) die("--draft-fault MODE[:N], MODE 0..6");
+    if (sscanf(v.c_str(), "%d:%d", &f.mode, &f.every) < 1 || f.mode < 0 || f.mode > 7 || f.every < 1) die("--draft-fault MODE[:N], MODE 0..7");
     return f;
 }
 static std::unique_ptr<DraftGen> draft_gen(Engine& eng, Sampler& smp, f32 delta, int eos) {

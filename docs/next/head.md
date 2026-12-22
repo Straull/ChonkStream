@@ -59,7 +59,8 @@ Rules for code that uses `DraftGen` (the header has the full contract):
 - `t_head2`, part S5: the four-state bound on every row (random, worst-case, denormal and huge states), candidates equal to
   `head2_select`, NaN, checkpoint copy.
 - `--draft-fault MODE[:N]` disturbs every N-th proposal on the real model: 1 another token, 2 a false end of text, 3 a missed
-  end of text, 4 `settle()` after every N tokens, 5 whole row instead of candidates, 6 = 1 + 4 + 5. The ids must not change.
+  end of text, 4 `settle()` after every N tokens, 5 whole row instead of candidates, 6 = 1 + 4 + 5, 7 = 1 with
+  the pause of 128 tokens after two wrong drafts (the other modes never pause). The ids must not change.
 - `nc abbench --draft-head on --configs "A: --draft-head off; B: --draft-head on; C: --draft-fault 1:11"` compares them on one
   engine, which must be started with `--draft-head on`. The run lines count the wrong drafts by place in the window: a period
   of 11, 13 or 9 reaches all four places, 5 only two of them.
