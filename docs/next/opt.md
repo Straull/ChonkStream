@@ -170,3 +170,62 @@ The small GPU kernels no longer build their option strings on every launch (no o
 - Keeping reused experts in the L3, non-temporal reads of the others and an L3 pre-touch: not built. At most about 28 of the
   130 RAM evaluations of a token could find their record in the L3, which bounds the gain at about 0.16 ms.
 - Large pages for the RAM arena: they need the Windows right "Lock pages in memory", which the process does not have.
+
+## GPU chain
+
+All numbers: official files, `--ram-gb 17`, 500 tokens, paired `nc abbench`; pairs disturbed by other programs left out;
+negative is faster. Every configuration gave the reference ids of each conversation it was run on.
+
+### Weights read ahead into the GPU's L2: `--gpu-ahead` (default 21)
+
+A 12-bit mat-vec whose matrix is already in the GPU's L2 is 3.6 to 5.6 microseconds faster (up projection 10.1 to 6.5, router
+12.1 to 8.5, output projection of the GDP 14.1 to 8.5). Some small kernels therefore get extra thread blocks that read the
+weights of the kernels queued behind them. These blocks compute nothing and write only one scratch word, so no value can
+change. The option is a sum of bits:
+
+| Bit | What reads | What it reads | Default |
+|---|---|---|---|
+| 1 | the doorbell gate, while it waits for the CPU experts | up projection, next router, 24 MB of the next mixer matrix | on |
+| 2 | the residual behind the experts | the next router | off |
+| 4 | the copy of the router output to the host | 8 MB of the mixer matrix of the same block | on |
+| 8 | the GDP step | its output projection | off |
+| 16 | the residual behind the mixer | the first matrix of the shared expert | on |
+
+- Bit 1 pays only when the gate really waits. In a benchmark of the chain from the gate to the mixer product, it costs 4 to 6
+  microseconds with the doorbell already rung, gains about 4 to 6 after a wait of 20 and about 22 after a wait of 60. It is therefore used
+  only for blocks with a demand read from the SSD or at least 6 experts on the CPU (`--gpu-ahead-min-cpu 6`): -0.15 ms per
+  token (4 of 4 pairs), against -0.08 without that rule. The extra blocks stop when the doorbell rings or when their
+  ranges are read; the time limit of the gate is unchanged, so the display is as safe as before.
+- Bit 4 on top (with `--expert-geo auto` in the same run, which alone gave 0.00): -0.06 ms (4 of 4 pairs).
+- Final comparison on four conversations against `--gpu-ahead 0`: 5 (bits 1 and 4) -0.16 ms (4 of 5 pairs), 21 (bits 1, 4 and
+  16) **-0.27 ms, 7 of 7 pairs**. Bit 16 was not compared alone with 5 in the engine; by itself it is within the noise in the chain
+  benchmark (-0.6, +1.3 and -0.3 microseconds per block in three runs).
+- Bits 2 and 8 are slower or equal in the chain benchmark (0 to +2 and +1.4 to +3.3 microseconds per block): off.
+- `--gpu-ahead-mix-mb X`: how much of the mixer matrix (default 24; bit 4 never takes more than 8).
+
+A prefetch instruction per 128 bytes brings only part of the line into the L2; one per 32 bytes is needed. Behind the gate
+the blocks use loads and wait for them, because prefetches alone run far ahead of what the memory delivers.
+
+### Options kept, off
+
+- `--ffn1-w2pre on`: phase 1 of the shared expert prefetches the columns of the second matrix. 3.3 to 4.7 microseconds SLOWER
+  per block.
+- `--expert-geo auto` or `r1,ru1,r2,ru2,pipe,w2pre`: thread geometry of the GPU experts, and a phase 1 that asks for the next
+  rows before it uses the current ones. In a benchmark with cold records 1.4 to 5.9 microseconds per call faster for 1 to 5 experts,
+  equal for 8. In the engine 0.00 ms per token (4 pairs, 2 of each sign).
+
+### Cost of a launch: `--inject-gate N`, `--inject-mix N` (measurement only)
+
+N empty kernels per block behind the gate, or behind the mixer. Undisturbed pairs only: 56 more launches per token behind the
+gate cost 0.14 ms (one pair), 40 more behind the mixer 0.04 ms (mean of 3 pairs, from -0.08 to +0.11). That is 1 to 2.5 microseconds per
+launch, so a kernel that merged the four or five launches between the gate and the router readback could save about 0.1 to
+0.3 ms per token at most.
+
+### Not built
+
+- One kernel for sum, up projection, residual, router and readback. See the bound above; part of it is what bit 1 already
+  takes.
+- The first block's table and the timing of the residual kernel on its own.
+- The output head was already stored in 12 bits.
+
+`tests/t_chain.cpp <checkpoint dir> [--reps N] [--no-experts]` compares all variants bit for bit on real weights and times them.

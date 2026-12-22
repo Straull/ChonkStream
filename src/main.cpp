@@ -168,6 +168,13 @@ static const char* const USAGE =
     "                          work, end of a CPU expert call, L2 prefetch in the GPU mat-vecs)\n"
     "                          --ram-classes N (slots of N sizes in a compact RAM arena: a few more records in the same bytes;\n"
     "                          default 1)\n"
+    "            GPU chain (time only, same values): --gpu-ahead N (0..31, sum of: 1 the doorbell gate reads the next weights into the\n"
+    "                          GPU's L2 while it waits, 2 the residual behind the experts, 4 the router readback, 8 the GDP step,\n"
+    "                          16 the residual behind the mixer; default 21, 0 off)  --gpu-ahead-mix-mb X (MB of the mixer\n"
+    "                          matrix, default 24)  --gpu-ahead-min-cpu N (1 only for blocks with a demand read or N experts on the\n"
+    "                          CPU, default 6)  --ffn1-w2pre on|off (default off)  --expert-geo auto|r1,ru1,r2,ru2,pipe,w2pre (thread\n"
+    "                          geometry of the GPU experts, default 32,4,4,4,0,0)\n"
+    "                          --inject-gate N, --inject-mix N (measurement: N empty kernels behind the gate / behind the mixer)\n"
     "            CPU threads: --threads N (CPU expert threads, the engine thread included; tier provider: default one per\n"
     "                          usable physical core minus one, see --thread-placement; direct provider: default 4)\n"
     "                          --thread-placement on|off (tier provider; on: the usable cores are taken from the process affinity\n"
@@ -297,7 +304,7 @@ static Args parse_args() {
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
                                                  "ingest-heat-tokens", "pf-prio", "lookahead-wrap",
                                                  "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
-                                                 "evict-by", "host-trim", "pool-tail", "l2-entry"};
+                                                 "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
                                                 "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify"};
@@ -461,6 +468,17 @@ static const char* const kDefaultEvictBy = "use";
 static const bool kDefaultHostTrim = true;
 static const bool kDefaultPoolTail = false;
 static const bool kDefaultL2Entry = false;
+// GPU chain (EngineOptions::gpu_ahead, linear_tune.ffn1_w2pre, gpu::experty_tune): time only, docs/next/opt.md
+static const int kDefaultGpuAhead = 21, kDefaultGpuAheadMixMb = 24, kDefaultGpuAheadMinCpu = 6;
+static const bool kDefaultFfn1W2pre = false;
+static const char* const kDefaultExpertGeo = "32,4,4,4,0,0";
+// "auto" (by the number of experts) or "r1,ru1,r2,ru2,pipe,w2pre" (gpu::ExpertYTune)
+static gpu::ExpertYTune expert_geo(const std::string& s) {
+    gpu::ExpertYTune t;
+    if (s == "auto") { t.r1 = 0; return t; }
+    if (sscanf(s.c_str(), "%d,%d,%d,%d,%d,%d", &t.r1, &t.ru1, &t.r2, &t.ru2, &t.pipe, &t.w2pre) != 6) die("--expert-geo: six numbers r1,ru1,r2,ru2,pipe,w2pre");
+    return t;
+}
 static bool on_off(const Args& a, const char* k, bool def) {
     const std::string v = a.str(k, def ? "on" : "off");
     if (v != "on" && v != "off") die("--%s must be on or off", k);
@@ -739,6 +757,16 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.emb_cache = a.integer("emb-cache", kDefaultEmbCache);
         eo.host_trim = on_off(a, "host-trim", kDefaultHostTrim);
         gpu::linear_tune.p12_l2pre = on_off(a, "l2-entry", kDefaultL2Entry);
+        eo.gpu_ahead = a.integer("gpu-ahead", kDefaultGpuAhead);
+        eo.gpu_ahead_mix_mb = a.integer("gpu-ahead-mix-mb", kDefaultGpuAheadMixMb);
+        eo.gpu_ahead_min_cpu = a.integer("gpu-ahead-min-cpu", kDefaultGpuAheadMinCpu);
+        eo.inject_gate = a.integer("inject-gate", 0);
+        eo.inject_mix = a.integer("inject-mix", 0);
+        gpu::linear_tune.ffn1_w2pre = on_off(a, "ffn1-w2pre", kDefaultFfn1W2pre);
+        gpu::experty_tune = expert_geo(a.str("expert-geo", kDefaultExpertGeo));
+        if (eo.gpu_ahead < 0 || eo.gpu_ahead > 31) die("--gpu-ahead must be in [0, 31]");
+        if (eo.gpu_ahead_mix_mb < 0 || eo.gpu_ahead_mix_mb > 40) die("--gpu-ahead-mix-mb must be in [0, 40]");
+        if (eo.inject_gate < 0 || eo.inject_gate > 8 || eo.inject_mix < 0 || eo.inject_mix > 8) die("--inject-gate / --inject-mix must be in [0, 8]");
         if (eo.emb_cache < 0 || eo.emb_cache > 65536) die("--emb-cache must be in [0, 65536]");
         if (eo.lookahead_skip < 0 || eo.lookahead_skip > 1) die("--lookahead-skip must be 0 or 1");
     }
@@ -2380,7 +2408,7 @@ const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
                                   "threads", "thread-placement", "lookahead-wrap", "pf-prio", "lookahead-skip", "lookahead-split",
                                   "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "pf-inflight", "pf-queue", "emb-cache",
-                                  "evict-by", "host-trim", "pool-tail", "l2-entry"};
+                                  "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo"};
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && isspace((unsigned char)s[a])) a++;
@@ -2582,6 +2610,10 @@ static int cmd_abbench(const Args& a_in) {
         E.set_host_trim(onoff("host-trim", eo0.host_trim));
         s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), onoff("pool-tail", on_off(a, "pool-tail", kDefaultPoolTail)));
         gpu::linear_tune.p12_l2pre = onoff("l2-entry", on_off(a, "l2-entry", kDefaultL2Entry));
+        E.set_gpu_ahead(c.integer("gpu-ahead", eo0.gpu_ahead), c.integer("gpu-ahead-mix-mb", eo0.gpu_ahead_mix_mb), c.integer("gpu-ahead-min-cpu", eo0.gpu_ahead_min_cpu));
+        E.set_inject(c.integer("inject-gate", eo0.inject_gate), c.integer("inject-mix", eo0.inject_mix));
+        gpu::linear_tune.ffn1_w2pre = onoff("ffn1-w2pre", on_off(a, "ffn1-w2pre", kDefaultFfn1W2pre));
+        gpu::experty_tune = expert_geo(c.str("expert-geo", a.str("expert-geo", kDefaultExpertGeo)));
         {
             const std::string v = c.str("evict-by", s.to.evict_by_use ? "use" : "heat");
             if (v != "heat" && v != "use") die("--configs: --evict-by must be heat or use");

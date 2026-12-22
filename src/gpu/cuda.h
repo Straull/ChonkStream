@@ -233,3 +233,23 @@ struct RunIfScope {                       // RAII: sets p, restores the previous
     RunIfScope& operator=(const RunIfScope&) = delete;
 };
 } // namespace nc::gpu
+
+// WEIGHT RUN-AHEAD (linear_tune.ahead). The small kernels of a block (routed sum, residual pass, readback, GDP step) are too
+// short to keep the memory busy, and the matrix product behind them starts with cold weights. run_ahead(p, bytes) adds a
+// range to a list; the NEXT launch of a kernel that supports it (small.h moe_sum_rmsnorm*, residual_n, streams_init_read,
+// to_host; gdp.h gdp_step) takes the list: thread blocks added to its grid issue one prefetch.global.L2 per 32 bytes of
+// those ranges (measured: one per 128 bytes brings only a part of the line) and end. A prefetch is a hint without architectural effect: no result can depend on it. At most
+// kAheadRanges ranges and kAheadMaxBytes in total (the L2 holds 48 MB); what does not fit is dropped.
+namespace nc::gpu {
+constexpr int kAheadRanges = 4;
+constexpr size_t kAheadMaxBytes = (size_t)44 << 20;
+struct AheadArg { u64 p[kAheadRanges]; u32 n[kAheadRanges]; int first, blocks, loads, pad; };   // kernel argument: n in 32-byte sectors; blocks first .. first + blocks - 1 of the grid prefetch
+struct AheadTune { int blocks = 20, loads = 2; };          // most extra blocks; loads per thread and round behind a doorbell gate
+extern AheadTune ahead_tune;
+void run_ahead(dptr p, size_t bytes);
+bool ahead_pending();
+// takes the list for a kernel with `grid` ordinary blocks of `threads` threads; returns the number of extra blocks (0: nothing pending)
+int  ahead_take(AheadArg* a, int grid, int threads);
+// CUDA source of the prefetching blocks: `if (ahead_block(ah)) return;` at the start of the kernel
+extern const char* const AHEAD_KSRC;
+} // namespace nc::gpu

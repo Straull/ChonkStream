@@ -328,7 +328,8 @@ static void real(const char* ckdir, const std::string& npzpath, const std::vecto
                 const int ai = (rep & 1) ? NA - 1 - a0 : a0;
                 const Arm& A = arms[(size_t)ai];
                 gpu::linear_tune.ffn1_mode = A.mode;
-                gpu::linear_tune.ffn1_fault = A.fault;
+                gpu::linear_tune.ffn1_fault = A.fault & 31;
+                gpu::linear_tune.ffn1_w2pre = (A.fault & 32) != 0;      // timing arm 0:32: phase 1 prefetches the W2 columns
                 gpu::linear_tune.ffn1_rpl = A.rpl; gpu::linear_tune.ffn1_lps = A.lps; gpu::linear_tune.ffn1_cb = A.cb; gpu::linear_tune.ffn1_minb = A.minb;
                 gpu::record(e0);
                 for (size_t i = 0; i < layers.size(); i++) {
@@ -340,6 +341,7 @@ static void real(const char* ckdir, const std::string& npzpath, const std::vecto
                 gpu::event_wait(e1);
                 gpu::linear_tune.ffn1_mode = 0;
                 gpu::linear_tune.ffn1_fault = 0;
+                gpu::linear_tune.ffn1_w2pre = false;
                 gpu::linear_tune.ffn1_rpl = gpu::linear_tune.ffn1_lps = gpu::linear_tune.ffn1_cb = gpu::linear_tune.ffn1_minb = 0;
                 const double ms = gpu::event_ms(e0, e1);
                 if (rep == 0) continue;                       // first pass of each arm: warm-up

@@ -68,8 +68,9 @@ __device__ __forceinline__ float silu(float a) { return a / (1.0f + expf(-a)); }
 extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float* __restrict__ db, float* __restrict__ y,
                                     float* __restrict__ S, float* __restrict__ hist, const float* __restrict__ conv,
                                     const float* __restrict__ negA, const float* __restrict__ dtb,
-                                    const float* __restrict__ onorm, int B, float eps, const unsigned* run_if)
+                                    const float* __restrict__ onorm, int B, float eps, const unsigned* run_if, AheadArg ah)
 {
+    if (ahead_block(ah)) return;                                        // cuda.h "WEIGHT RUN-AHEAD"
     if (run_if && *(const volatile unsigned*)run_if != 1u) return;      // cuda.h "CONDITIONAL LAUNCHES"
     const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = t % GTPR;           // this thread owns the columns c0 + TPR*jj (jj < CPT) of its rows of S
@@ -285,7 +286,7 @@ static Module* gdp_module(const GdpDims& d, int T, int tpr, int cpt) {
     for (auto& s : defs) key += s + ";";
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
-    Module* m = compile("gdp", GDP_SRC, defs);
+    Module* m = compile("gdp", (std::string(AHEAD_KSRC) + GDP_SRC).c_str(), defs);
     cache[key] = m;
     return m;
 }
@@ -364,7 +365,10 @@ void gdp_step(GdpCore* g, dptr qkvg, dptr db, dptr y, int B) {
     if (!qkvg || !db || !y) die("gdp_step: null device pointer");
     f32 eps = g->d.norm_eps;
     dptr ri = run_if();
-    launch1(g->fn, (u32)g->d.heads, (u32)g->threads, qkvg, db, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps, ri);
+    AheadArg ah;
+    const int extra = ahead_take(&ah, g->d.heads, g->threads);
+    if (!extra) ah.first = g->d.heads;
+    launch1(g->fn, (u32)(g->d.heads + extra), (u32)g->threads, qkvg, db, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps, ri, ah);
 }
 
 void gdp_reset(GdpCore* g) {

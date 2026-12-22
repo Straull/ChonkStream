@@ -50,9 +50,11 @@ void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr g
 // that changes engine state does nothing; the host then queues the same kernels again without the gate.
 // The polling thread block holds one SM for at most limit_us; the limit must be 1 .. 100,000 us (the engine uses a few
 // milliseconds: docs/DESIGN.md "Doorbell").
+// With ranges pending in the run-ahead list (cuda.h) other thread blocks read them into the L2 while the gate waits; they
+// stop when the doorbell rings.
 struct Bell {
     dptr bell_d = 0;          // host-mapped u32 the host writes (device address)
-    dptr run_d = 0;           // device u32: the run-if word of the kernels behind the gate
+    dptr run_d = 0;           // device u32[3]: the run-if word of the kernels behind the gate, the number of the last gate that opened, scratch
     dptr res_d = 0;           // host-mapped u32 the gate writes (device address)
     u32 limit_us = 4000;
     int sleep_ns = 0;
@@ -85,6 +87,9 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq);
 // Writes seq to the host-mapped flag after everything queued before it on the stream (a 1-thread kernel with
 // __threadfence_system()): a host-pollable completion marker that needs no driver call to observe.
 void signal_host(dptr flag_dev, u32 seq);
+
+// n empty kernels (measurement only: what one more launch costs at a given place of the stream)
+void nop_kernels(int n);
 
 // Candidate selection for sampling on the GPU : the sampler only needs the logits close to the maximum.
 // Queues 3 launches over x[0..n) (1 <= n <= 2^24, one thread block per 2048 values, every launch a few microseconds):

@@ -1259,11 +1259,27 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
 
     // ---- pieces of a block, shared by both orders
     // the mixer of block b: m.x -> m.u
+    // weight run-ahead (EngineOptions::gpu_ahead): what the kernel queued next prefetches
+    const int ahm = opt_.gpu_ahead;
+    const size_t ah_mix = (size_t)opt_.gpu_ahead_mix_mb << 20;
+    auto ahead_mixer = [&](int b, size_t bytes) {
+        if (b >= n_run_) return;
+        const Blk& k = m.blk[(size_t)b];
+        gpu::run_ahead_mat(k.spec.mixer == 'M' ? k.wqkvg : k.wqkv, bytes);
+    };
+    auto ahead_next = [&](int b) {                       // the first weights of the block after b
+        if (b + 1 >= n_run_) return;
+        const Blk& k = m.blk[(size_t)b + 1];
+        if (k.spec.ffn == 'E') gpu::run_ahead_mat(k.gate_down);
+        else ahead_mixer(b + 1, ah_mix);
+    };
     auto queue_mixer = [&](int b) {
         Blk& k = m.blk[(size_t)b];
         if (k.spec.mixer == 'M') {
             if (k.db_fused) {
                 gpu::mv(k.wqkvg, m.x, m.qkvg, B);         // [qkvg | db]: B = 1, db is the tail of the row
+                if (k.spec.ffn == 'E' && opt_.inject_mix > 0) gpu::nop_kernels(opt_.inject_mix);
+                if (ahm & 8) gpu::run_ahead_mat(k.wo);
                 gpu::gdp_step(k.gdp, m.qkvg, m.qkvg + (dptr)gpu::gdp_dims(k.gdp).qkvg_cols() * sizeof(f32), m.y, B);
             } else {
                 gpu::mv(k.wqkvg, m.x, m.qkvg, B);
@@ -1515,12 +1531,16 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         m.la_seq = 0;
         const bool split = opt_.lookahead_split && la_on;
         const size_t n_rd = queue_router(b, &nla, split, seq);
-        if (!split) gpu::to_host(m.gd, m.gd_d, (int)n_rd, m.flag_d, seq);
+        if (!split) {
+            if (ahm & 4) ahead_mixer(b, std::min(ah_mix, (size_t)8 << 20));
+            gpu::to_host(m.gd, m.gd_d, (int)n_rd, m.flag_d, seq);
+        }
         queue_mixer(b);
         gpu::Read rf;                                         // mixer write + FFN read
         memcpy(rf.r, k.c_ffn.r, sizeof(rf.r));
         rf.gain = k.g_ffn;
         rf.out = m.f;
+        if ((ahm & 16) && fz) gpu::run_ahead_mat(k.sw1);
         write_read(m.u, 0, k.c_mix.w, k.c_mix.rho, &rf, 1);
         nr = next_reads(b, want_logits, rd);
         gpu::ffn_s(k.sw1, k.sw2, m.f, m.ftmp, u2_of(k), B, c.act_clamp, b);  // shared expert
@@ -1638,9 +1658,16 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     bell.res_d = m.bres_d;
                     bell.limit_us = (u32)opt_.bell_limit_us;
                     bell.sleep_ns = opt_.bell_sleep_ns;
+                    if ((ahm & 1) && (prov_->pending_misses() > 0 || c.top_k - n_gpu >= opt_.gpu_ahead_min_cpu)) {   // a wait is likely
+                        gpu::run_ahead_mat(k.up);
+                        ahead_next(b);
+                        if (m.blk[(size_t)b + 1].spec.ffn == 'E') ahead_mixer(b + 1, ah_mix);
+                    }
                     gpu::moe_sum_rmsnorm_gated(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps, bell, g,
                                                m.bspin_d + (dptr)((size_t)ord * sizeof(u32)));
+                    if (opt_.inject_gate > 0) gpu::nop_kernels(opt_.inject_gate);
                     gpu::mv(k.up, m.zn, m.routed, B);
+                    if ((ahm & 2) && fz) ahead_next(b);
                     write_read(m.routed, u2_of(k), k.c_ffn.w, k.c_ffn.rho, rd, nr);
                     if (gp) {
                         gpu::record(m.gap_ev[(size_t)ord].c);
@@ -1720,7 +1747,9 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             // post-expert kernels: routed sum + latent norm, up projection, FFN write fused with the next block's reads
             if (rk) gpu::moe_sum_rmsnorm(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps);
             else gpu::add_rmsnorm(n_gpu > 0 ? m.zg : 0, cpu ? zrow_d : 0, k.lnorm, 0, m.zn, B, L, eps);
+            if (opt_.inject_gate > 0) gpu::nop_kernels(opt_.inject_gate);
             gpu::mv(k.up, m.zn, m.routed, B);
+            if ((ahm & 2) && fz) ahead_next(b);
             write_read(m.routed, u2_of(k), k.c_ffn.w, k.c_ffn.rho, rd, nr);
             if (gp) {
                 gpu::record(m.gap_ev[(size_t)ord].c);

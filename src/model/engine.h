@@ -191,6 +191,15 @@ struct EngineOptions {
     int bell_fault = 0;
     double bell_fault_ms = 0;
     int bell_fault_every = 1;
+    // Weight run-ahead (gpu/cuda.h): which small kernels prefetch the weights that the next matrix products read into the
+    // GPU's L2 while they run (hints: no value depends on them). Bits: 1 the doorbell gate while it waits (up projection,
+    // next router, head of the next mixer matrix), 2 the residual pass behind up (next router), 4 the router readback (the head of the mixer matrix),
+    // 8 the GDP step (its output projection), 16 the residual pass behind the mixer (first matrix of the shared expert).
+    int gpu_ahead = 0;
+    int gpu_ahead_mix_mb = 8;  // how much of the mixer matrix (bits 1 and 4)
+    int gpu_ahead_min_cpu = 0; // bit 1 only for blocks with a demand read or at least this many experts on the CPU
+    // Measurement: empty kernels queued per MoE block behind the routed sum / in front of the GDP step
+    int inject_gate = 0, inject_mix = 0;
     // ---- early start of the CPU experts (schedule D, rank-order sum). In a MoE block with CPU work, the CPU pool's
     // helpers start on the block's RAM residents (ExpertProvider::start_y) right after the routing, before the GPU experts
     // are queued and submitted and before the lookahead's host part; without it they start where the doorbell starts
@@ -524,6 +533,8 @@ class Engine {
     void set_bell_one_submit(bool on) { opt_.bell_one_submit = on; }
     void set_bell_blocks(int which) { if (which < 0 || which > 2) die("engine: bell_blocks = %d (0, 1, 2)", which); opt_.bell_blocks = which; }
     void set_gap_probe(bool on);
+    void set_gpu_ahead(int mask, int mix_mb, int min_cpu) { opt_.gpu_ahead = mask; opt_.gpu_ahead_mix_mb = mix_mb; opt_.gpu_ahead_min_cpu = min_cpu; }    // EngineOptions::gpu_ahead
+    void set_inject(int gate, int mix) { opt_.inject_gate = gate; opt_.inject_mix = mix; }
     // P of the routing lookahead (depth 1), 1 .. the P the engine was built with (its buffers); 0 is not allowed here:
     // set_lookahead(false) pauses it. The second prediction's P (lookahead_depth 2) stays the lookahead2 given at
     // construction, or follows p when none was given (< 0), whatever calls came before

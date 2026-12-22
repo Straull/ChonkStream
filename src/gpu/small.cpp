@@ -25,7 +25,14 @@ struct Rd { float a[4][3]; float* o[4]; const float* g[4]; };
 extern "C" __global__ void __launch_bounds__(1024) resn(float* __restrict__ S, const float* __restrict__ u, const float* __restrict__ u2,
                                                         const float* __restrict__ e, Rd rd, int H, float eps,
                                                         float w0, float w1, float w2, float h0, float h1, float h2,
-                                                        const unsigned* run_if) {
+                                                        const unsigned* run_if
+#if AHEAD
+                                                        , AheadArg ah
+#endif
+                                                        ) {
+#if AHEAD
+    if (ahead_block(ah)) return;
+#endif
     // cuda.h "CONDITIONAL LAUNCHES": the word is read first and tested before the first store
     const unsigned run = run_if ? *(const volatile unsigned*)run_if : 1u;
     const int tid = threadIdx.x, T = blockDim.x;
@@ -158,7 +165,14 @@ const char* MOES_SRC = R"KS(
 #define WARPSUM(t) for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
 struct Wts { float w[32]; };
 extern "C" __global__ void __launch_bounds__(1024) moes(const float* yg, const float* yc, unsigned mask, Wts wt, int k, const float* g, float* z,
-                                                        float* y, int n, float eps) {
+                                                        float* y, int n, float eps
+#if AHEAD
+                                                        , AheadArg ah
+#endif
+                                                        ) {
+#if AHEAD
+    if (ahead_block(ah)) return;
+#endif
     __shared__ float red[32];
     __shared__ float tot;
     const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5, nw = T >> 5;
@@ -210,7 +224,32 @@ __device__ __forceinline__ float ld_sys(const float* p) { float v; asm volatile(
 __device__ __forceinline__ void st_rlx_sys(unsigned* p, unsigned v) { asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 extern "C" __global__ void __launch_bounds__(1024) moeg(const float* yg, const float* yc, unsigned mask, Wts wt, int k, const float* g, float* z,
                                                         float* y, int n, float eps, const unsigned* bell, unsigned want, u64 limit_ns, int sleep_ns,
-                                                        unsigned* run, unsigned* res, unsigned* spin) {
+                                                        unsigned* run, unsigned* res, unsigned* spin
+#if AHEAD
+                                                        , AheadArg ah
+#endif
+                                                        ) {
+#if AHEAD
+    // The other thread blocks read the next weights into the L2 while block 0 waits for the doorbell, loads x 32 bytes per
+    // thread at a time, and stop when it has rung (run[1] = want); with the doorbell already rung they read one round.
+    if ((int)blockIdx.x >= ah.first) {
+        __shared__ unsigned go;
+        const unsigned step = ah.blocks * blockDim.x;
+        unsigned i = (blockIdx.x - ah.first) * blockDim.x + threadIdx.x, acc = 0;
+        int r = 0;
+        for (;;) {
+            for (int j = 0; j < ah.loads; ++j) {
+                while (r < 4 && i >= ah.n[r]) { i -= ah.n[r]; ++r; }
+                if (r < 4) { unsigned v; asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ah.p[r] + 32ull * i)); acc ^= v; i += step; }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) { unsigned s; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(s) : "l"(run + 1) : "memory"); go = s != want && r < 4; }   // thread 0 has the block's lowest i
+            if (acc == 0x9E3779B9u) *(volatile unsigned*)(run + 2) = acc;          // (a scratch word) the loads are waited for: they pace the loop
+            __syncthreads();
+            if (!go) return;
+        }
+    }
+#endif
     __shared__ float red[32];
     __shared__ float tot;
     __shared__ unsigned ok;
@@ -226,6 +265,9 @@ extern "C" __global__ void __launch_bounds__(1024) moeg(const float* yg, const f
             if (sleep_ns > 0) __nanosleep((unsigned)sleep_ns);
         }
         t = gtime();
+#if AHEAD
+        asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(run + 1), "r"(want) : "memory");
+#endif
         *(volatile unsigned*)run = r;
         // the outcome words need no ordering with other writes (a gate that gave up writes nothing else): relaxed stores,
         // no system-scope fence on the path to the routed sum
@@ -270,13 +312,15 @@ extern "C" __global__ void __launch_bounds__(1024) moeg(const float* yg, const f
 )KS";
 
 const char* HOST_SRC = R"KS(
-extern "C" __global__ void tohost(const float* __restrict__ src, float* dst, unsigned* flag, int n, unsigned seq, const unsigned* run_if) {
+extern "C" __global__ void tohost(const float* __restrict__ src, float* dst, unsigned* flag, int n, unsigned seq, const unsigned* run_if, AheadArg ah) {
+    if (ahead_block(ah)) return;
     if (run_if && *(const volatile unsigned*)run_if != 1u) return;      // cuda.h "CONDITIONAL LAUNCHES"
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*)flag = seq;
 }
+extern "C" __global__ void nop() {}
 extern "C" __global__ void sighost(unsigned* flag, unsigned seq) {
     __threadfence_system();
     *(volatile unsigned*)flag = seq;
@@ -377,15 +421,19 @@ int func_max_threads(Fn f) {
 
 struct KeyFn { int a, b, c, d; Fn f; int maxt; };
 std::vector<KeyFn> g_resn, g_addn;
-Fn g_tohost = nullptr, g_sighost = nullptr;
+Fn g_tohost = nullptr, g_sighost = nullptr, g_nop = nullptr;
 
+const int kAheadKey = 1 << 20;     // added to the key's d: the variant whose extra thread blocks prefetch weights (cuda.h "WEIGHT RUN-AHEAD")
 // defs() and name() build the strings of a kernel that is not compiled yet: called once per key, not once per launch
 template <class D, class N>
 const KeyFn& get_fn(std::vector<KeyFn>& cache, const char* src, const char* entry, int a, int b, int c, int d, D make_defs, N make_name) {
     for (const KeyFn& k : cache) if (k.a == a && k.b == b && k.c == c && k.d == d) return k;
-    const std::vector<std::string> defs = make_defs();
-    const std::string name = make_name();
-    Module* m = compile(name.c_str(), src, defs);
+    std::vector<std::string> defs = make_defs();
+    std::string name = make_name();
+    const bool ahead = d >= kAheadKey;
+    defs.push_back(ahead ? "AHEAD=1" : "AHEAD=0");
+    if (ahead) name += "_ah";
+    Module* m = compile(name.c_str(), (std::string(AHEAD_KSRC) + src).c_str(), defs);
     Fn f = function(m, entry);
     cache.push_back({a, b, c, d, f, func_max_threads(f)});
     return cache.back();
@@ -427,7 +475,9 @@ void resn_impl(const char* who, bool init, dptr S, dptr e, int B, int H, dptr u,
     if (overlaps(S, 3 * row, u, row) || overlaps(S, 3 * row, u2, row)) die("%s: an update vector overlaps the streams", who);
     const int T = nominal_threads(H);
     const int per = (H + T - 1) / T;
-    const KeyFn& k = get_fn(g_resn, RESN_SRC, "resn", init ? 1 : 0, nu, n_reads, per,
+    AheadArg ah;
+    const int extra = ahead_take(&ah, B, T);
+    const KeyFn& k = get_fn(g_resn, RESN_SRC, "resn", init ? 1 : 0, nu, n_reads, per + (extra ? kAheadKey : 0),
                             [&] { return std::vector<std::string>{strf("INIT=%d", init ? 1 : 0), strf("NU=%d", nu), strf("NR=%d", n_reads), strf("PER=%d", per)}; },
                             [&] { return strf("small_resn_i%d_u%d_r%d_p%d", init ? 1 : 0, nu, n_reads, per); });
     if (k.maxt < T) die("%s: the fused kernel cannot launch %d threads (limit %d) for width %d", who, T, k.maxt, H);
@@ -442,8 +492,8 @@ void resn_impl(const char* who, bool init, dptr S, dptr e, int B, int H, dptr u,
     if (nu) for (int s = 0; s < 3; s++) { wv[s] = w[s]; hv[s] = rho[s]; }
     // the run-if word only for a stream write (a read-only pass changes no state: it always runs)
     dptr ri = (nu || init) ? run_if() : 0;
-    void* args[] = {&S, &u, &u2, &e, &rd, &H, &eps, &wv[0], &wv[1], &wv[2], &hv[0], &hv[1], &hv[2], &ri};
-    launch(k.f, (u32)B, 1, 1, (u32)T, 1, 1, 0, args);
+    void* args[] = {&S, &u, &u2, &e, &rd, &H, &eps, &wv[0], &wv[1], &wv[2], &hv[0], &hv[1], &hv[2], &ri, &ah};
+    launch(k.f, (u32)(B + extra), 1, 1, (u32)T, 1, 1, 0, args);
 }
 
 } // namespace
@@ -479,13 +529,15 @@ void moe_sum_rmsnorm(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr g
     if (overlaps(y, row, z_out, row)) die("moe_sum_rmsnorm: y overlaps z_out");
     const int T = nominal_threads(n);
     const int per = (n + T - 1) / T;
-    const KeyFn& kf = get_fn(g_moes, MOES_SRC, "moes", per, 0, 0, 0, [&] { return std::vector<std::string>{strf("PER=%d", per)}; }, [&] { return strf("small_moes_p%d", per); });
+    AheadArg ah;
+    const int extra = ahead_take(&ah, 1, T);
+    const KeyFn& kf = get_fn(g_moes, MOES_SRC, "moes", per, 0, 0, extra ? kAheadKey : 0, [&] { return std::vector<std::string>{strf("PER=%d", per)}; }, [&] { return strf("small_moes_p%d", per); });
     if (kf.maxt < T) die("moe_sum_rmsnorm: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
     struct Wts { f32 w[32]; } wt;
     memset(&wt, 0, sizeof wt);
     for (int i = 0; i < k; i++) wt.w[i] = w[i];
-    void* args[] = {&yg, &yc, &gpu_mask, &wt, &k, &gain, &z_out, &y, &n, &eps};
-    launch(kf.f, 1, 1, 1, (u32)T, 1, 1, 0, args);
+    void* args[] = {&yg, &yc, &gpu_mask, &wt, &k, &gain, &z_out, &y, &n, &eps, &ah};
+    launch(kf.f, (u32)(1 + extra), 1, 1, (u32)T, 1, 1, 0, args);
 }
 
 static std::vector<KeyFn> g_moeg;
@@ -506,7 +558,9 @@ void moe_sum_rmsnorm_gated(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, 
     if (overlaps(y, row, z_out, row)) die("moe_sum_rmsnorm_gated: y overlaps z_out");
     const int T = nominal_threads(n);
     const int per = (n + T - 1) / T;
-    const KeyFn& kf = get_fn(g_moeg, MOEG_SRC, "moeg", per, 0, 0, 0, [&] { return std::vector<std::string>{strf("PER=%d", per)}; }, [&] { return strf("small_moeg_p%d", per); });
+    AheadArg ah;
+    const int extra = ahead_take(&ah, 1, T);
+    const KeyFn& kf = get_fn(g_moeg, MOEG_SRC, "moeg", per, 0, 0, extra ? kAheadKey : 0, [&] { return std::vector<std::string>{strf("PER=%d", per)}; }, [&] { return strf("small_moeg_p%d", per); });
     if (kf.maxt < T) die("moe_sum_rmsnorm_gated: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
     struct Wts { f32 w[32]; } wt;
     memset(&wt, 0, sizeof wt);
@@ -514,8 +568,8 @@ void moe_sum_rmsnorm_gated(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, 
     unsigned long long limit_ns = (unsigned long long)bell.limit_us * 1000ull;
     int sleep_ns = bell.sleep_ns;
     dptr bd = bell.bell_d, rd = bell.run_d, sd = bell.res_d;
-    void* args[] = {&yg, &yc, &gpu_mask, &wt, &k, &gain, &z_out, &y, &n, &eps, &bd, &want, &limit_ns, &sleep_ns, &rd, &sd, &spin};
-    launch(kf.f, 1, 1, 1, (u32)T, 1, 1, 0, args);
+    void* args[] = {&yg, &yc, &gpu_mask, &wt, &k, &gain, &z_out, &y, &n, &eps, &bd, &want, &limit_ns, &sleep_ns, &rd, &sd, &spin, &ah};
+    launch(kf.f, (u32)(1 + extra), 1, 1, (u32)T, 1, 1, 0, args);
 }
 
 void streams_init_read(dptr S, dptr e, int B, int H, const Read* reads, int n_reads, f32 eps) {
@@ -528,7 +582,8 @@ void residual_n(dptr S, int B, int H, dptr u, dptr u2, const f32* w, const f32* 
 
 static void host_init() {
     if (g_tohost) return;
-    Module* m = compile("small_host", HOST_SRC);
+    Module* m = compile("small_host", (std::string(AHEAD_KSRC) + HOST_SRC).c_str());
+    g_nop = function(m, "nop");
     g_tohost = function(m, "tohost");
     g_sighost = function(m, "sighost");
 }
@@ -538,7 +593,15 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq) {
     if (!src || !dst_dev || !flag_dev) die("to_host: null pointer");
     host_init();
     dptr ri = run_if();
-    launch1(g_tohost, 1, 1024, src, dst_dev, flag_dev, n, seq, ri);
+    AheadArg ah;
+    const int extra = ahead_take(&ah, 1, 1024);
+    if (!extra) ah.first = 1;
+    launch1(g_tohost, (u32)(1 + extra), 1024, src, dst_dev, flag_dev, n, seq, ri, ah);
+}
+
+void nop_kernels(int n) {
+    host_init();
+    for (int i = 0; i < n; i++) launch(g_nop, 1, 1, 1, 32, 1, 1, 0, nullptr);
 }
 
 void signal_host(dptr flag_dev, u32 seq) {
