@@ -100,12 +100,17 @@ static void auto_loop(double gb) {
     HMODULE sh = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     QunsFn quns = sh ? (QunsFn)(void*)GetProcAddress(sh, "SHQueryUserNotificationState") : nullptr;
     if (!quns) { fprintf(stderr, "game mode: auto: SHQueryUserNotificationState is not available; the automatic trigger is off\n"); return; }
+    // test: with NC_GAME_MODE_TEST=FILE a "full-screen application" runs while FILE exists; Windows is not asked
+    wchar_t tf[MAX_PATH] = {};
+    const DWORD tn = GetEnvironmentVariableW(L"NC_GAME_MODE_TEST", tf, MAX_PATH);
+    const bool test = tn > 0 && tn < MAX_PATH;
     AutoState st;
     bool warned = false;
     for (;;) {
         Sleep(2000);
         int s = 0;
-        const bool full = SUCCEEDED(quns(&s)) && (s == 3 /*QUNS_RUNNING_D3D_FULL_SCREEN*/ || s == 2 /*QUNS_BUSY*/);
+        const bool full = test ? GetFileAttributesW(tf) != INVALID_FILE_ATTRIBUTES
+                               : SUCCEEDED(quns(&s)) && (s == 3 /*QUNS_RUNNING_D3D_FULL_SCREEN*/ || s == 2 /*QUNS_BUSY*/);
         bool normal;
         {
             std::lock_guard<std::mutex> g(g_mu);
