@@ -12,7 +12,7 @@
 // record that cannot be read counts as outside text of unknown origin (fail closed).
 //
 // find_passages() is a simple heuristic over words, a signal and not a guarantee: see its comment and
-// docs/next/security.md.
+// docs/SECURITY-MODEL.md.
 #pragma once
 #include <cstdint>
 #include <string>

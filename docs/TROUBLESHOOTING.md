@@ -1,8 +1,8 @@
 # Troubleshooting, FAQ and other hardware
 
-Fixes for the messages and symptoms you may meet when building or running ChonkStream (nc.exe) by hand, answers to common questions,
-and what to expect on hardware other than the tested machine. Messages shown by `start.ps1`, `doctor.ps1` and the
-chat page are covered in [INSTALL.md, Troubleshooting](INSTALL.md#troubleshooting).
+Fixes for the messages and symptoms you may meet when building or running ChonkStream (nc.exe), answers to common
+questions, and what to expect on hardware other than the tested machine. Messages shown by `start.ps1`, `doctor.ps1`
+and the chat page are covered in [INSTALL.md, Troubleshooting](INSTALL.md#troubleshooting).
 
 ## Contents
 
@@ -57,18 +57,52 @@ again to complete it. The engine checks only a few records when it opens the fil
 `verify --checksums`, or run the engine with `--expfile-verify` (each record checked as it is read; a bad record is
 re-read from the checkpoint and the file is dropped).
 
-**"compact file ... not used: ...; the RAM arena holds raw records", or "compact records: not used (...)".**
-The second expert file (`data\experts2.ncx`) is missing, incomplete, damaged, or was built from another first file
-or checkpoint; or the engine does not meet its conditions (the AVX-512 CPU kernel, at least 3 CPU expert threads,
+**"compact file ... not used: ...; the RAM arena holds raw records", or "compact records: not used (...)".** The
+second expert file (`data\experts2.ncx`) is missing, incomplete, damaged, or was built from another first file or
+checkpoint; or the engine does not meet its conditions (the AVX-512 CPU kernel, at least 3 CPU expert threads,
 `--rank-sum on`). The engine runs with full records in the RAM arena, as 1.0.1 did: same results, fewer experts in
-RAM, a little slower. On a processor without AVX-512 this is expected and the second file is of no use (the
-installer does not build it there). Check the file with `build\xf_expfile2.exe info` and `verify`; if a build was
-interrupted, run `build\xf_expfile2.exe build` again until it exits with code 0 (code 3 means "not finished";
-[INSTALL.md, step 5](INSTALL.md#step-5-build-the-expert-files-recommended)). A warning that the compact file is "no longer used after a failed read" means a
-read failed while the engine ran: that run goes on, slower, with identical results and a `degraded` report; verify or
-rebuild the file before the next run, or start with `--expfile2 off`.
+RAM, a little slower. On a processor without AVX-512 this is expected and the second file is of no use (the installer
+does not build it there). Check the file with `build\xf_expfile2.exe info` and `verify`; if a build was interrupted,
+run `build\xf_expfile2.exe build` again until it exits with code 0 (code 3 means "not finished"; [INSTALL.md, step
+5](INSTALL.md#step-5-build-the-expert-files-recommended)). A warning that the compact file is "no longer used after a
+failed read" means a read failed while the engine ran: that run goes on, slower, with identical results and a
+`degraded` report; verify or rebuild the file before the next run, or start with `--expfile2 off`.
 
 ## While it runs
+
+**Text appears in small jumps instead of token by token.** Since 1.2.0 the engine checks four tokens at a time before
+it shows them ([the draft head](HOW-IT-WORKS.md#the-draft-head)). `--draft-head off` shows every token by itself, a
+little slower.
+
+**A program gets 403 `foreign_origin`, `host_not_allowed` or `invalid_token`.** The server refuses what looks like a
+web page of another site. `foreign_origin`: the program sends an `Origin` header, as browser extensions and programs
+built on a browser do; it cannot be used today. `host_not_allowed`: the address uses another name than `localhost` or
+`127.0.0.1`; add it with `--allow-host`. `invalid_token`: `/api/` routes need the token of the running server
+([API.md](API.md#access)). `/v1/` routes need none.
+
+**A program gets 503 `model_loading`.**
+Since 1.2.0 the port is open while the model loads. Wait until `/health` says `"status":"ok"`.
+
+**A script or a local MCP server is refused.** `nc-sandbox.exe` must lie next to `nc.exe` (`& .\build.ps1 nc`, then `&
+tools\make_dist.ps1`). A program in Desktop, Downloads or Documents itself is refused too: put it in a folder of its
+own.
+
+**An MCP server stays in the state `failed`, `new` or `changed`.** `new` and `changed` wait for your review in the
+Tools settings. `failed`: read `<data>\logs\mcp-<name>.log`. During its first start a server has no network and no
+folder, so one that needs them to list its tools cannot be approved
+([why](SECURITY-MODEL.md#mcp-servers-approved-once-then-pinned)). `npx` and `uvx` are refused: install the server and
+start the installed file.
+
+**Every tool call asks, although I chose "always allow".** The conversation holds text from outside, or MCP servers
+are on. This is on purpose ([why](SECURITY-MODEL.md#text-from-outside-untrusted-text)). Start a new conversation for a
+task without outside text.
+
+**A snapshot in the library is marked as incompatible, or a request gets 409 `session_incompatible`.**
+It was saved by another build, checkpoint or `--kv`. Read the document again.
+
+**The server stopped with exit code 3.** The GPU was lost: a driver reset, or a device error. `start.ps1` starts the
+server again by itself, at most 3 times in 10 minutes. If it happens again, update the driver, go back to the default
+`--vram-reserve-mb`, and check the temperature in the engine panel of the page.
 
 **The PC feels sluggish.**
 By default the engine leaves only about 3 GB of RAM to everything else (2.8 to 3.0 GB measured during generation).
@@ -93,16 +127,15 @@ Requests must be UTF-8, and answers are UTF-8. In Windows PowerShell 5.1, decode
 The file is probably UTF-16 (what `>` writes in Windows PowerShell 5.1). Save it as UTF-8
 ([USAGE.md](USAGE.md#interactive-chat)).
 
-**The first tokens are slow.**
-Expected in four cases: the very first conversations (no usage file yet); the start of any conversation on a new
-topic (more misses until the placement follows it); a long prompt (ingestion time, then a few slower tokens while
-the expert slab fills again); and the first start after installation, or after an update of the engine or of the
-NVIDIA driver. That start compiles the GPU kernels: about 3 s more at start-up and about 8.6 s more on the first
-long prompt (measured at `--ram-gb 17`). The engine keeps them in `kernel-cache\` next to
-`nc.exe`, so later starts, from any folder, are not affected (1.0.1 compiled them again at every first start from a
-new folder). If every start is slow again: check that the folder of `nc.exe` can be written (otherwise the engine
-uses `ChonkStream\kernel-cache` in the local application-data folder of the Windows account), that no `CUDA_CACHE_DISABLE` is set in the environment, and that
-the load log's `kernel cache:` line names the folder you expect. Figures:
+**The first tokens are slow.** Expected in four cases: the very first conversations (no usage file yet); the start of
+any conversation on a new topic (more misses until the placement follows it); a long prompt (ingestion time, then a
+few slower tokens while the expert slab fills again); and the first start after installation, or after an update of
+the engine or of the NVIDIA driver. That start compiles the GPU kernels: about 3 s more at start-up and about 8.6 s
+more on the first long prompt (measured at `--ram-gb 17`). The engine keeps them in `kernel-cache\` next to `nc.exe`,
+so later starts, from any folder, are not affected (1.0.1 compiled them again at every first start from a new folder).
+If every start is slow again: check that the folder of `nc.exe` can be written (otherwise the engine uses
+`ChonkStream\kernel-cache` in the local application-data folder of the Windows account), that no `CUDA_CACHE_DISABLE`
+is set in the environment, and that the load log's `kernel cache:` line names the folder you expect. Figures:
 [PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion); how it works:
 [HOW-IT-WORKS.md](HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache).
 
@@ -144,19 +177,26 @@ file do not ([CORRECTNESS.md](CORRECTNESS.md#reproducibility)).
 It will run, very slowly: every miss is a random 3.3 MB read. Only an NVMe SSD was tested. Put both on your fastest
 NVMe drive: misses are read from the expert file (from the checkpoint when there is no expert file).
 
-**Does the PC have to stay awake during a long run?**
-Sleep and hibernation during a run were not tested. Keep the PC awake while the engine runs.
+**Does the PC have to stay awake during a long run?** `nc serve` asks Windows not to sleep while a request is worked
+on. If you put the PC to sleep yourself, the request should go on after the wake-up; this was not tested with a real
+sleep.
 
-**Can I use my own client (Open WebUI, an OpenAI library)?**
-The server follows the OpenAI chat-completions layout but was not tested with any third-party client. Clients must
-send back `reasoning_content` for the conversation reuse to work; a client that drops it gets correct answers, but
-every turn ingests the whole conversation again ([USAGE.md](USAGE.md#behaviour-to-know)).
+**Can I use my own client (Open WebUI, an OpenAI library)?** The server follows the OpenAI chat-completions layout,
+tool calls included, but was not tested with any third-party client. Use the base URL `http://127.0.0.1:8080/v1`.
+Clients must send back `reasoning_content` for the conversation reuse to work; a client that drops it gets correct
+answers, but every turn ingests the whole conversation again ([USAGE.md](USAGE.md#behaviour-to-know)).
 
-**Where are my files?**
-`usage.bin` next to `nc.exe` (per-expert statistics, no text; do not publish it); session files where you saved
-them; the expert files in `data\` or where you put them; the compiled GPU kernels in `kernel-cache\` next to
-`nc.exe` (a few MB per engine and driver version, at most 512 MB; safe to delete, they are compiled again at the next
-start); nothing is written into the model folder.
+**Can it read PDF files?**
+Not in this version. Paste the text, or attach images of the pages.
+
+**Does anything leave my PC?** Not by itself. The web tools, web search and MCP servers can send data when you turn
+them on and allow them ([SECURITY-MODEL.md](SECURITY-MODEL.md)).
+
+**Where are my files?** Chats, attachments, snapshots, recorded runs, logs and tool settings in `dist\data\` ([the
+data folder](USAGE.md#the-data-folder)), in clear text; `usage.bin` next to `nc.exe` (per-expert statistics, no text;
+do not publish it); session files where you saved them; the expert files in `data\` or where you put them; the
+compiled GPU kernels in `kernel-cache\` next to `nc.exe` (a few MB per engine and driver version, at most 512 MB; safe
+to delete, they are compiled again at the next start); nothing is written into the model folder.
 
 **Why must the toolchain path be short?**
 Windows' 260-character path limit breaks pip and deep toolchain trees. `C:\nc-tc` works.

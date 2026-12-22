@@ -1,4 +1,4 @@
-// privacy.h - "forget this", retention, and the end of an incognito conversation (docs/next/context.md).
+// privacy.h - "forget this", retention, and the end of an incognito conversation (docs/USAGE.md).
 //
 // Everything a conversation leaves on the disk outside its own file is kept by some store: attachments, snapshots, the prompt
 // cache, the tool logs, the request log, recorded runs. Each store is one Keeper in a central list. A part of the server that

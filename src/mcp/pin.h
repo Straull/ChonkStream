@@ -12,7 +12,7 @@
 // to list its tools; then it is stopped and waits for the approval. A lock file that cannot be read approves nothing.
 //
 // Not covered: the other files the program loads (modules, DLLs), and what a server answers to a call. pin_notes() says so
-// where it matters. See docs/next/security.md.
+// where it matters. See docs/SECURITY-MODEL.md.
 #pragma once
 #include <string>
 #include <vector>

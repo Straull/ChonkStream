@@ -2,6 +2,8 @@
 
 ## Threat model
 
+[docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md) says in detail who might attack, what is protected and what is not.
+
 ChonkStream is a local, single-user inference engine. Its design assumptions:
 
 - `nc serve` and the chat-page relay bind to **127.0.0.1** by default and are meant to be used by the person sitting at
@@ -13,13 +15,18 @@ ChonkStream is a local, single-user inference engine. Its design assumptions:
   workspace files.
 - Trusted: the model checkpoint and the expert files the user chose to load, the command line, and the machine
   itself. A malicious checkpoint is out of scope beyond "the loader refuses malformed files with an error".
-- The engine sends nothing anywhere: no telemetry, no update check. Downloads (toolchain, NVRTC, weights) happen only
-  in `install.ps1` and `tools\setup_toolchain.ps1`, after the user confirms, with checksums where the source publishes
-  them.
+- Text that the model reads (web pages, files, results of tools, descriptions of MCP tools) is untrusted. It must not
+  make the engine run a program, read or write a file, or send a request without the approval that the settings
+  require.
+- The engine sends nothing anywhere by itself: no telemetry, no update check. Its web tools and MCP servers use the
+  network only when the user turns them on and allows them. Downloads (toolchain, NVRTC, weights, releases) happen
+  only in `install.ps1`, `tools\setup_toolchain.ps1`, `tools\get_nvrtc.ps1` and `update.ps1 -Fetch`, after the user
+  confirms, with checksums where the source publishes them.
 
 In scope, for example: a request that crashes the server or makes it read a file it should not, a web page that can
 drive the local server from a browser, a path traversal in the workspace store, the engine opening a network
-connection on its own.
+connection on its own, a program that leaves the sandbox or reaches the network from it, a tool call that runs without
+the approval it needs, private text that leaves through an address the network exit should refuse.
 
 ## Reporting a vulnerability
 

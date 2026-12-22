@@ -1,4 +1,4 @@
-// internals.h - the recording format and the files of the internals API (docs/next/internals.md): what the engine chose
+// internals.h - the recording format and the files of the internals API (docs/API.md): what the engine chose
 // while it computed each generated token. Opt-in per request ("internals" of POST /v1/chat/completions); nothing here
 // touches the engine (src/main.cpp takes the values from Engine::set_record / read_hidden / fetch_logits).
 //

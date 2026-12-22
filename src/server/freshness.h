@@ -1,4 +1,4 @@
-// freshness.h - did the files that were loaded in a conversation change on the disk since? (docs/next/context.md)
+// freshness.h - did the files that were loaded in a conversation change on the disk since? (docs/USAGE.md)
 //
 // The page loads files with the browser, which gives it names and contents, never paths. It keeps the SHA-256 of each file
 // it loaded. When these files lie in a folder of the tool settings (tools.json), the server can find them again there and

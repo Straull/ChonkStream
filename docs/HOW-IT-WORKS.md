@@ -4,7 +4,13 @@ How a 63 GB mixture-of-experts model runs on a 16 GB GPU and 32 GB of RAM: the t
 expert files, 12-bit packing, the path of one token, the attention cache, prompt ingestion and the compiled kernels.
 Measured speeds are in [PERFORMANCE.md](PERFORMANCE.md); the options named here are in [USAGE.md](USAGE.md).
 
-Version 1.1.0 adds six mechanisms, each described below: [compact expert records](#compact-expert-records) in the
+Version 1.2.0 adds the [draft head](#the-draft-head), [weights read ahead on the
+GPU](#weights-read-ahead-on-the-gpu), a new [rule for what leaves RAM](#what-moves-between-the-tiers), a
+[faster ingestion of very long prompts](#very-long-prompts), an [encoder for images](#images), and, around the
+engine, [a server with tools, a sandbox and one network exit](#around-the-engine-server-tools-sandbox-network-exit). The
+changes to the engine leave every generated token of a text request as it was.
+
+Version 1.1.0 added six mechanisms, each described below: [compact expert records](#compact-expert-records) in the
 RAM arena, the [two-pass output head](#the-two-pass-output-head), [dense feed-forward layers in one
 launch](#dense-feed-forward-layers-in-one-launch), the [doorbell with queue-ahead](#the-doorbell-with-queue-ahead),
 the engine's own [kernel cache](#compiled-kernels-and-the-kernel-cache) and the [graded ingestion
@@ -28,11 +34,17 @@ This is an overview. The full contract between modules is [DESIGN.md](DESIGN.md)
 - [The doorbell with queue-ahead](#the-doorbell-with-queue-ahead)
 - [Dense feed-forward layers in one launch](#dense-feed-forward-layers-in-one-launch)
 - [The two-pass output head](#the-two-pass-output-head)
+- [The draft head](#the-draft-head)
+- [Weights read ahead on the GPU](#weights-read-ahead-on-the-gpu)
+- [What moves between the tiers](#what-moves-between-the-tiers)
 - [The key/value cache](#the-keyvalue-cache)
 - [Prompt ingestion](#prompt-ingestion)
 - [The graded ingestion reader](#the-graded-ingestion-reader)
+- [Very long prompts](#very-long-prompts)
+- [Images](#images)
 - [Compiled kernels and the kernel cache](#compiled-kernels-and-the-kernel-cache)
 - [Start-up checks and live statistics](#start-up-checks-and-live-statistics)
+- [Around the engine: server, tools, sandbox, network exit](#around-the-engine-server-tools-sandbox-network-exit)
 - [Where the code is](#where-the-code-is)
 - [Repository layout](#repository-layout)
 
@@ -66,7 +78,7 @@ rows, one per vocabulary entry. A multi-token-prediction block holds another 512
 | Routed experts: 14,336 (28 x 512), MXFP4 (4-bit, one scale per block of 32 values) | 47.9 GB (49.6 GB with the unused prediction block) | three tiers |
 | Dense weights: BF16, some rounded to FP8 at load | 7.6 GB, 6.1 GB in VRAM with 12-bit packing; all of it read per token | VRAM |
 | Embedding table | 1.6 GB | RAM, one row read per token |
-| Vision tower | 3.3 GB | not loaded (text only) |
+| Vision tower | 3.3 GB | nowhere permanently: read from the checkpoint when an [image](#images) is encoded |
 
 ## Why 63 GB fits
 
@@ -205,12 +217,13 @@ For each of the 28 mixture-of-experts layers:
    order, normalises, and continues with the next layer. Since 1.1.0 the GPU work that follows is already queued,
    waiting behind a gate that the host opens with one store ([the doorbell](#the-doorbell-with-queue-ahead)).
 
-Everything is queued on one GPU stream; correctness rests on that order. A layer costs roughly the longer of the
-GPU's mixer work and the CPU's expert work. The dense feed-forward layers and the shared experts each run as
-[one kernel launch](#dense-feed-forward-layers-in-one-launch). After the last layer the output head produces the
-logits ([in two passes](#the-two-pass-output-head) since 1.1.0), the candidates for sampling are selected on the
-GPU, and only those are copied back. Between tokens, the hottest RAM experts are promoted to VRAM asynchronously
-(2 per token, 4 when many experts come from the SSD).
+Everything is queued on one GPU stream; correctness rests on that order. A layer costs roughly the longer of the GPU's
+mixer work and the CPU's expert work. The dense feed-forward layers and the shared experts each run as [one kernel
+launch](#dense-feed-forward-layers-in-one-launch). After the last layer the output head produces the logits ([in two
+passes](#the-two-pass-output-head) since 1.1.0), the candidates for sampling are selected on the GPU, and only those
+are copied back. Since 1.2.0 a [draft head](#the-draft-head) proposes the token first and the certified head checks it
+a little later. While the GPU computes the output head, the hottest RAM experts are [promoted to
+VRAM](#what-moves-between-the-tiers) asynchronously (2 per token, 4 when many experts come from the SSD).
 
 **Thread placement** (`--thread-placement on`, the default). The engine takes the cores the process is allowed to
 use (its affinity mask), leaves the first one to the system and the GPU driver, runs the engine thread on the last
@@ -255,8 +268,8 @@ gate is left armed when a token step returns.
 
 The doorbell is used for token steps (`run`, `bench`, `serve`, chat, and prompts fed token by token). The layer-major
 ingestion pass and the last mixture-of-experts layer of a step use the previous path. `--bell off` restores 1.0.1's
-order. The CPU experts also start earlier: right after the routing, before the GPU experts are queued
-(`--early-cpu`, default on; identical results, included in the 1.1.0 figures; `--early-cpu off` starts them after the GPU experts are
+order. The CPU experts also start earlier: right after the routing, before the GPU experts are queued (`--early-cpu`,
+default on; identical results, included in the 1.1.0 figures; `--early-cpu off` starts them after the GPU experts are
 queued, as in 1.0.1).
 
 ## Dense feed-forward layers in one launch
@@ -303,6 +316,72 @@ logit). Commands that need whole rows (`nc check`, `nc logits`, `nc score`) alwa
 `--head2-verify` runs the full pass after every two-pass step and stops the program unless both give the same
 candidates, values and token. `--head2 off` restores the single pass.
 
+## The draft head
+
+The two-pass head still reads two thirds of the head's bytes for every token, and nothing else can start until the token
+is known. With `--draft-head on` (the default since 1.2.0) the engine works in windows of four tokens:
+
+1. **Draft.** A 1-bit copy of the output matrix (one sign per weight and a scale) ranks all 262,144 rows. The best
+   ones, about 1,000 on average with the default sampling, are computed exactly, and the sampler draws a token from
+   them. The engine goes on with that token at once. This takes about 0.16 ms of GPU time instead of about 1.0 ms.
+2. **Certification.** The two-pass head of the previous section then runs for the four hidden states together, so its
+   first plane is read once for four tokens. The pass is cut into pieces that are placed in front of a gate that waits
+   for an SSD read, so most of it uses time in which the GPU would wait. What is left runs before the last draft of
+   the next window.
+3. **Repeat of the draw.** Every draw is repeated on the certified candidates from the same random state. Only then is
+   the token shown, or used to stop. If the certified token differs, the engine goes back to a checkpoint and feeds at
+   most seven tokens again.
+
+**Why the text is exact.** The draft decides nothing that is kept. Each token handed out was drawn from the candidates
+of the certified head, with the random number that the plain path would have used, and every state after a wrong
+proposal is computed again from the right tokens. The bound of the certified pass is a proof for each row, as for one
+state ([the bound](CORRECTNESS.md#the-bound-of-the-draft-heads-certified-pass)).
+
+**This is not a draft model.** Every token still goes through all 40 blocks with the full weights; only the last
+matrix product is anticipated. The model's multi-token-prediction block is not used.
+
+**What it costs.** About 165 MB of VRAM, 32 experts fewer in the measured set-up. Text arrives in groups of up to four
+tokens, and the second token of an answer appears about eight steps after the first. A wrong proposal costs about 90
+ms. None appeared by itself in the runs made during development, about 11,000 drafted tokens; the tests force them.
+After two wrong proposals within 64 tokens the next 128 tokens are generated without the draft.
+
+**When it is not used.** The draft needs a sampler that can work from the best candidates: temperature 0, or `--min-p`
+above 0. With penalties, `logit_bias`, log probabilities, `--logits`, `--force-ids` or `--head2-verify` the two-pass
+or full head runs as in 1.1.0. Where the next word is very open, single tokens also use the two-pass head. The load
+log says why when the draft head is not available.
+
+## Weights read ahead on the GPU
+
+A matrix product is faster when its matrix is already in the GPU's L2 cache (3.6 to 5.6 microseconds for the matrices
+in question). Some small kernels therefore get extra thread blocks that read the weights of the kernels queued behind
+them. These blocks compute nothing and write only one scratch word, so no value can change.
+
+`--gpu-ahead` is a sum of places; the default 21 is 1 + 4 + 16. The gate of the
+[doorbell](#the-doorbell-with-queue-ahead) reads the next weights while it waits for the CPU (1), the copy of the
+router's output reads part of the mixer's matrix (4), and the kernel behind the mixer reads the first matrix of the
+shared expert (16). The first one pays only when the gate really waits, so it is used only in blocks with an SSD read
+or at least 6 experts on the CPU. `--gpu-ahead 0` turns it off.
+
+## What moves between the tiers
+
+The engine keeps a heat for each expert: a count of its uses that fades with a half-life of 50 tokens and starts from
+the usage file. These rules decide where an expert is held and when it is read, never what is computed.
+
+- **Promotion from RAM to VRAM.** An expert is promoted when its heat exceeds 1.5 times that of the coldest VRAM
+  expert plus a margin. The margin is 10 since 1.2.0 (it was 3): with the small one, experts of nearly equal use were
+  swapped, and the one pushed out of VRAM returned to the SSD and was soon missed. The copy runs on a GPU stream of
+  its own while the output head is computed, and the expert stays usable in RAM until the copy has finished.
+- **Eviction from RAM.** When an expert is read from the SSD, one RAM resident leaves. In 1.1.0 it was the one with
+  the lowest heat, so an expert that earlier conversations used a lot stayed although the present one never asked for
+  it. Since 1.2.0 a second counter without the usage file decides (`--evict-by use`): experts that this conversation
+  has not used leave first.
+- **After a long prompt** the heat is set from the prompt's routing. `--ingest-heat auto` weighs the whole prompt
+  after prompts of at least 16,384 tokens, or after every prompt when the arena is below 19 GiB, and only its end
+  after shorter ones.
+
+`--evict-by heat`, `--promote-margin 3`, `--promote-stream off`, `--promote-tail off` and `--ingest-heat legacy`
+restore the rules of 1.1.0.
+
 ## The key/value cache
 
 The 8 attention layers keep keys, values and indexer keys per token. With `--kv fp8` (the default) each group of 128
@@ -310,6 +389,10 @@ values is stored as FP8 E4M3 codes with a power-of-two scale: 648 bytes per toke
 2,560 in fp32. Beyond 2,048 tokens of context the attention becomes sparse: an indexer selects which earlier
 positions each token attends to. The caches grow 2 MB at a time and borrow VRAM from the expert slab when they need
 it; a new conversation gives that VRAM back.
+
+The model has no position encoding, and its configuration allows 1,048,576 positions. With `--ctx 1048576` the caches
+take 5.06 GiB when the window is full, against 1.27 GiB at 262,144 tokens. That VRAM comes from the expert slab, so
+generation slows down as the context fills.
 
 ## Prompt ingestion
 
@@ -341,9 +424,10 @@ equal segments.
   disconnects; the sequence is then reset (its state would be incomplete), so the next request starts from an empty
   conversation and ingests its whole prompt.
 - **Placement after the pass.** The routing of the prompt counts in the heat that places the experts for the
-  generation that follows. `--ingest-heat legacy` (the default) counts it as 1.0.1 did; `exact` gives each prompt
+  generation that follows. `--ingest-heat legacy` counts it as 1.0.1 did; `exact` gives each prompt
   token the decay that token steps would have given it, and `mix` blends `exact` with the prompt's flat counts
-  (`--ingest-heat-alpha`, default 0.75). The generated tokens do not depend on this choice, only the speed.
+  (`--ingest-heat-alpha`, default 0.75). `auto`, the default since 1.2.0, chooses between `legacy` and `mix`
+  ([above](#what-moves-between-the-tiers)). The generated tokens do not depend on this choice, only the speed.
 - **First use.** The GPU kernels are compiled when they are first needed; see
   [Compiled kernels and the kernel cache](#compiled-kernels-and-the-kernel-cache).
 
@@ -362,6 +446,43 @@ the arena's layout, and only the order in which reads complete changes, which th
 On a quiet 32 GB machine at the default arena the default reader fits, so the smaller ones are reached only when
 other programs take RAM. `--ingest-budget fixed` restores 1.0.1's rule; `--ingest-io` fixes one reader.
 
+## Very long prompts
+
+The ingestion pass reads the experts once per segment of the prompt, so few long segments mean few reads. The cost of
+attention grows with the context. Version 1.2.0 changes both parts, and every change keeps the results of the pass bit
+for bit:
+
+- **The largest segment that fits.** When the wanted segment did not fit in the free VRAM, the engine halved it until
+  it did. It now searches the largest one that fits, in steps of 256 tokens.
+- **Parked attention caches** (`--ingest-park auto`). At a million tokens the caches of the eight attention blocks
+  take 5.4 GB of VRAM, although the pass uses one at a time. When they leave no room for the wanted segment, some of
+  them wait in RAM during the pass and take turns on the GPU. The RAM is lent by the expert arena, at most half of it,
+  so no extra memory is used; the experts that lived there are read again afterwards.
+- **Fused search of the 2,048 positions.** Beyond 2,048 tokens each token attends the 2,048 positions with the best
+  indexer scores. The pass used to store the score of every pair and read the table several times. From 32,768 tokens
+  on, it now takes a threshold from a sample, keeps only the scores at or above it while they are computed, about
+  3,000 for each token, and picks the best 2,048 of that list. The threshold is only a guess of how long the list
+  gets. A list that is too short or too long is detected, and that row is searched the old way. A list of at least
+  2,048 entries contains every position that can be selected, ties included, so the selection is exact.
+- **Attention on the selected positions** unpacks each cache row once for a block of rows, with the same additions in
+  the same order.
+- **Dense products.** The large products of the pass follow the summation order of token steps. A new kernel keeps
+  that order and loads far fewer operands: it adds the partial sums of 32 threads once, where every thread added them
+  all before.
+- **Reads.** A thread of the pass hands over the records that arrive from the SSD, instead of the thread that queues
+  the GPU work. The pass no longer computes the output of the last block after its mixer, because only the last token
+  needs it, and that one is fed on its own.
+
+What each change was worth: [PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens).
+
+## Images
+
+The vision encoder runs on the GPU from the weights of the checkpoint. It holds no VRAM between requests: when a
+request has an image that is not in the cache, the expert slab hands over the memory, the encoder's weights are
+streamed from the checkpoint, and the slab grows back. Its kernels are compiled at the first image. An image becomes
+rows of 28-pixel cells, one token for each cell and one at the end of each row. A request without an image does not
+enter this code.
+
 ## Compiled kernels and the kernel cache
 
 The engine's GPU kernels are compiled at run time for the card it finds. NVIDIA's run-time compiler (NVRTC, the two
@@ -369,12 +490,12 @@ DLLs next to `nc.exe`) turns each kernel's source into PTX, and the NVIDIA drive
 when the kernel is loaded. Both steps keep their result in a cache folder; when the result is found there, loading
 takes a fraction of the time.
 
-By default the driver keeps that cache in one folder of the Windows account, shared by every CUDA program, where
-other programs' entries can evict the engine's. In 1.1.0 the engine keeps its own: before the driver is loaded it
-points the cache at `kernel-cache\` next to `nc.exe` (or `ChonkStream\kernel-cache` in the local application-data folder of the Windows account when that folder
-cannot be written), limited to 512 MB. A `CUDA_CACHE_PATH` already set in the environment is left as it is, and
-`--kernel-cache driver` (or `NC_KERNEL_CACHE=driver`) keeps the driver's shared folder. The machine code is the same
-wherever it is kept, so results do not change.
+By default the driver keeps that cache in one folder of the Windows account, shared by every CUDA program, where other
+programs' entries can evict the engine's. In 1.1.0 the engine keeps its own: before the driver is loaded it points the
+cache at `kernel-cache\` next to `nc.exe` (or `ChonkStream\kernel-cache` in the local application-data folder of the
+Windows account when that folder cannot be written), limited to 512 MB. A `CUDA_CACHE_PATH` already set in the
+environment is left as it is, and `--kernel-cache driver` (or `NC_KERNEL_CACHE=driver`) keeps the driver's shared
+folder. The machine code is the same wherever it is kept, so results do not change.
 
 In 1.0.1 the compiler's cache entries also depended on the folder `nc.exe` was started from, so every start from a
 new folder compiled all the kernels again. In 1.1.0 they no longer do: the kernels are compiled once, at the first
@@ -396,7 +517,27 @@ the load log names the kernel in its `cpu experts (...)` line).
 
 While it serves, the engine publishes its counters (tokens, expert lookups and where they were served, SSD reads,
 experts and memory per tier) after every generated token; `GET /health` and each answer's `usage.engine` carry them
-([USAGE.md](USAGE.md#live-statistics)), and the chat page draws its statistics strip from them.
+([API.md](API.md#health-and-live-statistics)), and the chat page draws its statistics strip from them.
+
+## Around the engine: server, tools, sandbox, network exit
+
+`nc serve` is one process with a small HTTP server of its own. One thread runs the model; other threads answer the
+routes that do not need it, so `/health` and token counts never wait for a generation.
+
+- **One check before every route.** The address, the origin, the API key and the token of a request are checked from
+  its first lines, before the body is read. The list of routes and their classes is one table in the source, and a
+  test fails when a route is missing from it.
+- **The tool loop runs in the client.** `/v1/chat/completions` only returns the calls of the model. The chat page
+  sends each call to the server's tool routes, shows you the question when there is one, and gives the result back to
+  the model.
+- **Programs run in a sandbox.** A script or a local MCP server is started by a small helper, `nc-sandbox.exe`, under
+  a Windows identity made for that call. By default it has no network, cannot write and cannot read your files. If the
+  helper is missing or the sandbox cannot be set up, nothing runs.
+- **One network exit.** Every outgoing request of the tools goes through one module that checks the real address, asks
+  about new sites and writes a line into a local list. Nothing else in the engine opens an outgoing connection.
+- **Jobs** use the same queue as your chats and give way to them. A job's state is written to the disk after each step.
+
+What these protect, and what they do not, is in [SECURITY-MODEL.md](SECURITY-MODEL.md).
 
 ## Where the code is
 
@@ -411,7 +552,13 @@ src\tier\         the three tiers: VRAM slab, RAM arena, SSD reads, placement, p
 src\expfile\      readers of the two expert files
 src\model\        engine, sampler, sessions, validation against the reference
 src\prefill\      the layer-major ingestion pass
-src\server\       HTTP server and OpenAI-style API
+src\server\       HTTP server, OpenAI-style API, access check, workspace, snapshots, privacy, internals
+src\runs\         recorded runs, replay, jobs
+src\tools\        the server's tools, approvals, record of outside text, sandbox client
+src\mcp\          MCP client and server
+src\net\          the network exit
+src\retrieval\    local search indexes
+src\vision\       image decoding and the vision encoder
 ref\              numpy reference model (ncref.py) and tiny synthetic checkpoint generator (make_tiny.py)
 docs\             SPEC.md and spec\ (the model), DESIGN.md (the engine), EXPFILE.md, PREFILL-DESIGN.md,
                   ckpt_inventory.txt (the list of the checkpoint's tensors)
@@ -426,11 +573,15 @@ start.ps1, start.bat  single entry point: builds if needed, starts the server, o
 doctor.ps1            checks the PC and says what to do next; changes nothing
 build.ps1, env.ps1    build script (& .\build.ps1 list) and toolchain environment
 src\                  the engine (detailed above)
-web\                  chat page (chat.html, served by the engine with --page) and a relay for older engines (relay.py)
+web\                  chat page (chat.html, served by the engine with --page), a relay for older engines (relay.py) and a
+                      mock server for work on the page without the model (dev\mock_server.py)
+python\               the Python package chonkstream
+update.ps1, uninstall.ps1  update with checksum and rollback; removal by group
 tests\                one self-checking program per module, the input recipes (make_inputs.ps1) and the relay tests (Python)
 ref\                  numpy reference model (ncref.py), tiny synthetic checkpoints (make_tiny.py)
 docs\                 these documents, img\, and the design documents (SPEC, DESIGN, EXPFILE, ...)
-tools\                toolchain set-up, distribution folder, expert-file tools (expfile\, expfile2\), demo
+tools\                toolchain set-up, distribution folder, expert-file tools (expfile\, expfile2\), sandbox helper
+                      (sandbox\), notification-area icon (tray\), hardware fit, storage and bug-report scripts, demo
                       recorder (demo\), helpers
 probe\                hardware probe
 bench\                benchmark suite (run_bench.ps1, summarize.py, prompts\), charts (plot.py), diagrams
@@ -439,5 +590,6 @@ assets\               params.nano.json, a stand-in configuration for tests
 LICENSE, NOTICE       MIT licence; third-party notices
 ```
 
-Created locally, never committed: `build\`, `dist\`, `data\` (expert files), `logs\`, `bench\results\`,
-`bench\fidelity\results\`, `usage.bin`, `kernel-cache\` (next to `nc.exe`), `start.settings.json`, session files.
+Created locally, never committed: `build\`, `dist\` (with `dist\data\`, the data folder of the server), `data\`
+(expert files), `logs\`, `bench\results\`, `bench\fidelity\results\`, `usage.bin`, `kernel-cache\` (next to `nc.exe`),
+`start.settings.json`, session files.

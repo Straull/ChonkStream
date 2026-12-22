@@ -55,7 +55,7 @@ struct ServerConf {
     //   "write": true              level 1: it may write in its own scratch folder (deleted when it stops)
     //   "folders": ["D:/notes"]    read-only grants (refused for a network server unless "folders_with_network")
     //   "folders_with_network": true   the user accepts that a network server can send out what it reads
-    //   "allowed_hosts": [..]      what its egress proxy accepts (the proxy is advice only: see docs/next/security.md)
+    //   "allowed_hosts": [..]      what its egress proxy accepts (the proxy is advice only: see docs/SECURITY-MODEL.md)
     //   "memory_mb": 2048
     bool network = false, write = false, folders_with_network = false;
     std::vector<std::string> folders, allowed_hosts;

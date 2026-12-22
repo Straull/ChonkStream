@@ -15,6 +15,7 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 - [One-command installation](#one-command-installation)
 - [Daily use](#daily-use)
 - [Updating](#updating)
+- [Storage](#storage)
 - [Uninstalling](#uninstalling)
 - [Troubleshooting](#troubleshooting)
 - [Appendix: Manual step-by-step installation](#appendix-manual-step-by-step-installation)
@@ -30,7 +31,7 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 | Processor | x86-64-v3 (**AVX2, FMA, BMI2**); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended | The default build runs on both: at start-up it selects the AVX-512 kernel for the experts in RAM, or the AVX2 fallback when the processor or Windows does not provide AVX-512, with identical results. Developed and measured on AMD Zen 5 (Ryzen 9000 series) only: no processor without AVX-512 has been tried, the AVX2 kernel was run forced on that machine ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#other-hardware)). CPUs without AVX2, FMA or BMI2 cannot run ChonkStream. |
 | Memory | **32 GB of RAM** | Less was never tried. More free RAM = faster answers. |
 | Disk | an **NVMe SSD** with about **225 GB free** if everything is on one drive (about 175 GB without the second expert file) | 63.3 GB for the model; if you build from source, about 1.3 GB for the compiler and build. The optional expert file needs 49.6 GB plus a 60 GB margin (about 110 GB) free while it is built; the optional second expert file, built after it, needs about 110 GB free too (its largest possible size, 49.7 GB, plus a 60 GB margin) and keeps 46.5 GB. Afterwards about 160 GB stay used (113 GB without the second file). A hard disk (HDD) is far too slow. |
-| Internet | for installation downloads only | 63.3 GB (model from Hugging Face) + 76 MB (NVIDIA NVRTC wheel) + 191 MB (compiler, only when building from source). ChonkStream (`nc.exe`) itself never connects to the internet. |
+| Internet | for installation downloads only | 63.3 GB (model from Hugging Face) + 76 MB (NVIDIA NVRTC wheel) + 191 MB (compiler, only when building from source). ChonkStream (`nc.exe`) never connects to the internet by itself; its web tools do only when you turn them on. |
 | Software | Windows PowerShell 5.1 (built into Windows) | **No Python needed** to install or run ChonkStream. Python 3 is only required for the test suite, NumPy reference and benchmark plotting scripts. |
 
 **How to open PowerShell in a folder.** In File Explorer, open the folder, click in the address bar, type
@@ -78,24 +79,24 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
    `nvidia-cuda-nvrtc-cu12==12.9.86` wheel directly from PyPI, verifies its pinned SHA-256, and extracts
    `nvrtc64_120_0.dll` and `nvrtc-builtins64_129.dll` into `dist\`.
 5. **Engine (`dist\nc.exe`):**
-   - If you downloaded a prebuilt release ZIP, `dist\nc.exe`, `dist\xf_expfile.exe` and `dist\xf_expfile2.exe` are
-     already present — no compiler is downloaded.
+   - If you downloaded a prebuilt release ZIP, `dist\nc.exe`, `dist\nc-sandbox.exe`, `dist\xf_expfile.exe` and
+     `dist\xf_expfile2.exe` are already present — no compiler is downloaded.
    - If you downloaded the source repository, `install.ps1` downloads `llvm-mingw-20261215-ucrt-x86_64.zip` (191 MB,
      pinned SHA-256) into `C:\nc-tc` (changeable with `-ToolchainDir`), builds `nc.exe`, `xf_expfile.exe` and
-     `xf_expfile2.exe`, and copies `nc.exe` into `dist\`.
+     `xf_expfile2.exe`, and copies `nc.exe` and `nc-sandbox.exe` into `dist\`.
 6. **The two optional expert files**, built one after the other from the model files (both resumable if
    interrupted, both verified after the build):
    - **First expert file (`data\experts.ncx`, 49.6 GB, ~8.5 min on NVMe):** runs `xf_expfile selftest`, builds
      `data\experts.ncx` and verifies its checksums. Pass `-SkipExpertFile` to skip it (and the second file, which is
      built from it); if less than ~110 GB are free on its drive, `install.ps1` skips it automatically and the engine
      runs directly from the checkpoint.
-   - **Second expert file (`data\experts2.ncx`, 46.5 GB):** `xf_expfile2` reads the first file and writes every
-     expert again as a [compact record](HOW-IT-WORKS.md#compact-expert-records), which lets more experts fit in the
-     RAM given to the engine, with identical results (about 8.5 minutes to build and verify on the development
-     machine, measured while other work was running). It needs about 110 GB free on its drive when it starts. The engine uses compact records only with its AVX-512 CPU kernel,
-     so on a processor without AVX-512 `install.ps1` skips this file. Pass `-SkipExpertFile2` to skip only this file;
-     the choice is remembered in `start.settings.json`, and giving `-ExpertFile2 PATH` on a later run builds it after
-     all.
+   - **Second expert file (`data\experts2.ncx`, 46.5 GB):** `xf_expfile2` reads the first file and writes every expert
+     again as a [compact record](HOW-IT-WORKS.md#compact-expert-records), which lets more experts fit in the RAM given
+     to the engine, with identical results (about 8.5 minutes to build and verify on the development machine, measured
+     while other work was running). It needs about 110 GB free on its drive when it starts. The engine uses compact
+     records only with its AVX-512 CPU kernel, so on a processor without AVX-512 `install.ps1` skips this file. Pass
+     `-SkipExpertFile2` to skip only this file; the choice is remembered in `start.settings.json`, and giving
+     `-ExpertFile2 PATH` on a later run builds it after all.
 7. **Start and chat:** saves your folders in `start.settings.json`, launches `start.ps1`, loads the model (~15 s with
    the expert file), and opens the chat page at `http://127.0.0.1:8080/` in your browser.
 
@@ -139,13 +140,11 @@ Then your browser opens the chat page. Type a message and press Enter.
 - **The window must stay open** while you chat: it is the engine. Minimise it if you like.
 - The chat page is a normal web page served by your own PC at `http://127.0.0.1:8080/`. Nothing leaves your
   computer. You can bookmark it.
-- **The first answers are slower.** The engine learns which experts your conversations use and keeps them in
-  memory next time (`usage.bin` next to `nc.exe`). On the development PC with version 1.0.1, a 21 GiB arena and a
-  256 MB VRAM reserve, generation ran at 62.16 tokens/s on ten new prompts from a fresh installation and 69.87 once
-  the engine had learnt from eight short conversations; version 1.1.0 ran at 80.65 over the four benchmark prompts
-  at that configuration and 78.50 at default settings. The first start compiles the engine's GPU
-  kernels, once: about 3 s more at start-up and about 8.6 s more on the first long prompt (measured at
-  `--ram-gb 17`). They are kept in `dist\kernel-cache\`, so later starts do not pay it.
+- **The first answers are slower.** The engine learns which experts your conversations use and keeps them in memory
+  next time (`usage.bin` next to `nc.exe`). The first start also compiles the engine's GPU kernels, once. They are
+  kept in `dist\kernel-cache\`.
+- **Your chats are stored on this PC**, in clear text, in `dist\data\` ([what is stored
+  where](SECURITY-MODEL.md#what-is-stored-on-your-disk)).
 - To check the whole installation without the browser, run `.\start.bat -SelfTest`: it starts the engine, sends a
   short question and a cancelled one through the chat page's address, prints `PASS` or `FAIL` for each, and stops.
 
@@ -158,17 +157,23 @@ Then your browser opens the chat page. Type a message and press Enter.
 | Start | double-click `start.bat` (or `.\start.ps1` in PowerShell) |
 | Stop | press **Ctrl+C** in the engine window, or close it. The engine saves its statistics and exits. |
 | Reopen the chat page | press **O** in the engine window, or open `http://127.0.0.1:8080/` |
-| Start a new conversation | **New conversation** in the page (the current one is deleted) |
+| Start a new conversation | **New chat** in the page; the others stay in the list |
+| Delete a conversation | the cross in the chat list: it shows everything made from the chat, then deletes it |
 | Stop an answer | **Stop** button, or **Esc** |
 | Chat without the browser | `.\start.bat -Console` (`/reset` = new conversation, `/exit` or an empty line = quit) |
 | Give the experts less RAM (to keep RAM for other programs) | `.\start.bat -RamGB 12` (default: free RAM minus 3 GB; less is slower) |
 | Use all the memory (nothing else running) | `.\start.bat -RamGB 21 -EngineArgs '--vram-reserve-mb 256'`: read [USAGE.md, Using all the memory](USAGE.md#using-all-the-memory) first |
 | Use another port | `.\start.bat -Port 8090` |
+| Keep your options in a file | [`nc.toml`](USAGE.md#a-configuration-file), and `.\start.bat -Profile NAME` |
+| Turn on MCP servers | `.\start.bat -EngineArgs '--mcp on'` ([MCP servers](USAGE.md#mcp-servers)) |
+| See the state of the engine beside the clock | [the notification-area icon](USAGE.md#the-notification-area-icon) |
+| See what a PC can run | `powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1`: a verdict, settings and an estimate from the measurements of 1.1.0 |
+| See the disk space used, check the files | `powershell -ExecutionPolicy Bypass -File .\tools\storage.ps1` ([below](#storage)) |
 | Use expert files in another place | `.\start.bat -ExpertFile E:\nc-data\experts.ncx` and `-ExpertFile2 E:\nc-data\experts2.ncx` (remembered) |
 | See what `start.bat` would run | `.\start.bat -PrintOnly` |
 | See the engine's technical log | `.\start.bat -ShowLog`, or read `logs\engine.log` |
 | Forget the remembered folders | `.\start.bat -Forget` |
-| Use ChonkStream from another program | the server speaks the OpenAI chat API: base URL `http://127.0.0.1:8080/v1`, any API key. Details in [USAGE.md](USAGE.md#the-local-server). |
+| Use ChonkStream from another program | the server speaks the OpenAI chat API: base URL `http://127.0.0.1:8080/v1`, any API key. Details in [API.md](API.md). |
 
 Before a long session, close games, video editors and other AI tools: the engine measures free VRAM and RAM when
 it starts and uses what it finds.
@@ -177,31 +182,76 @@ it starts and uses what it finds.
 
 ## Updating
 
-1. Replace the project files with the new version (unpack the new release ZIP over `C:\nc`, or `git pull`). Your
-   `start.settings.json`, `install.state.json`, `data\`, `dist\usage.bin` and `logs\` are not part of the download
-   and stay.
-2. If using a source checkout, rebuild the engine: `.\start.bat -Rebuild`. (With a prebuilt release ZIP, `dist\nc.exe`
-   is already updated; re-run `.\install.ps1` only if NVRTC needs refreshing.)
-3. Keep the expert files. If a new version changes their layout, the engine says at start-up
-   `the expert file is not used: ...` (or, for the second file, `the second expert file is not used: ...`) and runs
-   without it; then delete that file and re-run `.\install.ps1`. Coming from 1.0.1: `data\experts.ncx` stays valid;
-   re-run `.\install.ps1` once to build the new `data\experts2.ncx` (46.5 GB more; on a processor with AVX-512 only),
-   or pass `-SkipExpertFile2`.
-4. The first start after an update compiles the GPU kernels again, once (`dist\kernel-cache\` keeps them).
+**With a release ZIP**, `update.ps1` does the work and can undo it:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.0-win-x64.zip -DryRun   # shows the plan
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.0-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
+```
+
+- It compares the ZIP with the checksum file beside it (`<zip>.sha256` or `SHA256SUMS`, or `-Sums FILE`), and asks
+  when there is none. This finds a damaged file, not a forged one: the releases are not signed.
+- It lists the files it replaces, adds and removes. The replaced files go to `data\previous-version\`; one previous
+  version is kept.
+- It never touches the model, `data\`, `dist\data\`, `usage.bin`, session files, the kernel cache, logs and benchmark
+  results. `start.settings.json` keeps its values and gains new keys.
+- It says what has to be rebuilt afterwards, and runs none of it.
+- `-Fetch -Version vX.Y.Z` downloads that release first, after a question. This was never tried.
+- The engine must be stopped. `-Yes` answers every question.
+
+An installation of 1.1.0 has no `update.ps1`: take it from the new ZIP, or unpack the new ZIP over the folder once.
+
+**With a source checkout**, run `git pull`, then `.\start.bat -Rebuild`.
+
+Then:
+
+1. Keep the expert files; those of 1.1.0 stay valid. If a later version changes their layout, the engine says at
+   start-up `the expert file is not used: ...` (or `the second expert file is not used: ...`) and runs without it.
+   Delete that file then and run `.\install.ps1` again. Coming from 1.0.1, run `.\install.ps1` once to build
+   `data\experts2.ncx` (46.5 GB more, on a processor with AVX-512 only), or pass `-SkipExpertFile2`.
+2. The first start after an update compiles the GPU kernels again, once.
+3. Snapshots saved in the library of the page fit only the build that wrote them. Read those documents again.
+
+What changes in behaviour with 1.2.0: [CHANGELOG.md](../CHANGELOG.md#know-this-before-you-update).
+
+## Storage
+
+`tools\storage.ps1` shows the size and place of everything ChonkStream keeps, and whether it can be made again. It
+changes nothing without a question.
+
+| Option | What it does |
+|---|---|
+| `-Verify` | computes the SHA-256 of the model and of the expert files, in the background; can be stopped and continued |
+| `-Reclaim Safe` | deletes the kernel cache, the logs and the benchmark results. Other names: `Build`, `ExpertFile`, `ExpertFile2`, `Toolchain` |
+| `-MoveData -Destination DIR` | moves the expert files to another folder or drive, with `-IncludeModel` also the model; copies are checked before the original is deleted. The copy was tested within one drive only |
+| `-WhatIf` | shows what would happen |
 
 ---
 
 ## Uninstalling
 
-ChonkStream installs nothing in Windows: no service, no registry entry, no system setting. To remove everything,
-delete:
+ChonkStream installs nothing in Windows: no service, no registry entry, no system setting. Uninstalling is deleting
+files.
 
-| What | Where | Size |
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -DryRun      # sizes and files of each group
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1              # one question for each group
+```
+
+| Group | What | By default |
 |---|---|---|
-| the project, with the engine, expert files, kernel cache, usage statistics, logs and remembered settings | `C:\nc` | up to about 97 GB |
-| the build tools (only if built from source) | `C:\nc-tc` | about 1 GB |
-| the model files | your model folder, e.g. `D:\models\nano` | 63.3 GB |
-| the saved conversation | in the chat page: **Settings > Delete the saved conversation** (before deleting the rest), or clear the site data of `127.0.0.1` in your browser | small |
+| `Engine` | the project folder (in a git checkout only the build outputs) | asked |
+| `Toolchain` | the build tools, about 1 GB, if you built from source | asked |
+| `KernelCache` | the compiled GPU kernels | asked |
+| `ExpertFiles` | both expert files, 96 GB | asked |
+| `Sessions` | your chats, snapshots, recorded runs, tool settings, session files and learnt statistics | kept unless named |
+| `Model` | the 63.3 GB of model files | kept unless named |
+
+`-Remove Engine,Sessions` names groups; `Program` stands for the first four. If you used the notification-area icon,
+run `.\tools\tray\install_shortcuts.ps1 -Remove` first. A chat kept in the browser (version 1.1.0 and earlier) goes
+with the site data of `127.0.0.1`. The sandbox keeps a small list in `ChonkStream\sandbox` in the local
+application-data folder of your Windows account; it can be deleted.
 
 ---
 
@@ -224,17 +274,19 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | `no expert file found` / `the expert file is not used: ...` | expert file not built yet, or does not match these model files | the engine runs anyway, a little slower; build or rebuild the file (`.\install.ps1` or manual step 5 below) |
 | `the second expert file is not used: ...` | second expert file not built yet, damaged, or built from another first file, or the engine runs fewer than 3 CPU expert threads or the AVX2 kernel | the engine runs anyway with full records in RAM, a little slower; rebuild it (`.\install.ps1` or manual step 5 below) |
 | `Port 8080 is used by another program` | another server uses that port | `.\start.bat -Port 8090` |
-| The page says **Server not reachable** or **The engine is not running** | the engine window was closed or the engine stopped | start it again; the conversation is kept in the page |
-| The page says **Loading the model...** | the engine is still loading | wait; the window shows the progress |
-| **This conversation is now longer than the model's context window** | the conversation exceeds 262,144 tokens | **New conversation** |
-| **The answer reached the length limit**, or "used the whole length limit for thinking" | the limit in Settings is too low | raise **Answer length limit** or choose lighter **Thinking**, then **Regenerate** |
+| The page says that the server is not reachable | the engine window was closed or the engine stopped | start it again; the conversations are saved |
+| The page shows the loading of the model | the engine is still loading | wait |
+| The conversation is longer than the context window | it exceeds `--ctx`, 262,144 tokens by default | **Compact**, a new chat, or a [larger window](USAGE.md#long-contexts) |
+| The answer reached the length limit | the limit in Settings is too low | **Continue**, or raise the limit |
 | **The engine is busy with other requests** | another program is using the same engine | wait a moment; the engine answers one request at a time |
-| `the Host header must name this machine (localhost)` | opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/` |
+| `host_not_allowed` | the page was opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/`, or start with `--allow-host NAME` |
 | Answers are much slower than usual | other programs use the GPU, RAM or SSD, or cold usage statistics | close them; keep `dist\usage.bin` |
 | The screen freezes or flickers after you lowered `--vram-reserve-mb` | the display needs the VRAM left free (1 GB by default) | go back to the default ([USAGE.md](USAGE.md#using-all-the-memory)) |
 
-Still stuck: run `.\doctor.ps1` and `.\start.bat -SelfTest`, and include their output and `logs\engine.log` when
-you ask for help. Check first that they contain nothing you want to keep private (they show your folder names).
+Still stuck: run `.\start.bat -SelfTest`, then `powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1`. The
+script shows every file of the report in full and writes it only after your yes; it sends nothing. It keeps only the
+engine's own status lines, so no prompt and no answer, and replaces names, folders, addresses and keys. Read the files
+before you share them.
 
 ---
 
@@ -306,7 +358,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 $env:NC_TC = 'C:\nc-tc'
 . .\env.ps1
 & .\build.ps1 nc            # compiles the engine: build\nc.exe
-& tools\make_dist.ps1       # dist\ = nc.exe + the two NVRTC DLLs it needs
+& tools\make_dist.ps1       # dist\ = nc.exe, nc-sandbox.exe and the two NVRTC DLLs
 ```
 
 **Which CPU the build targets.** Nothing to set: the default build targets x86-64-v3 (AVX2, FMA, BMI2) and chooses
@@ -364,10 +416,10 @@ build\xf_expfile2.exe verify
 
 `verify` checks every record against the first file (exit code 4 on any difference or if the file is refused). On a
 processor without AVX-512 it skips only the comparison of the two fast CPU kernels, says so in one line, and runs
-every other check. To place it on another drive,
-add `--out E:\nc-data\experts2.ncx` to `build` and `--file E:\nc-data\experts2.ncx` to `verify` (and `--src` with
-the first file's path if that one is not `data\experts.ncx`), then start once with
-`.\start.bat -ExpertFile2 E:\nc-data\experts2.ncx`. Format and checks: [EXPFILE.md](EXPFILE.md#9-the-second-file-dataexperts2ncx-compact-records).
+every other check. To place it on another drive, add `--out E:\nc-data\experts2.ncx` to `build` and `--file
+E:\nc-data\experts2.ncx` to `verify` (and `--src` with the first file's path if that one is not `data\experts.ncx`),
+then start once with `.\start.bat -ExpertFile2 E:\nc-data\experts2.ncx`. Format and checks:
+[EXPFILE.md](EXPFILE.md#9-the-second-file-dataexperts2ncx-compact-records).
 
 ### Step 6. Start and chat
 

@@ -34,6 +34,7 @@ code 0. [docs/CORRECTNESS.md](docs/CORRECTNESS.md#test-programs) has the full ta
 | Needs | Tests | Run by CI |
 |---|---|---|
 | Nothing but the toolchain (CPU only) | `t_tok`, `t_npzw` (+ `tests\t_npzw.py`), `t_server`, `t_vision`, `t_workspace`, `t_load --no-real`, `t_placement`, `t_avx2`, `t_compact --no-real`, `t_cpucheck`, `xf_expfile2 selftest`, `python ref\ncref.py --selftest`, `tests\test_relay.py` against `tests\mock_engine.py` | yes |
+| Nothing but the toolchain, on your own PC | `t_context`, `t_ops_config`, `t_ops_power`, `t_ops_game`, `t_caps_tools`, `t_caps_mcp`, `t_caps_retrieval`, `t_sec`, `t_egress`, `t_runs` (all in `build.ps1 check`), `t_sandbox <scratch folder>`, `python tests\test_page_untrusted.py`, the tests of `python\` | only those of `python\` |
 | An NVIDIA GPU, no model | `t_base`, `t_stream`, `t_attnb`, `t_attn`, `t_gdp`, `t_gemm`, `t_ffn1`, `t_head2`, `t_engine` (tiny synthetic checkpoints against the numpy reference), `t_session`, `t_belladv`, `t_earlyadv` | no: run them yourself |
 | The real model and / or the expert files | `t_load` (all parts), `t_canon`, `t_tier`, `t_expfile`, `t_cxadv`, ... | no: run them yourself |
 | Generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest`, `t_mtp`, `t_kvadv`, ... | no |
@@ -46,9 +47,14 @@ Run GPU tests one at a time: two of them at once can exhaust the VRAM of a card 
 It has no GPU and no model weights, so it covers the first row of the table above, plus:
 
 - every `*.ps1` file must parse and every `*.py` file must compile;
-- every option printed by `nc help` must be described in [docs/USAGE.md](docs/USAGE.md). Options that were
-  undocumented when the check was introduced are listed in `.github/undocumented-options.txt`; that list may only
-  shrink. If you add an option, document it.
+- every option printed by `nc help` must be described in [docs/USAGE.md](docs/USAGE.md). If you add an option,
+  document it. (`.github/undocumented-options.txt` can list exceptions; it is empty and should stay so.)
+
+To work on the chat page without the model, run `python web/dev/mock_server.py --port 8090`: it serves the page and
+imitates the server. Words such as `!error`, `!cut`, `!think` or `!tool` in a message start the matching cases; the
+head of the file lists them. A route added to the server needs a line in the table of `src/server/guard.cpp`, and a
+part that stores something made from a conversation must register itself in `src/server/privacy.h`, so that "forget
+this" finds it.
 
 A green CI run says nothing about the GPU path or about generated tokens. That part is on you, as below.
 

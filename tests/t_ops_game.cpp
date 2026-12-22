@@ -1,5 +1,5 @@
 // Unit test of the pure parts of game mode (src/tier/vpolicy.h): the automatic trigger's decision and the
-// --vram-test plan parser. No GPU, no model. The slab moves themselves are checked on the real model (docs/next/ops.md).
+// --vram-test plan parser. No GPU, no model. The slab moves themselves are checked on the real model (docs/USAGE.md).
 #include <cstdio>
 #include <string>
 #include <vector>

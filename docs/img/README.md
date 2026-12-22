@@ -32,5 +32,5 @@ engine chose); points not measured for 1.1.0 (22 and 22.5 GiB, 256K at 21 GiB) a
 the legend, or left out; the 1.0.1 default-settings point is left out. The architecture figure shows the 1.1.0 tiers at 21 GiB:
 compact records in the RAM arena, with the counts of experts per tier, misses and lookup shares of the 1.1.0
 generation runs written in `bench/make_architecture.py`. The recordings (`demo-*.gif`, `chat.png`) were made with
-1.0.1 and show the 1.0.1 statistics strip; the pages that show them say so. When an image is redrawn for a later version, change its row, this paragraph and
+1.0.1 and show the chat page of that version; the pages that show them say so. For 1.2.0 no image was redrawn: the charts and the architecture figure show 1.1.0. When an image is redrawn for a later version, change its row, this paragraph and
 the sentences of the pages that name the version, together.
