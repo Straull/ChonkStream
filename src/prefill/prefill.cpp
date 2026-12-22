@@ -701,16 +701,17 @@ void Prefill::Impl::run(const Request& rq) {
                     const int mr = mb_rows(kk);
                     gpu::event_wait(evp[kk & 1]);
                     Timer tr;
-                    f32* lg = lg_host.data() + (size_t)kk * m * E;
-                    memcpy(lg, lgp[kk & 1], (size_t)mr * E * 4);
+                    const f32* lgk = lgp[kk & 1];
                     const int r0 = kk * m;
                     const int nt = std::max(1, std::min(o.route_threads, mr / 64));
                     std::vector<std::thread> th;
                     for (int t = 0; t < nt; t++)
                         th.emplace_back([&, t] {
-                            for (int i = r0 + t; i < r0 + mr; i += nt)
+                            for (int i = r0 + t; i < r0 + mr; i += nt) {
+                                memcpy(lg_host.data() + (size_t)i * E, lgk + (size_t)(i - r0) * E, (size_t)E * 4);
                                 route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
                                            w_host.data() + (size_t)i * K);
+                            }
                         });
                     for (auto& x : th) x.join();
                     if (o.fault == 15 && fb)
