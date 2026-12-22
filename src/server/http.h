@@ -23,6 +23,7 @@
 //     Transfer-Encoding: chunked (extensions ignored, trailers read and discarded). Both together -> 400 (request
 //     smuggling), any other transfer coding -> 501. Body larger than max_body_bytes -> 413 (a too large
 //     Content-Length is refused before any body byte is read). "Expect: 100-continue" is honoured.
+//     A Gate, when there is one, sees the head first and may refuse the request before any body byte is read.
 //   * timeouts: header_timeout_ms for a new connection to send its first byte (-> 408 and close);
 //     idle_timeout_ms before the first byte of the next request on a kept-alive connection (silent close);
 //     header_timeout_ms for the whole request head counted from its first byte (slow-loris -> 408 and close);
@@ -141,12 +142,15 @@ class Exchange {
 
 // The handler may modify the request (e.g. release a large body once it is parsed).
 using Handler = std::function<void(Request&, Exchange&)>;
+// Called before the body of a request that has one is read (rq.body is empty): it answers and returns false to refuse the
+// request. Nothing of the body is then kept, and the connection is closed. Requests without a body go to the Handler only.
+using Gate = std::function<bool(const Request&, Exchange&)>;
 
 const char* reason_phrase(int status);
 
 class Server {
   public:
-    Server(const Options& opt, Handler h);
+    Server(const Options& opt, Handler h, Gate g = {});
     ~Server();                         // stop()
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
@@ -168,6 +172,7 @@ class Server {
     friend class Conn;
     Options opt_;
     Handler handler_;
+    Gate gate_;
     std::atomic<bool> running_{false}, stopping_{false};
     int port_ = 0;
     std::unique_ptr<Impl> m_;

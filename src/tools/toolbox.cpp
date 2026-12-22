@@ -85,6 +85,7 @@ void audit(const Settings& s, const CallCtx& c, const std::string& tool, const s
 // ------------------------------------------------------------------------------------------------ approvals
 struct Pending {
     std::string id, name, risk, arguments, summary, host, trust;
+    size_t hidden = 0;                      // characters the summary leaves out: the page then opens the full arguments
     std::vector<std::string> warnings;
     CallCtx ctx;
     bool can_always = false;
@@ -150,7 +151,7 @@ std::string warnings_json(const std::vector<std::string>& w) {
 std::string needs_approval_body(const Pending& p) {
     long long ttl = g_ttl_ms.load() / 1000;
     return "{\"status\":\"needs_approval\",\"approval_id\":" + tj::quoted(p.id) + ",\"call_id\":" + tj::quoted(p.ctx.call_id) +
-           ",\"tool\":" + tj::quoted(p.name) + ",\"summary\":" + tj::quoted(p.summary) + ",\"risk\":" + tj::quoted(p.risk) +
+           ",\"tool\":" + tj::quoted(p.name) + ",\"summary\":" + tj::quoted(p.summary) + ",\"summary_hidden\":" + std::to_string(p.hidden) + ",\"risk\":" + tj::quoted(p.risk) +
            ",\"host\":" + (p.host.empty() ? std::string("null") : tj::quoted(p.host)) + ",\"can_always\":" +
            (p.can_always ? "true" : "false") + ",\"warnings\":" + warnings_json(p.warnings) + tier_json(p) +
            ",\"expires_in\":" + std::to_string(ttl) + "}";
@@ -212,6 +213,7 @@ std::string run_and_audit(const ToolDef& d, const Settings& s, const tj::Value& 
             p.risk = d.risk;
             p.arguments = arguments;
             p.summary = o.reask_summary;
+            p.hidden = 0;
             p.warnings = o.reask_warnings;
             p.host = o.reask_host;
             p.reask_host = o.reask_host;
@@ -319,6 +321,11 @@ std::string tools_list_json() {
     return "{\"tools\":" + tools + "],\"meta\":" + meta + "}}";
 }
 
+std::string cut_summary(const std::string& s, size_t n, size_t& hidden) {
+    hidden += tj::utf8_length(std::string_view(s).substr(tj::utf8_prefix(s, n)));
+    return trunc_chars(s, n);
+}
+
 std::string tool_call(const std::string& call_id0, const std::string& name, const std::string& arguments,
                       const std::string& conversation_id, const std::string& project, const tj::Value* untrusted) {
     sweep_expired();
@@ -389,7 +396,7 @@ std::string tool_call(const std::string& call_id0, const std::string& name, cons
     c.approved_host = ck.host;
     if (c.strict && !d.pure) {
         ck.ask = true;
-        if (ck.summary.empty()) ck.summary = "Run " + d.name + " (" + d.risk + ") with these arguments:\n" + trunc_chars(args.dump(), 4000);
+        if (ck.summary.empty()) ck.summary = "Run " + d.name + " (" + d.risk + ") with these arguments:\n" + cut_summary(args.dump(), 4000, ck.hidden);
     }
     if (!ck.ask) return run_and_audit(d, s, args, c, arguments, "policy");
     Pending p;
@@ -397,6 +404,7 @@ std::string tool_call(const std::string& call_id0, const std::string& name, cons
     p.risk = d.risk;
     p.arguments = arguments;
     p.summary = ck.summary;
+    p.hidden = ck.hidden;
     p.warnings = ck.warnings;
     p.host = ck.host;
     p.trust = ck.trust;
@@ -482,7 +490,7 @@ std::string approvals_json() {
         snprintf(b, sizeof b, "%.0f", p.created_s);
         o += "{\"approval_id\":" + tj::quoted(id) + ",\"call_id\":" + tj::quoted(p.ctx.call_id) + ",\"conversation_id\":" +
              tj::quoted(p.ctx.conversation_id) + ",\"tool\":" + tj::quoted(p.name) + ",\"summary\":" + tj::quoted(p.summary) +
-             ",\"risk\":" + tj::quoted(p.risk) + ",\"host\":" + (p.host.empty() ? std::string("null") : tj::quoted(p.host)) +
+             ",\"summary_hidden\":" + std::to_string(p.hidden) + ",\"risk\":" + tj::quoted(p.risk) + ",\"host\":" + (p.host.empty() ? std::string("null") : tj::quoted(p.host)) +
              ",\"can_always\":" + (p.can_always ? "true" : "false") + ",\"warnings\":" + warnings_json(p.warnings) + tier_json(p) +
              ",\"created\":" + b + ",\"expires_in\":" +
              std::to_string(std::max(0LL, left)) + "}";
@@ -628,7 +636,7 @@ void register_builtins() {
         std::string e = fs_check_path(s, path, true, disp);
         if (!e.empty()) { c.refuse = e; c.refuse_code = e.rfind("path_not_allowed", 0) == 0 || e.find("not an allowed") != std::string::npos ? "path_not_allowed" : ""; return c; }
         c.ask = true;
-        c.summary = "Write " + std::to_string(cv->s.size()) + " bytes to " + disp + " (" + mode + ")\n\n" + trunc_chars(cv->s, 4000);
+        c.summary = "Write " + std::to_string(cv->s.size()) + " bytes to " + disp + " (" + mode + ")\n\n" + cut_summary(cv->s, 4000, c.hidden);
         return c;
     };
     d.run = [](const Settings& s, const tj::Value& a, const CallCtx&) { return fs_write(s, a); };

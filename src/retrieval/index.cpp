@@ -20,6 +20,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "../common/winpath.h"
 #include "../server/hooks.h"
 #include "../net/egress_text.h"
 #include "../tools/fstools.h"
@@ -87,24 +88,8 @@ struct H {
     ~H() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
     bool ok() const { return h != INVALID_HANDLE_VALUE; }
 };
-std::wstring final_path(HANDLE h) {
-    std::wstring buf(1024, L'\0');
-    DWORD n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (n >= buf.size()) {
-        buf.assign(n + 1, L'\0');
-        n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    }
-    if (n == 0 || n >= buf.size()) return {};
-    buf.resize(n);
-    return buf;
-}
-bool within(const std::wstring& child, const std::wstring& root) {
-    if (child.empty() || root.empty()) return false;
-    std::wstring r = root;
-    if (r.back() != L'\\') r += L'\\';
-    if (child.size() <= r.size()) return false;
-    return CompareStringOrdinal(child.data(), (int)r.size(), r.data(), (int)r.size(), TRUE) == CSTR_EQUAL;
-}
+using winpath::final_path;
+using winpath::within;
 
 // Opens a file below dir, checks where it really is, reads it whole (at most kMaxFile). size/mtime from the handle.
 bool read_checked(const std::wstring& dir, const std::string& rel, std::string& out, unsigned long long& size,
@@ -114,8 +99,9 @@ bool read_checked(const std::wstring& dir, const std::string& rel, std::string& 
     for (auto& c : wrel) if (c == L'/') c = L'\\';
     if (p.back() != L'\\') p += L'\\';
     p += wrel;
+    if (!winpath::links_stay_inside(dir, p)) { err = "path_not_allowed: resolves outside the folder"; return false; }
     H h(CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+                    FILE_FLAG_SEQUENTIAL_SCAN | winpath::kAnonymous, nullptr));
     if (!h.ok()) { err = "cannot open"; return false; }
     if (!within(final_path(h.h), dir)) { err = "path_not_allowed: resolves outside the folder"; return false; }
     BY_HANDLE_FILE_INFORMATION bi{};

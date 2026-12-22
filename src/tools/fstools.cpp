@@ -12,6 +12,8 @@
 #include <regex>
 #include <vector>
 
+#include "../common/winpath.h"
+
 namespace nc::tools {
 
 namespace {
@@ -31,29 +33,9 @@ struct Handle {
     bool ok() const { return h != INVALID_HANDLE_VALUE; }
 };
 
-std::wstring final_path(HANDLE h) {
-    std::wstring buf(1024, L'\0');
-    DWORD n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (n >= buf.size()) {
-        buf.assign(n + 1, L'\0');
-        n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    }
-    if (n == 0 || n >= buf.size()) return {};
-    buf.resize(n);
-    return buf;
-}
-bool ieq_prefix(const std::wstring& s, const std::wstring& pre) {
-    if (s.size() < pre.size()) return false;
-    return CompareStringOrdinal(s.data(), (int)pre.size(), pre.data(), (int)pre.size(), TRUE) == CSTR_EQUAL;
-}
-// child is root itself or below it
-bool within(const std::wstring& child, const std::wstring& root) {
-    if (child.empty() || root.empty()) return false;
-    if (child.size() == root.size()) return ieq_prefix(child, root);
-    std::wstring r = root;
-    if (r.back() != L'\\') r += L'\\';
-    return ieq_prefix(child, r);
-}
+using winpath::final_path;
+using winpath::links_stay_inside;
+using winpath::within;
 
 const DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE;    // no FILE_SHARE_DELETE: no rename while we use it
 
@@ -93,6 +75,7 @@ bool split_path(const Settings& s, std::string_view path, Target& t, std::string
                 err = "invalid character in path"; return false;
             }
         if (g.back() == '.' || g.back() == ' ') { err = "a path segment may not end with a dot or a space"; return false; }
+        if (winpath::device_name(widen(g))) { err = "\"" + g + "\" is a device name of Windows: not allowed in a path"; return false; }
         t.segs.push_back(g);
         t.display += "/" + g;
     }
@@ -110,10 +93,12 @@ std::wstring join(const std::wstring& base, const std::vector<std::string>& segs
     for (size_t k = 0; k < n && k < segs.size(); k++) { if (p.back() != L'\\') p += L'\\'; p += widen(segs[k]); }
     return p;
 }
-// Opens an existing object below the folder and checks where it really is.
+// Opens an existing object below the folder and checks where it really is: its links before the open, which could already
+// contact another computer, and the final path after it.
 Handle open_checked(const Target& t, DWORD access, std::string& err, std::wstring* fin = nullptr, DWORD disp = OPEN_EXISTING) {
     std::wstring p = join(t.root, t.segs, t.segs.size());
-    Handle h(CreateFileW(p.c_str(), access, kShare, nullptr, disp, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!links_stay_inside(t.root, p)) { err = "path_not_allowed: " + t.display + " resolves outside the folder"; return Handle(); }
+    Handle h(CreateFileW(p.c_str(), access, kShare, nullptr, disp, FILE_FLAG_BACKUP_SEMANTICS | winpath::kAnonymous, nullptr));
     if (!h.ok()) {
         DWORD e = GetLastError();
         err = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? "not found: " + t.display
@@ -420,6 +405,8 @@ ToolOut fs_write(const Settings& s, const tj::Value& args) {
     if (!split_path(s, path, t, err)) return deny_path(err);
     if (!t.folder->write) return ToolOut::error("path_not_allowed: the folder \"" + t.folder->name + "\" is read-only", "path_not_allowed");
     if (t.segs.empty()) return ToolOut::error("a file name is needed");
+    if (!links_stay_inside(t.root, join(t.root, t.segs, t.segs.size())))
+        return ToolOut::error("path_not_allowed: " + t.display + " resolves outside the folder", "path_not_allowed");
     // the parent directory must exist and be inside the folder
     std::wstring parent = join(t.root, t.segs, t.segs.size() - 1);
     Handle ph(CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES, kShare, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
@@ -432,17 +419,22 @@ ToolOut fs_write(const Settings& s, const tj::Value& args) {
     Handle fh;
     bool created = false;
     if (mode != "create") {
-        fh = Handle(CreateFileW(target.c_str(), GENERIC_WRITE, kShare, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        fh = Handle(CreateFileW(target.c_str(), GENERIC_WRITE, kShare, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | winpath::kAnonymous, nullptr));
         if (fh.ok()) {
             std::wstring f = final_path(fh.h);
             if (!within(f, t.root)) return ToolOut::error("path_not_allowed: " + t.display + " resolves outside the folder", "path_not_allowed");
-            if (is_dir_handle(fh.h)) return ToolOut::error(t.display + " is a folder");
+            BY_HANDLE_FILE_INFORMATION bi{};
+            if (!GetFileInformationByHandle(fh.h, &bi)) return ToolOut::error("cannot open " + t.display + " for writing");
+            if (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return ToolOut::error(t.display + " is a folder");
+            if (bi.nNumberOfLinks > 1)           // a hard link: the same file has another name, perhaps outside the folder
+                return ToolOut::error("path_not_allowed: " + t.display + " is the same file as another one (hard link), perhaps outside the folder: write a new file",
+                                      "path_not_allowed");
         } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
             return ToolOut::error("cannot open " + t.display + " for writing (error " + std::to_string(GetLastError()) + ")");
         }
     }
     if (!fh.ok()) {
-        fh = Handle(CreateFileW(target.c_str(), GENERIC_WRITE, kShare, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        fh = Handle(CreateFileW(target.c_str(), GENERIC_WRITE, kShare, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | winpath::kAnonymous, nullptr));
         if (!fh.ok()) {
             DWORD e = GetLastError();
             if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) return ToolOut::error(t.display + " exists: use mode \"overwrite\" or \"append\"");

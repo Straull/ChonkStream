@@ -104,6 +104,7 @@ struct SessionSaveOpts {
 struct SessionLoadOpts {
     bool verify_first = false;               // verify every CRC before touching a core (one more read pass)
     bool unbuffered = true;                  // read without the OS file cache (falls back to buffered if refused)
+    int vocab = 0;                           // > 0: refuse token ids outside 0..vocab-1 (a crafted file; the CRCs find damage)
 };
 
 struct SessionStats {

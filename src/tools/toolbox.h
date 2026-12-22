@@ -37,6 +37,7 @@ struct Check {
     std::string refuse, refuse_code;    // non-empty: the call ends at once as a tool error
     bool ask = false;
     std::string summary;                // what the user approves (full URL, path, script, server/tool/arguments)
+    size_t hidden = 0;                  // characters of the arguments that the summary leaves out (cut_summary)
     std::vector<std::string> warnings;  // shown on the approval card above the summary (sandbox and network notes)
     std::string host;                   // network: the host; "" otherwise
     std::string url;                    // web_fetch: the exact URL (its exfiltration signals are shown on the first card)
@@ -59,6 +60,10 @@ struct ToolDef {
     std::function<Check(const Settings&, const tj::Value& args)> check;   // empty: default rule of the risk
     std::function<ToolOut(const Settings&, const tj::Value& args, const CallCtx&)> run;
 };
+
+// The first n bytes of s, for a summary; what is left out is said at the end of the text and added to hidden, so that the
+// card shows the full arguments.
+std::string cut_summary(const std::string& s, size_t n, size_t& hidden);
 
 // Registers a tool (thread-safe; a later registration with the same name replaces the earlier one). The built-in
 // tools are registered on first use of any function below.

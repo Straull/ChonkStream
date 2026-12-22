@@ -1164,6 +1164,7 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
 .md h5 { font-size: 0.95em; }
 .md h6 { font-size: 0.9em; color: var(--mut); }
 .md > :first-child { margin-top: 0; }
+.md a[data-href] { cursor: pointer; }
 .md a { color: var(--acc); text-decoration: underline; text-underline-offset: 2px; }
 .md hr { border: 0; border-top: 1px solid var(--bd); margin: 12px 0; }
 .md li > ul, .md li > ol { margin: 2px 0 4px; }
@@ -1926,7 +1927,8 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
       <div id="apr-ut" hidden></div>
       <div class="msg-note bad" id="apr-warn" hidden></div>
       <pre class="apr-summary no-i18n" id="apr-summary"></pre>
-      <details><summary>Arguments as the model wrote them</summary><pre class="tool-args no-i18n" id="apr-args"></pre></details>
+      <div class="msg-note bad" id="apr-cut" hidden></div>
+      <details id="apr-full"><summary>Arguments as the model wrote them</summary><pre class="tool-args no-i18n" id="apr-args"></pre></details>
       <span class="hint-txt" id="apr-exp"></span>
     </div>
     <div class="modal-foot">
@@ -2725,11 +2727,25 @@ function safeHref(url) {
 }
 function mdLink(parent, href, textFn) {
   const a = el("a");
+  // an answer written after outside text was read may hide data in an address: the full address is shown first, and until
+  // then the link has no href, so that the browser cannot look up or preload its host
+  if (untrustedSources(state.activeConv).length) {
+    a.dataset.href = a.title = href;
+    a.tabIndex = 0;
+    a.setAttribute("role", "link");
+    a.onclick = a.onauxclick = a.onkeydown = e => {
+      if ((e.type === "auxclick" && e.button !== 1) || (e.type === "keydown" && e.key !== "Enter")) return;
+      e.preventDefault();
+      if (confirmOpen(href)) window.open(href, "_blank", "noopener,noreferrer");
+    };
+    textFn(a);
+    parent.appendChild(a);
+    return;
+  }
   a.href = href;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
-  // an answer written after outside text was read may hide data in an address: the full address is shown first
-  a.onclick = a.onauxclick = e => {
+  a.onclick = a.onauxclick = e => {                   // outside text may have come after the link was made
     if (e.type === "auxclick" && e.button !== 1) return;
     if (untrustedSources(state.activeConv).length && !confirmOpen(a.href)) e.preventDefault();
   };
@@ -4980,7 +4996,11 @@ function exportActive(fmt) {
     downloadText(slugOf(c) + ".json", JSON.stringify(Object.assign({ format: "chonkstream-chat", version: 1 }, c), null, 2), "application/json");
     return;
   }
-  const lines = ["# " + (c.title || "ChonkStream chat"), ""];
+  // after outside text, an image or an HTML tag in any message could make the program that opens the file contact a site
+  const guarded = untrustedSources(c).length > 0;
+  const safe = s => guarded ? String(s).replace(/!(?=\[)/g, "!\\").replace(/<(?=[a-z\/!?])/gi, "&lt;") : String(s);
+  const lines = ["# " + safe(c.title || "ChonkStream chat"), ""];
+  if (guarded) lines.push("_This conversation holds text from outside. Image links and HTML tags are disabled in this file, also inside code: `<` before a letter is written `&lt;`. The JSON export is exact._", "");
   for (const m of c.messages) {
     if (m.role === "tool") {              // outside text: a code block it cannot close, so that a viewer does not render it
       const body = String(m.content || ""), fence = "`".repeat(Math.max(3, ...Array.from(body.matchAll(/`+/g), x => x[0].length + 1)));
@@ -4988,9 +5008,9 @@ function exportActive(fmt) {
       continue;
     }
     lines.push("## " + (m.role === "user" ? "User" : "Assistant"));
-    if (m.attachments && m.attachments.length) lines.push("_Attachments: " + m.attachments.map(a => a.name).join(", ") + "_");
-    if (m.reasoning) lines.push("\n<details><summary>Reasoning</summary>\n\n" + m.reasoning + "\n\n</details>\n");
-    lines.push(m.content || "", "");
+    if (m.attachments && m.attachments.length) lines.push("_Attachments: " + safe(m.attachments.map(a => a.name).join(", ")) + "_");
+    if (m.reasoning) lines.push("\n<details><summary>Reasoning</summary>\n\n" + safe(m.reasoning) + "\n\n</details>\n");
+    lines.push(safe(m.content || ""), "");
   }
   downloadText(slugOf(c) + ".md", lines.join("\n"), "text/markdown");
 }
@@ -5022,8 +5042,13 @@ async function exportHtml() {
     root.appendChild(box);
   }
   root.querySelectorAll(".code-head button").forEach(b => b.remove());
+  root.querySelectorAll("a[data-href]").forEach(a => {
+    a.href = a.dataset.href;
+    a.rel = "noopener noreferrer";
+    for (const n of ["data-href", "title", "tabindex", "role"]) a.removeAttribute(n);
+  });
   const title = el("h1", "", c.title || "ChonkStream chat");
-  const html = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+  const html = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"x-dns-prefetch-control\" content=\"off\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
     "<title>" + el("t", "", c.title || "ChonkStream chat").innerHTML + "</title><style>" + EXPORT_CSS + "</style></head><body>" +
     title.outerHTML + root.innerHTML + "</body></html>\n";
   downloadText(slugOf(c) + ".html", html, "text/html");
@@ -5143,6 +5168,7 @@ const I18N = { fr: {
   "asks to use a tool or run a command": "demande d'utiliser un outil ou de lancer une commande", "asks to open a file or an address": "demande d'ouvrir un fichier ou une adresse",
   "imitates a marker of the chat format": "imite une balise du format de discussion", "Open": "Ouvrir",
   "Allow once": "Autoriser une fois", "Always allow": "Toujours autoriser", "Arguments as the model wrote them": "Arguments tels que le modèle les a écrits",
+  "This summary is cut. Read the full arguments below. Characters left out:": "Ce résumé est coupé. Lisez les arguments complets ci-dessous. Caractères non affichés :",
   "Tools, web access and MCP": "Outils, accès web et MCP", "Let the model use tools in this page": "Laisser le modèle utiliser des outils dans cette page",
   "Server settings (tools.json)": "Réglages du serveur (tools.json)", "Tools enabled on the server": "Outils activés sur le serveur",
   "Folders the tools may use": "Dossiers que les outils peuvent utiliser", "Add a folder": "Ajouter un dossier", "Web access": "Accès web",
@@ -6148,6 +6174,11 @@ function askApproval(j, call, signal, projectId) {
     $("apr-risk").textContent = j.risk || "";
     $("apr-summary").textContent = j.summary || "";
     $("apr-args").textContent = (call.function && call.function.arguments) || "";
+    // nothing is approved unseen: when the summary leaves something out, the full arguments are open
+    const hiddenChars = Number(j.summary_hidden) || 0;
+    $("apr-full").open = hiddenChars > 0;
+    $("apr-cut").hidden = !hiddenChars;
+    $("apr-cut").textContent = hiddenChars ? t("This summary is cut. Read the full arguments below. Characters left out:") + " " + fmtInt(hiddenChars) : "";
     $("apr-always").hidden = !j.can_always;
     $("apr-always").textContent = j.host ? "Always allow " + j.host + (projectId ? " in this project" : "") : "Always allow this tool";
     const strict = j.tier === "strict", ut = $("apr-ut");

@@ -231,6 +231,7 @@ struct Record {
     std::set<std::string> keys;                         // also of the items dropped from the list
     long long dropped = 0;
     unsigned long long used = 0;
+    bool unsaved = false;                               // its file could not be written: it stays in memory
 };
 constexpr size_t kMaxItems = 400;
 
@@ -272,7 +273,7 @@ Record& get(const std::string& conv) {
         if (m.size() >= 256) {                          // the least recently used one goes back to its file
             auto old = m.end();
             for (auto k = m.begin(); k != m.end(); ++k)
-                if (!k->first.empty() && (old == m.end() || k->second.used < old->second.used)) old = k;
+                if (!k->first.empty() && !k->second.unsaved && (old == m.end() || k->second.used < old->second.used)) old = k;
             if (old != m.end()) m.erase(old);
         }
         Record r;
@@ -306,7 +307,7 @@ Record& get(const std::string& conv) {
     it->second.used = ++g_clock;
     return it->second;
 }
-void save(const std::string& conv, const Record& r) {
+void save(const std::string& conv, Record& r) {
     if (conv.empty()) return;                            // calls without a conversation id: this process only
     std::string o = "{\"version\":1,\"conversation\":" + tj::quoted(conv) + ",\"dropped\":" + std::to_string(r.dropped) + ",\"sources\":[";
     for (size_t k = 0; k < r.items.size(); k++) {
@@ -319,7 +320,8 @@ void save(const std::string& conv, const Record& r) {
         o += "]}";
     }
     tools::make_dirs(tools::data_dir() + "\\tools\\untrusted");
-    if (!tools::atomic_write_file(file_of(conv), o + "]}\n"))
+    r.unsaved = !tools::atomic_write_file(file_of(conv), o + "]}\n");
+    if (r.unsaved)
         fprintf(stderr, "tools: the record of outside text could not be written; it is kept in memory\n");
 }
 

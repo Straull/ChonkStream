@@ -1639,6 +1639,7 @@ static AdvReq adv_make(std::mt19937_64& rng, int P, bool last, bool allow_bad) {
             payload = adv_chunked(body, rng, eol);
         }
         q.what += strf(" framing=%d", framing);
+        if (framing && (route == 3 || route == 4)) q.fatal = true;       // refused before its body is read: the connection closes
     } else {
         q.fatal = true;
         q.status = 400;
@@ -1669,6 +1670,7 @@ static AdvReq adv_make(std::mt19937_64& rng, int P, bool last, bool allow_bad) {
         case 21: version = "HTTP/1.0"; hs.push_back("Transfer-Encoding: chunked"); payload = "0\r\n\r\n" + smuggle; break;
         default: version = "HTTP/2.0"; q.status = 505; payload.clear(); break;
         }
+        if ((mal == 17 || mal == 18) && (route == 3 || route == 4)) q.alt = route == 3 ? 404 : 405;     // refused before the bad chunk is read
     }
     // the header fields in a random order (Host anywhere)
     std::shuffle(hs.begin(), hs.end(), rng);
@@ -1690,7 +1692,8 @@ static void test_adv_framing(Fixture& f) {
         int bad_at = with_bad ? (int)(rng() % n) : -1;
         std::vector<AdvReq> seq;
         for (int i = 0; i < n; i++) seq.push_back(adv_make(rng, P, i == n - 1, i == bad_at));
-        size_t expect = with_bad ? (size_t)bad_at + 1 : (size_t)n;
+        size_t expect = 1;
+        while (expect < (size_t)n && !seq[expect - 1].fatal) expect++;
         std::string raw;
         for (auto& q : seq) raw += q.raw;
         Cli c(P);
@@ -2680,6 +2683,28 @@ static void test_guard(const std::vector<std::string>& hooked) {
         CHECK(r.status == 403 && code(r, "invalid_token"), "token '%s': %d", t, r.status);
         r = send("POST", "/api/testhook", me, t);
         CHECK(r.status == 403 && code(r, "invalid_token"), "POST, token '%s': %d", t, r.status);
+    }
+    // refused from the head alone: the body that is announced never comes, and the answer does not wait for it
+    auto head_only = [&](int port, const std::string& path, const std::string& host, const std::string& extra, bool chunked) {
+        return roundtrip(port, "POST " + path + " HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: application/json\r\n" +
+                                   (chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: 1000000\r\n") + extra + "\r\n");
+    };
+    for (bool ch : {false, true}) {
+        Resp r = head_only(P, "/v1/chat/completions", "evil.example", "", ch);
+        CHECK(r.status == 403 && code(r, "host_not_allowed") && r.hdr("connection") == "close", "foreign Host with a body: %d", r.status);
+        r = head_only(P, "/v1/chat/completions", me, "Origin: http://evil.example\r\nExpect: 100-continue\r\n", ch);
+        CHECK(r.status == 403 && code(r, "foreign_origin"), "foreign origin with a body: %d", r.status);
+        r = head_only(P, "/api/testhook", me, "", ch);
+        CHECK(r.status == 403 && code(r, "invalid_token"), "no token with a body: %d", r.status);
+        r = head_only(P, "/v1/chat/completions", me, "", ch);
+        CHECK(r.status == 408, "control: an accepted request waits for its body: %d", r.status);
+    }
+    {
+        ApiOptions ko = test_options();
+        ko.api_key = "k";
+        Fixture kf(ko);
+        Resp r = head_only(kf.port, "/v1/chat/completions", "localhost", "", false);
+        CHECK(r.status == 401 && code(r, "invalid_api_key"), "no key with a body: %d", r.status);
     }
     CHECK(send("POST", "/api/testhook", me, tok, "text/plain").status == 415 && send("POST", "/v1/tokenize", me, "", "application/x-www-form-urlencoded").status == 415, "a form post");
     CHECK(guard::host_allowed("192.168.1.5:80", "0.0.0.0", {}) && guard::host_allowed("[fe80::1]", "::", {}) && !guard::host_allowed("192.168.1.5", "127.0.0.1", {}) &&

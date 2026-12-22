@@ -720,7 +720,7 @@ void register_tool(const ServerConf& conf, const PinnedTool& t, const std::strin
         tools::Check c;
         c.ask = true;
         c.can_always = false;         // its description, text of the server, is in the conversation: no rule is made from it
-        c.summary = "Call the tool \"" + net::clean_source(tool) + "\" of the MCP server \"" + srv + "\" with these arguments:\n" + short_text(a.dump(), 4000);
+        c.summary = "Call the tool \"" + net::clean_source(tool) + "\" of the MCP server \"" + srv + "\" with these arguments:\n" + tools::cut_summary(a.dump(), 4000, c.hidden);
         c.warnings = warn;
         c.sends_out = out;
         return c;

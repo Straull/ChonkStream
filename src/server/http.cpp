@@ -376,7 +376,15 @@ bool Conn::read_request(Request& rq) {
         return false;
     }
     // ---- body
-    if (has_cl || chunked) {
+    if (chunked || length > 0) {
+        if (m_->self->gate_) {
+            Exchange gx(this, rq.method == "HEAD", false, rq.minor == 0);
+            if (!m_->self->gate_(rq, gx)) {
+                if (!gx.responded()) gx.respond(403, "application/json", error_json(403, "refused"));
+                close_ = true;               // the caller drains the rest for a moment, so that the client can read the answer
+                return false;
+            }
+        }
         const std::string* ex = rq.header("expect");
         if (ex && iequals(*ex, "100-continue") && rq.minor >= 1 && pos_ >= in_.size() && (chunked || length > 0)) {
             static const char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -588,7 +596,7 @@ bool Exchange::wait_gone(int ms) { return c_->probe_gone(ms < 0 ? 0 : ms); }
 bool Exchange::stopping() const { return c_->stopping(); }
 
 // ------------------------------------------------------------------------------------------------ server
-Server::Server(const Options& opt, Handler h) : opt_(opt), handler_(std::move(h)), m_(new Impl) { m_->self = this; }
+Server::Server(const Options& opt, Handler h, Gate g) : opt_(opt), handler_(std::move(h)), gate_(std::move(g)), m_(new Impl) { m_->self = this; }
 
 Server::~Server() { stop(); }
 

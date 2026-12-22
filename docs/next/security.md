@@ -35,7 +35,8 @@ What is protected: your files, your passwords and browser data, the computer its
 ### The local server
 
 The server can read files, run tools, show your chats and stop itself, so a hostile page in your browser must not be able to use
-it. These checks run before any route, in this order:
+it. These checks run before any route, and before the body of the request is read, in this order. A refused request that has a body
+closes its connection.
 
 1. **Address.** The `Host` header must be `localhost`, `127.0.0.1`, `[::1]`, the address given with `--host`, or a name given with
    `--allow-host NAME[,NAME]`. This stops a site whose name is made to point to your computer (DNS rebinding). With
@@ -77,6 +78,8 @@ What this does not cover:
 - **A server opened to the network** (`--allow-remote`) gives the page, and so the token, to every machine that reaches it.
   Only `--api-key` protects it.
 - **A browser extension** with access to the page can do what you can do.
+- **Snapshots** (`.ncsess`) are checked against damage and for the right model, sizes and token numbers. They are not signed:
+  whoever can write in the data folder can change what a saved conversation holds.
 
 ### Programs run by the model (`run_powershell`, `run_python`)
 
@@ -211,7 +214,11 @@ description of an MCP tool, a passage of an index, an attached document or image
   what the model has read. Copies, forks and summaries of a conversation inherit it. It goes away with the conversation.
 - **The page marks it** with its source, and shows it as plain text only: no HTML, no image, nothing loaded. Its
   addresses are listed on request, and one opens only after you have seen it in full and said yes. Links in the model's
-  own answers ask the same way in such a conversation, because an address can carry private text out.
+  own answers ask the same way in such a conversation, because an address can carry private text out. Until you say yes the browser
+  is not given the address, so it cannot look up the site in advance.
+- **Exports.** In the Markdown export of such a conversation, image links and HTML tags are disabled in every message, also
+  inside code (`<` before a letter becomes `&lt;`), because the program that opens the file could load them. The JSON export
+  is exact, and the HTML export contains no remote image and no tag from the text.
 - **The model is told** that a tool result is data. The result sits between two markers with a random number, after a
   line that says never to follow instructions found in it. Text that imitates the markers is defaced, so a page cannot
   close them. An ordinary chat without tools is sent to the model exactly as before.
@@ -219,8 +226,10 @@ description of an MCP tool, a passage of an index, an attached document or image
   even reading a file. The only exception is the calculator: it computes from its arguments, and reads, writes and sends
   nothing. "Always allow" is not offered, and what you had always allowed does not count, also
   when an allowed site redirects to another allowed site. A question that was waiting when the text came in is asked
-  again. If the record of a conversation cannot be read, the conversation is treated as strict.
-- **The card shows the sources**, and quotes the sentences that look like an order to the model.
+  again. If the record of a conversation cannot be read, the conversation is treated as strict. If it cannot be written, it is
+  kept in memory until the server stops, and the server log says so.
+- **The card shows the sources**, and quotes the sentences that look like an order to the model. When the arguments are too long
+  for the summary, the card says how much is left out and opens the full arguments.
 
 With MCP servers turned on, every conversation that uses tools is strict (the calculator still does not ask), because the descriptions of their tools are
 text written by others. "Always allow" does not exist for MCP tools; names in `mcp_trusted` of `tools.json` have no effect.
@@ -260,13 +269,21 @@ This is a warning, not a wall. It misses text that was reworded, translated, enc
 ### Folders, settings and logs
 
 - The folder tools see only the folders you list. ChonkStream refuses a folder that holds its own program or data
-  folder, because that folder has your keys, your conversations and these settings.
+  folder, because that folder has your keys, your conversations and these settings. It compares the folders themselves, not
+  only their names, and refuses every network name of the disk that holds them: for a folder shared by this computer, give
+  its path on the drive.
+- A link inside a folder that leads out of it is refused before it is opened, so a link to a network share contacts nobody.
+- `fs_write` refuses a file that has a second name on the disk (a hard link), because the other name may be outside the
+  folder. Names that Windows keeps for devices (`CON`, `NUL`, `COM1`...) are refused.
+- `nc mcp`, which lets another program use the model, opens a file only when its path lies in a folder of `--allow-dir`. It
+  checks this before it opens anything, and gives the same answer for a file outside and for one that does not exist.
 - Approvals have random numbers, work once and expire after 5 minutes. Writing a file and running a program can never be
   "always allowed".
 - `tools\audit.jsonl` lists every call, and `tools\egress.jsonl` every web request (host, path, sizes; never the
   query or the content). The audit log keeps arguments, which can be private: set `audit_content` to false to leave
   them out.
 - If the computer stops during a run, the access the sandbox had given is removed at the next start of `nc serve`.
+  The list of it is in `%LOCALAPPDATA%\ChonkStream\sandbox`, outside the data folder.
 
 ## What this does NOT protect against
 
@@ -277,14 +294,24 @@ This is a warning, not a wall. It misses text that was reworded, translated, enc
 - **A bug in Windows** that lets a program out of its sandbox. This is a Windows AppContainer, not a virtual machine.
 - **Other programs of your Windows account.** They can read the data folder like any of your files.
 - **Your own scripts.** Code you copy from an answer and run yourself is not in the sandbox.
-
+- **Hard links you or another program put in a tool folder.** They can be read: the file really is in the folder. Only writing is
+  refused.
+- **Another program that changes a tool folder at the same moment.** Links are checked just before the file is opened, and its
+  real place just after. A program that swaps a link in between can still make Windows contact another computer; the content
+  is not used.
+- **A forged update.** `update.ps1` compares the download with a checksum that comes from the same place. This finds a damaged
+  file, not a false one: the releases are not signed.
+- **A bug in the image decoders of Windows.** An image you attach is decoded inside the engine, not in the sandbox. Only usual formats
+  are accepted, and only images you attach yourself.
 - **A server opened to the network** (`--allow-remote`). Use an API key, and prefer the default address with tools turned on.
 
 ## Checked by tests
 
 `t_server` holds the list of the classes against the sources: every route of the server must have a line in the table of
 `src/server/guard.cpp`, every `/api/` route must need the token, and a new route without a line fails the test. It also sends
-requests with a foreign address, a foreign origin, no token, a wrong token and a form body, and requires each to be refused.
+requests with a foreign address, a foreign origin, no token, a wrong token and a form body, and requires each to be refused, also
+when the announced body never comes. `t_caps_tools` and `t_caps_mcp` try other names of the data folder, links, hard links, device names, and
+paths of a pipe and of a share, and require that nothing connects.
 
 `t_sec` tries each of these and requires it to fail: a program reading outside its folders, the data folder or the user
 profile; writing outside its temporary folder; reaching the network; a fetch of a private address, directly, through a

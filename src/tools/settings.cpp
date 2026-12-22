@@ -5,11 +5,14 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <mutex>
+
+#include "../common/winpath.h"
 
 namespace nc::tools {
 
@@ -159,29 +162,22 @@ bool valid_project_id(const std::string& p) {
     return true;
 }
 
-// the real location of an existing folder, lower case, ending with one backslash ("" when it cannot be opened)
-static std::wstring real_dir(const std::string& p) {
-    HANDLE h = CreateFileW(widen(p).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return L"";
-    wchar_t b[32768];
-    DWORD n = GetFinalPathNameByHandleW(h, b, 32768, FILE_NAME_NORMALIZED);
-    CloseHandle(h);
-    if (!n || n >= 32768) return L"";
-    std::wstring s(b, n);
-    CharLowerBuffW(s.data(), (DWORD)s.size());
-    if (s.back() != L'\\') s += L'\\';
-    return s;
-}
 // A tool folder must not hold the engine's own files: the data folder has the keys of mcp.json, the conversations and
-// the tool settings themselves; the program folder has the programs the engine starts.
+// the tool settings themselves; the program folder has the programs the engine starts. The folders are compared, not only
+// their names: //localhost/C$, a second mount point or a subst drive are other names of the same folder.
 static bool holds_engine_files(const std::string& path) {
-    std::wstring f = real_dir(path), d = real_dir(data_dir());
+    const std::wstring f = widen(path), d = widen(data_dir());
     wchar_t b[32768];
-    std::string exe = narrow(std::wstring(b, GetModuleFileNameW(nullptr, b, 32768)));
-    std::wstring e = real_dir(exe.substr(0, exe.find_last_of('\\')));
-    if (f.empty()) return false;       // it does not exist: refused by the caller
-    if (!d.empty() && (d.compare(0, f.size(), f) == 0 || f.compare(0, d.size(), d) == 0)) return true;
-    return !e.empty() && e.compare(0, f.size(), f) == 0;
+    std::wstring e(b, GetModuleFileNameW(nullptr, b, 32768));
+    e.resize(std::min(e.find_last_of(L'\\'), e.size()));
+    const std::wstring ff = winpath::final_folder(f), df = winpath::final_folder(d), ef = winpath::final_folder(e);
+    if (ff.empty()) return false;       // it does not exist: refused by the caller
+    if (winpath::within(df, ff) || winpath::within(ff, df) || winpath::within(ef, ff)) return true;
+    const winpath::FileId fi = winpath::file_id(f), di = winpath::file_id(d), ei = winpath::file_id(e);
+    if (winpath::same_or_inside(winpath::chain(d), fi) || winpath::same_or_inside(winpath::chain(e), fi) || winpath::same_or_inside(winpath::chain(f), di)) return true;
+    // a share of the very disk that holds those files: the folders above its root cannot be seen, so it is never accepted
+    auto network = [](const std::wstring& p) { return p.compare(0, 8, L"\\\\?\\UNC\\") == 0; };
+    return network(ff) && fi.ok && ((!network(df) && di.ok && di.volume == fi.volume) || (!network(ef) && ei.ok && ei.volume == fi.volume));
 }
 
 bool settings_from_json(const tj::Value& j, Settings& out, std::string& err, bool check_folders) {
@@ -227,7 +223,7 @@ bool settings_from_json(const tj::Value& j, Settings& out, std::string& err, boo
             abs = abs || (fo.path.size() > 2 && fo.path[0] == '/' && fo.path[1] == '/');
             if (!abs) { err = "folder path must be absolute: " + fo.path; return false; }
             if (check_folders && !is_directory(fo.path)) { err = "folder does not exist: " + fo.path; return false; }
-            if (check_folders && holds_engine_files(fo.path)) { err = "this folder holds the program or its data folder, which the tools never open; choose a smaller folder: " + fo.path; return false; }
+            if (check_folders && holds_engine_files(fo.path)) { err = "this folder holds the program or its data folder, which the tools never open; choose a smaller folder (for a share of this computer, give its path on the drive): " + fo.path; return false; }
             if (!want_bool(x, "write", fo.write, "folders[].")) return false;
             s.folders.push_back(std::move(fo));
         }

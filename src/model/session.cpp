@@ -587,7 +587,7 @@ bool session_peek(const std::string& path, SessionInfo* info, std::string* err) 
 
 // Streams the pieces; `apply` == false only verifies the CRCs.
 static bool stream_pieces(HANDLE f, bool unbuf, const Hdr& h, const Plan& plan, bool apply, const std::vector<gpu::GdpCore*>& gdp,
-                          const std::vector<gpu::AttCore*>& att, SessionMeta* m, std::string* msg) {
+                          const std::vector<gpu::AttCore*>& att, SessionMeta* m, int vocab, std::string* msg) {
     std::vector<Pipe::Rec> recs;
     recs.reserve(plan.pieces.size());
     for (const Piece& q : plan.pieces) recs.push_back({q.file_off, q.bytes + 4});
@@ -610,6 +610,12 @@ static bool stream_pieces(HANDLE f, bool unbuf, const Hdr& h, const Plan& plan, 
             return false;
         }
         serial++;
+        if (q.kind == 0 && vocab > 0)                // the first pieces: before any core is touched
+            for (size_t i = 0; i + 4 <= (size_t)q.bytes; i += 4) {
+                i32 t;
+                memcpy(&t, b + i, 4);
+                if (t < 0 || t >= vocab) { *msg = strf("token id %d is not in the vocabulary (%d)", t, vocab); return false; }
+            }
         if (apply) {
             switch (q.kind) {
             case 0: memcpy((u8*)m->tokens.data() + q.off, b, (size_t)q.bytes); break;
@@ -658,6 +664,7 @@ bool session_load(const std::string& path, u64 identity, const std::vector<gpu::
     for (size_t i = 0; i < att.size(); i++)
         if (gpu::attn_max_ctx(att[i]) < h.a_rows[i])
             return bad(strf("context of %d tokens, attention core %zu holds at most %d (raise max_ctx)", h.a_rows[i], i, gpu::attn_max_ctx(att[i])));
+    if (opts.vocab > 0 && (h.pending < -1 || h.pending >= opts.vocab)) return bad(strf("the pending token %d is not in the vocabulary (%d)", h.pending, opts.vocab));
     SessionMeta m;
     m.pos = h.pos;
     m.pending = h.pending;
@@ -684,13 +691,13 @@ bool session_load(const std::string& path, u64 identity, const std::vector<gpu::
     double sec_verify = 0;
     if (opts.verify_first) {
         Timer tv;
-        if (!stream_pieces(src, unbuf, h, plan, false, gdp, att, &m, &e)) return bad(e);
+        if (!stream_pieces(src, unbuf, h, plan, false, gdp, att, &m, opts.vocab, &e)) return bad(e);
         sec_verify = tv.sec();
     }
     // from here on the cores change; nothing queued on any stream may still read or write them
     if (gpu::is_init()) gpu::sync();
     for (gpu::AttCore* a : att) gpu::attn_reset(a);
-    const bool ok = stream_pieces(src, unbuf, h, plan, true, gdp, att, &m, &e);     // attn_reset left attn_len = 0 for cores without rows
+    const bool ok = stream_pieces(src, unbuf, h, plan, true, gdp, att, &m, opts.vocab, &e);     // attn_reset left attn_len = 0 for cores without rows
     if (!ok) {
         for (gpu::GdpCore* g : gdp) gpu::gdp_reset(g);
         for (gpu::AttCore* a : att) gpu::attn_reset(a);

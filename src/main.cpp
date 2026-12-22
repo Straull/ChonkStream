@@ -1887,6 +1887,7 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
     const int handovers0 = s.eng->kv_stats().handovers;
     SessionLoadOpts lo;
     lo.verify_first = verify;
+    lo.vocab = s.ck.cfg.vocab;
     if (kept) *kept = false;
     if (!session_load(path, id, s.eng->gdp_cores(), s.eng->attn_cores(), &m, err, lo, st)) {
         // untouched attention cores still hold pos0 rows each; a failed filling pass leaves them empty (session.h)

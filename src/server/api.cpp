@@ -737,6 +737,7 @@ struct ApiServer::Impl {
     }
 
     void log(const std::string& s) { if (opt.log) opt.log(s); }
+    bool admit(const http::Request& rq, http::Exchange& ex, const hooks::Route*& hook);
     void handle(http::Request& rq, http::Exchange& ex);
     void send_error(http::Exchange& ex, int status, const std::string& msg, const std::string& param = "",
                     const std::string& code = "", std::vector<http::Header> extra = {}) {
@@ -789,22 +790,26 @@ static bool prefix_match(const std::string& path, const std::string& prefix) {
            (path.size() == prefix.size() || path[prefix.size()] == '/');
 }
 
-void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
+// The checks of guard.h, before any route: from the head of the request alone, so that the HTTP layer also runs them before it
+// reads a body. false: refused, answered here. hook: the hook route of the path, if it is one.
+bool ApiServer::Impl::admit(const http::Request& rq, http::Exchange& ex, const hooks::Route*& hook) {
     const std::string& path = rq.path;
     const guard::RouteRule* rule = guard::find_route(path);
-    // ---- the checks of guard.h, before any route. A request without Host (HTTP/1.0) does not come from a browser.
+    auto refuse = [&](int status, const std::string& msg, const char* code, std::vector<http::Header> extra = {}) {
+        send_error(ex, status, msg, "", code, std::move(extra));
+        return false;
+    };
+    // a request without Host (HTTP/1.0) does not come from a browser
     if (opt.check_host) {
         const std::string* h = rq.header("host");
         if (h && !guard::host_allowed(*h, opt.http.bind, opt.allow_hosts))
-            return send_error(ex, 403, "the Host header must name this machine (localhost), or a name given with --allow-host", "", "host_not_allowed");
+            return refuse(403, "the Host header must name this machine (localhost), or a name given with --allow-host", "host_not_allowed");
     }
     const bool page = rule && rule->access == guard::Access::Page;
     if (page ? !guard::page_request_ok(rq) : guard::foreign_origin(rq))
-        return send_error(ex, 403, "requests from a web page of another origin are refused", "", "foreign_origin");
+        return refuse(403, "requests from a web page of another origin are refused", "foreign_origin");
     const bool get = rq.method == "GET" || rq.method == "HEAD";
-    const bool ready = is_ready();
     std::string allow;
-    const hooks::Route* hook = nullptr;
     if (!rule || rule->part == guard::Part::Hook) {
         if (starts_with(path, "/api/"))
             for (const hooks::Route& rt : hooks::routes())
@@ -812,13 +817,13 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
         if (hook) allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";       // the hook checks its own methods (405)
         else if (path == "*" && rq.method == "OPTIONS") allow = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
     } else if (!(page && !opt.serve_page) && !(rule->part == guard::Part::Workspace && !store)) allow = rule->methods;
-    if (allow.empty()) return send_error(ex, 404, "unknown route " + api_utf8_sanitize(path.substr(0, 200)), "", "not_found");
-    if (rq.method == "OPTIONS") { ex.respond(204, "", "", {{"Allow", allow}}); return; }
+    if (allow.empty()) return refuse(404, "unknown route " + api_utf8_sanitize(path.substr(0, 200)), "not_found");
+    if (rq.method == "OPTIONS") { ex.respond(204, "", "", {{"Allow", allow}}); return false; }
     bool ok_method = (allow.find("GET") != std::string::npos && get) ||
                      (allow.find("POST") != std::string::npos && rq.method == "POST") ||
                      (allow.find("PUT") != std::string::npos && rq.method == "PUT") ||
                      (allow.find("DELETE") != std::string::npos && rq.method == "DELETE");
-    if (!ok_method) return send_error(ex, 405, "method " + rq.method + " not allowed on " + path, "", "method_not_allowed", {{"Allow", allow}});
+    if (!ok_method) return refuse(405, "method " + rq.method + " not allowed on " + path, "method_not_allowed", {{"Allow", allow}});
     const guard::Access access = rule ? rule->access : guard::Access::Private;       // a hook without a line in the table
     if (access != guard::Access::Page && access != guard::Access::Status && !opt.api_key.empty()) {
         const std::string* a = rq.header("authorization");
@@ -828,15 +833,24 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
             while (!k.empty() && k.front() == ' ') k.erase(0, 1);
             ok = guard::equal_secret(k, opt.api_key);
         }
-        if (!ok) return send_error(ex, 401, "missing or invalid API key (Authorization: Bearer <key>)", "", "invalid_api_key",
-                                   {{"WWW-Authenticate", "Bearer"}});
+        if (!ok) return refuse(401, "missing or invalid API key (Authorization: Bearer <key>)", "invalid_api_key", {{"WWW-Authenticate", "Bearer"}});
     }
     if (access == guard::Access::Private) {
         const std::string* t = rq.header("x-nc-token");
         if (!t || !guard::equal_secret(*t, token))
-            return send_error(ex, 403, "this route needs the X-NC-Token of the running server: reload the chat page; a script finds it in "
-                                       "run\\server-<port>.json of the data folder", "", "invalid_token");
+            return refuse(403, "this route needs the X-NC-Token of the running server: reload the chat page; a script finds it in "
+                               "run\\server-<port>.json of the data folder", "invalid_token");
     }
+    return true;
+}
+
+void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
+    const hooks::Route* hook = nullptr;
+    if (!admit(rq, ex, hook)) return;
+    const std::string& path = rq.path;
+    const guard::RouteRule* rule = guard::find_route(path);
+    const guard::Access access = rule ? rule->access : guard::Access::Private;
+    const bool page = access == guard::Access::Page, get = rq.method == "GET" || rq.method == "HEAD", ready = is_ready();
     if (page) {
         const std::string nonce = guard::random_secret(16);
         ex.respond(200, "text/html; charset=utf-8",
@@ -2042,10 +2056,11 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
     // every running or queued chat request holds an I/O thread while it waits: keep 3 more for /health, 503s, etc.
     http::Options ho = opt.http;
     // on every answer: no type guessing, no use by pages of another origin, nothing in it runs or is framed
-    ho.headers = {{"X-Content-Type-Options", "nosniff"}, {"X-Frame-Options", "DENY"}, {"Referrer-Policy", "no-referrer"},
+    ho.headers = {{"X-Content-Type-Options", "nosniff"}, {"X-Frame-Options", "DENY"}, {"Referrer-Policy", "no-referrer"}, {"X-DNS-Prefetch-Control", "off"},
                   {"Cross-Origin-Resource-Policy", "same-origin"}, {"Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"}};
     ho.io_threads = std::max(ho.io_threads, std::max(opt.max_queue, 0) + 4);
-    m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) { m_->handle(rq, ex); }));
+    m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) { m_->handle(rq, ex); },
+                                  [this](const http::Request& rq, http::Exchange& ex) { const hooks::Route* hook = nullptr; return m_->admit(rq, ex, hook); }));
 }
 
 ApiServer::~ApiServer() {

@@ -41,6 +41,8 @@
 #include <thread>
 #include <vector>
 
+#include "common/winpath.h"
+
 #define NC_SANDBOX_VERSION "1.2.0-sandbox.1"
 
 // ------------------------------------------------------------------------------------------------ small helpers
@@ -464,15 +466,23 @@ static Policy make_policy(const std::vector<std::wstring>& allow_in, const std::
     }
     return P;
 }
-// "" if the (final) folder may be granted, else the reason
+// "" if the (final) folder may be granted, else the reason. Forbidden places are compared by name and by identity (volume
+// and file index): a drive mounted twice gives one folder two final paths. The allow list is compared by name only.
 static std::string check_grant(const Policy& P, const std::wstring& f) {
     if (f.size() <= 3) return "drive_root";
+    const nc::winpath::FileId fid = nc::winpath::file_id(f);
+    const std::vector<nc::winpath::FileId> above = nc::winpath::chain(f);
+    auto is_inside = [&](const std::wstring& child, const std::wstring& parent) {
+        if (::is_inside(child, parent)) return true;
+        if (child == f) return nc::winpath::same_or_inside(above, nc::winpath::file_id(parent));
+        return nc::winpath::same_or_inside(nc::winpath::chain(child), fid);
+    };
     for (auto& [p, name] : P.no_contain) if (is_inside(p, f)) return "contains_" + name;
     for (auto& [p, name] : P.no_inside) if (is_inside(f, p)) return "inside_" + name;
     if (!P.appdata.empty() && is_inside(f, P.appdata) && !is_inside(f, P.interp1) && !is_inside(f, P.interp2)) return "inside_appdata";
     for (auto& c : P.creds) if (is_inside(f, c) || is_inside(c, f)) return "credentials_folder";
     bool allowed = false;
-    for (auto& a : P.allow) if (is_inside(f, a)) allowed = true;
+    for (auto& a : P.allow) if (::is_inside(f, a)) allowed = true;
     if (!allowed) return "outside_allow_list";
     return "";
 }

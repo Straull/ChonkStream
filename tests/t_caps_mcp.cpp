@@ -425,6 +425,27 @@ int main(int argc, char** argv) {
         CHECK(text(r) == "echo[high,1024]:<file path=\"allowed/a.txt\">\nhello file\n</file>\n\nOne line.", "%s", r.dump().c_str());
         r = tcall(o, "summarize_file", "{\"path\":" + tj::quoted(allowed + "\\link\\secret.txt") + "}");
         CHECK(is_err(r) && text(r).find("path_not_allowed") != std::string::npos, "junction: %s", r.dump().c_str());
+        {   // a path outside is refused before it is opened: nothing connects, and the answer does not tell what exists
+            const std::string pipe = "\\\\.\\pipe\\nc_t_caps_mcp_" + std::to_string(GetCurrentProcessId());
+            HANDLE ph = CreateNamedPipeA(pipe.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_NOWAIT, 1, 64, 64, 0, nullptr);
+            CHECK(ph != INVALID_HANDLE_VALUE, "test pipe: %lu", GetLastError());
+            for (const std::string& p : {pipe, "\\\\localhost\\pipe" + pipe.substr(8), "\\\\?\\pipe" + pipe.substr(8), "//./pipe" + pipe.substr(8)}) {
+                r = tcall(o, "count_tokens", "{\"path\":" + tj::quoted(p) + "}");
+                ConnectNamedPipe(ph, nullptr);
+                CHECK(GetLastError() == ERROR_PIPE_LISTENING, "%s was opened", p.c_str());
+                CHECK(is_err(r) && text(r).find("path_not_allowed") != std::string::npos, "%s: %s", p.c_str(), r.dump().c_str());
+            }
+            HANDLE c = CreateFileA(pipe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            CHECK(!ConnectNamedPipe(ph, nullptr) && GetLastError() == ERROR_PIPE_CONNECTED, "control: the pipe sees a client");
+            if (c != INVALID_HANDLE_VALUE) CloseHandle(c);
+            CloseHandle(ph);
+            auto same = [&](const std::string& p) {
+                std::string t = text(tcall(o, "count_tokens", "{\"path\":" + tj::quoted(p) + "}"));
+                size_t k = t.find(p);
+                return k == std::string::npos ? t : t.replace(k, p.size(), "PATH");
+            };
+            CHECK(same(outside + "\\secret.txt") == same(outside + "\\missing.txt"), "a file that exists outside: %s", same(outside + "\\secret.txt").c_str());
+        }
         r = tcall(o, "count_tokens", "{\"path\":" + tj::quoted(allowed + "\\a.txt") + "}");
         CHECK(!is_err(r) && text(r) == "11 tokens", "%s", r.dump().c_str());
         g_loading = true;
