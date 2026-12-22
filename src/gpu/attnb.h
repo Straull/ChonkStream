@@ -57,6 +57,10 @@ struct AttbOpts {
     // search, so the selected positions are the same for any value. One synchronisation per call.
     int fused_from = 0;
     int fused_stride = 0;             // sampling stride (0 = by context); speed only
+    // Smallest context at which the fused search starts with an integer pre-filter (0 = default, -1 = never; FP8 caches): an
+    // upper bound of every score from 8-bit dot products discards most positions, the exact scores are computed for the
+    // others only (attnb.cpp, ab_coarse, with the proof of the bound). Same lists for any value.
+    int coarse_from = 0;
 };
 
 // qkv [M][qkv_cols], ikw [M][ikw_cols], iq [M][iq_cols] (may be 0 if pos0 + M <= idx_topk), o [M][out_cols] (must not
@@ -73,8 +77,8 @@ void attnb_release_scratch();     // frees the scratch of every shape (waits for
 // Profiling (benchmarks): while set, attn_prefill records GPU timing events around its phases, synchronises at its end
 // and adds the elapsed milliseconds. ms: 0 append, 1 indexer scores (+ query quantisation), 2 selection
 // (+ the sampled threshold of the fused search), 3 attention. fused_rows / redone_rows: rows of the fused search, and those
-// of them searched again the plain way.
-struct AttbProfile { double ms[4] = {0, 0, 0, 0}; long long launches = 0, passes = 0, calls = 0, fused_rows = 0, redone_rows = 0; };
+// of them searched again the plain way. coarse_rows: rows of the integer pre-filter, long_rows: those it kept too much for.
+struct AttbProfile { double ms[4] = {0, 0, 0, 0}; long long launches = 0, passes = 0, calls = 0, fused_rows = 0, redone_rows = 0, coarse_rows = 0, long_rows = 0; };
 void attnb_set_profile(AttbProfile*);
 
 // Test seam: while dst != 0, every sparse pass copies its index lists to dst + row * idx_topk int32 (row = batch row of
