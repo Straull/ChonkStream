@@ -27,6 +27,7 @@
 #include "server/api.h"
 #include "server/guard.h"
 #include "server/hooks.h"
+#include "server/internals.h"
 #include "server/reqlog.h"
 #include "server/sessions.h"
 #include "model/sampler.h"
@@ -196,6 +197,15 @@ struct Mock : Generator {
             s.logprob(0, c);
             s.content("\xA9");
             us.completion_tokens = 3;
+            s.finish(FinishReason::Stop, us);
+        } else if (starts("internals")) {       // as the engine generator: the header, then a record before each token's text
+            if (r.internals.any() && !r.internals.file) {
+                s.internals("{\"header\":{\"version\":1}}");
+                s.internals("{\"index\":0,\"token_id\":7,\"record\":\"AAAA\"}");
+            }
+            s.content("x");
+            if (r.internals.any()) us.internals_json = "{\"records\":1}";
+            us.completion_tokens = 1;
             s.finish(FinishReason::Stop, us);
         } else if (starts("utf8split")) {
             for (const char* piece : {"a\xC3", "\xA9" "b", "\xE2\x82", "\xAC", "\xF0\x9F", "\x98", "\x80", "z"}) s.content(piece);
@@ -2936,6 +2946,69 @@ static void test_night_sessions() {
     CHECK(r.status == 200 && r.body.find("progress") == std::string::npos, "no progress by default");
 }
 
+// the internals API: the request field, the stream events, the record format, the files and their routes
+static void test_internals() {
+    printf("[1.2] internals\n");
+    using namespace nc::internals;
+    char tmp[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    const std::string dir = std::string(tmp) + "nc_internals_" + std::to_string(GetCurrentProcessId());
+    Store st;
+    st.open(dir, 3u << 20);
+    hooks::add_route("/api/internals", [&st](const hooks::HttpCall& c, hooks::HttpReply& r) { return st.route(c, r); });
+    {
+        Fixture f(test_options());
+        const int P = f.port;
+        auto post = [&](bool stream, const std::string& in) { return roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("internals", stream, 5, in.empty() ? in : ",\"internals\":" + in))); };
+        Resp r = post(true, "");
+        CHECK(r.status == 200 && r.body.find("internals\"") == std::string::npos, "off by default: %s", r.body.c_str());
+        r = post(true, "{\"experts\":true,\"top_logits\":3}");
+        const size_t a = r.body.find("\"choices\":[],\"internals\":{\"header\""), b = r.body.find("\"internals\":{\"index\":0,\"token_id\":7"), c = r.body.find("\"content\":\"x\""),
+                     d = r.body.find("\"internals\":{\"records\":1}");
+        CHECK(r.status == 200 && a != std::string::npos && a < b && b < c && c < d && d != std::string::npos, "stream: %s", r.body.c_str());
+        r = post(false, "{\"attention\":true}");
+        CHECK(r.status == 200 && r.body.find("\"internals\":{\"records\":1}") != std::string::npos && f.mock.last.internals.file && f.mock.last.internals.attention, "json: %s", r.body.c_str());
+        for (const char* bad : {"true", "{}", "{\"experts\":1}", "{\"experts\":true,\"x\":1}", "{\"top_logits\":101}", "{\"experts\":true,\"output\":\"stream\"}"})
+            CHECK(post(false, bad).status == 400, "refused: %s", bad);
+        // ---- a recording
+        Shape s;
+        s.moe_blocks = {1, 3}; s.attn_blocks = {2}; s.top_k = 3; s.n_experts = 8; s.attn_topk = 4; s.dim = 2; s.vocab = 10; s.n_top = 1;
+        s.parts = EXPERTS | ATTENTION | HIDDEN | TOP_LOGITS;
+        const u16 ex[6] = {1, 2, 3, 4, 5, 6}; const f32 w[6] = {1, 2, 3, 4, 5, 6}; const u8 ti[6] = {0, 1, 2, 0, 1, 2};
+        const int at[4] = {0, 5, 6, 9}, top = 7; const f32 h[2] = {0.5f, -1}, tv = 3.5f;
+        Token t;
+        t.index = 1; t.position = 9; t.input_id = 4; t.token_id = 7; t.forced = true; t.expert = ex; t.weight = w; t.tier = ti; t.n_attended = 4; t.attended = at;
+        t.hidden = h; t.top_id = &top; t.top_logit = &tv;
+        const std::string rec = encode(s, t);
+        u32 hd[8];
+        memcpy(hd, rec.data(), 32);
+        CHECK(rec.size() == s.max_record_bytes() && rec.size() == 32 + 44 + 16 + 8 + 8 && hd[0] == rec.size() && hd[5] == 31 && hd[6] == 4 && hd[7] == 1 && !memcmp(rec.data() + 76, at, 16), "record (%zu bytes)", rec.size());
+        CHECK(base64("ab") == "YWI=" && base64("abc") == "YWJj" && base64("a") == "YQ==", "base64");
+        int code = 0;
+        std::string msg;
+        auto wr = st.create("chatcmpl-0a", code, msg);
+        CHECK(wr != nullptr, "create: %s", msg.c_str());
+        if (wr) {
+            wr->header(header_json(s, "chatcmpl-0a", 5, "m", ""));
+            CHECK(wr->append(rec) && !wr->append(std::string(4u << 20, 'x')) && !wr->append(rec), "the quota stops a recording");
+            CHECK(wr->finish(), "finish");
+        }
+        CHECK(!st.create("..\\x", code, msg) && !st.create("chatcmpl-a/b", code, msg), "names");
+        { auto gone = st.create("chatcmpl-0b", code, msg); gone->append(rec); }       // cancelled
+        Json j;
+        r = roundtrip(P, req(P, "GET", "/api/internals"));
+        CHECK(r.status == 200 && parse_json(r.body, j) && j.at("data").size() == 1 && j.at("data").at(0).at("header").at("top_k").as_i64() == 3, "list: %s", r.body.c_str());
+        Resp all = roundtrip(P, req(P, "GET", "/api/internals/chatcmpl-0a"));
+        CHECK(all.status == 200 && all.body.compare(0, 8, "NCINTRN1") == 0 && all.body.compare(all.body.size() - rec.size(), rec.size(), rec) == 0 && all.hdr("x-total-bytes") == std::to_string(all.body.size()), "download: %d, %zu bytes", all.status, all.body.size());
+        r = roundtrip(P, req(P, "GET", "/api/internals/chatcmpl-0a?offset=8&length=4"));
+        CHECK(r.status == 200 && r.body == all.body.substr(8, 4), "a part");
+        CHECK(roundtrip(P, req(P, "GET", "/api/internals/chatcmpl-zz")).status == 404, "unknown id");
+        CHECK(roundtrip(P, req(P, "DELETE", "/api/internals/chatcmpl-0a")).status == 200 && st.used() == 0, "delete");
+    }
+    hooks::routes().clear();
+    RemoveDirectoryA(dir.c_str());
+}
+
 static void test_night_sampling() {
     printf("[1.2] stop, logprobs, penalties (A7-A9)\n");
     {   // StopMatcher alone
@@ -3126,6 +3199,7 @@ int main(int argc, char** argv) {
     test_guard(hooked);
     test_night_api();
     test_night_tools();
+    test_internals();
     test_night_sampling();
     test_night_recipe();
     test_night_sessions();

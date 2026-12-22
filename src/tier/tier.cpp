@@ -1722,6 +1722,13 @@ void Tiers::begin_impl(int moe_ord, const int* ids, const f32* weights, int k, s
 
 bool Tiers::has_cpu_work() const { return im->pending; }
 int Tiers::pending_misses() const { return im->open ? (int)im->miss.size() : 0; }
+u32 Tiers::miss_ranks() const {
+    u32 m = 0;
+    if (!im->open || !im->ranked) return 0;
+    for (const Impl::Miss& x : im->miss) if (x.rank >= 0 && x.rank < 32) m |= 1u << x.rank;
+    for (const auto& d : im->dups) if (d.first >= 0 && d.first < 32) m |= 1u << d.first;
+    return m;
+}
 
 void Tiers::finish(const f32* r, f32* z_cpu) {
     Impl& I = *im;

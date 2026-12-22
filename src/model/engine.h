@@ -303,6 +303,28 @@ struct Trace {
     // (f also holds "b{b}.score" for attention steps in the sparse regime: the indexer score of every position < L)
 };
 
+// Read-only record of ONE step (Engine::set_record): what the routing and the sparse attention of that step chose. The
+// step computes exactly the same thing with or without it: the routing is copied on the host after the provider took it,
+// and the attended positions are copied by one more kernel per sparse-attention block (the engine's readback kernel, on
+// the same stream, into a small host-mapped buffer), without any synchronisation.
+struct StepRecord {
+    bool experts = true;                 // wanted parts, set before set_record()
+    bool attention = false;
+    // filled by set_record()
+    int top_k = 0, attn_topk = 0;
+    std::vector<int> moe_blocks, attn_blocks;      // block numbers, in block order
+    // filled by every step
+    int pos = -1, token = -1;            // position and id of the token the step read (-1: an embedding was fed)
+    std::vector<u16> ids;                // [moe_blocks][top_k]: routed experts, strongest routing key first
+    std::vector<f32> weights;            // ... the gate weights of the routed sum
+    std::vector<u8> tier;                // ... where the expert was when it was routed: a value of Tier
+    enum Tier : u8 { VRAM = 0, RAM = 1, SSD = 2, UNKNOWN = 3 };
+    int n_sel = 0;                       // attended positions per attention block: attn_topk in the sparse regime; 0 = the
+                                         // context had at most attn_topk tokens and every position 0..pos was attended
+    const int* sel = nullptr;            // [attn_blocks][n_sel], ascending; host-mapped memory of the engine: valid after a
+                                         // step that returned logits or candidates, until the next step
+};
+
 // VRAM hand-over statistics (cumulative since construction).
 struct KvStats {
     int handovers = 0;          // hook calls that released slab memory
@@ -528,6 +550,11 @@ class Engine {
     // its selection; the hook may overwrite ids / w (the checker uses it to follow the reference through a near-tie).
     typedef std::function<void(int block, const f32* logits, int* ids, f32* w)> RouteHook;
     void set_route_hook(RouteHook h) { hook_ = std::move(h); }
+    // ---- read-only recording (the internals API of nc serve). set_record(&r) before a step: that step and the following
+    // ones fill r, which must stay alive until set_record(nullptr) (the default: nothing is recorded, queued or copied).
+    void set_record(StepRecord* r);
+    // The final hidden state [cfg().dim] of the last step (the input of the output head); false when it had no logits.
+    bool read_hidden(f32* out);
 
   private:
     struct Blk;
@@ -553,6 +580,7 @@ class Engine {
     size_t vram_dense_ = 0, vram_slab_ = 0;
     Trace trace_;
     RouteHook hook_;
+    StepRecord* rec_ = nullptr;
     VacateFn vacate_;
     GrowFn grow_;
     int slab_target_ = 0;

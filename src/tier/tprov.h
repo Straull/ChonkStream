@@ -114,6 +114,7 @@ class TierProvider : public ExpertProvider {
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     int pending_misses() const override { return t_.pending_misses(); }
+    bool miss_ranks(u32* mask) const override { *mask = t_.miss_ranks(); return true; }
     bool wants_prefetch() const override { return want_; }
     void end_token() override {
         tokens_++;

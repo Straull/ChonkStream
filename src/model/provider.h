@@ -79,6 +79,9 @@ struct ExpertProvider {
     virtual void start_y(const f32* r, f32* y) { (void)r; (void)y; }
     // demand reads the open step waits for (blocks with a "miss"); 0 when the provider does not know or has none
     virtual int pending_misses() const { return 0; }
+    // Recording only (Engine::set_record): bit i of *mask = position i of the open begin_ranked() step waits for a read from
+    // the SSD (its demand misses, a predicted read still in flight included). Read-only; false = this provider cannot tell.
+    virtual bool miss_ranks(u32* mask) const { (void)mask; return false; }
 
     // ---- LAYER-MAJOR INGESTION (Engine::ingest, src/prefill). The pass evaluates the routed experts itself (pexp)
     // from canonical records; the provider only says where they are, and is told the prompt's routing afterwards.

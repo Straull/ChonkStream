@@ -27,6 +27,7 @@
 #include "server/api.h"
 #include "server/guard.h"
 #include "server/hooks.h"
+#include "server/internals.h"
 #include "server/reqlog.h"
 #include "server/sessions.h"
 #include "tok/chat.h"
@@ -74,6 +75,8 @@ static const char* const USAGE =
     "            --quit-on-stdin: a line \"quit\" or the end of stdin stops the server cleanly (the usage file is saved): the\n"
     "            way scripts stop it\n"
     "            --sessions-gb N (disk quota of the named snapshots in data\\sessions, default 64)\n"
+    "            --internals-gb N (disk quota of the recordings in data\\internals that requests with \"internals\" ask for,\n"
+    "                          default 2, 0 = no files; see the internals API in the documentation)\n"
     "            --prompt-cache-gb N (on-disk prompt cache in data\\prompt-cache; default 0 = off)  --prompt-cache-min T (the\n"
     "                          shortest prompt, in tokens, whose state is cached; default 4096)\n"
     "            --request-log FILE|off (one JSON line per request, default data\\logs\\requests.jsonl; off = none)\n"
@@ -313,7 +316,7 @@ static Args parse_args() {
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
                                                  // 1.2 (every lane; options of features absent from a build are accepted and unused)
-                                                 "data-dir", "sessions-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
+                                                 "data-dir", "sessions-gb", "internals-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
                                                  "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
                                                  "vram-test"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
@@ -3250,6 +3253,7 @@ struct EngineGenerator : Generator {
     SnapshotStore snaps;
     PromptCache cache;
     std::string build;
+    internals::Store recordings;  // <data>\internals: "internals" with output "file"
     long long saved_len = 0;      // tokens of the state that a file already holds (autosave: growth since then)
     // A11: the answer that the last request cut by length, as the engine still holds it (held = everything but the
     // pending token). Immutable once made; the next chat request takes it (whatever that request is).
@@ -3974,6 +3978,18 @@ struct EngineGenerator : Generator {
         }
         if ((int)ids.size() >= ctx)
             return sink.error(400, strf("the prompt has %zu tokens, the context %d", ids.size(), ctx), "context_length_exceeded");
+        // the internals API (opt-in): the file is opened before anything is sent, so that a refusal is a plain error
+        const InternalsRequest& iq = r.internals;
+        internals::Shape ish;
+        StepRecord srec;
+        std::unique_ptr<internals::Store::Writer> iw;
+        struct RecordOff { Engine& e; ~RecordOff() { e.set_record(nullptr); } } record_off{eng};     // every way out
+        if (iq.any() && iq.file) {
+            int st = 500;
+            std::string msg;
+            iw = recordings.create(r.id, st, msg);
+            if (!iw) return sink.error(st, msg, st == 507 ? "storage_quota" : st == 501 ? "not_implemented" : "");
+        }
         if (from == 0) { eng.reset(); drop_state(); }
         // from here on the state belongs to this request (last.eos comes back when its answer is complete)
         last = SavedConv();
@@ -4085,6 +4101,11 @@ struct EngineGenerator : Generator {
             const f32* ov = overrides.empty() ? nullptr : overrides[i];
             // A14: the state before the last prompt token (regenerate, compare and branch switches start again from it)
             if (i + 1 == ids.size() && cache.enabled() && (r.save_prompt_state || !r.stop.empty()) && !r.cont) pc_saved = cache_state(last);
+            if (i + 1 == ids.size() && iq.any()) {       // from here on: the pass that produces the first generated token
+                srec.experts = iq.experts;
+                srec.attention = iq.attention;
+                eng.set_record(&srec);
+            }
             if (i + 1 == ids.size()) step_logits(ids[i], ov);
             else if (ov) eng.step_embed(ov, false);
             else eng.step(ids[i], false);
@@ -4135,6 +4156,72 @@ struct EngineGenerator : Generator {
             // a name is complete once [ARGS] arrived (A6) or a later call began
             announce((int)p.tool_calls.size() - (p.state == OutputParser::TOOL_ARGS ? 1 : 2));
         };
+        // ---- the internals API: one record per generated token, of the pass that produced it. Reading the hidden state or
+        // the whole logits row leaves the engine and the sampler as they were: the tokens are the same.
+        bool rec_on = iq.any();
+        int rec_n = 0;
+        u64 rec_bytes = 0;
+        double rec_ms = 0;
+        std::vector<f32> rec_hidden, rec_top_v;
+        std::vector<int> rec_order, rec_top;
+        if (rec_on) {
+            const ModelConfig& mc = eng.cfg();
+            ish.moe_blocks = srec.moe_blocks;
+            ish.attn_blocks = srec.attn_blocks;
+            ish.top_k = mc.top_k;
+            ish.n_experts = mc.n_experts;
+            ish.attn_topk = mc.idx_topk;
+            ish.dim = mc.dim;
+            ish.vocab = mc.vocab;
+            ish.n_top = std::min(iq.top_logits, mc.vocab);
+            ish.parts = (iq.experts ? (u32)internals::EXPERTS : 0u) | (iq.attention ? (u32)internals::ATTENTION : 0u) |
+                        (iq.hidden ? (u32)internals::HIDDEN : 0u) | (ish.n_top > 0 ? (u32)internals::TOP_LOGITS : 0u);
+            const std::string h = internals::header_json(ish, r.id, (long long)std::time(nullptr), id, build);
+            if (iw) iw->header(h);
+            else sink.internals("{\"header\":" + h + "}");
+            if (iq.hidden) rec_hidden.resize((size_t)mc.dim);
+        }
+        auto record_token = [&](int index, int t, bool forced) {
+            Timer tr;
+            internals::Token k;
+            k.index = index;
+            k.position = srec.pos;
+            k.input_id = srec.token;
+            k.token_id = t;
+            k.forced = forced;
+            k.expert = srec.ids.data();
+            k.weight = srec.weights.data();
+            k.tier = srec.tier.data();
+            k.n_attended = srec.n_sel;
+            k.attended = srec.sel;
+            if (iq.hidden && !eng.read_hidden(rec_hidden.data())) die("serve: internal error: no hidden state to record");
+            k.hidden = rec_hidden.data();
+            if (ish.n_top > 0) {
+                const f32* row = logits ? logits : eng.fetch_logits();
+                rec_order.resize((size_t)ish.vocab);
+                for (int i = 0; i < ish.vocab; i++) rec_order[(size_t)i] = i;
+                auto val = [&](int i) { return std::isnan(row[i]) ? -INFINITY : row[i]; };
+                std::partial_sort(rec_order.begin(), rec_order.begin() + ish.n_top, rec_order.end(),
+                                  [&](int a, int b) { const f32 x = val(a), y = val(b); return x > y || (x == y && a < b); });
+                rec_top.assign(rec_order.begin(), rec_order.begin() + ish.n_top);
+                rec_top_v.resize((size_t)ish.n_top);
+                for (int i = 0; i < ish.n_top; i++) rec_top_v[(size_t)i] = row[rec_top[(size_t)i]];
+                k.top_id = rec_top.data();
+                k.top_logit = rec_top_v.data();
+            }
+            const std::string b = internals::encode(ish, k);
+            if (iw) {
+                if (!iw->append(b)) {        // no room: the answer goes on without recording
+                    rec_on = false;
+                    eng.set_record(nullptr);
+                    rec_ms += tr.ms();
+                    return;
+                }
+            } else sink.internals(strf("{\"index\":%d,\"token_id\":%d,\"record\":\"", index, t) + internals::base64(b) + "\"}");
+            rec_n++;
+            rec_bytes += b.size();
+            rec_ms += tr.ms();
+        };
         FinishReason why = FinishReason::Length;
         u64 st0[5] = {};                              // usage.engine: the tier counters of the generation loop
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st0);
@@ -4167,6 +4254,7 @@ struct EngineGenerator : Generator {
             gen_ids.push_back(t);
             out_hash = ids_hash(&t, 1, out_hash);
             last_t = t;
+            if (rec_on) record_token(k, t, forced);
             u.completion_tokens++;
             if (live) { live->tokens++; live->publish(s); }
             const bool was_r = p.state == OutputParser::REASONING;
@@ -4206,6 +4294,13 @@ struct EngineGenerator : Generator {
         u.engine_json += ",\"ingest\":";
         json_quote(u.engine_json, ing_result);
         u.ingest = ing_result;
+        if (iq.any()) {
+            if (iw && !iw->finish()) rec_n = 0;
+            u.internals_json = strf("{\"output\":\"%s\",", iw ? "file" : "stream");
+            if (iw) u.internals_json += "\"id\":\"" + r.id + "\",\"file_bytes\":" + std::to_string(iw->bytes()) + ",";
+            u.internals_json += strf("\"records\":%d,\"bytes\":%llu,\"truncated\":%s,\"record_ms\":%.1f}", rec_n, (unsigned long long)rec_bytes,
+                                     rec_n < u.completion_tokens ? "true" : "false", rec_ms);
+        }
         u.output_ids_hash = strf("%016llx", (unsigned long long)out_hash);
         if (!u.continue_mode.empty()) { u.engine_json += ",\"continue\":"; json_quote(u.engine_json, u.continue_mode); }
         u.engine_json += strf(",\"prompt_cache\":\"%s\",\"prompt_cache_tokens\":%lld", !cache.enabled() ? "off" : pc_tokens ? "hit" : "miss", pc_tokens);
@@ -4390,6 +4485,12 @@ static int cmd_serve(const Args& a) {
         if (!(cgb >= 0 && cgb <= 1e6)) die("serve: --prompt-cache-gb must be >= 0 (0 = off)");
         if (cmin < 2) die("serve: --prompt-cache-min must be >= 2");
         gen.snaps.open(data + "\\sessions", (u64)(sgb * 1073741824.0));
+        // recordings of the internals API: only written when a request asks for one
+        const double igb = a.num("internals-gb", 2);
+        if (!(igb >= 0 && igb <= 1e6)) die("serve: --internals-gb must be >= 0 (0 = no files)");
+        gen.recordings.open(data + "\\internals", (u64)(igb * 1073741824.0));
+        hooks::add_route("/api/internals", [&gen](const hooks::HttpCall& c, hooks::HttpReply& rp) { return gen.recordings.route(c, rp); });
+        hooks::add_feature("internals", [] { return true; });
         gen.cache.open(data + "\\prompt-cache", (u64)(cgb * 1073741824.0), cmin);
         // A15 request log: counts, times and hashes, one line per job; text only with --log-content
         const std::string rl = a.str("request-log", data + "\\logs\\requests.jsonl");
