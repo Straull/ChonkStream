@@ -2687,7 +2687,7 @@ void Tiers::add_counts(const u32* counts, int tokens, bool conversation) {
 
 void Tiers::set_heat(const f32* heat, const f32* use) {
     Impl& I = *im;
-    if (I.open || I.pending) die("Tiers::set_heat: inside a pending step");
+    if (I.pending) die("Tiers::set_heat: inside a pending step");       // (a step without CPU work has no finish(): it stays open)
     if (!use) use = heat;
     for (int g = 0; g < I.n; g++)
         if (!(use[g] >= 0.0f) || !std::isfinite(use[g])) die("Tiers::set_heat: expert %d: use %g (finite and >= 0)", g, (double)use[g]);

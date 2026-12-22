@@ -1420,6 +1420,39 @@ static void test_provider(Harness& H, const Sizes& S, bool async = true, bool st
     printf("E: %s\n", line.c_str());
 }
 
+// set_heat after a step whose experts were all in VRAM: no finish() follows it (has_cpu_work() is false), and nothing is pending.
+// This is what the ingestion of a second message meets (TierProvider::ingest_end).
+static void test_set_heat(Harness& H) {
+    const ModelConfig& c = H.cfg;
+    const int NE = c.n_experts, K = c.top_k, NV = 48;
+    if (!H.slab || c.n_moe < 2 || 2 * NE < NV + 56) { report("V7: set_heat after a step without CPU work", true, "(skipped)"); return; }
+    gpu::ExpertSlab* slab = gpu::slab_create(c, NV, 8);
+    {
+        TierOptions o;
+        o.ram_bytes = 40 * ((H.rec + 63) & ~(size_t)63);
+        o.vram_slots = NV;
+        o.n_moe = 2;
+        o.verbose = false;
+        Tiers T(H.ck, slab, *H.cpu, o);
+        T.load_initial();
+        int ord = 0;
+        std::vector<int> ids = experts_in(T, 0, NE, Tiers::VRAM), slots, ranks;
+        if ((int)ids.size() < K) ids = experts_in(T, ord = 1, NE, Tiers::VRAM);
+        bool ok = (int)ids.size() >= K;
+        if (ok) {
+            ids.resize((size_t)K);
+            T.begin_ranked(ord, ids.data(), K, slots, ranks);
+            ok = !T.has_cpu_work() && (int)slots.size() == K;
+            std::vector<f32> h((size_t)T.n_managed());
+            for (size_t g = 0; g < h.size(); g++) h[g] = (f32)(g % 7);
+            T.set_heat(h.data());
+            for (size_t g = 0; g < h.size(); g++) ok &= std::fabs(T.heat_of((int)g) - h[g]) <= 1e-5f * h[g];
+        }
+        report("V7: set_heat after a step without CPU work", ok);
+    }
+    gpu::slab_free(slab);
+}
+
 // ------------------------------------------------------------------------------------------------ V: VRAM hand-over
 // Tiers::shrink_vram + gpu::slab_shrink, as the engine does it when its attention caches grow (src/model/engine.cpp,
 // Engine::handover). A slab of 48 slots in chunks of 8; the RAM arena is full; some experts of the vacated slots are hot
@@ -4337,13 +4370,14 @@ int main(int argc, char** argv) {
         test_provider(H, S, false);
         test_provider(H, S, true, true);
         test_vacate(H);
+        test_set_heat(H);
         for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd);
         s1::test_expfile(H);
         DeleteFileW(widen(usage).c_str());
         printf("reference: %llu experts read and evaluated by the scalar reference\n", (unsigned long long)H.ref_reads);
     }
     if (rows_only && use_gpu) for (int B : {1, 2, 4}) test_rows_refill(H, B);
-    if (vac_only) { test_vacate(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
+    if (vac_only) { test_vacate(H); test_set_heat(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
     if (c3_only) {
         test_lock_shrink(H);
         test_lock_quota(H);
