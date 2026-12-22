@@ -54,12 +54,13 @@ These are written as facts, because each change was checked on its own build. Th
 confirm them:
 
 1. **The tokens are those of 1.1.0**: the four 500-token reference conversations give `127858a998403ae7`, `18987368ad747b4e`,
-   `807ddd7f8bb1604a` and `0039b0ee6327c38d` (README, CHANGELOG, CORRECTNESS).
+   `807ddd7f8bb1604a` and `0039b0ee6327c38d` (README, CHANGELOG, CORRECTNESS). **Confirmed** at 17 GiB, code also with the
+   AVX2 kernels; logits byte-identical to 1.1.0 (packing on, off, ingestion pass); 256 tokens after 4K, 16K and 64K prompts
+   the same.
 2. **The options**: `nc help` of the final build lists no option that `docs/USAGE.md` does not describe (the CI checks it), and
-   the defaults named in USAGE and CHANGELOG are still those of the help text. The documents were written against the help
-   texts of four development builds.
+   the defaults named in USAGE and CHANGELOG are still those of the help text. **Confirmed** for the options (0 of 198 missing).
 3. **Fewer experts in VRAM** (USAGE, "Using all the memory"; HOW-IT-WORKS, "The draft head"): the load log gives the number of
-   slots; the documents say about 32 fewer than 2,784 and 2,528.
+   slots; the documents say about 32 fewer than 2,784 and 2,528. **Confirmed** at the default reserve (2,496).
 4. **Free VRAM with the 256 MB reserve**: no display or driver event in A, C and D, with the draft head and the read-ahead on
    (USAGE, "Using all the memory").
 5. **The release ZIP** holds what INSTALL names: `nc-sandbox.exe`, `update.ps1`, `uninstall.ps1`, the scripts of `tools\`, the

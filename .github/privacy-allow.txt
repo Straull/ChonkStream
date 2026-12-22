@@ -12,9 +12,7 @@ tools/bugreport.ps1 | local-folder | \$env:(LOCAL)?APP[D]ATA|<(local)?app[d]ata>
 tools/storage.ps1 | local-folder | \$env:LOCALAPP[D]ATA | finds the engine's own kernel cache
 uninstall.ps1 | local-folder | \$env:(LOCAL)?APP[D]ATA | refuses to delete these folders; finds the kernel cache
 tools/sandbox/nc_sandbox.cpp | local-folder | (?i)(LOCAL)?APP[D]ATA(\b|=) | the sandbox denies these folders and sets the variable of its child
-tools/sandbox/nc_sandbox.cpp | local-folder | (P\.|, P\.|std::wstring )app[d]ata\b|inside_app[d]ata | names of a variable and of an error code
 tests/t_sandbox.cpp | local-folder | (?i)(LOCAL)?APP[D]ATA(\b|%) | the test tries to read and write there and must be refused
-tests/t_sandbox.cpp | local-folder | inside_app[d]ata | an error code of the sandbox
 tests/test_page_untrusted.py | local-folder | "LOCALAPP[D]ATA" | finds the installed browser
 update.ps1 | local-folder | data[\\]down[l]oads[\\] | the program's own folder for downloaded archives
 

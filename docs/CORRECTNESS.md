@@ -155,8 +155,8 @@ count of failed checks that must be 0, or `RESULT: PASS`) and exit code 0. Run G
 the development machine while other work used it; 1.2.0 adds the tests of the server, the tools and the page's stores,
 most of which take seconds. Run the other tests from `build\` (or with the paths shown), one GPU test at a time. The
 tests that need the expert files find them through `NC_ROOT` (`data\experts.ncx`, `data\experts2.ncx`, opened
-read-only). On the 1.1.0 sources every test of the table that existed then passed, except those listed as not run
-under the table.
+read-only). On the 1.2.0 sources every test of the table passed once, except those listed as not run under the
+table.
 
 | Group | Tests |
 |---|---|
@@ -168,12 +168,12 @@ under the table.
 | Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_ingadv` (the heat weighting after the pass against a closed form, and the graded reader), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
 | Draft head and GPU chain (1.2.0) | `t_head2` part S5 (the bound for four states on every row, candidates against the one-state pass, checkpoint copy); `nc run --draft-fault MODE[:N]` disturbs every N-th proposal on the real model and the ids must not change; `t_chain <model folder>` (all read-ahead variants bit for bit on real weights); `t_gemm --mv-wide` (the dense products of the ingestion pass) |
 
-Not run on the release sources: `t_fp8val` (a tool, not a pass/fail test), `t_attn` and `t_gdp` with `--real`, part B
-of `t_kvadv` (it needs the long dump of `make_inputs.ps1 -Long`) and the benchmark modes of the tests. `t_gsamp`
-passed on a dump of the real model's logits that the repository does not ship. `t_cxadv`, `t_earlyadv`, `t_ingadv`,
-`t_h2adv` and the synthetic part of `t_ffn1adv` passed on the 1.1.0 sources. Not run on them yet: the `--real` parts
-of `t_ffn1adv`, `t_ffn1` and `t_head2`, `t_gexpert`, `t_pexp`, `t_kvadv`, `t_mtp`, `t_session`, `t_placement` (the
-ones that existed in 1.0.1 passed on the 1.0.1 sources).
+Not run on the 1.2.0 sources: `t_fp8val` (a tool, not a pass/fail test), the real-model parts of `t_load`,
+`t_cpuexp`, `t_compact`, `t_ffn1`, `t_ffn1adv`, `t_head2`, `t_h2adv`, `t_attn` and `t_gdp`, `t_gsamp` (it needs a dump
+of the real model's logits that the repository does not ship), `t_attnb` without `--tiny` and with `--refhuge`,
+`t_attn --lc huge`, the parts of `t_cxtier` other than `seq`, part B of `t_kvadv` (it needs the long dump of
+`make_inputs.ps1 -Long`), and the benchmark modes of the tests. The large shapes of `t_attnb` passed on the ingestion
+work just before it was merged.
 
 ## What has been verified, and what has not
 
