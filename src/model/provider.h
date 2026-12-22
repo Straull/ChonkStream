@@ -80,6 +80,17 @@ struct ExpertProvider {
     //     EngineOptions::early_cpu, else (doorbell) after queueing the GPU experts; prefetch() for later ordinals may be
     //     called while the rows are being computed.
     virtual void start_y(const f32* r, f32* y) { (void)r; (void)y; }
+    // SEVERAL ROWS of one pass (Engine::step_rows): B tokens routed at the same MoE ordinal as ONE step. ids[r * k + j] =
+    // position j of row r; a position is r * k + j everywhere (gpu_ranks, the rows of y). start_rows / finish_rows take the
+    // input of every row (r[0 .. B)). Same values as B steps of one row; the demand reads of all rows are in flight
+    // together. max_rows(): the most rows the provider was built for (1: not supported).
+    virtual int max_rows() const { return 1; }
+    virtual void begin_rows(int moe_ord, const int* ids, int k, int B, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) {
+        (void)moe_ord; (void)ids; (void)k; (void)B; (void)gpu_slots; (void)gpu_ranks;
+        die("ExpertProvider::begin_rows: this provider takes one row at a time");
+    }
+    virtual void start_rows(const f32* const* r, int B, f32* y) { (void)r; (void)B; (void)y; }
+    virtual void finish_rows(const f32* const* r, int B, f32* y) { (void)r; (void)B; (void)y; die("ExpertProvider::finish_rows: not implemented"); }
     // demand reads the open step waits for (blocks with a "miss"); 0 when the provider does not know or has none
     virtual int pending_misses() const { return 0; }
 

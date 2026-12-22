@@ -207,6 +207,10 @@ struct EngineOptions {
     // computed by the same canonical arithmetic into the same place: results are bit-identical. Changeable between steps
     // (set_early_cpu). EngineStats::early_cpu counts the blocks.
     bool early_cpu = false;
+    // ---- several rows per pass (engine_rows.inl): step_rows() runs up to max_rows consecutive tokens through every block
+    // together, the first one known and the others proposed (drafts). 1 = off: no memory, no code path. Fixed at construction:
+    // the scratch buffers hold max_rows rows, and max_rows - 1 copies of the GDP states are kept for the rejected drafts.
+    int max_rows = 1;
 };
 
 // Candidates of the last step_cands (gpu::logits_cand): every id whose logit is >= max + delta - slack, ascending.
@@ -276,6 +280,7 @@ struct EngineStats {
     u64 h2_steps = 0, h2_rows = 0, h2_full_cap = 0, h2_full_flag = 0, h2_verified = 0, h2_skipped = 0;
     static constexpr int H2H = 20;
     u64 h2_hist[H2H] = {};
+    u64 row_passes = 0, row_rows = 0, row_kept = 0;      // step_rows: passes, rows computed, rows kept (`tokens` counts a pass once)
     int sched = 1;
     bool fuse = true, fuse_db = false;
     bool ffn1 = false;                       // some FFN runs as one launch on a column-stored W2 (EngineOptions::ffn1)
@@ -454,6 +459,18 @@ class Engine {
     // do not fit EngineOptions::cand_cap (or in trace mode): then fetch_logits() gives the whole row. Valid until the
     // next step. delta <= 0 (Sampler::cand_delta).
     const LogitCands* step_cands(int token, f32 delta);
+    // ---- several rows per pass (EngineOptions::max_rows; schedule D, rank-order sum, a provider with max_rows() >= B).
+    // step_rows(toks, B, delta) computes tokens toks[0 .. B) at positions pos() .. pos() + B - 1 and returns row 0's
+    // candidates as step_cands(toks[0], delta) would (nullptr: fetch_logits()); pos() advances by one. While the token
+    // sampled from the last returned row equals the next proposed one, row_next(delta) returns the next row's candidates
+    // (pos() + 1 again). rows_end() ends the pass: the rows after the last returned one leave no trace in the sequence
+    // state (GDP states restored, attention rows dropped). Required before any other step. EXACT: a returned row and
+    // the state behind it are the bits of single steps: every row's GDP step and attention step is a launch of its own
+    // with the arguments a single step has (so the partition of the attention sum is that of its own context length), the
+    // matrix products compute each row of a batch as they compute it alone, and the experts' rows and sums are per row.
+    const LogitCands* step_rows(const int* toks, int B, f32 delta);
+    const LogitCands* row_next(f32 delta);
+    void rows_end();
     // The whole logits row of the last step (downloaded now if step_cands kept it on the GPU), or nullptr if that step
     // computed no logits.
     const f32* fetch_logits();
@@ -571,6 +588,7 @@ class Engine {
     const f32* step_impl(int token, const f32* embed_override, bool want_logits, bool cands, f32 delta);
     void head_full_();                  // the logits row of the current hidden state into the device logits buffer
     void h2_verify_(f32 delta);         // EngineOptions::head2_verify
+    const LogitCands* row_head_(f32 delta);     // the candidates of row h_row_ of the open pass
     void tr(const std::string& key, unsigned long long src, size_t n);
     void reset_state();
     void kv_commit(int tokens);                        // commit the caches for `tokens` rows (may hand VRAM over)
@@ -602,6 +620,8 @@ class Engine {
     bool h2_partial_ = false;  // logits_state_ 2 after a two-pass step: the device logits row is NOT computed (fetch_logits runs the full pass)
     int h2_skip_ = 0, h2_backoff_ = 0;   // candidate steps left that skip the coarse pass / the length of the last skip (0, 1, 2 .. 32)
     f32 h2_skip_delta_ = 0.0f;           // the delta those steps were counted for (another delta starts afresh)
+    int rows_n_ = 0, rows_kept_ = 0;   // step_rows: rows of the open pass (0 = none open), rows returned so far
+    int h_row_ = 0;            // the row of the hidden states whose logits are asked for (0 outside a pass of several rows)
     bool in_ingest_ = false;   // inside the pass: a slab hand-over must not happen (dies)
 };
 

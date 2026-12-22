@@ -128,6 +128,12 @@ class TierProvider : public ExpertProvider {
     }
     void finish_y(const f32* r, f32* y) override { t_.finish_y(r, y); }
     void start_y(const f32* r, f32* y) override { t_.start_y(r, y); }
+    int max_rows() const override { return t_.max_rows(); }
+    void begin_rows(int moe_ord, const int* ids, int k, int B, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) override {
+        t_.begin_rows(moe_ord, ids, k, B, gpu_slots, gpu_ranks);
+    }
+    void start_rows(const f32* const* r, int B, f32* y) override { t_.start_rows(r, B, y); }
+    void finish_rows(const f32* const* r, int B, f32* y) override { t_.finish_rows(r, B, y); }
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     int pending_misses() const override { return t_.pending_misses(); }

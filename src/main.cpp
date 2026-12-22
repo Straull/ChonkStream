@@ -198,6 +198,8 @@ static const char* const USAGE =
     "                          readback, z_cpu and the embedding are read from host-mapped memory; old = the earlier order)\n"
     "            --fuse on|off (fused small kernels, default on)  --fuse-db on|off (one mat-vec for wqkvg|wdb, default on; with\n"
     "                          --pack12 on it moves the logits in their last bits and can change the generated ids)\n"
+    "            --lookup N (0 to 3, default 0 = off: N tokens that followed an earlier occurrence of the last --lookup-min tokens,\n"
+    "                          default 6, are computed in the same pass and kept when the sampler draws them: same tokens)\n"
     "            --gpu-sample on|off (run / bench: the sampler's candidates are selected on the GPU, default on; the whole\n"
     "                          logits row is downloaded only when they do not fit, with min_p = 0 or with bench --logits)\n"
     "            --rank-sum on|off (default on: every routed expert is evaluated UNWEIGHTED in the canonical arithmetic of\n"
@@ -307,7 +309,7 @@ static Args parse_args() {
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
                                                  "ingest-heat-tokens", "ingest-refill", "ingest-vacate", "pf-prio", "lookahead-wrap",
                                                  "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
-                                                 "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo"};
+                                                 "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "lookup", "lookup-min", "draft-probe"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
                                                 "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify"};
@@ -527,6 +529,31 @@ static std::string expfile_auto_path(std::string* looked) {
 // the same token and the same random draw as the host path on the whole row (tests/t_gsamp.cpp), a few KB downloaded
 // instead of the vocabulary. --gpu-sample off restores the full download.
 static bool g_gpu_sample = true;
+// Lookup drafts (--lookup N, off by default): the tokens that followed the last occurrence of the recent suffix (at least
+// `min_match` tokens) are proposed and computed in the same pass as the current one (Engine::step_rows, EXACT: same tokens).
+struct LookupDrafts {
+    int n = 0;                                   // proposed tokens per pass, 0 = off
+    int min_match = 6;
+    int probe = 0;                               // abbench: 1 / 2 = every pass gets the right / a wrong next token (known from an earlier run)
+    const std::vector<int>* known = nullptr;     // ... the generated ids of that run
+    u64 passes = 0, proposed = 0, accepted = 0;
+};
+static LookupDrafts g_lookup;
+// the tokens that followed the most recent of the longest matches (up to 16 tokens) of h's suffix, searched in its last 32768 tokens
+static void lookup_propose(const std::vector<int>& h, int min_match, int n, std::vector<int>& out) {
+    out.clear();
+    const int N = (int)h.size();
+    if (N < min_match + 1) return;
+    int best = min_match - 1, at = -1;
+    const int last = h[(size_t)N - 1], lo = std::max(0, N - 32768);
+    for (int e = N - 2; e >= lo && best < 16; e--) {
+        if (h[(size_t)e] != last) continue;
+        int l = 1;
+        while (l < 16 && e - l >= 0 && h[(size_t)(e - l)] == h[(size_t)(N - 1 - l)]) l++;
+        if (l > best) { best = l; at = e; }
+    }
+    for (int i = 1; at >= 0 && i <= n && at + i < N; i++) out.push_back(h[(size_t)(at + i)]);
+}
 
 // layer-major ingestion of prompts (Engine::ingest, src/prefill; docs/DESIGN.md section 2, the layer-major ingestion pass). auto: a
 // prompt whose part fed
@@ -760,6 +787,12 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.lookahead_split = on_off(a, "lookahead-split", kDefaultLookaheadSplit);
         eo.lookahead_skip = a.integer("lookahead-skip", kDefaultLookaheadSkip);
         eo.emb_cache = a.integer("emb-cache", kDefaultEmbCache);
+        g_lookup.n = a.integer("lookup", 0);
+        g_lookup.min_match = a.integer("lookup-min", 6);
+        if (g_lookup.n < 0 || g_lookup.n > 3) die("--lookup must be in [0, 3]");
+        if (g_lookup.min_match < 1 || g_lookup.min_match > 16) die("--lookup-min must be in [1, 16]");
+        if (g_lookup.n && a.cmd != "run") die("--lookup works with nc run and nc abbench");
+        if (g_lookup.n && a.str("provider", "tier") == "tier") eo.max_rows = 1 + g_lookup.n;
         eo.host_trim = on_off(a, "host-trim", kDefaultHostTrim);
         gpu::linear_tune.p12_l2pre = on_off(a, "l2-entry", kDefaultL2Entry);
         eo.gpu_ahead = a.integer("gpu-ahead", kDefaultGpuAhead);
@@ -894,6 +927,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             to.expfile_vram = xv == "on";
             to.expfile_spot = a.integer("expfile-spot", to.expfile_spot);
             to.miss_split = a.integer("miss-split", kDefaultMissSplit);
+            to.max_rows = s.eng->options().max_rows;
             to.debug_miss_delay_ms = a.integer("miss-delay-ms", 0);       // fault injection: slower demand reads (tests)
             if (to.miss_split < 1 || to.miss_split > 16) die("--miss-split must be in [1, 16]");
             if (to.expfile_spot < 0 || to.expfile_spot > 1000) die("--expfile-spot must be in [0, 1000]");
@@ -1186,6 +1220,46 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
             logits = eng.step(tk, true);
         }
     };
+    // lookup drafts (or abbench's forced ones): `dr` = the proposed tokens of the open pass, `di` of them confirmed
+    LookupDrafts& LK = g_lookup;
+    const bool rows = gs && (LK.n > 0 || LK.probe) && eng.options().max_rows > 1 && !C.force && !C.after_token && !eng.options().head2_verify;
+    std::vector<int> hist, dr;
+    size_t di = 0;
+    bool open = false;
+    if (rows) hist = feed;
+    auto next_logits = [&](int tk, int room) {      // step_logits, or a pass of several rows / its next row; room: tokens that may still be fed
+        if (!rows) { step_logits(tk); return; }
+        hist.push_back(tk);
+        if (open && di < dr.size() && dr[di] == tk) {
+            di++;
+            LK.accepted++;
+            cd = eng.row_next(delta);
+            logits = cd ? nullptr : eng.fetch_logits();
+            return;
+        }
+        if (open) { eng.rows_end(); open = false; }
+        dr.clear();
+        if (LK.probe && LK.known) {
+            const std::vector<int>& kn = *LK.known;
+            const size_t i = (size_t)g.n_gen;            // the token sampled next has this index
+            if (i < kn.size()) {
+                int w = kn[i];
+                for (size_t j = 1; LK.probe == 2 && w == kn[i] && j < kn.size(); j++) w = kn[(i + 37 * j) % kn.size()];
+                dr.push_back(w);
+            }
+        } else if (LK.n > 0) lookup_propose(hist, LK.min_match, std::min(LK.n, eng.options().max_rows - 1), dr);
+        const int fit = std::min(room, eng.options().max_ctx - eng.pos()) - 1;
+        if ((int)dr.size() > fit) dr.resize((size_t)std::max(fit, 0));
+        if (dr.empty()) { step_logits(tk); return; }
+        std::vector<int> batch(1, tk);
+        batch.insert(batch.end(), dr.begin(), dr.end());
+        LK.passes++;
+        LK.proposed += dr.size();
+        di = 0;
+        open = true;
+        cd = eng.step_rows(batch.data(), (int)batch.size(), delta);
+        logits = cd ? nullptr : eng.fetch_logits();
+    };
     size_t first = 0;
     // everything but the last prompt token through the layer-major pass when the policy says so (the last token is a
     // token step: its logits, the sampler and the provider are the token path's own); when the pass is not run (plan does
@@ -1276,10 +1350,11 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         if (C.force && g.n_gen >= (int)C.force->size()) break;
         if (eng.pos() >= eng.options().max_ctx) { g.ctx_full = true; break; }
         counters(&m0, &l0);
-        step_logits(tok);
+        next_logits(tok, max_new - g.n_gen);
         if (C.fed) C.fed->push_back(tok);
         *unfed = -1;
     }
+    if (open) eng.rows_end();
     if (g.n_gen > 0) C.c2 = cpu_snap();         // end of the generation window (the last sample + its on_token)
     return g;
 }
@@ -2395,7 +2470,7 @@ static int cmd_bench(const Args& a) {
 // that every run replays the same conversation (prompt, seed, sampler) from the same state. Only options that can
 // change on a loaded engine are allowed in a configuration.
 namespace {
-struct AbConv { std::string name, file, effort; u64 seed = 0; std::vector<int> ids; };
+struct AbConv { std::string name, file, effort; u64 seed = 0; std::vector<int> ids; std::vector<int> gen; };   // gen: ids of the first full run (--draft-probe)
 struct AbCfg { std::string name; Args a; };
 struct AbRun {
     int conv = 0, cfg = 0, round = 0, pos = 0;
@@ -2420,7 +2495,7 @@ const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
                                   "threads", "thread-placement", "lookahead-wrap", "pf-prio", "lookahead-skip", "lookahead-split",
                                   "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "pf-inflight", "pf-queue", "emb-cache",
-                                  "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo"};
+                                  "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "lookup", "lookup-min", "draft-probe"};
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && isspace((unsigned char)s[a])) a++;
@@ -2619,6 +2694,15 @@ static int cmd_abbench(const Args& a_in) {
         E.set_lookahead_split(onoff("lookahead-split", eo0.lookahead_split));
         E.set_lookahead_skip(c.integer("lookahead-skip", eo0.lookahead_skip));
         E.set_emb_cache(c.integer("emb-cache", eo0.emb_cache));
+        g_lookup.n = c.integer("lookup", 0);                 // (a configuration without it runs without drafts)
+        g_lookup.min_match = c.integer("lookup-min", 6);
+        if (g_lookup.n < 0 || g_lookup.n >= eo0.max_rows + (eo0.max_rows == 1)) die("--configs: --lookup %d: start abbench with at least that --lookup", g_lookup.n);
+        {
+            const std::string v = c.str("draft-probe", "off");
+            if (v != "off" && v != "right" && v != "wrong") die("--configs: --draft-probe must be off, right or wrong");
+            if (v != "off" && eo0.max_rows < 2) die("--configs: --draft-probe needs abbench started with --lookup 1 or more");
+            g_lookup.probe = v == "right" ? 1 : v == "wrong" ? 2 : 0;
+        }
         E.set_host_trim(onoff("host-trim", eo0.host_trim));
         s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), onoff("pool-tail", on_off(a, "pool-tail", kDefaultPoolTail)));
         gpu::linear_tune.p12_l2pre = onoff("l2-entry", on_off(a, "l2-entry", kDefaultL2Entry));
@@ -2716,9 +2800,19 @@ static int cmd_abbench(const Args& a_in) {
         ctl.tiers = &T;
         u64 h = 0xCBF29CE484222325ull;
         int unfed = -1;
+        std::vector<int> got;
+        g_lookup.known = &cv.gen;
+        g_lookup.passes = g_lookup.proposed = g_lookup.accepted = 0;
         GenStats g = generate(E, smp, cv.ids, n_new, tok.eos, &unfed, [&](int t) {
             for (int i = 0; i < 4; i++) h = (h ^ (u64)((t >> (8 * i)) & 0xFF)) * 0x100000001B3ull;
+            got.push_back(t);
         }, false, &tl, &ctl);
+        g_lookup.known = nullptr;
+        if (got.size() > convs[(size_t)vi].gen.size()) convs[(size_t)vi].gen = got;
+        if (g_lookup.passes)
+            fprintf(stderr, "abbench drafts: %s/%s passes of several rows %llu, proposed %llu, accepted %llu, generated %d, misses %llu, wall %.4f s\n",
+                    cfgs[(size_t)ci].name.c_str(), cv.name.c_str(), (unsigned long long)g_lookup.passes, (unsigned long long)g_lookup.proposed,
+                    (unsigned long long)g_lookup.accepted, g.n_gen, (unsigned long long)(T.stats().misses - ctl.t1.misses), g.t_gen);
         if (!out) return;
         const Tiers::Stats t2 = T.stats();
         const EngineStats& es = E.stats();
