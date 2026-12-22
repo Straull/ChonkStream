@@ -1,4 +1,5 @@
 # Assembles the stand-alone engine in dist\ : nc.exe plus the two NVRTC DLLs it loads at start-up.
+# The Python package goes along as dist\python (source files only).
 # dist\ needs nothing else (no toolchain, no environment variable): the NVIDIA driver provides nvcuda.dll. The same two DLLs are also put next to build\nc.exe.
 #   & tools\make_dist.ps1
 $ErrorActionPreference = 'Stop'
@@ -18,4 +19,11 @@ $sbx = Join-Path $env:NC_ROOT 'build\nc-sandbox.exe'
 if (Test-Path -LiteralPath $sbx) { Copy-Item -LiteralPath $sbx $dist -Force } else { Write-Warning 'build\nc-sandbox.exe not found: the program tools and local MCP servers will be refused' }
 # the DLLs go next to both copies of nc.exe: dist\nc.exe runs anywhere, build\nc.exe runs without NC_NVRTC
 foreach ($d in $dist, (Split-Path $exe)) { foreach ($f in $dlls) { Copy-Item -LiteralPath $f.FullName $d -Force } }
+$py = Join-Path $dist 'python'
+if (Test-Path -LiteralPath $py) { Remove-Item -LiteralPath $py -Recurse -Force }
+foreach ($f in Get-ChildItem (Join-Path $env:NC_ROOT 'python') -Recurse -File -Include '*.py', '*.md', '*.toml') {
+    $to = Join-Path $py $f.FullName.Substring((Join-Path $env:NC_ROOT 'python').Length + 1)
+    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+    Copy-Item -LiteralPath $f.FullName $to
+}
 Get-ChildItem $dist | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize
