@@ -180,6 +180,7 @@ compare and to fall back.
 | Option | Default | Meaning |
 |---|---|---|
 | `--draft-head on\|off` | `on` | [draft head](HOW-IT-WORKS.md#the-draft-head) (1.2.0): a 1-bit copy of the output matrix proposes each token, and the certified head checks four at a time before they are shown. It takes about 165 MB of VRAM. Text appears in groups of up to four tokens |
+| `--lookup N` | 0 | [lookup drafts](HOW-IT-WORKS.md#lookup-drafts) (1.2.0; `nc run` and `nc abbench`): N tokens (up to 3) that followed an earlier occurrence of the last `--lookup-min` tokens (6) are computed in the same pass. Try 3 when the answer copies much of the prompt, such as the edit of a given program. It takes 32 MB of VRAM per token, and the draft head is not used with it |
 | `--gpu-ahead N` | 21 | [weights read ahead](HOW-IT-WORKS.md#weights-read-ahead-on-the-gpu) into the GPU's L2 cache (1.2.0): the sum of 1 (the gate that waits for the CPU), 2 (the kernel behind the experts), 4 (the copy of the router's output), 8 (the linear-attention step) and 16 (the kernel behind the mixer). 0: off |
 | `--host-trim on\|off` | `on` | less work on the engine thread (1.2.0): exact routing keys only for the experts that can be chosen |
 | `--bell on\|off` | `on` | [doorbell with queue-ahead](HOW-IT-WORKS.md#the-doorbell-with-queue-ahead): the GPU work after a layer's CPU experts is queued before they finish, behind a gate the host opens with one store. `off`: 1.0.1's order |
@@ -338,6 +339,8 @@ default `--ingest auto`, a prompt whose part before its last token has at least 
 | `--ingest-io I,B,R` | none | fixes the pass's SSD reader (reads in flight, buffers, records per buffer); never changed by `graded` |
 | `--ingest-park auto\|off` | `auto` | when the attention caches of a very long context leave no room for large segments, some of them wait in RAM during the pass and take turns on the GPU. Same results |
 | `--ingest-long-reserve-mb N` | 0 (off) | VRAM kept free during the pass when the wanted segment does not fit with `--vram-reserve-mb`; at least 256. With parked caches it brings nothing measurable |
+| `--ingest-vacate drop\|ram` | `drop` | the experts whose VRAM slots the pass borrows are left to the SSD (1.2.0), or move into the RAM arena first as in 1.1.0 |
+| `--ingest-refill after\|before\|spread` | `after` | when those slots are filled again: in one go behind the first token (1.2.0), before it as in 1.1.0, or a few for each token |
 | `--ingest-heat auto\|legacy\|exact\|mix` | `auto` | how the prompt's routing counts in the expert placement used after the pass: `legacy` as in 1.0.1; `exact` the decay that token steps would give; `mix` = `exact` blended with the prompt's flat counts; `auto` = `mix` after long prompts, `legacy` after shorter ones. The generated tokens do not depend on it |
 | `--ingest-heat-tokens N` | 16384; 0 with an arena below 19 GiB | the prompt length from which `auto` uses `mix` |
 | `--ingest-heat-alpha X` | 0.75 | the blend of `mix`, in [0, 1] |
@@ -853,6 +856,7 @@ earlier behaviour.
 
 | Option | Meaning |
 |---|---|
+| `--draft-probe off\|right\|wrong` | in the `--configs` of `nc abbench` started with `--lookup`: every pass gets the right or a wrong next token, known from the first run |
 | `--draft-fault MODE[:N]` | disturbs every N-th proposal of the draft head; the tokens must not change |
 | `--inject-gate N`, `--inject-mix N` | N empty kernels per block, to measure the cost of a launch |
 | `--vram-test "N:MODE[:GB],..."` | `nc run`: switches the memory mode after token N (`normal`, `reduced`, `freed`, `regrow`) |

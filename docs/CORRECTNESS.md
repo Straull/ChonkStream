@@ -14,6 +14,7 @@ test programs exist, and what has been verified and what has not. The mechanisms
 - [What has been verified, and what has not](#what-has-been-verified-and-what-has-not)
 - [What 1.2.0 tested only lightly](#what-120-tested-only-lightly)
 - [The bound of the draft head's certified pass](#the-bound-of-the-draft-heads-certified-pass)
+- [The bound of the ingestion's integer pre-filter](#the-bound-of-the-ingestions-integer-pre-filter)
 
 ## What "exact" means here
 
@@ -214,7 +215,11 @@ edges here:
 - **The draft head**: about 11,000 drafted tokens over eight texts, plus forced faults. It was not compared on and off
   at 21 GiB, nor on contexts of tens of thousands of tokens.
 - **Game mode** by hand gave the reference tokens in one run and worked once in the server. The automatic switch was
-  never tried with a real full-screen game.
+  tried once with a simulated full-screen program (`NC_GAME_MODE_TEST=FILE`, for tests only: one "runs" while FILE
+  exists), never with a real game.
+- **Lookup drafts** (`--lookup`, off by default) gave the reference tokens with every proposal right, every one wrong
+  and with real ones, on contexts up to about 3,200 tokens. There is no separate test program for the pass of several
+  tokens.
 - **Loss of the GPU, sleep and wake-up** were only simulated. No real driver reset was provoked.
 - **Jobs**: waiting, permission, restart and interruption were tried once each on the real server. Work hours, the
   idle rule and the game rule were tested with a scripted model only. Batches and a page fetch inside a job were never
@@ -254,3 +259,17 @@ bound looser and the pass slower.
 
 On 4,678 hidden states of ten sampled conversations the pass gave the same candidates, bit for bit, as the one-state
 pass, and on the 49 states where every row was compared no bound was violated.
+
+## The bound of the ingestion's integer pre-filter
+
+From 40,960 tokens of context on, the ingestion pass [discards most positions](HOW-IT-WORKS.md#very-long-prompts)
+before it computes their exact indexer scores. A key `k = 4 (kI + e)` and a query `q = u (qI + f)` are split into an
+8-bit integer part and a remainder. The product `k.q / 4` differs from the integer estimate `u (kI.qI)` by at most
+`|e| |q| + |kI| |u f|` (Cauchy-Schwarz), and the integer sum itself is exact. A head with a positive weight can only
+raise a score with its product and one with a negative weight can only lower it, so the sum of the bounds of the heads
+bounds the score. The margin is widened by several times the largest rounding error of the fp32 score and of the bound
+(the count is in `src/gpu/attnb.cpp`).
+
+A dropped position therefore has a score below the threshold, and the list that the best 2,048 are taken from is the
+same set as without the filter. A row whose list overflows, or whose query is infinite or NaN, is searched again the
+plain way. `t_attnb` compares positions, outputs and caches with token steps.

@@ -168,9 +168,12 @@ shows harmless tools at first and other ones later. So ChonkStream remembers wha
 `mcp.json`, and compares at every start and each time the server lists its tools.
 
 1. **A new server starts in quarantine.** Whatever `mcp.json` asks, its first session has no network, none of your
-   folders and nothing writable. It only lists its tools, then it is stopped. The model does not see them.
+   folders and nothing writable. An argument or a variable that names a folder of `sandbox.folders` (or `cwd`), or a
+   folder below one, names an empty temporary folder instead, made for that session and deleted after it. The server
+   only lists its tools, then it is stopped. The model does not see them.
 2. **You review it** in the Tools settings of the chat page. The card shows the program, its arguments, its access and
-   its tools in full, and quotes what looks like an order to the model. Nothing works until you approve.
+   its tools in full, says which folders were replaced by an empty one, and quotes what looks like an order to the
+   model. Nothing works until you approve.
 3. **After your approval it starts with the access of `mcp.json`**, and its tools are compared again. A server that
    shows other tools outside the quarantine is stopped.
 4. **Any later difference stops it** and shows you the old and the new version side by side: the command, the
@@ -207,9 +210,13 @@ What this does not cover:
   the quarantine cannot limit it: it receives your headers when it is asked for its tools.
 - **A command made to hide a download.** The refusal is a list of usual commands. An approved server with network
   access can download and run anything inside its sandbox.
-- **Some servers cannot be approved.** A server that does not even list its tools without its folder or its network
-  fails in quarantine and stays off. This includes servers that check their folder at the start. There is no way
-  around this today.
+- **Some servers cannot be approved.** A server that does not even list its tools without its network, or without the
+  files of its folder, fails in quarantine and stays off. A server that only checks that its folder exists can be
+  approved: it gets the empty one. Declare the folder in `sandbox.folders`: an argument that names an undeclared
+  folder, a path inside a longer text, or a list of paths in one argument is passed as it is, and the server cannot
+  read it.
+- **A server that names its folder in its tools asks twice**: the text of the first session names the empty folder, so
+  it differs once the real one is given.
 - **Updates cost a question.** Windows, Python or Node updates change the program file, so the server asks again.
 
 ### Servers reached over HTTP

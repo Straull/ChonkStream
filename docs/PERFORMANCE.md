@@ -445,9 +445,22 @@ release.
 | to 1,045,097 | 684.2 s | 477.7 s |
 | whole prompt | 1,595.6 s | 1,364.3 s |
 
-In the last part the SSD reads fell from 1,390 to 129 GB. The fused search and the new attention kernel came after
-this table: 60,000 tokens behind a context of 783,821 went from 101.9 to 70.4 s, and the first part above from 228.1
-to 207.0 s. The faster dense products then took 16,384 tokens from 13.31 to 11.88 s.
+In the last part the SSD reads fell from 1,390 to 129 GB. The rest of the work on the pass came after this column: the
+fused search and the new attention kernel (60,000 tokens behind a context of 783,821: 101.9 to 70.4 s), the faster
+dense products, the reads on their own thread and nothing computed past the last mixer (63.6 s), the integer
+pre-filter (47.0 s) and the faster routing (46.4 s). With all of it, the same prompt again:
+
+| Part of the 1,045,097-token prompt | Before | All changes | Segments | Caches parked |
+|---|---:|---:|---|---:|
+| tokens 1 to 261,000 | 224.0 s | 164.6 s | 4 x 65,318 | 0 |
+| to 522,000 | 300.7 s | 176.3 s | 5 x 52,255 | 0 |
+| to 784,000 | 386.7 s | 187.3 s | 4 x 65,319 | 4 of 8 |
+| to 1,045,097 | 684.2 s | 198.9 s | 4 x 65,319 | 5 of 8 |
+| whole prompt | 1,595.6 s | 727.0 s | | |
+
+The 44 tokens generated after the prompt were the same in the three columns, and none of the parts of the last one
+waited for the SSD. Generation after the whole prompt ran at 21.5 tokens/s. The dense products now take about half of
+the time (calculated from the kernel times of 60,000 tokens).
 
 `--vram-reserve-mb 256` made the first version of the pass 12 % faster at a million tokens. With parked caches it
 brings nothing measurable.
@@ -555,6 +568,14 @@ other program disturbed. A negative number is faster.
 | `--host-trim on` | median -0.06 and -0.03 (-0.20 to -0.02) | 6 |
 | `--gpu-ahead 21` instead of 0 | median -0.27, all pairs faster | 7 |
 | `--ingest-heat auto`, tokens after a 64K prompt | +2.2 tokens/s | 2 against 2 runs |
+| `--ingest-vacate drop --ingest-refill after`, first token after 4K / 16K / 64K | -0.61 / -0.62 / -0.91 s | 2, 2 and 1 |
+| `--lookup 3` (off by default), three answers that copy their context | -0.8 to -3.1 | median of each |
+| `--lookup 3`, the four reference conversations | median -0.05, 6 of 8 pairs faster | 8 |
+
+An earlier build that held all of the changes to generation was compared with the 1.1.0 binary in separate processes at
+17 GiB: 71.7 to 79.4 tokens/s on average over the four texts (code 65.5 to 73.9, French 69.6 to 75.7, story 81.1 to
+90.0, mathematics 70.7 to 78.0), with the same tokens. Other programs disturbed some of the 1.1.0 runs; the two texts
+without disturbance gained 1.2 ms per token.
 
 With the draft head the four texts went from 72.6 to 76.5 tokens/s in that set-up. It was not compared on and off at
 21 GiB, at long contexts, or on very open text (a high temperature with a small `min_p`).

@@ -401,7 +401,8 @@ arguments or an unknown tool give `done` with `is_error`, so that the model can 
 
 In the states `new` and `changed`, `review` holds what the user must see, all of it as plain text: the program or
 address, its arguments and files with their hashes, its access, its tools with their full descriptions, what changed,
-and passages that look like orders to the model. `POST /api/mcp/approvals/<id>` `{"decision":"approve"|"deny"}`
+passages that look like orders to the model, and `empty_folders`, the declared folders that were replaced by an empty
+one while the tools were listed. `POST /api/mcp/approvals/<id>` `{"decision":"approve"|"deny"}`
 answers it.
 
 ## Search indexes

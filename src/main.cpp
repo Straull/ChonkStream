@@ -554,7 +554,7 @@ static const char* const kDefaultEvictBy = "use";
 static const bool kDefaultHostTrim = true;
 static const bool kDefaultPoolTail = false;
 static const bool kDefaultL2Entry = false;
-// GPU chain (EngineOptions::gpu_ahead, linear_tune.ffn1_w2pre, gpu::experty_tune): time only, docs/next/opt.md
+// GPU chain (EngineOptions::gpu_ahead, linear_tune.ffn1_w2pre, gpu::experty_tune): time only, docs/HOW-IT-WORKS.md
 static const int kDefaultGpuAhead = 21, kDefaultGpuAheadMixMb = 24, kDefaultGpuAheadMinCpu = 6;
 static const bool kDefaultFfn1W2pre = false;
 static const char* const kDefaultExpertGeo = "32,4,4,4,0,0";

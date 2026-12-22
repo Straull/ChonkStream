@@ -63,5 +63,5 @@ confirm them:
 4. **Free VRAM with the 256 MB reserve**: no display or driver event in A, C and D, with the draft head and the read-ahead on
    (USAGE, "Using all the memory").
 5. **The release ZIP** holds what INSTALL names: `nc-sandbox.exe`, `update.ps1`, `uninstall.ps1`, the scripts of `tools\`, the
-   documents. `nc_tray.exe` and `python\` are not in the ZIP; the documents say to build the first one.
+   documents, `python\`. `nc_tray.exe` is not in the ZIP; the documents say to build it.
 6. The date and the title of the entry in `CHANGELOG.md`.

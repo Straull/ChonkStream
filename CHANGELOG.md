@@ -57,7 +57,8 @@ lightly](docs/CORRECTNESS.md#what-120-tested-only-lightly).
 - **The server can end with exit code 3** when the GPU is lost; `start.ps1` starts it again.
 - **Defaults that changed**, none of which changes a token: `--promote-margin` 10 (was 3), `--ingest-heat auto` (was
   `legacy`), and the new `--evict-by use`, `--promote-stream on`, `--promote-tail on`, `--host-trim on`, `--gpu-ahead
-  21`, `--ingest-park auto`.
+  21`, `--ingest-park auto`, `--ingest-vacate drop`, `--ingest-refill after`. The last one makes a short pause (0.2 to
+  0.35 s) after the second token that follows a long prompt; the first token comes earlier by more than that.
 - The expert files of 1.1.0 stay valid. Session files of 1.1.0 load. Snapshots of the server fit only the build that
   wrote them. The GPU kernels are compiled again at the first start.
 
@@ -73,8 +74,12 @@ lightly](docs/CORRECTNESS.md#what-120-tested-only-lightly).
   prompt.
 - **Less work on the engine thread** (`--host-trim`): vectorised routing keys and quantisation, with the same results.
 - **Ingestion of long prompts**: the largest segment that fits, attention caches parked in RAM (`--ingest-park`), a
-  fused exact search of the attended positions, a faster attention kernel, faster dense products in the same summation
-  order, and reads handed over by a thread of their own. [Why each is exact](docs/HOW-IT-WORKS.md#very-long-prompts).
+  fused exact search of the attended positions behind an integer pre-filter with a proved bound, a faster attention
+  kernel, faster dense products in the same summation order, faster routing on the processor, and reads handed over by
+  a thread of their own. No expert is moved before the pass, and the VRAM is filled again behind the first token. [Why each is exact](docs/HOW-IT-WORKS.md#very-long-prompts).
+- **Lookup drafts** (`--lookup N`, off by default; `nc run` and `nc abbench`): tokens that followed an earlier
+  occurrence of the recent text are computed in the same pass, with the same tokens as without. Useful when an answer
+  copies its context ([how](docs/HOW-IT-WORKS.md#lookup-drafts)).
 - **Vision encoder** for images, compiled and loaded only when an image arrives.
 - **Options kept but off**, because they gave no measured gain: `--emb-cache`, `--ram-classes`, `--lookahead-wrap`,
   `--lookahead-skip`, `--lookahead-split`, `--miss-io`, `--pf-prio`, `--pool-tail`, `--l2-entry`, `--ffn1-w2pre`,

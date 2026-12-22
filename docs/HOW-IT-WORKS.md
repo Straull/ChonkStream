@@ -35,6 +35,7 @@ This is an overview. The full contract between modules is [DESIGN.md](DESIGN.md)
 - [Dense feed-forward layers in one launch](#dense-feed-forward-layers-in-one-launch)
 - [The two-pass output head](#the-two-pass-output-head)
 - [The draft head](#the-draft-head)
+- [Lookup drafts](#lookup-drafts)
 - [Weights read ahead on the GPU](#weights-read-ahead-on-the-gpu)
 - [What moves between the tiers](#what-moves-between-the-tiers)
 - [The key/value cache](#the-keyvalue-cache)
@@ -346,9 +347,25 @@ ms. None appeared by itself in the runs made during development, about 11,000 dr
 After two wrong proposals within 64 tokens the next 128 tokens are generated without the draft.
 
 **When it is not used.** The draft needs a sampler that can work from the best candidates: temperature 0, or `--min-p`
-above 0. With penalties, `logit_bias`, log probabilities, `--logits`, `--force-ids` or `--head2-verify` the two-pass
-or full head runs as in 1.1.0. Where the next word is very open, single tokens also use the two-pass head. The load
+above 0. With penalties, `logit_bias`, log probabilities, a recording of the engine's internals, `--lookup`,
+`--logits`, `--force-ids` or `--head2-verify` the two-pass or full head runs as in 1.1.0. Where the next word is very open, single tokens also use the two-pass head. The load
 log says why when the draft head is not available.
+
+## Lookup drafts
+
+An option, off by default (`--lookup N`, 1 to 3; `nc run` and `nc abbench` only). When the last `--lookup-min` tokens
+(6) already occurred in the prompt or in the text generated since, the N tokens that followed them are proposed, and
+the current token and the proposed ones go through the model in one pass. The sampler draws as usual from the first
+row; while it draws the proposed token, the next row is already there. At the first difference the rest is thrown
+away. This helps when an answer copies its context, such as the edit of a given program.
+
+The tokens are those of a run without it. The matrix products read the weights once and compute each row as they do
+alone; everything whose result could depend on the grouping (the linear-attention step, the attention step, the
+routing, the sums of the experts, the output head) runs once per row with the arguments of a single step, and the
+state is put back behind the last row that was kept.
+
+It takes 32 MB of VRAM for each proposed token, and the draft head is not used with it: both propose the next tokens.
+Measured gains: [PERFORMANCE.md](PERFORMANCE.md#what-the-changes-of-120-were-worth).
 
 ## Weights read ahead on the GPU
 
@@ -404,9 +421,11 @@ tokens goes through it (`--ingest-min`); one segment holds up to 65,536 tokens, 
 equal segments.
 
 - **Memory.** The pass runs inside the engine and takes its VRAM from the expert slab: before the pass, the slab's
-  experts are moved out of the way (0.03 s from a fresh start, 0.65 to 0.86 s when the slab holds placed experts),
-  and the slab fills again during generation. This is why the first tokens after a long prompt are slower. On the
-  host the pass plans 0.7 to 0.9 GB (pinned read buffers and routing tables) and runs only when at least
+  experts give up their slots, and the slab fills again during generation. Since 1.2.0 these experts are simply left
+  to the SSD (`--ingest-vacate drop`), because the pass reads every expert once anyway: moving them into the RAM arena
+  took 0.34 to 0.60 s and pushed as many others out of it. The slots are filled again in one go at the end of the
+  second token step, behind the first token (`--ingest-refill after`): a pause of 0.2 to 0.35 s after the second
+  token, and a first token that comes that much earlier. On the host the pass plans 0.7 to 0.9 GB (pinned read buffers and routing tables) and runs only when at least
   `--ingest-keep-gb` (1.5 GB) of RAM stays available after that. When it does not, 1.1.0 first tries smaller SSD
   readers ([below](#the-graded-ingestion-reader)); only when none fits does the prompt go through token steps, with
   a warning that names the remedy.
@@ -464,6 +483,9 @@ for bit:
   3,000 for each token, and picks the best 2,048 of that list. The threshold is only a guess of how long the list
   gets. A list that is too short or too long is detected, and that row is searched the old way. A list of at least
   2,048 entries contains every position that can be selected, ties included, so the selection is exact.
+- **Integer pre-filter.** From 40,960 tokens on, 8-bit dot products first give an upper bound of every score; only the
+  positions whose bound reaches the threshold get their exact score, computed by the same operations as before. The
+  bound is [proved](CORRECTNESS.md#the-bound-of-the-ingestions-integer-pre-filter), so the list is the same.
 - **Attention on the selected positions** unpacks each cache row once for a block of rows, with the same additions in
   the same order.
 - **Dense products.** The large products of the pass follow the summation order of token steps. A new kernel keeps
@@ -472,6 +494,7 @@ for bit:
 - **Reads.** A thread of the pass hands over the records that arrive from the SSD, instead of the thread that queues
   the GPU work. The pass no longer computes the output of the last block after its mixer, because only the last token
   needs it, and that one is fed on its own.
+- **Routing.** The processor picks the 10 experts of each token in one pass over the 512 keys instead of ten.
 
 What each change was worth: [PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens).
 
