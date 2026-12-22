@@ -1337,6 +1337,25 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
 .att-ctl select, .att-ctl button { font-size: 11px; padding: 1px 4px; }
 .pill.bundle { font-size: 10.5px; }
 .sb-new #btn-library { margin-top: 6px; }
+/* incognito, reading companion, changed files, forgetting */
+.sb-new #btn-incognito, .sb-new #btn-books { margin-top: 6px; }
+.pin-card.incog { border-color: var(--fg); background: var(--soft); }
+.pin-card.book { position: sticky; top: 0; z-index: 4; background: var(--panel); flex-shrink: 0; }
+.book-hint { display: block; max-width: var(--msgw, 820px); margin: -6px auto 12px; }
+.pin-card.stale { border-color: var(--warn); background: var(--soft); }
+.pin-card .card-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.pin-card .card-row .bar { flex: 1; min-width: 120px; }
+.pin-card .btn { padding: 3px 10px; font-size: 12.5px; }
+body.incognito .composer { border-style: dashed; border-color: var(--fg); }
+#stale-note { background: rgba(217, 119, 6, 0.12); }
+.fg-list { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.fg-list li { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; border-bottom: 1px solid var(--bd); overflow-wrap: anywhere; }
+.fg-list .fg-sz { margin-left: auto; color: var(--mut); font-size: 12px; white-space: nowrap; }
+.fg-list li.bad { color: var(--err); }
+.st-list { max-height: 26vh; overflow: auto; }
+.rt-days { display: grid; grid-template-columns: 1fr 90px; gap: 6px 12px; align-items: center; font-size: 13px; }
+.rt-days input { width: 90px; }
+.conv-acts button[aria-pressed="true"] { color: var(--warn); }
 .tel-item[hidden], .sb-new button[hidden], .h-controls button[hidden] .field[hidden], .field-row[hidden], .modal-body div[hidden] { display: none; }
 </style>
 </head>
@@ -1354,6 +1373,8 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
     <div class="sb-new">
       <button class="btn" id="btn-new-chat">+ New chat</button>
       <button class="btn" id="btn-library" hidden title="Documents read once and kept on disk; start a chat on one">Library</button>
+      <button class="btn" id="btn-books" hidden title="Books read up to your position: no spoilers">Reading</button>
+      <button class="btn" id="btn-incognito" hidden title="A conversation that writes nothing to the disk">Incognito</button>
     </div>
 
     <div class="sb-sec-head">
@@ -1447,6 +1468,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
         <div id="pending-atts"></div>
         <div id="vision-warn">The loaded model does not have a vision encoder. Remove attached images to send text.</div>
         <div class="comp-note" id="branch-warn" role="status" hidden><span id="branch-warn-text"></span><button id="branch-warn-x" aria-label="Dismiss">&times;</button></div>
+        <div class="comp-note no-i18n" id="stale-note" role="status" hidden><span id="stale-text"></span><button class="btn" id="stale-show"></button><button id="stale-x" aria-label="Dismiss">&times;</button></div>
         <div class="comp-note" id="cmp-chip" hidden><span id="cmp-chip-text"></span><button id="cmp-chip-x" aria-label="Cancel the comparison">&times;</button></div>
         <div class="comp-row">
           <input type="file" id="file-picker" multiple style="display:none;">
@@ -1619,6 +1641,7 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
       <span>Statistics strip (shown here only, nothing is sent)</span>
       <input type="checkbox" id="s-tel" checked>
     </div>
+    <div class="field" id="s-ret-f" hidden><button class="btn" id="btn-retention" type="button">Privacy and retention...</button></div>
     <div class="field">
       <label for="s-key">API key (if server uses --api-key)</label>
       <input id="s-key" type="password" placeholder="Optional Bearer token" autocomplete="off">
@@ -2132,6 +2155,120 @@ details.retr-src ul { margin: 4px 0 0; padding-left: 18px; }
   </div>
 </div>
 
+<!-- Reading companion: the books -->
+<div class="modal" id="bk-modal" role="dialog" aria-modal="true" aria-labelledby="bk-title-h">
+  <div class="modal-card" style="width:680px;">
+    <div class="modal-head">
+      <span id="bk-title-h">Reading companion</span>
+      <button class="icon" id="bk-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <span class="hint-txt">Load a book or a course and say how far you are. The model gets the text up to that point and nothing after it, so it can recap, explain and answer without spoilers. The model may still know a famous book from its training: it is told to keep quiet about what comes later, but only the text is really held back.</span>
+      <div id="bk-list"></div>
+      <div class="field-row">
+        <div class="field"><label for="bk-title">Title</label><input id="bk-title" type="text" placeholder="the name of the file"></div>
+        <div class="field"><label for="bk-file">Book (.txt, .md or .epub)</label><input id="bk-file" type="file" accept=".txt,.md,.markdown,.text,.epub"></div>
+      </div>
+      <div><button class="btn" id="bk-add">Add this book</button></div>
+      <span class="hint-txt" id="bk-status" role="status"></span>
+    </div>
+    <div class="modal-foot"><div class="spacer"></div><button class="btn" id="bk-done">Close</button></div>
+  </div>
+</div>
+
+<!-- Reading companion: the reader's position -->
+<div class="modal" id="bp-modal" role="dialog" aria-modal="true" aria-labelledby="bp-title">
+  <div class="modal-card" style="width:560px;">
+    <div class="modal-head">
+      <span id="bp-title" class="no-i18n"></span>
+      <button class="icon" id="bp-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <span class="hint-txt no-i18n" id="bp-now"></span>
+      <div class="field">
+        <label for="bp-ch">I have read up to the end of</label>
+        <select id="bp-ch" class="no-i18n"></select>
+      </div>
+      <div class="check-row"><label for="bp-titles">Show the titles of the chapters I have not read (they can give things away)</label><input type="checkbox" id="bp-titles"></div>
+      <div class="field">
+        <label for="bp-words">Or, in the middle of a chapter: the last words you read (copy a sentence)</label>
+        <input id="bp-words" type="text" autocomplete="off">
+      </div>
+      <span class="hint-txt" id="bp-status" role="status"></span>
+    </div>
+    <div class="modal-foot"><div class="spacer"></div><button class="btn" id="bp-cancel">Cancel</button><button class="primary" id="bp-save">I am here</button></div>
+  </div>
+</div>
+
+<!-- Files that changed since they were loaded -->
+<div class="modal" id="st-modal" role="dialog" aria-modal="true" aria-labelledby="st-title">
+  <div class="modal-card" style="width:680px;">
+    <div class="modal-head">
+      <span id="st-title" class="no-i18n"></span>
+      <button class="icon" id="st-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body no-i18n">
+      <span class="hint-txt" id="st-src"></span>
+      <ul class="fg-list st-list" id="st-list"></ul>
+      <div class="cp-opt" id="st-add-opt">
+        <div><b id="st-add-h"></b><br><span class="hint-txt" id="st-add-t"></span></div>
+        <button class="primary" id="st-add"></button>
+      </div>
+      <div class="cp-opt" id="st-rep-opt">
+        <div><b id="st-rep-h"></b><br><span class="hint-txt" id="st-rep-t"></span></div>
+        <button class="btn" id="st-rep"></button>
+      </div>
+      <span class="hint-txt" id="st-status" role="status"></span>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="st-pick" title="For files the page cannot find again by itself">Choose the folder or the files again...</button>
+      <input type="file" id="st-dir-input" webkitdirectory multiple style="display:none;">
+      <input type="file" id="st-files-input" multiple style="display:none;">
+      <div class="spacer"></div>
+      <button class="btn" id="st-check">Check again</button>
+      <button class="btn" id="st-done">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Forget this conversation -->
+<div class="modal" id="fg-modal" role="dialog" aria-modal="true" aria-labelledby="fg-title">
+  <div class="modal-card" style="width:640px;">
+    <div class="modal-head">
+      <span id="fg-title">Forget this conversation</span>
+      <button class="icon" id="fg-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <b id="fg-name" class="no-i18n"></b>
+      <span id="fg-lead"></span>
+      <ul class="fg-list no-i18n" id="fg-items"></ul>
+      <div id="fg-stay-box"><h5 class="tl-h">Not deleted</h5><ul class="fg-list no-i18n" id="fg-stays"></ul></div>
+      <span class="hint-txt">Deleting removes the files; it does not erase them physically. An SSD keeps old data for a while and Windows may hold copies (backups, shadow copies, the page file). Only an encrypted disk protects data that was deleted.</span>
+      <span class="hint-txt" id="fg-status" role="status"></span>
+    </div>
+    <div class="modal-foot"><div class="spacer"></div><button class="btn" id="fg-cancel">Cancel</button><button class="btn danger" id="fg-go">Delete all of this</button></div>
+  </div>
+</div>
+
+<!-- Retention rules -->
+<div class="modal" id="prv-modal" role="dialog" aria-modal="true" aria-labelledby="prv-title">
+  <div class="modal-card" style="width:600px;">
+    <div class="modal-head">
+      <span id="prv-title">Privacy and retention</span>
+      <button class="icon" id="prv-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <span class="hint-txt">How many days each kind of data is kept on this computer. 0 or empty: for ever. The rules run shortly after the server starts, then every six hours. A conversation goes with everything made from it.</span>
+      <div class="rt-days no-i18n" id="prv-days"></div>
+      <div class="check-row"><label for="prv-pin">Never delete a conversation marked "keep" (the star in the chat list)</label><input type="checkbox" id="prv-pin"></div>
+      <div><button class="btn" id="prv-try">What would be deleted now?</button></div>
+      <ul class="fg-list no-i18n" id="prv-res"></ul>
+      <span class="hint-txt" id="prv-status" role="status"></span>
+    </div>
+    <div class="modal-foot"><button class="btn danger" id="prv-run">Apply the saved rules now</button><div class="spacer"></div><button class="btn" id="prv-cancel">Close</button><button class="primary" id="prv-save">Save the rules</button></div>
+  </div>
+</div>
+
 <div id="unc-pop" class="no-i18n" role="dialog" aria-label="Alternatives for this token" hidden></div>
 
 <script nonce="__NC_NONCE__">
@@ -2575,6 +2712,7 @@ function storeDeleteFile(id) {
   state.filesMeta.delete(id);
   state.fileTextCache.delete(id);
   state.fileDataUrlCache.delete(id);
+  if (memId(id)) return;                                       // kept in memory only (incognito)
   if (state.workspaceApi) {
     fetch("/api/files/" + encodeURIComponent(id), { method: "DELETE", headers: authHeaders(false) }).catch(() => {});
   } else {
@@ -2603,7 +2741,9 @@ async function shrinkImage(file, maxSide) {
   return { blob, mime, w: nw, h: nh, from: w + "x" + h };
 }
 
-async function storeUploadBrowserFile(file, maxSide) {
+// toDisk: also from an incognito conversation (the files of a project). Else its attachments stay in this page.
+async function storeUploadBrowserFile(file, maxSide, toDisk) {
+  const mem = !toDisk && isIncognito(state.activeConv);
   if (isImageFile(file)) {
     const img = await shrinkImage(file, maxSide);
     const dataUrl = await blobToDataUrl(img.blob);
@@ -2611,7 +2751,8 @@ async function storeUploadBrowserFile(file, maxSide) {
     let name = file.name || "image.png";
     if (img.from && img.mime === "image/jpeg" && !/\.jpe?g$/i.test(name)) name = name.replace(/\.[^.]*$/, "") + ".jpg";
     let meta;
-    if (state.workspaceApi) {
+    if (mem) meta = memMeta({ name, mime_type: img.mime, size: img.blob.size, is_image: true, is_text: false });
+    else if (state.workspaceApi) {
       meta = await apiReq("POST", "/api/files", { name, mime_type: img.mime, data_base64: b64 });
     } else {
       meta = { id: uid("file"), name, mime_type: img.mime, size: img.blob.size, is_image: true, is_text: false, created_at: Date.now() };
@@ -2624,7 +2765,8 @@ async function storeUploadBrowserFile(file, maxSide) {
   }
   const text = await file.text();
   let meta;
-  if (state.workspaceApi) {
+  if (mem) meta = memMeta({ name: file.name || "file.txt", mime_type: file.type || "text/plain", size: file.size, is_image: false, is_text: true });
+  else if (state.workspaceApi) {
     meta = await apiReq("POST", "/api/files", { name: file.name || "file.txt", mime_type: file.type || "text/plain", text });
   } else {
     meta = { id: uid("file"), name: file.name || "file.txt", mime_type: file.type || "text/plain", size: text.length, is_image: false, is_text: true, created_at: Date.now() };
@@ -2760,6 +2902,7 @@ function untrustedOf(msg) {
   const l = untrustedClean(msg.untrusted);
   if (msg.role === "tool" && !Array.isArray(msg.untrusted)) l.push({ kind: "tool", source: "tool " + (msg.name || "?") });
   for (const a of msg.attachments || []) if (a && typeof a === "object") l.push({ kind: a.is_image ? "image" : "document", source: String(a.name || a.id || "?") });
+  if (msg.book) l.push({ kind: "document", source: "book: " + String(msg.book.title || "?") });
   if (msg.retrieval && msg.retrieval.context) l.push({ kind: "retrieval", source: "index " + (msg.retrieval.index || "?") });
   return untrustedClean(l);
 }
@@ -3321,10 +3464,12 @@ function renderConversations() {
       if (next && next.trim()) await renameConversation(c.id, next.trim());
     }, "Rename");
     ren.setAttribute("aria-label", "Rename " + (c.title || "New chat"));
-    const del = btn("\u00D7", async e => {
-      e.stopPropagation();
-      if (confirm("Delete \"" + (c.title || "New chat") + "\" and the files attached to it?")) await deleteConversation(c.id);
-    }, "Delete", "del");
+    if (state.workspaceApi && state.features.privacy) {
+      const pin = btn(c.pinned ? "\u2605" : "\u2606", e => { e.stopPropagation(); togglePinned(c); }, "Keep: retention rules never delete this chat");
+      pin.setAttribute("aria-pressed", c.pinned ? "true" : "false");
+      acts.appendChild(pin);
+    }
+    const del = btn("\u00D7", e => { e.stopPropagation(); openForget(c.id, c.title || "New chat"); }, "Delete", "del");
     del.setAttribute("aria-label", "Delete " + (c.title || "New chat"));
     acts.appendChild(ren); acts.appendChild(del);
     row.appendChild(meta); row.appendChild(acts);
@@ -3460,6 +3605,8 @@ async function forkConversation(node) {
     untrusted: untrustedSources(c)            // the copy has read the same outside text
   });
   ensureTree(fork);
+  if (isIncognito(c)) { adoptIncognito(fork); return; }
+  if (c.id) fork.settings.copy_of = c.id;     // "forget this" lists the copies
   try {
     const created = await storeCreateConversation(fork);
     state.conversations = await storeListConversations();
@@ -3526,6 +3673,7 @@ function buildMessageEl(msg, opts) {
       return wrap;
     }
     if (msg.attachments && msg.attachments.length) bub.appendChild(attachmentsEl(msg.attachments));
+    if (msg.book) bub.appendChild(bookChip(msg.book));
     if (untrustedOf(msg).length) bub.appendChild(untrustedMark(untrustedOf(msg)));
     if (msg.retrieval && msg.retrieval.results) bub.appendChild(retrChip(msg.retrieval));
     if (msg.content) bub.appendChild(el("div", "", msg.content));
@@ -3699,6 +3847,7 @@ function renderPendingAtts() {
     box.appendChild(chip);
   });
   $("vision-warn").classList.toggle("show", hasImg && !state.vision);
+  if (state.activeConv && loadedSources(state.activeConv).size) freshRender();
 }
 function discardPending() {
   for (const a of state.pendingAtts) storeDeleteFile(a.id);
@@ -3708,12 +3857,17 @@ function discardPending() {
 
 async function attachFiles(fileList) {
   if (!fileList || !fileList.length) return;
+  const srcId = uid("src");
   $("comp-status").textContent = "Uploading the attachment...";
   for (const f of Array.from(fileList)) {
     try {
       if (isPdf(f)) { await pdfOpen(f); continue; }
       const meta = await storeUploadBrowserFile(f);
       if (meta.is_image) { meta._src = f; meta._orig = f; }
+      else {
+        const sha = await sha256Hex(await f.arrayBuffer()), n = ((await getFileText(meta.id)) || "").length;
+        if (sha) meta.src = { id: srcId, root: "", files: [[f.name, sha, f.size, 0, n]] };
+      }
       state.pendingAtts.push(meta);
     }
     catch (e) { alert("Could not attach " + f.name + ": " + e.message); }
@@ -3741,7 +3895,9 @@ function blankConv() {
            file_ids: [], settings: {} };
 }
 
+// false: the user stays in the incognito conversation that is open
 async function startNewChat() {
+  if (!leaveIncognito()) return false;
   if (state.ctl) state.ctl.abort();
   discardPending();
   state.note = null;
@@ -3751,6 +3907,7 @@ async function startNewChat() {
   state.activeConv = blankConv();
   $("s-sys").value = "";
   $("s-proj").value = state.activeProjectId;
+  $("stale-note").hidden = true;
   renderConversations();
   renderProjectBar();
   renderChat({ bottom: true });
@@ -3759,6 +3916,7 @@ async function startNewChat() {
 }
 
 async function openConversation(id) {
+  if (!leaveIncognito()) return;
   if (state.ctl) state.ctl.abort();
   try {
     const full = await storeGetConversation(id);
@@ -3777,6 +3935,9 @@ async function openConversation(id) {
     renderProjectBar();
     renderChat({ bottom: true });
     scheduleCount(0);
+    state.staleHidden = null;
+    $("stale-note").hidden = true;
+    freshSchedule();
     document.body.classList.remove("sb-open");
   } catch (e) {
     alert("Could not load the conversation: " + e.message);
@@ -3785,7 +3946,7 @@ async function openConversation(id) {
 
 // Saves one conversation object (the active one, or the one an answer was running in).
 async function persistConv(c) {
-  if (!c) return;
+  if (!c || isIncognito(c)) return;          // an incognito conversation is kept in this page only
   const s = samplerFromFields();
   c.settings = Object.assign({}, c.settings || {}, { effort: s.reasoning_effort, temperature: s.temperature, top_p: s.top_p,
                                                        min_p: s.min_p, max_tokens: s.max_tokens });
@@ -3979,6 +4140,7 @@ async function buildApiMessages(conv) {
   const keep = new Set(imgRefs.slice(-MAX_IMAGES));
 
   firstUser = true;
+  let bookSeen = !!(bookOf(conv) && bookOf(conv).base);
   for (const m of conv.messages) {
     if (m.role === "assistant") {
       const am = { role: "assistant", content: m.content || "" };
@@ -4003,6 +4165,7 @@ async function buildApiMessages(conv) {
     };
     if (firstUser && state.vision) for (const im of projImages) await addImg(im);
     firstUser = false;
+    if (m.book) { textBlocks.push(await bookBlock(m.book, !bookSeen)); bookSeen = true; }     // the part of the book up to the reader's position
     if (m.retrieval && m.retrieval.context) textBlocks.push(m.retrieval.context);     // B6: at the top of the message
     for (const att of (m.attachments || [])) {
       if (att.is_image) await addImg(att);
@@ -4084,10 +4247,13 @@ async function send() {
   if (!state.vision && state.pendingAtts.some(a => a.is_image)) { $("vision-warn").classList.add("show"); return; }
   if (!state.activeConv) state.activeConv = blankConv();
   const conv = state.activeConv;
+  let bookPart = null;
+  try { bookPart = await bookPending(conv, true); } catch (e) { $("comp-status").textContent = e.message; return; }
   const atts = state.pendingAtts.map(a => {
     const o = { id: a.id, name: a.name, mime_type: a.mime_type, size: a.size, is_image: !!a.is_image, is_text: !!a.is_text };
     if (a.bundle) o.bundle = true;
     if (a.w && a.h) { o.w = a.w; o.h = a.h; }
+    if (a.src) o.src = a.src;                 // the fingerprints of the files in it
     return o;
   });
   state.pendingAtts = [];
@@ -4096,10 +4262,12 @@ async function send() {
   autoResize();
   $("branch-warn").hidden = true;
   const un = addNode(conv, { id: uid("n"), role: "user", content: text, attachments: atts, created: Date.now() }, conv.active_leaf);
-  if (conv.messages.length === 1 && conv.nodes.length === 1 && !conv.session) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
+  if (bookPart) un.book = bookPart;
+  if (conv.messages.length === 1 && conv.nodes.length === 1 && !conv.session && !bookOf(conv) && !isIncognito(conv)) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
   state.note = null;
-  if (text && !conv.session) await retrAttach(un, text);
+  if (text && !conv.session && !bookOf(conv)) await retrAttach(un, text);
   renderChat({ bottom: true });
+  if (atts.some(a => a.src)) freshSchedule();
   await persistConv(conv);             // the question is on disk before the request: an error cannot lose it
   const arm = state.cmpArm;
   if (arm) { state.cmpArm = null; renderCmpChip(); await runCompare(conv, un, arm); }
@@ -4142,8 +4310,8 @@ async function submitEdit(old, text) {
   if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
   state.editingNode = "";
   $("branch-warn").hidden = true;
-  addNode(c, { id: uid("n"), role: "user", content: text, attachments: (old.attachments || []).map(a => Object.assign({}, a)), created: Date.now() },
-          old.parent);
+  addNode(c, Object.assign({ id: uid("n"), role: "user", content: text, attachments: (old.attachments || []).map(a => Object.assign({}, a)), created: Date.now() },
+          old.book ? { book: old.book } : {}), old.parent);
   renderChat({ bottom: true });
   await persistConv(c);
   await runAssistantTurn(c, {});
@@ -4358,7 +4526,7 @@ async function runAssistantTurn(conv, opts) {
     const reqBody = requestBody(apiMsgs, s);
     await decorateRequest(reqBody, conv, opts);
     if (cont) reqBody.continue = true;
-    if (opts.savePrompt && state.features.prompt_cache) reqBody.save_prompt_state = true;
+    if (opts.savePrompt && state.features.prompt_cache && !isIncognito(conv)) reqBody.save_prompt_state = true;
     let resp;
     for (let attempt = 0; ; attempt++) {
       resp = await fetch("/v1/chat/completions", { method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(reqBody) });
@@ -4655,7 +4823,8 @@ async function updateCount() {
   const conv = state.activeConv || blankConv();
   const draft = $("input").value;
   const msgs = conv.messages.slice();
-  if (draft.trim() || state.pendingAtts.length) msgs.push({ role: "user", content: draft, attachments: state.pendingAtts });
+  const bookPart = await bookPending(conv).catch(() => null);
+  if (draft.trim() || state.pendingAtts.length || bookPart) msgs.push(Object.assign({ role: "user", content: draft, attachments: state.pendingAtts }, bookPart ? { book: bookPart } : {}));
   const tmp = Object.assign({}, conv, { messages: msgs });
   let apiMsgs;
   try { apiMsgs = await buildApiMessages(tmp); } catch (_) { return; }
@@ -5856,7 +6025,7 @@ $("pm-save").onclick = saveProjectModal;
 $("pm-add-file").onclick = () => $("pm-file-picker").click();
 $("pm-file-picker").onchange = async e => {
   for (const f of Array.from(e.target.files || [])) {
-    try { state.editingProjFiles.push((await storeUploadBrowserFile(f)).id); }
+    try { state.editingProjFiles.push((await storeUploadBrowserFile(f, undefined, true)).id); }
     catch (err) { alert("Upload failed: " + err.message); }
   }
   e.target.value = "";
@@ -6077,6 +6246,7 @@ async function sideRequest(body, onUpdate) {
 // Fields the stage-4 features add to a chat request. Nothing is added with the default settings.
 async function decorateRequest(b, conv, opts) {
   opts = opts || {};
+  privacyFields(b, conv);
   if (!opts.noTools && toolsWanted(conv)) {
     const t = await loadToolDefs();
     if (t.length) b.tools = t;
@@ -6095,7 +6265,8 @@ async function decorateRequest(b, conv, opts) {
 
 // ================================================================== Tools (the loop runs in the page, contract B1)
 function toolsAvailable() { return !!(state.features.tools || state.features.mcp); }
-function toolsWanted(conv) { return !!state.toolsOn && toolsAvailable() && !(conv && conv.session); }
+// never with a library document, in an incognito conversation (every call is logged) or about a book (a tool could read ahead)
+function toolsWanted(conv) { return !!state.toolsOn && toolsAvailable() && !(conv && (conv.session || conv.incognito || bookOf(conv))); }
 async function loadToolDefs(force) {
   if (state.toolDefs && !force) return state.toolDefs;
   try {
@@ -6517,6 +6688,7 @@ async function shelfRender() {
   }
 }
 async function newChatOnSession(s) {
+  if (!leaveIncognito()) return;
   closeModal("shelf-modal");
   try { await sessionSidecar(s.name); } catch (e) { alert("The document could not be read: " + e.message); return; }
   await startNewChat();
@@ -6529,6 +6701,7 @@ async function newChatOnSession(s) {
   renderProjectBar();
   renderChat({ bottom: true });
   scheduleCount(0);
+  freshSchedule();
 }
 // POST /api/sessions, asking before overwriting a name
 async function sessionCreate(body, statusEl, tokens) {
@@ -6549,6 +6722,7 @@ async function sessionCreate(body, statusEl, tokens) {
   } finally { clearInterval(tick); }
 }
 function pinCard(conv) {
+  ctxCards(conv);
   if (!conv || !conv.session) return;
   const l = $("log");
   const sc = state.sessCache.get(conv.session);
@@ -6649,8 +6823,10 @@ function flShowActions() {
 }
 function flStatus(s) { $("fl-status").textContent = s; }
 // list: [{file, path}] or [{skip, path}] for folders skipped without reading
-async function flLoad(list, root) {
+// handle: the folder, when the browser gave access to it (it is then compared later without choosing it again)
+async function flLoad(list, root, handle) {
   state.fl.list = list;
+  state.fl.handle = handle || null;
   state.fl.root = root || "";
   state.fl.items = [];
   const o = flOpts();
@@ -6668,7 +6844,7 @@ async function flLoad(list, root) {
         const buf = new Uint8Array(await x.file.arrayBuffer());
         if (o.binary && buf.subarray(0, 8000).includes(0)) it.skip = "binary content";
         else {
-          try { it.text = new TextDecoder("utf-8", { fatal: true }).decode(buf).replace(/^\uFEFF/, ""); total += it.size; }
+          try { it.text = new TextDecoder("utf-8", { fatal: true }).decode(buf).replace(/^\uFEFF/, ""); total += it.size; it.sha = await sha256Hex(buf); }
           catch (_) { it.skip = "not UTF-8 text"; }
         }
       } catch (e) { it.skip = "could not be read"; }
@@ -6814,16 +6990,15 @@ function flFill() {
   flSync();
   flStatus(items.length ? "Filled up to the budget: documentation first, then the files nearest the top, smallest first." : "");
 }
-function flPreamble() {
-  return flSelected().map(x => "<file path=\"" + x.path.replace(/"/g, "&quot;") + "\">\n" + x.text + (x.text.endsWith("\n") ? "" : "\n") + "</file>").join("\n\n");
-}
 async function flAttach() {
   const sel = flSelected();
   if (!sel.length) return;
   const name = (state.fl.root || "files") + " (" + sel.length + " files).txt";
   try {
-    const meta = await storeUploadBrowserFile(new File([flPreamble()], name, { type: "text/plain" }));
+    const b = flBundle(sel), meta = await storeUploadBrowserFile(new File([b.text], name, { type: "text/plain" }));
     meta.bundle = true;
+    const src = await flSource(b.files);
+    if (src) meta.src = src;
     state.pendingAtts.push(meta);
     renderPendingAtts();
     scheduleCount(0);
@@ -6840,7 +7015,8 @@ async function flLibrarySave() {
   const btnEl = $("fl-libsave");
   btnEl.disabled = true;
   try {
-    const sc = await sessionCreate({ name, title, messages: [{ role: "system", content: flPreamble() }], reasoning_effort: $("effort").value },
+    const b = flBundle(sel), src = await flSource(b.files);
+    const sc = await sessionCreate({ name, title, messages: [{ role: "system", content: b.text }], reasoning_effort: $("effort").value, sources_json: JSON.stringify(src ? [src] : []) },
                                    $("fl-status"), state.fl.tokens);
     flStatus("Saved in the library: " + name + " (" + fmtInt(sc.tokens) + " tokens, " + fmtBytes(sc.bytes || 0) + ").");
     if (confirm("Saved as " + name + ". Start a new chat on it now?")) { closeModal("fl-modal"); await newChatOnSession(sc); }
@@ -6860,6 +7036,8 @@ function flFromInput(files) {
 }
 // Drop: the entries must be taken during the event; they are walked afterwards.
 function flEntriesOf(dt) {
+  const it0 = dt && dt.items && dt.items[0];
+  state.fl.dropped = it0 && it0.getAsFileSystemHandle ? it0.getAsFileSystemHandle().catch(() => null) : null;
   return Array.from((dt && dt.items) || []).map(it => it.webkitGetAsEntry ? it.webkitGetAsEntry() : null).filter(Boolean);
 }
 async function flFromEntries(entries) {
@@ -6888,7 +7066,8 @@ async function flFromEntries(entries) {
     root = entries[0].name;
     for (const x of out) x.path = x.path.slice(root.length + 1);
   }
-  flLoad(out.filter(x => x.path), root);
+  const h = root && await state.fl.dropped;
+  flLoad(out.filter(x => x.path), root, h && h.kind === "directory" ? h : null);
 }
 
 // ================================================================== Uncertainty view (logprobs)
@@ -7028,7 +7207,7 @@ async function compactSummarise() {
   ta.value = "";
   $("cp-status").textContent = "Writing the summary (low effort, at most 2048 tokens)... Esc stops.";
   try {
-    const r = await sideRequest(requestBody(msgs, s), txt => { ta.value = txt; });
+    const r = await sideRequest(privacyFields(requestBody(msgs, s), c), txt => { ta.value = txt; });
     ta.value = r.content.trim();
     $("cp-status").textContent = (r.finish === "length" ? "The summary reached 2048 tokens and is cut. " : "") + "Edit the summary, then start the new conversation.";
     $("cp-start").hidden = !ta.value;
@@ -7048,8 +7227,10 @@ async function compactStartSummary() {
     // a library conversation keeps its document; the summary becomes the first message
     await compactCreate(c, { title: "Summary: " + (c.title || "chat"), messages: [{ id: uid("n"), role: "user", content: lead, created: Date.now() }] });
   } else {
-    const old = (c.system_prompt || "").trim();
-    await compactCreate(c, { title: "Summary: " + (c.title || "chat"), system_prompt: old ? old + "\n\n" + lead : lead, messages: [] });
+    const old = (c.system_prompt || "").trim(), bk = bookOf(c);
+    // the summary stands for the part of the book that was read here
+    const settings = Object.assign({}, c.settings || {}, bk ? { book: Object.assign({}, bk, { base: c.messages.reduce((m, x) => x.book ? Math.max(m, ...x.book.slices.map(s => s[1])) : m, bk.base || 0) }) } : {});
+    await compactCreate(c, { settings, title: "Summary: " + (c.title || "chat"), system_prompt: old ? old + "\n\n" + lead : lead, messages: [] });
   }
 }
 async function compactCreate(c, extra) {
@@ -7059,6 +7240,8 @@ async function compactCreate(c, extra) {
     untrusted: untrustedSources(c) }, extra);        // a summary of outside text is still outside text
   nc.nodes = [];
   ensureTree(nc);
+  if (isIncognito(c)) { adoptIncognito(nc); closeModal("cmpct-modal"); return; }
+  if (c.id) nc.settings.copy_of = c.id;
   try {
     const created = await storeCreateConversation(nc);
     state.conversations = await storeListConversations();
@@ -7128,6 +7311,9 @@ function engUpdate(j) {
   $("eng-mini").textContent = mode ? "· " + mode : (parts.length ? "· " + parts[0] : "");
   $("btn-engine").classList.toggle("warn", !!mode || !!(g && g.throttle && g.throttle.length));
   $("btn-library").hidden = !j.features || !j.features.sessions;
+  $("btn-books").hidden = !j.features || !j.features.books;
+  $("btn-incognito").hidden = !j.features || j.features.privacy === undefined;      // an older server would log the request
+  $("s-ret-f").hidden = !j.features || !j.features.privacy;
   $("btn-tools").hidden = !toolsAvailable();
   retrSyncBtn();
   $("btn-tools").setAttribute("aria-pressed", state.toolsOn && toolsAvailable() ? "true" : "false");
@@ -7328,6 +7514,7 @@ function imageChipExtras(a, info) {
 }
 function isPdf(f) { return f.type === "application/pdf" || /\.pdf$/i.test(f.name || ""); }
 async function pdfOpen(file) {
+  if (isIncognito(state.activeConv)) { alert(L2("A PDF is rendered from the disk: not in an incognito conversation.", "Un PDF est rendu depuis le disque : pas dans une discussion incognito.")); return; }
   if (!state.workspaceApi) { alert("PDF pages need the disk store of nc serve (/api/files)."); return; }
   if (state.api12 === false) { alert("This nc serve cannot render PDF pages (it needs version 1.2 or later)."); return; }
   $("comp-status").textContent = "Uploading the PDF...";
@@ -7414,11 +7601,11 @@ $("sh-save-conv").onclick = async () => {
 };
 $("btn-folder").onclick = () => openFolderLoader("attach");
 $("fl-close").onclick = () => closeModal("fl-modal");
-$("fl-pick-dir").onclick = () => $("fl-dir-input").click();
+$("fl-pick-dir").onclick = pickFolder;
 $("fl-pick-files").onclick = () => $("fl-files-input").click();
 $("fl-dir-input").onchange = e => { flFromInput(e.target.files); e.target.value = ""; };
 $("fl-files-input").onchange = e => { flFromInput(e.target.files); e.target.value = ""; };
-for (const id of ["fl-gi", "fl-deps", "fl-bin", "fl-sec", "fl-max"]) $(id).onchange = () => { if (state.fl.list.length) flLoad(state.fl.list, state.fl.root); };
+for (const id of ["fl-gi", "fl-deps", "fl-bin", "fl-sec", "fl-max"]) $(id).onchange = () => { if (state.fl.list.length) flLoad(state.fl.list, state.fl.root, state.fl.handle); };
 $("fl-budget").oninput = () => { state.fl.autoBudget = false; flSync(); };
 $("fl-fill").onclick = flFill;
 $("fl-all").onclick = () => { for (const x of state.fl.items) if (!x.skip) x.checked = true; flSync(); };
@@ -7579,6 +7766,853 @@ function stage4Esc() {
   if (!$("unc-pop").hidden) { uncHide(); return true; }
   return false;
 }
+
+// ================================================================== Incognito, changed files, reading companion, forgetting
+// (docs/next/context.md)
+function L2(en, fr) { return LANG === "fr" ? fr : en; }       // sentences with values in them; fixed texts are in I18N
+Object.assign(I18N.fr, {
+  "Incognito": "Incognito", "Reading": "Lecture", "Read a book up to where you are": "Lire un livre jusqu'où vous en êtes",
+  "A conversation that writes nothing to the disk": "Une discussion qui n'écrit rien sur le disque",
+  "Books read up to your position: no spoilers": "Des livres lus jusqu'à votre position : rien de divulgué",
+  "Reading companion": "Compagnon de lecture", "the name of the file": "le nom du fichier", "Book (.txt, .md or .epub)": "Livre (.txt, .md ou .epub)",
+  "Load a book or a course and say how far you are. The model gets the text up to that point and nothing after it, so it can recap, explain and answer without spoilers. The model may still know a famous book from its training: it is told to keep quiet about what comes later, but only the text is really held back.":
+    "Chargez un livre ou un cours et dites où vous en êtes. Le modèle reçoit le texte jusqu'à ce point et rien après : il peut résumer, expliquer et répondre sans rien divulguer. Il peut quand même connaître un livre célèbre par son entraînement : on lui demande de taire la suite, mais seul le texte est vraiment retenu.",
+  "Add this book": "Ajouter ce livre", "I have read up to the end of": "J'ai lu jusqu'à la fin de", "I am here": "J'en suis là",
+  "Show the titles of the chapters I have not read (they can give things away)": "Montrer les titres des chapitres non lus (ils peuvent en dire trop)",
+  "Or, in the middle of a chapter: the last words you read (copy a sentence)": "Ou, au milieu d'un chapitre : les derniers mots lus (copiez une phrase)",
+  "Check again": "Vérifier de nouveau", "Choose the folder or the files again...": "Choisir de nouveau le dossier ou les fichiers...",
+  "For files the page cannot find again by itself": "Pour les fichiers que la page ne retrouve pas seule",
+  "Forget this conversation": "Oublier cette discussion", "Not deleted": "Non supprimé", "Delete all of this": "Supprimer tout cela",
+  "Deleting removes the files; it does not erase them physically. An SSD keeps old data for a while and Windows may hold copies (backups, shadow copies, the page file). Only an encrypted disk protects data that was deleted.":
+    "La suppression retire les fichiers ; elle ne les efface pas physiquement. Un SSD garde d'anciennes données un certain temps et Windows peut en avoir des copies (sauvegardes, clichés instantanés, fichier d'échange). Seul un disque chiffré protège des données supprimées.",
+  "Privacy and retention": "Vie privée et conservation", "Privacy and retention...": "Vie privée et conservation...",
+  "How many days each kind of data is kept on this computer. 0 or empty: for ever. The rules run shortly after the server starts, then every six hours. A conversation goes with everything made from it.":
+    "Combien de jours chaque sorte de données est gardée sur cet ordinateur. 0 ou vide : sans limite. Les règles s'appliquent peu après le démarrage du serveur, puis toutes les six heures. Une discussion part avec tout ce qui en a été tiré.",
+  "Never delete a conversation marked \"keep\" (the star in the chat list)": "Ne jamais supprimer une discussion marquée « garder » (l'étoile dans la liste)",
+  "What would be deleted now?": "Qu'est-ce qui serait supprimé maintenant ?", "Apply the saved rules now": "Appliquer maintenant les règles enregistrées",
+  "Save the rules": "Enregistrer les règles", "Keep: retention rules never delete this chat": "Garder : les règles de conservation ne suppriment jamais cette discussion",
+  "Start an incognito chat": "Commencer une discussion incognito", "Books and your reading position": "Livres et position de lecture",
+  "Retention rules": "Règles de conservation"
+});
+
+// ------------------------------------------------------------------ Incognito
+// The conversation lives in this page only: no workspace entry, attachments kept in memory, tools off, and the server is told
+// (field "incognito") to write nothing about the request.
+function isIncognito(c) { return !!(c && c.incognito); }
+function memId(id) { return String(id || "").startsWith("mem_"); }
+function memMeta(o) { return Object.assign({ id: uid("mem"), created_at: Date.now() }, o); }
+async function releaseIncognito(keepalive) {
+  try {
+    const f = keepalive ? plainFetch : window.fetch;
+    await f("/api/privacy/release", { method: "POST", keepalive: !!keepalive, headers: Object.assign(authHeaders(true), { "X-NC-Token": ncToken }), body: "{}" });
+  } catch (_) {}
+}
+// Called before the page leaves a conversation. false: the user stays in it.
+function leaveIncognito() {
+  const c = state.activeConv;
+  if (!isIncognito(c)) return true;
+  if (c.nodes.length && !confirm(L2("Leave this incognito conversation? It is kept nowhere: it cannot be opened again.",
+    "Quitter cette discussion incognito ? Elle n'est gardée nulle part : elle ne pourra pas être rouverte."))) return false;
+  for (const m of c.nodes) for (const a of m.attachments || []) { state.fileTextCache.delete(a.id); state.fileDataUrlCache.delete(a.id); state.filesMeta.delete(a.id); }
+  if (state.ctl) state.ctl.abort();
+  state.activeConv = null;
+  releaseIncognito();
+  return true;
+}
+async function startIncognito() {
+  if (await startNewChat() === false) return;
+  state.activeConv.incognito = true;
+  state.activeConv.project_id = "";
+  state.activeConv.title = L2("Incognito chat", "Discussion incognito");
+  $("s-proj").value = "";
+  renderProjectBar();
+  renderChat({ bottom: true });
+}
+// A copy (fork, compaction) of an incognito conversation stays in memory too.
+function adoptIncognito(c) {
+  c.incognito = true;
+  c.id = "";
+  if (state.ctl) state.ctl.abort();
+  state.activeConv = c;
+  state.activeConvId = "";
+  state.note = null;
+  renderConversations();
+  renderChat({ bottom: true });
+  scheduleCount(0);
+}
+window.addEventListener("pagehide", () => { if (isIncognito(state.activeConv)) releaseIncognito(true); });
+
+// The fields that tell the server whose request it is (the tokens are the same with or without them).
+function privacyFields(b, conv) {
+  if (isIncognito(conv)) b.incognito = true;
+  else if (conv && conv.id && state.workspaceApi && state.features.privacy) b.conversation = conv.id;
+  return b;
+}
+
+// ------------------------------------------------------------------ Reading companion
+state.books = new Map();             // id -> book with its chapters, as the server last gave it
+state.bookText = new Map();
+function bookOf(c) { return c && c.settings && c.settings.book && c.settings.book.id ? c.settings.book : null; }
+async function bookMeta(id) {
+  const j = await apiReq("GET", "/api/books/" + encodeURIComponent(id));
+  state.books.set(id, j);
+  return j;
+}
+// What of the first `pos` bytes no message of the path holds yet ([from, to] pairs). base: read before this conversation
+// (it starts from a summary).
+function bookMissing(msgs, id, base, pos) {
+  const have = [[0, base || 0]];
+  for (const m of msgs) if (m.book && m.book.id === id) for (const s of m.book.slices || []) have.push(s);
+  have.sort((a, b) => a[0] - b[0]);
+  const out = [];
+  let at = 0;
+  for (const [a, b] of have) { if (a > at && at < pos) out.push([at, Math.min(a, pos)]); at = Math.max(at, b); }
+  if (at < pos) out.push([at, pos]);
+  return out;
+}
+function bookPlace(b) {              // for the prompt, in English, without the title of an unread chapter
+  if (b.chapters_read >= b.chapter_count) return "the end of the book";
+  if (b.in_chapter) return "a point in chapter " + b.in_chapter + " of " + b.chapter_count;
+  return b.chapters_read ? "the end of chapter " + b.chapters_read + " of " + b.chapter_count : "nothing yet";
+}
+function bookPlaceUi(b) {
+  const pc = Math.round(100 * b.position / Math.max(1, b.bytes)) + "%";
+  if (!b.position) return L2("nothing read yet", "rien lu encore");
+  if (b.chapters_read >= b.chapter_count) return L2("the end of the book", "la fin du livre");
+  if (b.in_chapter) return L2("a point in chapter " + b.in_chapter, "un point du chapitre " + b.in_chapter) + " / " + b.chapter_count + " (" + pc + ")";
+  return L2("the end of chapter " + b.chapters_read, "la fin du chapitre " + b.chapters_read) + " / " + b.chapter_count + " (" + pc + ")";
+}
+// The part of the book the next message of this conversation brings: null, or the "book" member of its node.
+async function bookPending(c, fresh) {
+  const k = bookOf(c);
+  if (!k) return null;
+  const b = (!fresh && state.books.get(k.id)) || await bookMeta(k.id);
+  const slices = bookMissing(c.messages, k.id, k.base, b.position);
+  if (!slices.length) return null;
+  return { id: k.id, title: b.title, slices, place: bookPlace(b), read: b.chapters_read, in: b.in_chapter };
+}
+async function bookBlock(bk, first) {
+  const parts = [];
+  for (const [a, b] of bk.slices) {
+    const key = bk.id + ":" + a + ":" + b;
+    if (!state.bookText.has(key)) {
+      const r = await fetch("/api/books/" + encodeURIComponent(bk.id) + "/text?from=" + a + "&to=" + b, { headers: authHeaders(false) });
+      if (!r.ok) throw new Error("The book \"" + bk.title + "\" is not available: " + (await errorFrom(r)).message);
+      state.bookText.set(key, await r.text());
+    }
+    parts.push(state.bookText.get(key));
+  }
+  return "<book title=\"" + String(bk.title).replace(/"/g, "'") + "\"" + (first ? "" : " part=\"continued\"") + ">\n" + parts.join("\n") + "\n</book>\n\n" +
+    "[Reading position: the reader has read up to " + bk.place + ". The text after it was not given to you. Do not tell, hint at or guess what comes later in this " +
+    "book, even if you know it from elsewhere; when a question needs it, say that the answer lies beyond the reader's position.]";
+}
+function bookChip(bk) {
+  const bytes = bk.slices.reduce((s, x) => s + x[1] - x[0], 0);
+  return el("div", "file-badge no-i18n", L2("Text of the book", "Texte du livre") + " · " + bk.title + " · " +
+    L2("up to " + (bk.in ? "a point in chapter " + bk.in : "the end of chapter " + bk.read), "jusqu'à " + (bk.in ? "un point du chapitre " + bk.in : "la fin du chapitre " + bk.read)) +
+    " (" + fmtBytes(bytes) + ")");
+}
+function bookCard(c) {
+  const k = bookOf(c);
+  if (!k) return null;
+  const box = el("div", "pin-card book no-i18n");         // stays in view while the conversation scrolls
+  const b = state.books.get(k.id);
+  box.appendChild(el("b", "", L2("Reading: ", "Lecture : ") + (b ? b.title : k.title || k.id)));
+  if (!b) { bookMeta(k.id).then(() => { if (state.activeConv === c) { renderChat(); scheduleCount(0); } }).catch(e => { box.appendChild(el("span", "msg-note bad", e.message)); }); return [box]; }
+  const row = el("div", "card-row");
+  row.appendChild(el("span", "", L2("Read up to ", "Lu jusqu'à ") + bookPlaceUi(b)));
+  const bar = el("div", "bar"), fill = el("span");
+  fill.style.width = (100 * b.position / Math.max(1, b.bytes)).toFixed(1) + "%";
+  bar.setAttribute("role", "img");
+  bar.setAttribute("aria-label", bookPlaceUi(b));
+  bar.appendChild(fill);
+  row.appendChild(bar);
+  row.appendChild(btn(L2("I have read further...", "J'ai lu plus loin..."), () => openPosition(b.id), "", "btn"));
+  box.appendChild(row);
+  const miss = bookMissing(c.messages, k.id, k.base, b.position), n = miss.reduce((s, x) => s + x[1] - x[0], 0), sent = c.messages.some(m => m.book && m.book.id === k.id);
+  const ahead = c.messages.reduce((m, x) => x.book && x.book.id === k.id ? Math.max(m, ...x.book.slices.map(s => s[1])) : m, 0) > b.position;
+  const hint = el("span", "hint-txt book-hint no-i18n", (ahead ? L2("This conversation has already read further than your position: start a new one for this place. ",
+      "Cette discussion a déjà lu plus loin que votre position : commencez-en une nouvelle pour cet endroit. ")
+    : n ? (sent ? L2("The next message brings only the new part (" + fmtBytes(n) + "); what was read before stays in the engine. ",
+                     "Le prochain message n'apporte que la nouvelle partie (" + fmtBytes(n) + ") ; ce qui est déjà lu reste dans le moteur. ")
+                : L2("The first message brings the text you have read (" + fmtBytes(n) + "). ", "Le premier message apporte le texte que vous avez lu (" + fmtBytes(n) + "). "))
+    : "") + L2("The text after your position is not given to the model; it can still know a famous book from its training. Tools and sources are off here.",
+               "Le texte après votre position n'est pas donné au modèle ; il peut quand même connaître un livre célèbre par son entraînement. Outils et sources sont désactivés ici."));
+  return [box, hint];
+}
+async function openBooks() {
+  $("bk-status").textContent = "";
+  openModalEl("bk-modal", "bk-title");
+  await booksRender();
+}
+async function booksRender() {
+  const box = $("bk-list");
+  let list;
+  try { list = (await apiReq("GET", "/api/books")).data || []; }
+  catch (e) { box.textContent = L2("The books could not be read: ", "Les livres n'ont pas pu être lus : ") + e.message; return; }
+  box.textContent = "";
+  if (!list.length) box.appendChild(el("div", "hint-txt no-i18n", L2("No book yet.", "Aucun livre pour l'instant.")));
+  for (const b of list) {
+    const row = el("div", "sh-row no-i18n"), info = el("div", "sh-info");
+    info.appendChild(el("b", "", b.title));
+    info.appendChild(el("span", "hint-txt", (b.chapters_found ? b.chapter_count + L2(" chapters", " chapitres") : L2("no chapters found, ", "pas de chapitres trouvés, ") + b.chapter_count + L2(" parts", " parties")) +
+      " · " + fmtBytes(b.bytes) + " · " + L2("read up to ", "lu jusqu'à ") + bookPlaceUi(b)));
+    row.appendChild(info);
+    const go = btn(L2("Talk about it", "En parler"), () => newBookChat(b), L2("Start a conversation that knows the text up to your position", "Commencer une discussion qui connaît le texte jusqu'à votre position"), "btn");
+    go.disabled = !b.position;
+    row.appendChild(go);
+    row.appendChild(btn(L2("My position...", "Ma position..."), () => openPosition(b.id), "", "btn"));
+    row.appendChild(btn(L2("Delete", "Supprimer"), async () => {
+      if (!confirm(L2("Delete \"" + b.title + "\"? Conversations about it can no longer be continued.", "Supprimer « " + b.title + " » ? Les discussions à son sujet ne pourront plus continuer."))) return;
+      try { await apiReq("DELETE", "/api/books/" + encodeURIComponent(b.id)); state.books.delete(b.id); } catch (e) { alert(e.message); }
+      booksRender();
+    }, "", "btn danger"));
+    box.appendChild(row);
+  }
+}
+async function newBookChat(b) {
+  if (await startNewChat() === false) return;
+  closeModal("bk-modal");
+  const c = state.activeConv;
+  c.project_id = "";
+  c.settings = Object.assign({}, c.settings || {}, { book: { id: b.id, title: b.title, base: 0 } });
+  c.title = (L2("Reading: ", "Lecture : ") + b.title).slice(0, 200);
+  $("s-proj").value = "";
+  renderProjectBar();
+  try { await bookMeta(b.id); } catch (_) {}
+  renderChat({ bottom: true });
+  scheduleCount(0);
+}
+async function openPosition(id, titles) {
+  let b;
+  try { b = await apiReq("GET", "/api/books/" + encodeURIComponent(id) + (titles ? "?titles=1" : "")); } catch (e) { alert(e.message); return; }
+  state.posBook = b;
+  $("bp-title").textContent = b.title;
+  $("bp-now").textContent = L2("Position now: ", "Position actuelle : ") + bookPlaceUi(b) + ".";
+  $("bp-titles").checked = !!titles;
+  if (!titles) { $("bp-words").value = ""; $("bp-status").textContent = ""; }
+  const sel = $("bp-ch");
+  sel.textContent = "";
+  const opt = (v, t0) => { const o = el("option", "", t0); o.value = v; sel.appendChild(o); };
+  opt("0", L2("nothing: I have not begun", "rien : je n'ai pas commencé"));
+  for (const c of b.chapters)
+    opt(String(c.n), L2("chapter ", "chapitre ") + c.n + (c.title ? ": " + c.title : c.title === "" ? "" : L2(" (title hidden)", " (titre masqué)")) + " · " + Math.round(100 * c.end / Math.max(1, b.bytes)) + "%");
+  sel.value = String(b.chapters_read);
+  openModalEl("bp-modal", "bp-ch");
+}
+async function savePosition() {
+  const b = state.posBook;
+  if (!b) return;
+  const words = $("bp-words").value.trim(), body = words ? { after_text: words } : { finished: Number($("bp-ch").value) };
+  let r;
+  try { r = await apiReq("PUT", "/api/books/" + encodeURIComponent(b.id), body); }
+  catch (e) {
+    if (e.code !== "would_go_back") {
+      $("bp-status").textContent = e.status === 404 && words ? L2("These words are not in the book.", "Ces mots ne sont pas dans le livre.") : e.message;
+      return;
+    }
+    if (!confirm(L2("That is before your present position. Go back? A conversation that has read further keeps what it has read.",
+                    "C'est avant votre position actuelle. Revenir en arrière ? Une discussion qui a lu plus loin garde ce qu'elle a lu."))) return;
+    try { r = await apiReq("PUT", "/api/books/" + encodeURIComponent(b.id), Object.assign(body, { restart: true })); } catch (e2) { $("bp-status").textContent = e2.message; return; }
+  }
+  state.books.set(b.id, r);
+  closeModal("bp-modal");
+  if ($("bk-modal").classList.contains("show")) booksRender();
+  if (bookOf(state.activeConv) && bookOf(state.activeConv).id === b.id) { renderChat(); scheduleCount(0); }
+  announce(L2("Position: ", "Position : ") + bookPlaceUi(r));
+}
+// ---- the text of an .epub: an own small reader (a ZIP of XHTML files; the spine gives the order)
+async function unzip(buf) {
+  const v = new DataView(buf), u8 = new Uint8Array(buf), files = new Map();
+  let e = buf.byteLength - 22;
+  while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error("not a ZIP file");
+  for (let n = v.getUint16(e + 10, true), p = v.getUint32(e + 16, true); n > 0 && v.getUint32(p, true) === 0x02014b50; n--) {
+    const nl = v.getUint16(p + 28, true), name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
+    files.set(name, { method: v.getUint16(p + 10, true), size: v.getUint32(p + 20, true), at: v.getUint32(p + 42, true) });
+    p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+  }
+  return async name => {
+    const f = files.get(name) || files.get(decodeURIComponent(name));
+    if (!f) return "";
+    const s = f.at + 30 + v.getUint16(f.at + 26, true) + v.getUint16(f.at + 28, true), data = u8.subarray(s, s + f.size);
+    if (f.method === 0) return new TextDecoder().decode(data);
+    if (f.method !== 8) throw new Error("unknown compression");
+    return new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
+  };
+}
+function xhtmlText(x) {
+  const ent = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", mdash: "\u2014", ndash: "\u2013", hellip: "\u2026", lsquo: "\u2018", rsquo: "\u2019", ldquo: "\u201C", rdquo: "\u201D", laquo: "\u00AB", raquo: "\u00BB" };
+  return x.replace(/<head[\s\S]*?<\/head>|<(script|style)[\s\S]*?<\/\1>|<!--[\s\S]*?-->/gi, "").replace(/\s+/g, " ")
+    .replace(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, n, t0) => "\n\n" + "#".repeat(n) + " " + t0.replace(/<br[^>]*>/gi, " ").replace(/<[^>]+>/g, "").trim() + "\n\n")
+    .replace(/<br[^>]*>/gi, "\n").replace(/<\/?(p|div|li|tr|h[4-6]|blockquote|section|table|ul|ol|hr)\b[^>]*>/gi, "\n\n").replace(/<[^>]+>/g, "")
+    .replace(/&(#x?[0-9a-f]+|\w+);/gi, (m, k) => k[0] === "#" ? String.fromCodePoint(Math.min(0x10FFFF, k[1].toLowerCase() === "x" ? parseInt(k.slice(2), 16) || 32 : parseInt(k.slice(1), 10) || 32)) : ent[k] || m)
+    .replace(/[ \t]*\n[ \t]*/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+async function epubText(file) {
+  const read = await unzip(await file.arrayBuffer());
+  const attr = (tag, a) => { const m = new RegExp("\\b" + a + "\\s*=\\s*[\"']([^\"']*)", "i").exec(tag); return m ? m[1] : ""; };
+  const opf = attr((/<rootfile\b[^>]*>/i.exec(await read("META-INF/container.xml")) || [""])[0], "full-path"), x = await read(opf), dir = opf.includes("/") ? opf.slice(0, opf.lastIndexOf("/") + 1) : "";
+  const items = new Map();
+  for (const m of x.matchAll(/<(?:\w+:)?item\b[^>]*>/gi)) items.set(attr(m[0], "id"), attr(m[0], "href"));
+  const parts = [];
+  for (const m of x.matchAll(/<(?:\w+:)?itemref\b[^>]*>/gi)) { const h = items.get(attr(m[0], "idref")); if (h) parts.push(xhtmlText(await read(dir + h))); }
+  const text = parts.filter(Boolean).join("\n\n");
+  if (!text) throw new Error("no text in it (a protected book?)");
+  return { text, title: xhtmlText((/<dc:title\b[^>]*>([\s\S]*?)<\/dc:title>/i.exec(x) || ["", ""])[1]) };
+}
+async function addBook() {
+  const f = $("bk-file").files[0], st = $("bk-status");
+  if (!f) { st.textContent = L2("Choose a file first.", "Choisissez d'abord un fichier."); return; }
+  $("bk-add").disabled = true;
+  st.textContent = L2("Reading the file...", "Lecture du fichier...");
+  try {
+    const ep = /\.epub$/i.test(f.name) ? await epubText(f) : null;
+    const b = await apiReq("POST", "/api/books", { title: $("bk-title").value.trim() || (ep && ep.title) || f.name.replace(/\.[^.]*$/, ""), text: ep ? ep.text : await f.text() });
+    state.books.set(b.id, b);
+    $("bk-title").value = "";
+    $("bk-file").value = "";
+    st.textContent = b.chapters_found ? L2("Added: ", "Ajouté : ") + b.chapter_count + L2(" chapters found.", " chapitres trouvés.")
+      : L2("Added. No chapters were found: the book is cut into " + b.chapter_count + " parts; your last words read give the exact place.",
+           "Ajouté. Aucun chapitre trouvé : le livre est coupé en " + b.chapter_count + " parties ; les derniers mots lus donnent l'endroit exact.");
+    await booksRender();
+    await openPosition(b.id);
+  } catch (e) { st.textContent = L2("Not added: ", "Pas ajouté : ") + e.message; }
+  finally { $("bk-add").disabled = false; }
+}
+
+// ------------------------------------------------------------------ Files that changed since they were loaded
+// Every loaded file keeps its SHA-256 on the attachment (src) or, for a library document, in the snapshot's sidecar. src:
+//   {id, root, files:[[path, sha256, size, start, length]], removed:[path], link:{folder, sub}, handle}
+// start and length are the place of its text in the attachment. link: where the server finds the files again (a folder of the
+// tool settings); handle: a folder the browser was allowed to read (kept by the browser under this name).
+state.freshDisk = new Map();         // src id -> {via, at, unknown, disk: Map(path -> {sha256|null, size}), files: Map(path -> File)}
+state.fsHandles = new Map();
+async function sha256Hex(buf) {
+  if (!window.crypto || !crypto.subtle) return "";            // only on this computer or over https
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", buf)), b => b.toString(16).padStart(2, "0")).join("");
+}
+function idb(mode, fn) {
+  return new Promise((res, rej) => {
+    const o = indexedDB.open("nc-handles", 1);
+    o.onupgradeneeded = () => o.result.createObjectStore("h");
+    o.onerror = () => rej(o.error);
+    o.onsuccess = () => { const q = fn(o.result.transaction("h", mode).objectStore("h")); q.onsuccess = () => { res(q.result); o.result.close(); }; q.onerror = () => rej(q.error); };
+  });
+}
+async function rememberHandle(h) {
+  const id = uid("h");
+  state.fsHandles.set(id, h);
+  if (!isIncognito(state.activeConv)) try { await idb("readwrite", s => s.put(h, id)); } catch (_) {}
+  return id;
+}
+async function handleOf(id) {
+  if (!id) return null;
+  if (!state.fsHandles.has(id)) try { const h = await idb("readonly", s => s.get(id)); if (h) state.fsHandles.set(id, h); } catch (_) {}
+  return state.fsHandles.get(id) || null;
+}
+async function handleFile(dir, path) {
+  const seg = path.split("/");
+  for (const s of seg.slice(0, -1)) dir = await dir.getDirectoryHandle(s);
+  return (await dir.getFileHandle(seg[seg.length - 1])).getFile();
+}
+async function pickFolder() {
+  if (window.showDirectoryPicker && !navigator.webdriver) {
+    try {
+      const h = await window.showDirectoryPicker({ id: "nc-folder", mode: "read" });
+      flStatus("Reading the folder...");
+      const out = [], o = flOpts();
+      const walk = async (dir, prefix) => {
+        for await (const [name, x] of dir.entries()) {
+          if (out.length >= FL_MAX_FILES) return;
+          if (x.kind === "file") { try { out.push({ file: await x.getFile(), path: prefix + name }); } catch (_) { out.push({ path: prefix + name, skip: "could not be read" }); } }
+          else if (name === ".git") out.push({ path: prefix + name + "/", skip: "git folder" });
+          else if (o.deps && FL_DEP_DIRS.has(name)) out.push({ path: prefix + name + "/", skip: "build or dependency folder" });
+          else await walk(x, prefix + name + "/");
+        }
+      };
+      await walk(h, "");
+      flLoad(out, h.name, h);
+      return;
+    } catch (e) { if (e.name === "AbortError") return; }       // refused by the user; anything else: the classic picker
+  }
+  $("fl-dir-input").click();
+}
+// one block of <file> sections and the place of each file in it
+function flBundle(sel) {
+  let text = "";
+  const files = [];
+  for (const x of sel) {
+    text += (text ? "\n\n" : "") + "<file path=\"" + x.path.replace(/"/g, "&quot;") + "\">\n";
+    if (x.sha) files.push([x.path, x.sha, x.size, text.length, x.text.length]);
+    text += x.text + (x.text.endsWith("\n") ? "" : "\n") + "</file>";
+  }
+  return { text, files };
+}
+async function flSource(files) {
+  if (!files.length) return null;
+  return { id: uid("src"), root: state.fl.root || "", files, handle: state.fl.handle ? await rememberHandle(state.fl.handle) : null };
+}
+// every source loaded in the conversation, with the newest version of each file: Map(id -> {id, root, link, handle, atts, files})
+function loadedSources(c) {
+  const out = new Map();
+  if (!c) return out;
+  const add = (s, att, node) => {
+    if (!s || !s.id || !Array.isArray(s.files)) return;
+    const e = out.get(s.id) || { id: s.id, root: s.root || "", link: null, handle: null, atts: [], files: new Map() };
+    e.link = s.link || e.link;
+    e.handle = s.handle || e.handle;
+    if (att) e.atts.push({ att, node });
+    for (const f of s.files) e.files.set(f[0], { sha: f[1], size: f[2], inSnapshot: !att });
+    for (const p of s.removed || []) e.files.delete(p);
+    out.set(s.id, e);
+  };
+  const sc = c.session && state.sessCache.get(c.session);
+  if (sc && sc.sources_json) try { for (const s of JSON.parse(sc.sources_json)) add(s, null, null); } catch (_) {}
+  for (const m of c.messages) for (const a of m.attachments || []) add(a.src, a, m);
+  if (state.activeConv === c) for (const a of state.pendingAtts) add(a.src, a, null);
+  return out;
+}
+// the files whose content on the disk is not the loaded one: [{src, path, state, sha, size}]
+function changedFiles(c) {
+  const out = [];
+  for (const s of loadedSources(c).values()) {
+    const d = state.freshDisk.get(s.id);
+    if (!d || d.unknown) continue;
+    for (const [path, f] of s.files) {
+      const now = d.disk.get(path);
+      if (now && now.sha !== f.sha) out.push({ src: s, path, state: now.sha ? "changed" : "missing", sha: now.sha, size: now.size });
+    }
+  }
+  return out;
+}
+function setLink(s, link) { for (const x of s.atts) if (x.att.src) x.att.src.link = link; s.link = link; }
+async function checkSource(s, ask) {
+  const files = Array.from(s.files, ([path, f]) => ({ path, sha256: f.sha, size: f.size }));
+  const d = { via: "", at: Date.now(), unknown: false, disk: new Map(files.map(f => [f.path, { sha: f.sha256, size: f.size }])), files: null };
+  if (!files.length) return d;
+  const old = state.freshDisk.get(s.id);
+  if (state.features.context_check) {
+    for (let k = 0; k < 2; k++) {
+      try {
+        if (!s.link && !(old && old.noLink && !ask)) {
+          const j = await apiReq("POST", "/api/context/locate", { files });
+          if (j.folder) setLink(s, { folder: j.folder, sub: j.sub || "" }); else d.noLink = true;
+        }
+        if (!s.link) break;
+        const j = await apiReq("POST", "/api/context/check", Object.assign({ files }, s.link));
+        for (const f of j.files) if (f.state !== "unreadable") d.disk.set(f.path, { sha: f.state === "missing" ? null : f.sha256, size: f.size || 0 });
+        d.via = s.link.folder + (s.link.sub ? "/" + s.link.sub : "");
+        return d;
+      } catch (e) { if (e.status !== 403 && e.status !== 404) break; setLink(s, null); }       // the folder moved: look once more
+    }
+  }
+  const h = await handleOf(s.handle);
+  if (h) {
+    let ok = await h.queryPermission({ mode: "read" }) === "granted";
+    if (!ok && ask) try { ok = await h.requestPermission({ mode: "read" }) === "granted"; } catch (_) {}
+    if (ok) {
+      d.files = new Map();
+      for (const f of files) {
+        try { const x = await handleFile(h, f.path); d.files.set(f.path, x); d.disk.set(f.path, { sha: await sha256Hex(await x.arrayBuffer()), size: x.size }); }
+        catch (e) { if (e.name === "NotFoundError") d.disk.set(f.path, { sha: null, size: 0 }); }
+      }
+      d.via = h.name;
+      return d;
+    }
+  }
+  if (old && old.files && !ask) return old;                    // compared by hand before
+  d.unknown = true;
+  return d;
+}
+async function freshCheck(c, ask) {
+  if (!c || state.freshBusy) return;
+  state.freshBusy = true;
+  try {
+    if (c.session && !state.sessCache.has(c.session)) await sessionSidecar(c.session).catch(() => null);
+    for (const s of loadedSources(c).values()) state.freshDisk.set(s.id, await checkSource(s, ask));
+  } catch (_) {}
+  finally { state.freshBusy = false; state.freshAt = Date.now(); }
+  if (state.activeConv === c) freshRender();
+}
+function freshSchedule() { setTimeout(() => { const c = state.activeConv; if (c && loadedSources(c).size) freshCheck(c); }, 300); }
+window.addEventListener("focus", () => { if (Date.now() - (state.freshAt || 0) > 15000 && !state.ctl) freshSchedule(); });
+function freshRender() {
+  const n = changedFiles(state.activeConv).length, note = $("stale-note");
+  note.hidden = !n || state.staleHidden === state.activeConv;
+  $("stale-text").textContent = L2(n + (n === 1 ? " file" : " files") + " changed since loading.", n + (n === 1 ? " fichier modifié" : " fichiers modifiés") + " depuis le chargement.");
+  $("stale-show").textContent = L2("Show and reload...", "Voir et recharger...");
+  const old = $("log").querySelector(".fresh-card");
+  if (old) { const k = freshCard(state.activeConv); if (k) old.replaceWith(k); else old.remove(); }
+}
+function freshCard(c) {
+  const src = Array.from(loadedSources(c).values());
+  if (!src.length) return null;
+  const total = src.reduce((s, x) => s + x.files.size, 0), ch = changedFiles(c), known = src.map(s => state.freshDisk.get(s.id)).filter(Boolean);
+  const unknown = known.some(d => d.unknown), box = el("div", "pin-card fresh-card no-i18n" + (ch.length ? " stale" : "")), row = el("div", "card-row");
+  row.appendChild(el("span", "", L2("Loaded files: ", "Fichiers chargés : ") + total + " · " +
+    (ch.length ? L2(ch.length + " changed since loading", ch.length + (ch.length > 1 ? " modifiés" : " modifié") + " depuis le chargement")
+     : !known.length ? L2("not compared yet", "pas encore comparés")
+     : unknown ? L2("the page cannot tell whether they changed", "la page ne peut pas savoir s'ils ont changé")
+     : L2("unchanged since loading", "inchangés depuis le chargement") + " (" + new Date(known[0].at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + ")")));
+  row.appendChild(el("span", "spacer"));
+  row.appendChild(btn(ch.length ? L2("Show and reload...", "Voir et recharger...") : L2("Check...", "Vérifier..."), () => openStale(!ch.length), "", "btn"));
+  box.appendChild(row);
+  return box;
+}
+// ---- the new contents: from the server's folder, the browser's folder, or the files chosen again
+async function newTexts(changes) {
+  const out = new Map();                                       // "src id\npath" -> {text, sha, size}
+  const by = new Map();
+  for (const x of changes) if (x.state === "changed") by.set(x.src, (by.get(x.src) || []).concat([x]));
+  for (const [s, list] of by) {
+    const d = state.freshDisk.get(s.id);
+    if (d && d.files) {
+      for (const x of list) {
+        const buf = await d.files.get(x.path).arrayBuffer();
+        out.set(s.id + "\n" + x.path, { text: new TextDecoder().decode(buf).replace(/^\uFEFF/, ""), sha: await sha256Hex(buf), size: buf.byteLength });
+      }
+    } else if (s.link) {
+      const j = await apiReq("POST", "/api/context/read", Object.assign({ paths: list.map(x => x.path) }, s.link));
+      for (const f of j.files) { if (f.error) throw new Error(f.path + ": " + f.error); out.set(s.id + "\n" + f.path, { text: f.text, sha: f.sha256, size: f.size }); }
+    }
+  }
+  return out;
+}
+const STALE_LEAD = "These files changed on the disk after they were loaded in this conversation. The versions below are the current ones and replace the earlier ones.";
+// Way 1: the new versions as an attachment of the next message.
+function updateAttachments(changes, texts) {
+  const by = new Map(), out = [];
+  for (const x of changes) by.set(x.src, (by.get(x.src) || []).concat([x]));
+  for (const [s, list] of by) {
+    const b = flBundle(list.filter(x => x.state === "changed").map(x => Object.assign({ path: x.path }, texts.get(s.id + "\n" + x.path)))), gone = list.filter(x => x.state === "missing").map(x => x.path);
+    const lead = (list.length > gone.length ? STALE_LEAD : "") + (gone.length ? (list.length > gone.length ? "\n" : "") + "These files, loaded earlier, no longer exist: " + gone.join(", ") + "." : "") + "\n\n";
+    for (const f of b.files) f[3] += lead.length;
+    out.push({ name: (s.root || "files") + " (" + list.length + (list.length === 1 ? " changed file" : " changed files") + ").txt", text: (lead + b.text).trimEnd() + "\n",
+               src: { id: s.id, root: s.root, files: b.files, removed: gone, link: s.link, handle: s.handle } });
+  }
+  return out;
+}
+// Way 2: the texts replaced inside the attachments they came with. Returns [{node, att, text, src}].
+async function replacedAttachments(c, changes, texts) {
+  const out = [];
+  for (const m of c.messages) for (const a of m.attachments || []) {
+    const mine = a.src ? changes.filter(x => x.src.id === a.src.id && a.src.files.some(f => f[0] === x.path)) : [];
+    if (!mine.length) continue;
+    const old = await getFileText(a.id), files = [];
+    let text = "", at = 0;
+    for (const f of a.src.files.slice().sort((p, q) => p[3] - q[3])) {
+      const x = mine.find(y => y.path === f[0]), nt = x && (x.state === "changed" ? texts.get(a.src.id + "\n" + f[0]) : { text: "[this file no longer exists]\n", sha: null });
+      text += old.slice(at, f[3]);
+      at = f[3] + f[4];
+      if (!nt) { files.push([f[0], f[1], f[2], text.length, f[4]]); text += old.slice(f[3], at); continue; }
+      const body = nt.text + (a.bundle && nt.text && !nt.text.endsWith("\n") && old[at] !== "\n" ? "\n" : "");
+      if (nt.sha) files.push([f[0], nt.sha, nt.size, text.length, body.length]);
+      text += body;
+    }
+    out.push({ node: m, att: a, text: text + old.slice(at), src: Object.assign({}, a.src, { files, removed: (a.src.removed || []).concat(mine.filter(x => x.state === "missing").map(x => x.path)) }) });
+  }
+  return out;
+}
+async function countOf(body) {
+  if (state.features.tokenize === false || !state.ready) return null;
+  try { const r = await fetch("/v1/tokenize", { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) }); return r.ok ? await r.json() : null; } catch (_) { return null; }
+}
+async function openStale(ask) {
+  openModalEl("st-modal", "st-check");
+  await staleFill(ask);
+}
+async function staleFill(ask) {
+  const c = state.activeConv;
+  $("st-title").textContent = L2("Loaded files", "Fichiers chargés");
+  $("st-status").textContent = L2("Comparing...", "Comparaison...");
+  for (const id of ["st-add-opt", "st-rep-opt"]) $(id).hidden = true;
+  $("st-list").textContent = "";
+  if (ask !== null) await freshCheck(c, !!ask);
+  const src = Array.from(loadedSources(c).values()), ch = changedFiles(c);
+  $("st-src").textContent = src.map(s => {
+    const d = state.freshDisk.get(s.id);
+    return (s.root || L2("files", "fichiers")) + ": " + s.files.size + L2(" files, ", " fichiers, ") + (!d || d.unknown ? L2("not found on this computer by the page: choose them again to compare", "la page ne les retrouve pas sur cet ordinateur : choisissez-les de nouveau pour comparer")
+      : L2("compared with ", "comparés avec ") + d.via);
+  }).join(" · ");
+  $("st-title").textContent = ch.length ? L2(ch.length + (ch.length === 1 ? " file" : " files") + " changed since loading", ch.length + (ch.length === 1 ? " fichier modifié" : " fichiers modifiés") + " depuis le chargement")
+                                        : L2("Loaded files", "Fichiers chargés");
+  for (const x of ch) {
+    const li = el("li");
+    li.appendChild(el("span", "", x.path));
+    li.appendChild(el("span", "fg-sz", x.state === "missing" ? L2("deleted", "supprimé") : fmtBytes(x.src.files.get(x.path).size) + " → " + fmtBytes(x.size)));
+    $("st-list").appendChild(li);
+  }
+  state.staleWork = null;
+  if (!ch.length) {
+    $("st-status").textContent = src.some(s => (state.freshDisk.get(s.id) || { unknown: true }).unknown) ? L2("Unknown for the files that were not found.", "Inconnu pour les fichiers non retrouvés.") : L2("Nothing changed.", "Rien n'a changé.");
+    return;
+  }
+  $("st-status").textContent = L2("Counting what each way costs...", "Calcul du coût de chaque façon...");
+  try {
+    const texts = await newTexts(ch), upd = updateAttachments(ch, texts), rep = c.session ? [] : await replacedAttachments(c, ch, texts);
+    const n1 = await countOf({ texts: upd.map(x => x.text) });
+    let n2 = null;
+    if (rep.length) {
+      const swap = new Map(rep.map(x => [x.att, x])), keep = [];
+      for (const x of rep) { const id = uid("mem"); keep.push(id); state.fileTextCache.set(id, x.text); x.tmp = id; }
+      const msgs = c.messages.map(m => (m.attachments || []).some(a => swap.has(a)) ? Object.assign({}, m, { attachments: m.attachments.map(a => swap.has(a) ? Object.assign({}, a, { id: swap.get(a).tmp }) : a) }) : m);
+      n2 = await countOf({ messages: await buildApiMessages(Object.assign({}, c, { messages: msgs })), reasoning_effort: $("effort").value });
+      for (const id of keep) state.fileTextCache.delete(id);
+    }
+    const t1 = n1 ? n1.counts.reduce((a, b) => a + b, 0) : 0, t2 = n2 ? n2.count - Math.max(n2.reusable_tokens || 0, n2.cache_hit_tokens || 0) : 0;
+    const cost = n => n ? L2(fmtInt(n) + " tokens to read", fmtInt(n) + " jetons à lire") + (ingestSeconds(n) >= 1 ? L2(", about ", ", environ ") + fmtSec(ingestSeconds(n)) : "") : L2("cost not known", "coût inconnu");
+    $("st-add-h").textContent = L2("Add the new versions to your next message", "Ajouter les nouvelles versions à votre prochain message") + " · " + cost(t1);
+    $("st-add-t").textContent = L2("Everything the engine has read stays valid and is not read again. The old versions stay in the conversation too: they take their place in the context, and the model is told that the new ones replace them.",
+                                   "Tout ce que le moteur a lu reste valable et n'est pas relu. Les anciennes versions restent aussi dans la discussion : elles gardent leur place dans le contexte, et le modèle est prévenu que les nouvelles les remplacent.");
+    $("st-add").textContent = L2("Add", "Ajouter");
+    $("st-rep-h").textContent = L2("Replace them in the conversation", "Les remplacer dans la discussion") + (c.session ? "" : " · " + cost(t2));
+    $("st-rep-t").textContent = c.session ? L2("Not possible here: the files are in a library document that was read once. Load the folder into the library again to have a clean copy.",
+                                               "Pas possible ici : les fichiers sont dans un document de la bibliothèque, lu une fois. Rechargez le dossier dans la bibliothèque pour une copie propre.")
+      : L2("The old versions disappear. Nothing after the first changed file stays valid, and the engine cannot go back to an earlier point: it reads the conversation again" + (n2 && n2.cache_hit_tokens ? ", except the part the prompt cache holds" : "") + ". Your earlier answers stay as they are, written from the old versions.",
+           "Les anciennes versions disparaissent. Rien après le premier fichier modifié ne reste valable, et le moteur ne peut pas revenir à un point antérieur : il relit la discussion" + (n2 && n2.cache_hit_tokens ? ", sauf la partie gardée par le cache de prompts" : "") + ". Vos réponses précédentes restent telles quelles, écrites d'après les anciennes versions.");
+    $("st-rep").textContent = L2("Replace", "Remplacer");
+    $("st-rep").disabled = !!c.session || !rep.length;
+    const cheap = c.session || !rep.length || t1 <= t2;
+    $("st-add").className = cheap ? "primary" : "btn";
+    $("st-rep").className = cheap ? "btn" : "primary";
+    for (const id of ["st-add-opt", "st-rep-opt"]) $(id).hidden = false;
+    state.staleWork = { conv: c, upd, rep };
+    $("st-status").textContent = "";
+  } catch (e) { $("st-status").textContent = L2("The new versions could not be read: ", "Les nouvelles versions n'ont pas pu être lues : ") + e.message; }
+}
+async function staleAdd() {
+  const w = state.staleWork;
+  if (!w || w.conv !== state.activeConv) return;
+  try {
+    for (const x of w.upd) {
+      const meta = await storeUploadBrowserFile(new File([x.text], x.name, { type: "text/plain" }));
+      meta.bundle = true;
+      meta.src = x.src;
+      state.pendingAtts.push(meta);
+    }
+  } catch (e) { $("st-status").textContent = e.message; return; }
+  closeModal("st-modal");
+  renderPendingAtts();
+  freshRender();
+  scheduleCount(0);
+  $("input").focus();
+}
+async function staleReplace() {
+  const w = state.staleWork;
+  if (!w || w.conv !== state.activeConv || state.ctl) return;
+  try {
+    for (const x of w.rep) {
+      const meta = await storeUploadBrowserFile(new File([x.text], x.att.name, { type: "text/plain" }));
+      Object.assign(x.att, { id: meta.id, size: meta.size, src: x.src });
+    }
+  } catch (e) { $("st-status").textContent = e.message; return; }
+  closeModal("st-modal");
+  if (w.conv.id) await persistConv(w.conv);
+  renderChat();
+  freshRender();
+  scheduleCount(0);
+}
+// the folder or the files chosen again: matched by path, compared here
+async function staleFromInput(list) {
+  const arr = Array.from(list || []);
+  if (!arr.length) return;
+  $("st-status").textContent = L2("Comparing...", "Comparaison...");
+  const by = new Map();
+  for (const f of arr) { const p = f.webkitRelativePath || f.name; by.set(p, f); by.set(p.slice(p.indexOf("/") + 1), f); }
+  for (const s of loadedSources(state.activeConv).values()) {
+    if (!Array.from(s.files.keys()).some(p => by.has(p))) continue;
+    const d = { via: L2("the files you chose", "les fichiers que vous avez choisis"), at: Date.now(), unknown: false, disk: new Map(), files: new Map() }, whole = !!arr[0].webkitRelativePath;
+    for (const [p, f] of s.files) {
+      const x = by.get(p);
+      if (x) { d.files.set(p, x); d.disk.set(p, { sha: await sha256Hex(await x.arrayBuffer()), size: x.size }); }
+      else d.disk.set(p, whole ? { sha: null, size: 0 } : { sha: f.sha, size: f.size });
+    }
+    state.freshDisk.set(s.id, d);
+  }
+  freshRender();
+  await staleFill(null);
+}
+
+// ------------------------------------------------------------------ Forget this, retention
+const FORGET_KINDS = {
+  engine: ["The conversation in the engine's memory", "La discussion dans la mémoire du moteur"], conversation: ["Messages of", "Messages de"], file: ["Attachment", "Pièce jointe"],
+  copy: ["Copy or summary, a conversation of its own", "Copie ou résumé, une discussion à part"], snapshot: ["Library snapshot", "Instantané de la bibliothèque"],
+  prompt_cache: ["Prompt cache entry, tokens", "Entrée du cache de prompts, jetons"], tool_log: ["Lines of the tool and network logs", "Lignes des journaux d'outils et de réseau"],
+  outside_text: ["Record of its outside texts", "Registre de ses textes extérieurs"], request_log: ["Lines of the request log", "Lignes du journal des requêtes"],
+  recorder: ["Recorded run", "Exécution enregistrée"], book: ["Book and reading position", "Livre et position de lecture"], unused_file: ["Uploaded files that no chat uses", "Fichiers envoyés qu'aucune discussion n'utilise"] };
+const STAY_KINDS = {
+  library: ["Library document this conversation started from", "Document de la bibliothèque dont cette discussion est partie"], shared_file: ["Attachment that another chat or a project uses", "Pièce jointe qu'une autre discussion ou un projet utilise"],
+  written_file: ["File the model wrote in your folder", "Fichier écrit par le modèle dans votre dossier"], index: ["Search index (made from your folder, not from this chat)", "Index de recherche (fait à partir de votre dossier, pas de cette discussion)"],
+  exports: ["Exports you downloaded", "Exports que vous avez téléchargés"], usage: ["Counters of how often each part of the model was used (no text)", "Compteurs d'usage de chaque partie du modèle (aucun texte)"] };
+function kindText(map, k) { return map[k] ? L2(map[k][0], map[k][1]) : k; }
+function forgetRow(i, box) {
+  const li = el("li");
+  if (box) li.appendChild(box);
+  li.appendChild(el("span", "", kindText(FORGET_KINDS, i.kind) + (i.label ? ": " + i.label : i.count > 1 ? ": " + i.count : "") +
+    (i.others ? L2(" (" + i.others + " other conversations need it)", " (" + i.others + " autres discussions en ont besoin)") : "") + (i.reason ? " · " + i.reason : "")));
+  li.appendChild(el("span", "fg-sz", i.bytes ? fmtBytes(i.bytes) : ""));
+  return li;
+}
+async function openForget(id, title) {
+  if (!state.workspaceApi || !state.features.privacy) {
+    if (confirm("Delete \"" + title + "\" and the files attached to it?")) await deleteConversation(id);
+    return;
+  }
+  state.forget = null;
+  $("fg-name").textContent = title;
+  $("fg-lead").textContent = "";
+  $("fg-items").textContent = "";
+  $("fg-stays").textContent = "";
+  $("fg-stay-box").hidden = true;
+  $("fg-go").hidden = false;
+  $("fg-go").disabled = true;
+  $("fg-status").textContent = L2("Looking for everything made from it...", "Recherche de tout ce qui en a été tiré...");
+  openModalEl("fg-modal", "fg-cancel");
+  let j;
+  try { j = await apiReq("POST", "/api/privacy/forget", { conversation: id }); }
+  catch (e) { $("fg-status").textContent = e.message; return; }
+  $("fg-status").textContent = "";
+  $("fg-lead").textContent = L2("This will be deleted:", "Ceci sera supprimé :");
+  for (const i of j.items) {
+    let box = null;
+    if (i.optional) { box = el("input"); box.type = "checkbox"; box.checked = i.selected; box.dataset.key = i.key; box.dataset.was = i.selected ? "1" : ""; box.setAttribute("aria-label", kindText(FORGET_KINDS, i.kind) + " " + i.label); }
+    $("fg-items").appendChild(forgetRow(i, box));
+  }
+  $("fg-stay-box").hidden = !j.stays.length;
+  for (const s of j.stays) $("fg-stays").appendChild(el("li", "", kindText(STAY_KINDS, s.kind) + (s.detail ? ": " + s.detail : "")));
+  state.forget = { id, items: j.items };
+  $("fg-go").disabled = false;
+}
+async function doForget() {
+  const w = state.forget;
+  if (!w) return;
+  const skip = [], also = [];
+  for (const b of $("fg-items").querySelectorAll("input")) { if (b.dataset.was && !b.checked) skip.push(b.dataset.key); if (!b.dataset.was && b.checked) also.push(b.dataset.key); }
+  $("fg-go").disabled = true;
+  $("fg-status").textContent = L2("Deleting...", "Suppression...");
+  if (state.activeConvId === w.id && state.ctl) { state.ctl.abort(); for (let k = 0; k < 30 && state.ctl; k++) await new Promise(r => setTimeout(r, 100)); }
+  let j;
+  try { j = await apiReq("POST", "/api/privacy/forget", { conversation: w.id, delete: true, skip, also }); }
+  catch (e) { $("fg-status").textContent = e.message; $("fg-go").disabled = false; return; }
+  state.forget = null;
+  for (const i of j.deleted) { if (i.kind === "file") { state.filesMeta.delete(i.key.slice(5)); state.fileTextCache.delete(i.key.slice(5)); state.fileDataUrlCache.delete(i.key.slice(5)); } if (i.kind === "snapshot") state.sessCache.delete(i.key.slice(9)); }
+  if (localStorage.getItem("nc.migrated.v1") === w.id) localStorage.removeItem("nc.chat.v1");       // the 1.1.0 page's own copy
+  state.conversations = await storeListConversations();
+  if (state.activeConvId === w.id) await startNewChat();
+  renderProjects();
+  renderConversations();
+  $("fg-go").hidden = true;
+  $("fg-items").textContent = "";
+  $("fg-lead").textContent = L2("Deleted: ", "Supprimé : ") + j.deleted.length + (j.failed.length || j.left.length ? L2(". This could not be removed:", ". Ceci n'a pas pu être retiré :") : L2(". Nothing else in the data folder names it.", ". Rien d'autre dans le dossier de données ne la nomme."));
+  for (const i of j.failed) { const li = forgetRow(i); li.classList.add("bad"); $("fg-items").appendChild(li); }
+  for (const p of j.left) $("fg-items").appendChild(el("li", "bad", L2("still names it: ", "la nomme encore : ") + p));
+  $("fg-status").textContent = "";
+}
+async function togglePinned(c) {
+  try { await storeUpdateConversation(c.id, { pinned: !c.pinned }); } catch (e) { alert(e.message); return; }
+  state.conversations = await storeListConversations();
+  renderConversations();
+}
+function retentionFromFields() {
+  const days = {};
+  for (const i of $("prv-days").querySelectorAll("input")) days[i.dataset.kind] = Math.max(0, Math.floor(numOrNull(i.value) || 0));
+  return { days, keep_pinned: $("prv-pin").checked };
+}
+async function openRetention() {
+  closeDrawer();
+  $("prv-res").textContent = "";
+  $("prv-status").textContent = "";
+  openModalEl("prv-modal", "prv-close");
+  try {
+    const j = await apiReq("GET", "/api/privacy/retention"), names = {
+      conversation: ["Conversations, with all that was made from them (days without a change)", "Discussions, avec tout ce qui en a été tiré (jours sans changement)"], unused_file: FORGET_KINDS.unused_file,
+      snapshot: ["Library snapshots (days since they were saved)", "Instantanés de la bibliothèque (jours depuis l'enregistrement)"], prompt_cache: ["Prompt cache (days without use)", "Cache de prompts (jours sans usage)"],
+      tool_log: ["Tool, network and sandbox logs", "Journaux des outils, du réseau et du bac à sable"], request_log: ["Request log", "Journal des requêtes"], recorder: ["Recorded runs", "Exécutions enregistrées"] };
+    const box = $("prv-days");
+    box.textContent = "";
+    for (const k of Object.keys(names).concat(Object.keys(j.days).filter(x => !names[x]))) {
+      if (j.days[k] === undefined) continue;
+      const lab = el("label", "", names[k] ? L2(names[k][0], names[k][1]) : k), inp = el("input");
+      inp.type = "number"; inp.min = 0; inp.max = 36500; inp.id = "prv-d-" + k; inp.dataset.kind = k; inp.value = j.days[k] || "";
+      lab.htmlFor = inp.id;
+      box.appendChild(lab);
+      box.appendChild(inp);
+    }
+    $("prv-pin").checked = j.keep_pinned;
+    if (j.last_run) $("prv-status").textContent = L2("Last run: ", "Dernier passage : ") + new Date(j.last_run).toLocaleString();
+  } catch (e) { $("prv-status").textContent = e.message; }
+}
+async function retentionRun(dry) {
+  if (!dry && !confirm(L2("Delete now what the saved rules cover? This cannot be undone.", "Supprimer maintenant ce que couvrent les règles enregistrées ? C'est définitif."))) return;
+  $("prv-res").textContent = "";
+  $("prv-status").textContent = "...";
+  try {
+    const j = await apiReq("POST", "/api/privacy/retention/run", dry ? Object.assign({ dry_run: true }, retentionFromFields()) : {});
+    let n = 0;
+    for (const k of j.kinds) {
+      n += k.count;
+      const li = el("li");
+      li.appendChild(el("span", "", kindText(FORGET_KINDS, k.kind) + ": " + k.count + (k.names.length ? " (" + k.names.slice(0, 5).join(", ") + (k.count > 5 ? ", ..." : "") + ")" : "") + (k.failed ? L2(" · could not be deleted: ", " · non supprimés : ") + k.failed : "")));
+      li.appendChild(el("span", "fg-sz", fmtBytes(k.bytes)));
+      $("prv-res").appendChild(li);
+    }
+    $("prv-status").textContent = dry ? (n ? L2("Nothing was deleted yet.", "Rien n'a encore été supprimé.") : L2("These rules would delete nothing now.", "Ces règles ne supprimeraient rien maintenant.")) : L2("Done.", "Fait.");
+    if (!dry) { state.conversations = await storeListConversations(); renderProjects(); renderConversations(); }
+  } catch (e) { $("prv-status").textContent = e.message; }
+}
+
+// the cards above a conversation
+function ctxCards(c) {
+  document.body.classList.toggle("incognito", isIncognito(c));
+  // the browser neither keeps the draft for a session restore nor gives it to an online spell checker
+  $("input").autocomplete = isIncognito(c) ? "off" : "";
+  $("input").spellcheck = !isIncognito(c);
+  if (!c) return;
+  const l = $("log"), cards = [];
+  if (isIncognito(c)) {
+    const box = el("div", "pin-card incog no-i18n");
+    box.appendChild(el("b", "", "Incognito"));
+    box.appendChild(el("span", "hint-txt", L2("Nothing of this conversation is written to the disk: no history, no attachments, no snapshot, no cache, no log. It is gone when you leave it or close the page. Tools are off here. The answers are the same as in a normal chat.",
+      "Rien de cette discussion n'est écrit sur le disque : ni historique, ni pièces jointes, ni instantané, ni cache, ni journal. Elle disparaît quand vous la quittez ou fermez la page. Les outils sont désactivés ici. Les réponses sont les mêmes que dans une discussion normale.")));
+    cards.push(box);
+  }
+  cards.push(...(bookCard(c) || []), freshCard(c));
+  for (const k of cards.reverse()) if (k) l.insertBefore(k, l.firstChild);
+}
+
+$("btn-incognito").onclick = startIncognito;
+$("btn-books").onclick = openBooks;
+$("bk-close").onclick = $("bk-done").onclick = () => closeModal("bk-modal");
+$("bk-add").onclick = addBook;
+$("bp-close").onclick = $("bp-cancel").onclick = () => closeModal("bp-modal");
+$("bp-save").onclick = savePosition;
+$("bp-titles").onchange = () => { if (state.posBook) openPosition(state.posBook.id, $("bp-titles").checked); };
+$("st-close").onclick = $("st-done").onclick = () => closeModal("st-modal");
+$("st-check").onclick = () => staleFill(true);
+$("st-add").onclick = staleAdd;
+$("st-rep").onclick = staleReplace;
+$("st-pick").onclick = () => $(Array.from(loadedSources(state.activeConv).values()).some(s => s.root) ? "st-dir-input" : "st-files-input").click();
+$("st-dir-input").onchange = $("st-files-input").onchange = e => { staleFromInput(e.target.files).finally(() => { e.target.value = ""; }); };
+$("stale-show").onclick = () => openStale(false);
+$("stale-x").onclick = () => { state.staleHidden = state.activeConv; $("stale-note").hidden = true; };
+$("fg-close").onclick = $("fg-cancel").onclick = () => closeModal("fg-modal");
+$("fg-go").onclick = doForget;
+$("btn-retention").onclick = openRetention;
+$("prv-close").onclick = $("prv-cancel").onclick = () => closeModal("prv-modal");
+$("prv-try").onclick = () => retentionRun(true);
+$("prv-run").onclick = () => retentionRun(false);
+$("prv-save").onclick = async () => {
+  try { await apiReq("PUT", "/api/privacy/retention", retentionFromFields()); $("prv-status").textContent = L2("Saved.", "Enregistré."); }
+  catch (e) { $("prv-status").textContent = e.message; }
+};
+STAGE4_MODALS.push("bk-modal", "bp-modal", "st-modal", "fg-modal", "prv-modal");
+for (const id of ["bk-modal", "bp-modal", "st-modal", "fg-modal", "prv-modal"]) $(id).addEventListener("click", e => { if (e.target === $(id)) closeModal(id); });
+SLASH_BUILTINS.push(
+  { cmd: "incognito", desc: "Start an incognito chat", run: () => startIncognito() },
+  { cmd: "books", desc: "Books and your reading position", run: () => { if (state.features.books) openBooks(); } },
+  { cmd: "retention", desc: "Retention rules", run: () => { if (state.features.privacy) openRetention(); } }
+);
 
 // ------------------------------------------------------------------ Boot
 async function boot() {

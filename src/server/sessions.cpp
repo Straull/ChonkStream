@@ -178,7 +178,9 @@ std::string side_json(const SideInfo& s, bool with_messages) {
                     ",\"effort\":" + jq(s.effort) + ",\"tools_hash\":\"" +
                     strf("%016llx", (unsigned long long)(s.conv.tools_json.empty() ? 0 : fnv64(s.conv.tools_json.data(), s.conv.tools_json.size()))) +
                     "\",\"ids_hash\":" + jq(s.ids_hash) + ",\"key\":" + jq(s.key) + ",\"build\":" + (s.build.empty() ? "{}" : s.build);
+    if (!s.conv.conv_id.empty()) o += ",\"conversation\":" + jq(s.conv.conv_id);
     if (with_messages) {
+        if (!s.sources_json.empty()) o += ",\"sources_json\":" + jq(s.sources_json);
         if (!s.conv.tools_json.empty()) o += ",\"tools_json\":" + jq(s.conv.tools_json);
         o += ",\"messages\":";
         messages_json(o, s.conv.msgs);
@@ -204,6 +206,8 @@ bool side_read(const std::string& path, SideInfo& s, bool with_conv) {
     s.tokens = int_of(j, "tokens");
     s.bytes = (u64)std::max(0ll, int_of(j, "bytes"));
     if (!with_conv) return true;
+    s.sources_json = str_of(j, "sources_json");
+    s.conv.conv_id = str_of(j, "conversation");
     s.conv.effort = s.effort;
     s.conv.tools_json = str_of(j, "tools_json");
     if (const Json* m = j.find("messages")) messages_parse(*m, s.conv.msgs);
@@ -303,6 +307,12 @@ std::string SnapshotStore::list_json(const std::string& build) {
     }
     cache_.swap(keep);
     return o + strf("],\"quota_bytes\":%llu,\"used_bytes\":%llu}", (unsigned long long)quota_, (unsigned long long)used);
+}
+std::vector<std::string> SnapshotStore::names() const {
+    std::vector<std::string> v;
+    for (const DirFile& f : list_dir(dir_))
+        if (ends_with(f.name, ".ncsess") && valid_name(f.name.substr(0, f.name.size() - 7))) v.push_back(f.name.substr(0, f.name.size() - 7));
+    return v;
 }
 bool SnapshotStore::remove(const std::string& name, bool& existed) {
     existed = exists(name);
@@ -406,6 +416,13 @@ void PromptCache::drop(const std::string& key) {
     erase_files(key);
     e_.erase(std::remove_if(e_.begin(), e_.end(), [&](const CacheEntry& x) { return x.key == key; }), e_.end());
     write_index();
+}
+bool PromptCache::remove(const std::string& key) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (!erase_files(key)) return false;
+    e_.erase(std::remove_if(e_.begin(), e_.end(), [&](const CacheEntry& x) { return x.key == key; }), e_.end());
+    write_index();
+    return true;
 }
 int PromptCache::clear() {
     std::lock_guard<std::mutex> g(mu_);

@@ -627,6 +627,13 @@ bool Ledger::append(LedgerEntry e) {
     return ok && wr == line.size();
 }
 
+JsonlCount Ledger::remove(const LineTest& drop, bool dry) {
+    std::lock_guard<std::mutex> lk(mu_);
+    JsonlCount n = jsonl_remove(path_, drop, dry);
+    for (int k = 1; k <= keep_; k++) n.add(jsonl_remove(path_ + "." + std::to_string(k), drop, dry));
+    return n;
+}
+
 // minimal reader for the ledger's own flat lines
 static bool read_json_string(std::string_view s, size_t& i, std::string& out) {
     if (i >= s.size() || s[i] != '"') return false;

@@ -69,6 +69,10 @@
 //   session             "NAME" (A13): the snapshot the conversation starts from; it is loaded unless the engine already
 //                       holds it. 404 not_found, 409 session_incompatible, 409 session_mismatch (not a prefix).
 //   save_prompt_state   bool (A14): the state after the prompt goes to the prompt cache before the first token.
+//   incognito           bool: nothing of this request goes to the disk (no prompt cache, no snapshot of its state, no line
+//                       in the request log). The tokens are the same.
+//   conversation        "ID" ([A-Za-z0-9_-], at most 64): the client's name of the conversation. It is written next to
+//                       what is saved from it, so that "forget this" finds it (privacy.h). The tokens are the same.
 //   stream_options.include_progress  bool (A4), with stream: ": progress {...}" comment lines while the prompt is read.
 //   accepted only with their neutral value (else 400): n = 1, response_format = {"type":"text"}.
 // Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
@@ -145,6 +149,7 @@
 #include "http.h"
 
 namespace nc {
+struct SavedConv;                  // sessions.h
 
 // ------------------------------------------------------------------------------------------------ generator API
 // "stop" (EOS) | "length" (max_tokens or context full) | "tool_calls" (EOS after at least one tool call)
@@ -202,6 +207,8 @@ struct ChatRequest {
     std::string session;                 // A13: "" = none; else a valid snapshot name
     bool save_prompt_state = false;      // A14: save the state after the prompt in the prompt cache
     bool include_progress = false;       // A4: the sink forwards progress() to the client
+    bool incognito = false;              // nothing of it is written to the disk
+    std::string conversation;            // the client's conversation id ("" = not given)
     std::string id;                      // "chatcmpl-..." (for logs)
 };
 
@@ -281,6 +288,7 @@ struct SessionSave {
     bool overwrite = false;
     bool from_messages = false;          // true: read `prompt` (messages, effort, tools) and save that state
     ChatRequest prompt;
+    std::string sources_json;            // kept in the sidecar as it is: the fingerprints of the files in `prompt`
 };
 
 class Generator {
@@ -319,6 +327,11 @@ class Generator {
     virtual void session_load(const std::string& name, TokenSink& sink, ApiReply& a) { (void)name; (void)sink; sessions_list(a); }
     // A15: tokens the conversation state holds now (any thread)
     virtual int context_tokens() const { return 0; }
+    // privacy.h: does the state in memory belong to a conversation that `match` accepts (any thread), and drop it (engine
+    // thread; false: nothing dropped). match gets the conversation and whether its last request was incognito.
+    using StateMatch = std::function<bool(const SavedConv&, bool incognito)>;
+    virtual bool state_matches(const StateMatch& match) const { (void)match; return false; }
+    virtual bool drop_state_if(const StateMatch& match) { (void)match; return false; }
     // engine thread: a job has ended and no other one waits (A14 autosave)
     virtual void idle() {}
 };

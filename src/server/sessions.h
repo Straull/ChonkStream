@@ -7,7 +7,8 @@
 //   <data>\prompt-cache\<key>.ncsess[.json], index.json = [{"key","tokens","bytes","last_used","build","conv","n_msgs"}]
 //
 // Sidecar: {"name","title","created","tokens","bytes","effort","tools_hash","ids_hash","key","build":{...},
-//   "tools_json"?,"messages":[...],"last":{"content","reasoning","tool_calls":[...],"eos":bool,"hidden"?:true}}.
+//   "conversation"?,"sources_json"?,"tools_json"?,"messages":[...],
+//   "last":{"content","reasoning","tool_calls":[...],"eos":bool,"hidden"?:true}}.
 // `messages` is the conversation before the last answer, `last` that answer. An image is kept as its hash, type and size
 // ("nc_image"), never its bytes. ids_hash = FNV-1a 64 of the token ids. key = the same hash, continued over the (index,
 // signature) pairs of the image tokens when there are any: equal keys and lengths = the same model input.
@@ -37,6 +38,7 @@ struct SavedConv {
     std::vector<ToolCall> calls;      // raw, as generated
     bool eos = false;                 // the answer is complete (the state holds everything but its EOS)
     bool hidden = false;              // its reasoning was not sent (include_reasoning:false)
+    std::string conv_id;              // the client's conversation (field "conversation"), "" = not given; only for "forget this"
 };
 // h[k] = hash of effort, tools and the first k messages (compared like EngineGenerator::same): the message-level index
 std::vector<u64> conv_hashes(const std::string& effort, const std::string& tools_json, const std::vector<ChatMessage>& msgs);
@@ -46,6 +48,7 @@ struct SideInfo {
     long long created = 0, tokens = 0;
     u64 bytes = 0;                                             // the session file
     SavedConv conv;                                            // only read with with_conv
+    std::string sources_json;                                  // fingerprints of the files read into it (the page's JSON), with_conv only
 };
 std::string side_json(const SideInfo& s, bool with_messages);
 // false: absent, not JSON or not a sidecar. with_conv: the messages and the last answer too.
@@ -75,6 +78,7 @@ class SnapshotStore {
     // GET /api/sessions; build = the running build ("" while loading: "compatible" is then null)
     std::string list_json(const std::string& build);
     bool remove(const std::string& name, bool& existed);       // false: a file is in use
+    std::vector<std::string> names() const;                    // every snapshot on the disk, with or without a sidecar
   private:
     struct Cached { long long mtime = 0; u64 size = 0; SideInfo s; };
     std::string dir_;
@@ -105,6 +109,7 @@ class PromptCache {
     std::string make_room(u64 bytes);                          // evicts the least recently used; "" or why it cannot fit
     void add(const CacheEntry& e);
     void drop(const std::string& key);                         // a broken entry
+    bool remove(const std::string& key);                       // false: its file is in use and stays
     int clear();                                               // entries deleted
     std::string json() const;
   private:
