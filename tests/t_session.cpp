@@ -553,6 +553,10 @@ static void test_refusals() {
     {
         std::string e;
         SessionLoadOpts lo; lo.verify_first = true;
+        const int top = *std::max_element(meta.tokens.begin(), meta.tokens.end());
+        lo.vocab = std::max(1, top);                                         // one id too many
+        refused_untouched(good, ID, "a token id outside the vocabulary", lo);
+        lo.vocab = std::max(top, meta.pending) + 1;
         EXPECT(session_load(good, ID, b.g, b.a, &got, &e, lo));
         EXPECT(meta_eq(got, meta));
         EXPECT(state_crc(b) == state_crc(a));

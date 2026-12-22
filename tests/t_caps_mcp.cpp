@@ -97,6 +97,11 @@ static void write_file(const std::string& p, const std::string& s) {
     FILE* f = _wfopen(tools::widen(p).c_str(), L"wb");
     if (f) { fwrite(s.data(), 1, s.size(), f); fclose(f); }
 }
+static std::string read_text(const std::string& p) {
+    std::string s;
+    if (FILE* f = _wfopen(tools::widen(p).c_str(), L"rb")) { char b[4096]; for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n); fclose(f); }
+    return s;
+}
 static std::string exe_path() {
     wchar_t b[32768];
     DWORD n = GetModuleFileNameW(nullptr, b, 32768);
@@ -293,6 +298,14 @@ int main(int argc, char** argv) {
         na.push(tj::Value::string("--help"));
         nc.set("args", na);
         ms.set("nc", nc);
+        // a server that refuses to start without its folder: declared, not declared
+        for (const char* n : {"dir", "undeclared"}) {
+            tj::Value d = ps;
+            d.get("args")->push(tj::Value::string("-Root"));
+            d.get("args")->push(tj::Value::string(allowed));
+            d.set("sandbox", J(std::string(n) == "dir" ? "{\"folders\":[" + tj::quoted(allowed) + "]}" : "{}"));
+            ms.set(n, d);
+        }
         ms.set("off", J(R"({"command":"powershell","enabled":false})"));
         ms.set("bad", J(R"({"command":"no-such-program-here"})"));
     }
@@ -324,7 +337,20 @@ int main(int argc, char** argv) {
     settle();
     CHECK(server_entry(list, "ps")->str_or("state", "") == "new" && server_entry(list, "web")->str_or("state", "") == "new", "new servers wait: %s", list.dump().c_str());
     CHECK(!J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__echo") && !J(route("GET", "/api/tools").body).get("meta")->get("web_search"), "nothing offered before the approval");
-    for (const char* n : {"ps", "web"}) {
+    {   // quarantine: an empty folder in place of the real one, gone afterwards; the card says so
+        const tj::Value* d = server_entry(list, "dir");
+        std::string log = read_text(scratch + "\\data\\logs\\mcp-dir.log");
+        CHECK(d->str_or("state", "") == "new" && d->get("review")->get("empty_folders")->dump() == J("[" + tj::quoted(allowed) + "]").dump() && d->get("review")->get("tools")->a.size() == 1, "%s", d->dump().c_str());
+        CHECK(log.find("folder1, entries: 0") != std::string::npos && log.find(allowed) == std::string::npos, "the empty folder: %s", log.c_str());
+        WIN32_FIND_DATAW fd;
+        int left = 0;
+        HANDLE h = FindFirstFileW(tools::widen(scratch + "\\data\\mcp\\run\\mcp-*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) { do left++; while (FindNextFileW(h, &fd)); FindClose(h); }
+        CHECK(left == 0, "%d temporary folders are left", left);
+        d = server_entry(list, "undeclared");
+        CHECK(d->str_or("state", "") == "failed" && d->str_or("error", "").find("sandbox") != std::string::npos, "%s", d->dump().c_str());
+    }
+    for (const char* n : {"ps", "web", "dir"}) {
         const tj::Value* rv = server_entry(list, n)->get("review");
         std::string id = rv ? rv->str_or("approval_id", "") : "";
         CHECK(route("POST", "/api/mcp/approvals/" + id, "{\"decision\":\"approve\"}").status == 200, "%s", n);
@@ -360,6 +386,7 @@ int main(int argc, char** argv) {
 
     printf("--- stdio calls\n");
     {
+        CHECK(server_entry(list, "dir")->str_or("state", "") == "ready" && inner(call_approved("mcp__dir__count", "{}")) == "2", "after the approval it has the real folder: %s", server_entry(list, "dir")->dump().c_str());
         std::string summary;
         tj::Value r = call_approved("mcp__ps__echo", "{\"text\":\"hi <there>\"}", "allow_once", &summary);
         CHECK(r.str_or("status", "") == "done" && !r.bool_or("is_error", true) && inner(r) == "echo: hi <there> (env v1)", "%s", r.dump().c_str());
@@ -425,6 +452,27 @@ int main(int argc, char** argv) {
         CHECK(text(r) == "echo[high,1024]:<file path=\"allowed/a.txt\">\nhello file\n</file>\n\nOne line.", "%s", r.dump().c_str());
         r = tcall(o, "summarize_file", "{\"path\":" + tj::quoted(allowed + "\\link\\secret.txt") + "}");
         CHECK(is_err(r) && text(r).find("path_not_allowed") != std::string::npos, "junction: %s", r.dump().c_str());
+        {   // a path outside is refused before it is opened: nothing connects, and the answer does not tell what exists
+            const std::string pipe = "\\\\.\\pipe\\nc_t_caps_mcp_" + std::to_string(GetCurrentProcessId());
+            HANDLE ph = CreateNamedPipeA(pipe.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_NOWAIT, 1, 64, 64, 0, nullptr);
+            CHECK(ph != INVALID_HANDLE_VALUE, "test pipe: %lu", GetLastError());
+            for (const std::string& p : {pipe, "\\\\localhost\\pipe" + pipe.substr(8), "\\\\?\\pipe" + pipe.substr(8), "//./pipe" + pipe.substr(8)}) {
+                r = tcall(o, "count_tokens", "{\"path\":" + tj::quoted(p) + "}");
+                ConnectNamedPipe(ph, nullptr);
+                CHECK(GetLastError() == ERROR_PIPE_LISTENING, "%s was opened", p.c_str());
+                CHECK(is_err(r) && text(r).find("path_not_allowed") != std::string::npos, "%s: %s", p.c_str(), r.dump().c_str());
+            }
+            HANDLE c = CreateFileA(pipe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            CHECK(!ConnectNamedPipe(ph, nullptr) && GetLastError() == ERROR_PIPE_CONNECTED, "control: the pipe sees a client");
+            if (c != INVALID_HANDLE_VALUE) CloseHandle(c);
+            CloseHandle(ph);
+            auto same = [&](const std::string& p) {
+                std::string t = text(tcall(o, "count_tokens", "{\"path\":" + tj::quoted(p) + "}"));
+                size_t k = t.find(p);
+                return k == std::string::npos ? t : t.replace(k, p.size(), "PATH");
+            };
+            CHECK(same(outside + "\\secret.txt") == same(outside + "\\missing.txt"), "a file that exists outside: %s", same(outside + "\\secret.txt").c_str());
+        }
         r = tcall(o, "count_tokens", "{\"path\":" + tj::quoted(allowed + "\\a.txt") + "}");
         CHECK(!is_err(r) && text(r) == "11 tokens", "%s", r.dump().c_str());
         g_loading = true;

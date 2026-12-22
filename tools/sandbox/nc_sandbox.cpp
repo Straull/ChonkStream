@@ -41,6 +41,8 @@
 #include <thread>
 #include <vector>
 
+#include "common/winpath.h"
+
 #define NC_SANDBOX_VERSION "1.2.0-sandbox.1"
 
 // ------------------------------------------------------------------------------------------------ small helpers
@@ -464,15 +466,23 @@ static Policy make_policy(const std::vector<std::wstring>& allow_in, const std::
     }
     return P;
 }
-// "" if the (final) folder may be granted, else the reason
+// "" if the (final) folder may be granted, else the reason. Forbidden places are compared by name and by identity (volume
+// and file index): a drive mounted twice gives one folder two final paths. The allow list is compared by name only.
 static std::string check_grant(const Policy& P, const std::wstring& f) {
     if (f.size() <= 3) return "drive_root";
+    const nc::winpath::FileId fid = nc::winpath::file_id(f);
+    const std::vector<nc::winpath::FileId> above = nc::winpath::chain(f);
+    auto is_inside = [&](const std::wstring& child, const std::wstring& parent) {
+        if (::is_inside(child, parent)) return true;
+        if (child == f) return nc::winpath::same_or_inside(above, nc::winpath::file_id(parent));
+        return nc::winpath::same_or_inside(nc::winpath::chain(child), fid);
+    };
     for (auto& [p, name] : P.no_contain) if (is_inside(p, f)) return "contains_" + name;
     for (auto& [p, name] : P.no_inside) if (is_inside(f, p)) return "inside_" + name;
     if (!P.appdata.empty() && is_inside(f, P.appdata) && !is_inside(f, P.interp1) && !is_inside(f, P.interp2)) return "inside_appdata";
     for (auto& c : P.creds) if (is_inside(f, c) || is_inside(c, f)) return "credentials_folder";
     bool allowed = false;
-    for (auto& a : P.allow) if (is_inside(f, a)) allowed = true;
+    for (auto& a : P.allow) if (::is_inside(f, a)) allowed = true;
     if (!allowed) return "outside_allow_list";
     return "";
 }
@@ -606,6 +616,7 @@ struct Opts {
     uint64_t mem_mb = 1024, cpu_s = 30, wall_s = 30, procs = 16, out_max = 1 << 20;
     std::string fallback = "no";                             // no | auto | only
     std::wstring stdin_file;
+    std::vector<std::wstring> empty_dirs;                    // empty folders made in the scratch folder
     bool stdin_fwd = false, keep_scratch = false, log_args = false;
     bool stream = false;                                     // the command uses this program's own standard handles
                                                              // (a long-lived server); the result goes to stderr
@@ -636,6 +647,8 @@ static void usage() {
         "                         (the token gives NO network isolation: see the JSON field network)\n"
         "    --stdin-file NAME    write this program's standard input (at most 16 MB) to the file NAME of the scratch folder\n"
         "                         before the command starts; the command itself reads end of file\n"
+        "    --empty-dir NAME     an empty folder NAME ([A-Za-z0-9_-]{1,40}) in the scratch folder (repeat), made before the\n"
+        "                         command starts, with the same access as the scratch folder and deleted with it\n"
         "    --stdin              forward this program's standard input to the command (else it reads end of file)\n"
         "    --stream             the command gets this program's own stdin, stdout and stderr (a long-lived server\n"
         "                         speaking on its pipes, such as an MCP server); no output cap; the JSON result is\n"
@@ -1040,6 +1053,13 @@ static int run_call(Opts& o, Result& R) {
             return 2;
         }
     }
+    for (auto& d : o.empty_dirs)                             // it inherits the entries of the scratch folder
+        if (!CreateDirectoryW((R.scratch + L"\\" + d).c_str(), nullptr)) {
+            R.refused_reason = "empty_dir_failed";
+            undo();
+            free_sid(); R.granted.clear(); R.scratch.clear();
+            return 2;
+        }
     if (o.test_hold_ms > 0) Sleep(o.test_hold_ms);           // tests: the broker is killed here to leave stale grants
 
     // 4. job object
@@ -1380,6 +1400,7 @@ static int wmain_impl(int argc, wchar_t** argv) {
         }
         else if (a == L"--stdin") o.stdin_fwd = true;
         else if (a == L"--stdin-file") o.stdin_file = need(L"--stdin-file");
+        else if (a == L"--empty-dir") { o.empty_dirs.push_back(need(L"--empty-dir")); if (!valid_id(o.empty_dirs.back())) { fputs("nc-sandbox: bad --empty-dir\n", stderr); return 1; } }
         else if (a == L"--stream") o.stream = true;
         else if (a == L"--keep-scratch") o.keep_scratch = true;
         else if (a == L"--log-args") o.log_args = true;

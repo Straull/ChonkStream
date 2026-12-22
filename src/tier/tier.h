@@ -442,6 +442,7 @@ class Tiers {
     void begin(int moe_ord, const int* ids, const f32* weights, int k, std::vector<int>& gpu_slots, std::vector<f32>& gpu_weights);
     void finish(const f32* r, f32* z_cpu);
     bool has_cpu_work() const;       // the step opened by the last begin() has RAM hits or misses: finish() is required
+    u32 miss_ranks() const;          // bit i: position i of the open ranked step waits for one of those reads
     int pending_misses() const;      // reads from the SSD the open step waits for (its demand misses; 0 when no step is open)
     // the rank-order variant (src/model/provider.h "RANK-ORDER interface"): same classification, misses,
     // statistics and prefetch handling as begin(); gpu_ranks[i] = position in ids of the VRAM pair gpu_slots[i].

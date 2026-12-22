@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>
 
+#include "../common/winpath.h"
 #include "../server/hooks.h"
 #include "../tools/settings.h"
 #include "../tools/tjson.h"
@@ -32,17 +33,6 @@ void logf(const std::string& s) { fprintf(stderr, "nc mcp: %s\n", s.c_str()); ff
 
 bool protocol_ok(const std::string& v) { return v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05"; }
 
-std::wstring lower_w(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
-// the final path of an open handle, without the \\?\ prefix
-std::wstring final_path(HANDLE h) {
-    wchar_t buf[32768];
-    DWORD n = GetFinalPathNameByHandleW(h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (n == 0 || n >= 32768) return L"";
-    std::wstring p(buf, n);
-    if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) p = L"\\\\" + p.substr(8);
-    else if (p.rfind(L"\\\\?\\", 0) == 0) p = p.substr(4);
-    return p;
-}
 std::wstring full_path(const std::string& p) {
     std::wstring w = tools::widen(p);
     wchar_t buf[32768];
@@ -52,40 +42,39 @@ std::wstring full_path(const std::string& p) {
 }
 
 // Opens a file inside one of the allowed folders and reads it (at most max bytes). shown: "<folder leaf>/<relative path>".
+// The place of the path is checked before anything is opened: opening a path of another computer connects to it and offers
+// it the account's credentials, and an answer "cannot open" would tell which files of this computer exist.
 bool read_allowed(const NcMcpOptions& o, const std::string& path, size_t max, std::string& text, std::string& shown, std::string& err) {
     if (path.empty()) { err = "missing \"path\""; return false; }
-    std::wstring fp = full_path(path);
-    HANDLE h = fp.empty() ? INVALID_HANDLE_VALUE
-                          : CreateFileW(fp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { err = "cannot open " + path; return false; }
-    std::wstring real = final_path(h);
-    BY_HANDLE_FILE_INFORMATION fi{};
-    GetFileInformationByHandle(h, &fi);
-    bool inside = false;
-    if (!real.empty() && !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        for (auto& d : o.allow_dirs) {
-            std::wstring dp = full_path(d);
-            if (dp.empty()) continue;
-            HANDLE dh = CreateFileW(dp.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                    FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (dh == INVALID_HANDLE_VALUE) continue;
-            std::wstring dr = final_path(dh);
-            CloseHandle(dh);
-            if (dr.empty()) continue;
-            if (dr.back() != L'\\') dr += L'\\';
-            if (real.size() > dr.size() && lower_w(real.substr(0, dr.size())) == lower_w(dr)) {
-                std::wstring leaf = dr.substr(0, dr.size() - 1);
-                size_t c = leaf.find_last_of(L'\\');
-                leaf = c == std::wstring::npos ? leaf : leaf.substr(c + 1);
-                std::string rel = tools::narrow(leaf + L"/" + real.substr(dr.size()));
-                for (auto& ch : rel) if (ch == '\\') ch = '/';
-                shown = rel;
-                inside = true;
-                break;
-            }
+    err = "path_not_allowed: " + path + " cannot be opened, or is not a file inside an allowed folder (--allow-dir)";
+    const std::wstring fp = full_path(path);
+    if (fp.size() < 4 || fp.compare(0, 4, L"\\\\.\\") == 0 || fp.compare(0, 4, L"\\\\?\\") == 0) return false;      // a device
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (auto& d : o.allow_dirs) {
+        const std::wstring dp = full_path(d), dr = dp.empty() ? L"" : winpath::final_folder(dp);       // as given, and where it really is
+        if (dr.empty()) continue;
+        std::wstring rel;                                                                              // from its first backslash on
+        for (const std::wstring& r : {dp, winpath::plain(dr)})
+            if (rel.empty() && winpath::within(fp, r)) rel = fp.substr(r.back() == L'\\' ? r.size() - 1 : r.size());
+        if (rel.size() < 2) continue;
+        std::wstring root = dr;
+        while (root.back() == L'\\') root.pop_back();
+        const std::wstring p = root + rel;
+        if (!winpath::links_stay_inside(dr, p)) continue;
+        h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | winpath::kAnonymous, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        const std::wstring real = winpath::final_path(h);
+        BY_HANDLE_FILE_INFORMATION fi{};
+        if (winpath::within(real, dr) && GetFileInformationByHandle(h, &fi) && !(fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            shown = tools::narrow(root.substr(root.find_last_of(L'\\') + 1) + real.substr(root.size()));
+            for (auto& ch : shown) if (ch == '\\') ch = '/';
+            break;
         }
+        CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
     }
-    if (!inside) { CloseHandle(h); err = "path_not_allowed: " + path + " is not inside an allowed folder (--allow-dir)"; return false; }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    err.clear();
     LARGE_INTEGER sz{};
     GetFileSizeEx(h, &sz);
     if ((unsigned long long)sz.QuadPart > max) {

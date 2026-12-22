@@ -40,6 +40,9 @@ const std::vector<RouteRule>& route_table() {
         {"/api/sessions/{name}", "GET, HEAD, DELETE, OPTIONS", A::Private, P::Server},
         {"/api/sessions/{name}/load", "POST, OPTIONS", A::Private, P::Server},
         {"/api/prompt-cache", "GET, HEAD, DELETE, OPTIONS", A::Private, P::Server},
+        // recordings of the internals API: token ids, thus conversation text
+        {"/api/internals", "GET, HEAD", A::Private, P::Hook},
+        {"/api/internals/{id}", "GET, HEAD, DELETE", A::Private, P::Hook},
         // the workspace
         {"/api/projects", "GET, HEAD, POST, OPTIONS", A::Private, P::Workspace},
         {"/api/projects/{id}", "GET, HEAD, PUT, DELETE, OPTIONS", A::Private, P::Workspace},
@@ -53,6 +56,17 @@ const std::vector<RouteRule>& route_table() {
         {"/api/presets", "GET, HEAD, POST", A::Private, P::Hook},
         {"/api/presets/{id}", "GET, HEAD, PUT, DELETE", A::Private, P::Hook},
         {"/api/search", "GET, HEAD", A::Private, P::Hook},
+        // the reader's books (reading.h), changed files (freshness.h), retention and "forget this" (privacy.h)
+        {"/api/books", "GET, HEAD, POST", A::Private, P::Hook},
+        {"/api/books/{id}", "GET, HEAD, PUT, DELETE", A::Private, P::Hook},
+        {"/api/books/{id}/text", "GET, HEAD", A::Private, P::Hook},
+        {"/api/context/locate", "POST", A::Private, P::Hook},
+        {"/api/context/check", "POST", A::Private, P::Hook},
+        {"/api/context/read", "POST", A::Private, P::Hook},
+        {"/api/privacy/forget", "POST", A::Private, P::Hook},
+        {"/api/privacy/release", "POST", A::Private, P::Hook},
+        {"/api/privacy/retention", "GET, HEAD, PUT", A::Private, P::Hook},
+        {"/api/privacy/retention/run", "POST", A::Private, P::Hook},
         // tools, MCP, retrieval, PDF
         {"/api/tools", "GET", A::Private, P::Hook},
         {"/api/tools/settings", "GET, PUT", A::Private, P::Hook},
@@ -67,6 +81,15 @@ const std::vector<RouteRule>& route_table() {
         {"/api/retrieval/indexes/{name}", "GET, DELETE", A::Private, P::Hook},
         {"/api/retrieval/indexes/{name}/query", "POST", A::Private, P::Hook},
         {"/api/pdf/render", "POST", A::Private, P::Hook},
+        // recorded runs, replay, jobs
+        {"/api/runs", "GET, DELETE", A::Private, P::Hook},
+        {"/api/runs/{id}", "GET, DELETE", A::Private, P::Hook},
+        {"/api/runs/{id}/steps/{n}", "GET", A::Private, P::Hook},
+        {"/api/runs/{id}/fork", "POST", A::Private, P::Hook},
+        {"/api/replay", "GET, POST, DELETE", A::Private, P::Hook},
+        {"/api/jobs", "GET, POST", A::Private, P::Hook},
+        {"/api/jobs/{id}", "GET, DELETE", A::Private, P::Hook},
+        {"/api/jobs/{id}/{action}", "POST", A::Private, P::Hook},
     };
     return t;
 }

@@ -97,7 +97,7 @@ function Compare-Version([string]$A, [string]$B) {
 function Test-Protected([string]$Rel) {
     $r = $Rel.ToLowerInvariant()
     foreach ($p in @('start.settings.json', 'install.state.json', 'dist\usage.bin', 'build\usage.bin')) { if ($r -eq $p) { return $true } }
-    foreach ($p in @('data\', 'logs\', 'models\', 'build\', 'sessions\', 'release\', 'bench\results\', 'bench\fidelity\results\', 'dist\kernel-cache\', '.git\')) { if ($r.StartsWith($p)) { return $true } }
+    foreach ($p in @('data\', 'dist\data\', 'logs\', 'models\', 'build\', 'sessions\', 'release\', 'bench\results\', 'bench\fidelity\results\', 'dist\kernel-cache\', '.git\')) { if ($r.StartsWith($p)) { return $true } }
     foreach ($p in @('*.ses', '*.nses', '*.ncx', '*.safetensors', '*tekken.json', '*usage*.bin', '*.part', 'nvrtc*.dll', '*\nvrtc*.dll')) { if ($r -like $p) { return $true } }
     return $false
 }

@@ -14,8 +14,10 @@
 #   Toolchain    the build tools (only present when built from source)
 #   KernelCache  the compiled GPU kernels (compiled again at the next start)
 #   ExpertFiles  data\experts.ncx and data\experts2.ncx (or where start.settings.json says), with their hash lists
-#   Sessions     your saved session files (*.ses, *.nses in the project folder and sessions\) and the learnt usage
-#                statistics (usage.bin). Kept unless named.
+#   Sessions     the data folder of nc serve (data\ next to nc.exe or in the project folder: chats, attachments, snapshots,
+#                recorded runs, jobs, recordings, logs, tool and MCP settings), your saved session files (*.ses, *.nses in the
+#                project folder and sessions\) and the learnt usage statistics (usage.bin). Kept unless named. A data folder
+#                given with --data-dir outside the project folder is never touched.
 #   Model        the model files, in the model folder (only the files of the release; other files there stay). Kept
 #                unless named.
 # Program = Engine, Toolchain, KernelCache, ExpertFiles.
@@ -104,7 +106,7 @@ function Get-Groups {
     }
     $g.ExpertFiles.Where = (@($ExpertFile, $ExpertFile2) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) -join '; '
 
-    $g.Sessions = New-Group 'Sessions' 'Sessions and conversations' $false 'your saved sessions and the learnt usage statistics: NOT regenerable'
+    $g.Sessions = New-Group 'Sessions' 'Sessions and conversations' $false 'your chats, recorded runs, settings, saved sessions and the learnt usage statistics: NOT regenerable'
     foreach ($d in @($Root, (Join-Path $Root 'sessions'))) {
         if (-not (Test-Path -LiteralPath $d)) { continue }
         $rec = ($d -ne $Root)
@@ -113,8 +115,18 @@ function Get-Groups {
     foreach ($d in @((Join-Path $Root 'dist'), (Join-Path $Root 'build'))) {
         if (Test-Path -LiteralPath $d) { foreach ($f in @(Get-ChildItem -LiteralPath $d -File -Force -Filter '*usage*.bin' -ErrorAction SilentlyContinue)) { $g.Sessions.Files.Add($f.FullName) } }
     }
+    # everything in a data folder is the user's, except what the installer keeps there
+    foreach ($d in @((Join-Path $Root 'data'), (Join-Path $Root 'dist\data'))) {
+        if (-not (Test-Path -LiteralPath $d -PathType Container)) { continue }
+        foreach ($f in (Get-FilesUnder $d)) {
+            $rel = $f.Substring($d.Length + 1)
+            if ($rel -match '^(previous-version|update-staging|downloads)\\' -or $rel -match '^(model\.sha256\.json|installed-files\.json)$' -or $rel -match '^[^\\]*\.ncx(\..*)?$') { continue }
+            $g.Sessions.Files.Add($f)
+        }
+        foreach ($s in @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'previous-version', 'update-staging', 'downloads' })) { $g.Sessions.Dirs.Add($s.FullName) }
+    }
     if (Test-Path -LiteralPath (Join-Path $Root 'sessions')) { $g.Sessions.Dirs.Add((Join-Path $Root 'sessions')) }
-    $g.Sessions.Where = "$Root (*.ses, *.nses, sessions\, usage.bin)"
+    $g.Sessions.Where = "$Root (data\, dist\data\, *.ses, *.nses, sessions\, usage.bin)"
 
     $g.Model = New-Group 'Model' 'Model' $false 'install.ps1 downloads it again (63.3 GB)'
     if ($ModelDir -and (Test-Path -LiteralPath $ModelDir -PathType Container)) {
@@ -209,7 +221,7 @@ foreach ($k in $want) { foreach ($f in $groups[$k].Files) { $del.Add($f) } }
 $total = Get-GroupBytes $del
 Write-Host ''
 Write-Host ("To delete: {0} ({1}, {2} file(s))." -f ($want -join ', '), (Format-Size $total), $del.Count) -ForegroundColor Cyan
-if ($want.Contains('Sessions')) { Write-Host '  Sessions: your saved sessions and the learnt usage statistics cannot be regenerated.' -ForegroundColor Yellow }
+if ($want.Contains('Sessions')) { Write-Host '  Sessions: your chats, recorded runs, settings, saved sessions and the learnt usage statistics cannot be regenerated.' -ForegroundColor Yellow }
 if ($want.Contains('Model')) { Write-Host '  Model: 63.3 GB to download again if you reinstall.' -ForegroundColor Yellow }
 if ($want.Contains('Toolchain') -and -not $want.Contains('Engine') -and -not (Test-Path -LiteralPath (Join-Path $Root 'dist\nc.exe'))) { Write-Host '  Note: there is no dist\nc.exe: without the toolchain the engine cannot be rebuilt or run from build\.' -ForegroundColor Yellow }
 $keptInside = @($order | Where-Object { -not $want.Contains($_) -and $_ -ne 'Engine' -and $groups[$_].Files.Count -and @($groups[$_].Files | Where-Object { Test-Under $_ $Root }).Count })

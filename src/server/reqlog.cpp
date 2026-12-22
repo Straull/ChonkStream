@@ -53,6 +53,16 @@ void RequestLog::close() {
     th_.join();
 }
 
+JsonlCount RequestLog::remove(const LineTest& drop, bool dry) {
+    std::lock_guard<std::mutex> fg(file_mu_);
+    JsonlCount n;
+    if (path_.empty()) return n;
+    if (f_ && !dry) { fclose(f_); f_ = nullptr; }
+    for (int k = 0; k < files_; k++) n.add(jsonl_remove(k == 0 ? path_ : path_ + "." + std::to_string(k), drop, dry));
+    if (!dry && th_.joinable()) f_ = open_append(path_, size_);
+    return n;
+}
+
 void RequestLog::rotate() {
     if (f_) fclose(f_);
     f_ = nullptr;
@@ -72,6 +82,7 @@ void RequestLog::run() {
             b.swap(q_);
             stop = stop_;                // write() refuses lines once stop_ is set: this batch is the last one
         }
+        std::lock_guard<std::mutex> fg(file_mu_);
         for (std::string& l : b) {
             l += '\n';
             if (size_ > 0 && size_ + l.size() > max_) rotate();

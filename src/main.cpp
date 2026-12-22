@@ -25,9 +25,13 @@
 #include "model/draftgen.h"
 #include "model/sampler.h"
 #include "model/session.h"
+#include "runs/jobs.h"
+#include "runs/recorder.h"
 #include "server/api.h"
 #include "server/guard.h"
+#include "server/privacy.h"
 #include "server/hooks.h"
+#include "server/internals.h"
 #include "server/reqlog.h"
 #include "server/sessions.h"
 #include "tok/chat.h"
@@ -75,11 +79,15 @@ static const char* const USAGE =
     "            --quit-on-stdin: a line \"quit\" or the end of stdin stops the server cleanly (the usage file is saved): the\n"
     "            way scripts stop it\n"
     "            --sessions-gb N (disk quota of the named snapshots in data\\sessions, default 64)\n"
+    "            --internals-gb N (disk quota of the recordings in data\\internals that requests with \"internals\" ask for,\n"
+    "                          default 2, 0 = no files; see the internals API in the documentation)\n"
     "            --prompt-cache-gb N (on-disk prompt cache in data\\prompt-cache; default 0 = off)  --prompt-cache-min T (the\n"
     "                          shortest prompt, in tokens, whose state is cached; default 4096)\n"
     "            --request-log FILE|off (one JSON line per request, default data\\logs\\requests.jsonl; off = none)\n"
     "            --log-content (the request log also keeps the messages and answers; default: sizes and timings only)\n"
     "            --tools on|off (the server's tools; default on, every tool still needs to be enabled in data\\tools.json)\n"
+    "            --record on|off (keeps every run with tools in data\\runs, in clear text, for exact replays and forks; default on)\n"
+    "            --record-gb N (disk quota of the recorded runs, the oldest go first; default 2)\n"
     "            --mcp on|off (connect to the MCP servers of data\\mcp.json; default off)\n"
     "            --game-mode off|auto (auto: while a full-screen game runs, the expert slab in VRAM shrinks to --game-vram-gb\n"
     "                          and grows back 30 s after it ends; same tokens, slower; default off)  --game-vram-gb N (default 2)\n"
@@ -342,9 +350,9 @@ static Args parse_args() {
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
                                                  // 1.2 (every lane; options of features absent from a build are accepted and unused)
-                                                 "data-dir", "sessions-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
+                                                 "data-dir", "sessions-gb", "internals-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
                                                  "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
-                                                 "vram-test",
+                                                 "vram-test", "record", "record-gb",
                                                  // 1.2, speed of the generation
                                                  "ingest-heat-tokens", "pf-prio", "lookahead-wrap",
                                                  "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
@@ -2040,6 +2048,7 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
     const int handovers0 = s.eng->kv_stats().handovers;
     SessionLoadOpts lo;
     lo.verify_first = verify;
+    lo.vocab = s.ck.cfg.vocab;
     if (kept) *kept = false;
     if (!session_load(path, id, s.eng->gdp_cores(), s.eng->attn_cores(), &m, err, lo, st)) {
         // untouched attention cores still hold pos0 rows each; a failed filling pass leaves them empty (session.h)
@@ -3464,6 +3473,7 @@ struct EngineGenerator : Generator {
     static constexpr size_t kImgCacheBytes = (size_t)256 << 20;
     std::vector<int> held;        // exactly the ids the engine has consumed since its last reset
     std::vector<u64> held_sig;    // parallel to held: 0 for text tokens, image-patch signature for [IMG] tokens
+    std::vector<FeedSeg> held_feed;      // how they were fed (token steps or passes): an exact replay repeats it
     // the conversation the state belongs to: the messages of the last request and the answer after them (calls: raw name
     // and arguments; hidden: include_reasoning:false, its reasoning was not sent). eos = the answer is complete.
     SavedConv last;
@@ -3471,7 +3481,9 @@ struct EngineGenerator : Generator {
     SnapshotStore snaps;
     PromptCache cache;
     std::string build;
+    internals::Store recordings;  // <data>\internals: "internals" with output "file"
     long long saved_len = 0;      // tokens of the state that a file already holds (autosave: growth since then)
+    bool incog = false;           // the state holds an incognito request: it is never written to the disk
     // A11: the answer that the last request cut by length, as the engine still holds it (held = everything but the
     // pending token). Immutable once made; the next chat request takes it (whatever that request is).
     struct Cut {
@@ -3633,7 +3645,7 @@ struct EngineGenerator : Generator {
         }
         return h;
     }
-    void drop_state() { held.clear(); held_sig.clear(); last = SavedConv(); cut.reset(); saved_len = 0; }
+    void drop_state() { held.clear(); held_sig.clear(); held_feed.clear(); last = SavedConv(); cut.reset(); saved_len = 0; incog = false; }
     // Saves the state the engine holds as path + path.json (engine thread) and fills in si. "" or an error.
     std::string save_state(const std::string& path, SideInfo& si) {
         Timer t;
@@ -3649,7 +3661,7 @@ struct EngineGenerator : Generator {
         for (size_t i = 0; i < held_sig.size(); i++) if (held_sig[i]) sg += strf("%zu,%llx;", i, (unsigned long long)held_sig[i]);
         std::string x = session_extra(si.conv.effort, !si.conv.msgs.empty() && si.conv.msgs[0].role == "system" ? si.conv.msgs[0].content : "", sp, cs);
         x.resize(x.find_last_of('}'));
-        x += ",\"sig\":\"" + sg + "\"}";
+        x += ",\"sig\":\"" + sg + "\",\"feed\":\"" + feed_text(held_feed) + "\"}";
         m.extra.assign(x.begin(), x.end());
         std::string err;
         SessionStats st;
@@ -3683,8 +3695,10 @@ struct EngineGenerator : Generator {
         held = std::move(cs.fed);
         held_sig.assign(held.size(), 0);
         const std::string_view x((const char*)m.extra.data(), m.extra.size());
+        long long fed_n = 0;
         if (!x.empty() && json_validate(x).empty()) {
             const Json j = Json::parse(x.data(), x.size());
+            if (j.is_object() && feed_parse(j.string_or("feed", ""), held_feed)) for (const FeedSeg& f : held_feed) fed_n += f.n;
             const std::string sg = j.is_object() ? j.string_or("sig", "") : "";
             for (const char* p = sg.c_str(); *p;) {
                 char* e = nullptr;
@@ -3696,6 +3710,7 @@ struct EngineGenerator : Generator {
                 p = e + 1;
             }
         }
+        if (fed_n != (long long)held.size()) { held_feed.clear(); feed_add(held_feed, '?', (int)held.size()); }
         if (!key.empty() && hex16(state_key(held, held_sig, held.size())) != key) {
             s.eng->reset();
             drop_state();
@@ -3736,7 +3751,7 @@ struct EngineGenerator : Generator {
     }
     void idle() override {        // A14 autosave: the client has its answer and nobody waits
         const long long n = (long long)held.size(), mn = cache.min_tokens();
-        if (!cache.enabled() || n < mn || n - saved_len < mn || !(last.eos || cut)) return;
+        if (incog || !held_by_client || !cache.enabled() || n < mn || n - saved_len < mn || !(last.eos || cut)) return;
         cache_state(last);
     }
     // ---- /api/sessions, /api/prompt-cache
@@ -3773,6 +3788,7 @@ struct EngineGenerator : Generator {
             if ((int)ids.size() >= s.eng->options().max_ctx)
                 return a.fail(400, strf("the messages have %zu tokens, the context %d", ids.size(), s.eng->options().max_ctx), "context_length_exceeded", "messages");
         } else if (held.empty()) return a.fail(409, "the engine holds no conversation to save", "no_state");
+        else if (incog) return a.fail(409, "the engine holds an incognito conversation: it is not saved", "incognito");
         const u64 need = state_bytes(q.from_messages ? ids.size() : held.size()), used = snaps.used(q.name);
         if (used + need > snaps.quota())
             return a.fail(507, strf("%.2f GB more would exceed the quota of the snapshots (%.2f of %.2f GB used; --sessions-gb)", need / 1e9, used / 1e9, snaps.quota() / 1e9),
@@ -3783,6 +3799,7 @@ struct EngineGenerator : Generator {
         SideInfo si;
         si.name = q.name;
         si.title = q.title;
+        si.sources_json = q.sources_json;
         if (q.from_messages && !feed_prefix(q.prompt, ids, sink)) return;        // cancelled
         si.conv = last;
         if (const std::string e = save_state(snaps.path(q.name), si); !e.empty()) return a.fail(500, "the snapshot could not be saved: " + e);
@@ -3817,6 +3834,7 @@ struct EngineGenerator : Generator {
             const int got = eng.ingest(ids.data() + from, n, io, &ist);
             if (got < 0) { drop_state(); return false; }
             if (got == n) {
+                feed_add(held_feed, 'p', n);
                 held.insert(held.end(), ids.begin() + (long long)from, ids.end());
                 from += (size_t)n;
             } else warn_ingest_refused(ist);
@@ -3824,10 +3842,12 @@ struct EngineGenerator : Generator {
         for (; from < ids.size(); from++) {
             if (sink.cancelled()) { held_sig.assign(held.size(), 0); return false; }
             eng.step(ids[from], false);
+            feed_add(held_feed, 's', 1);
             held.push_back(ids[from]);
             sink.counts(total, cached, (int)from + 1 - cached, 0, 0);
         }
         held_sig.assign(held.size(), 0);
+        incog = false;
         last.msgs = r.messages;
         last.effort = r.reasoning_effort;
         last.tools_json = r.tools_json;
@@ -3843,7 +3863,41 @@ struct EngineGenerator : Generator {
         if (si.tokens >= s.eng->options().max_ctx)
             return a.fail(400, strf("the snapshot has %lld tokens, the context %d", si.tokens, s.eng->options().max_ctx), "context_length_exceeded", "name");
         if (const std::string e = load_state(snaps.path(name), true, si.key, si.conv); !e.empty()) return a.fail(500, "the snapshot could not be loaded: " + e);
+        held_by_client = true;
         a.body = "{\"name\":\"" + name + strf("\",\"tokens\":%zu,\"load_ms\":%.0f}", held.size(), t.ms());
+    }
+    // ---- background work (src/runs): before a job or a replay takes the engine, the conversation of the user is written to
+    // one file (its text is in it: deleted at every start and stop). The next request that continues it reads the file
+    // instead of the whole conversation again.
+    std::string park_path;               // "" = never
+    bool held_by_client = false;
+    bool park_ok = false;                // under pub_mu
+    SideInfo park;                       // under pub_mu; changed on the engine thread only
+    void park_drop() {
+        { std::lock_guard<std::mutex> g(pub_mu); park_ok = false; }
+        if (park_path.empty()) return;
+        for (const char* e : {"", ".json", ".tmp", ".json.tmp"}) DeleteFileW(widen_path(park_path + e).c_str());
+    }
+    void park_client() {
+        if (incog) img_cache.clear();                // an incognito conversation is never put aside: it is read again
+        if (!held_by_client || park_path.empty()) return;
+        held_by_client = false;
+        if (incog) return;
+        if (held.size() < 256 || !(last.eos || !last.msgs.empty())) return;      // read again as quickly
+        const u64 need = state_bytes(held.size()), fr = disk_free_bytes(park_path);
+        const size_t cut_at = park_path.find_last_of("\\/");
+        if ((fr && fr < need + ((u64)2 << 30)) || !make_dirs(park_path.substr(0, cut_at))) return;
+        { std::lock_guard<std::mutex> g(pub_mu); park_ok = false; }
+        SideInfo si;
+        si.conv = last;
+        if (const std::string e = save_state(park_path, si); !e.empty()) { fprintf(stderr, "warning: the conversation was not put aside for a job: %s\n", e.c_str()); return; }
+        std::lock_guard<std::mutex> g(pub_mu);
+        park = std::move(si);
+        park_ok = true;
+    }
+    bool parked_by_msgs(const ChatRequest& r) const { return park_ok && !r.cont && extends_saved(r, park.conv); }
+    bool parked_by_ids(const std::vector<int>& ids, const std::vector<u64>& sig) const {
+        return park_ok && park.tokens > 0 && (size_t)park.tokens < ids.size() && hex16(state_key(ids, sig, (size_t)park.tokens)) == park.key;
     }
     const vision::EncodedImage* find_cached_image(u64 hash) {
         for (auto& c : img_cache) {
@@ -3887,12 +3941,28 @@ struct EngineGenerator : Generator {
     std::vector<u64> pub_sig;
     SavedConv pub_last;
     std::shared_ptr<const Cut> pub_cut;
+    bool pub_incog = false;
     void publish_state() {
         std::lock_guard<std::mutex> g(pub_mu);
         pub_held = held;
         pub_sig = held_sig;
         pub_last = last;
         pub_cut = cut;
+        pub_incog = incog;
+    }
+    bool state_matches(const StateMatch& match) const override {
+        std::lock_guard<std::mutex> g(pub_mu);
+        return (!pub_held.empty() && match(pub_last, pub_incog)) || (park_ok && match(park.conv, false));
+    }
+    bool drop_state_if(const StateMatch& match) override {
+        const bool parked = park_ok && match(park.conv, false);
+        if (parked) park_drop();
+        if (held.empty() || !match(last, incog)) return parked;
+        s.eng->reset();
+        drop_state();
+        img_cache.clear();
+        publish_state();
+        return true;
     }
     int context_tokens() const override { std::lock_guard<std::mutex> g(pub_mu); return (int)pub_held.size(); }
     bool can_tokenize() const override { return true; }
@@ -3937,6 +4007,7 @@ struct EngineGenerator : Generator {
         // what chat() would reuse: the message-level continuation, else the held ids as a proper prefix
         if (const CacheHit h = find_cached(r, out.ids, sig, 0); h.ok) out.cache_hit_tokens = (int)h.e.tokens;
         std::lock_guard<std::mutex> g(pub_mu);
+        if (parked_by_msgs(r) || parked_by_ids(out.ids, sig)) out.cache_hit_tokens = std::max(out.cache_hit_tokens, (int)park.tokens);
         const bool extends = extends_last(r, pub_last, !pub_held.empty());
         if (extends || (pub_cut && !pub_held.empty() && cut_matches(r, *pub_cut))) out.reusable_tokens = (int)pub_held.size();
         else if (!pub_held.empty() && pub_held.size() < out.ids.size() && pub_sig.size() == pub_held.size() &&
@@ -3974,6 +4045,7 @@ struct EngineGenerator : Generator {
     }
     void chat(const ChatRequest& r, TokenSink& sink) override {
         struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};     // every way out
+        if (r.background) park_client();
         chat_impl(r, sink);
     }
     void chat_impl(const ChatRequest& r, TokenSink& sink) {
@@ -3982,7 +4054,7 @@ struct EngineGenerator : Generator {
         Timer t_all;
         // A11: every request takes the cut answer; only a "continue" of exactly that answer uses it (state path)
         const std::shared_ptr<const Cut> prev_cut = std::move(cut);
-        bool cont_state = prev_cut && !held.empty() && cut_matches(r, *prev_cut);
+        bool cont_state = !r.forced && prev_cut && !held.empty() && cut_matches(r, *prev_cut);
 
         // ---- 1. Multimodal image preparation & encoding (if any image parts are present)
         const bool has_img = chat_has_images(r.messages);
@@ -4079,7 +4151,7 @@ struct EngineGenerator : Generator {
         long long pc_tokens = 0;      // A14: the cache entry in use
         double pc_ms = 0;
         const char* pc_saved = nullptr;
-        const bool extends = !cont_state && extends_last(r, last, !held.empty());
+        const bool extends = !r.forced && !cont_state && extends_last(r, last, !held.empty());
         const char* how = "reset";
         // the ids of the request on top of the held state: EOS, then the messages after the answer messages[n]
         auto render_after = [&](size_t n) {
@@ -4126,7 +4198,12 @@ struct EngineGenerator : Generator {
             return !held.empty() && held.size() < ids.size() && std::equal(held.begin(), held.end(), ids.begin()) &&
                    held_sig.size() == held.size() && std::equal(held_sig.begin(), held_sig.end(), cur_sig.begin());
         };
-        if (cont_state) {          // A11 state path: the pending token comes back as the only new prompt token
+        if (r.forced) {            // replay: the recorded ids, on the state in use only when that was fed in the same way
+            ids = r.forced->prompt;
+            cur_sig.assign(ids.size(), 0);
+            how = "recorded prompt";
+            if (held_is_prefix() && feed_is_prefix(held_feed, r.forced->feed)) { from = held.size(); how = "recorded prompt, state held"; }
+        } else if (cont_state) {          // A11 state path: the pending token comes back as the only new prompt token
             ids = held;
             cur_sig = held_sig;
             ids.push_back(prev_cut->pending);
@@ -4143,10 +4220,11 @@ struct EngineGenerator : Generator {
         }
         // A13: the snapshot the request starts from. Nothing to do when the state in use already begins with it.
         double session_ms = 0;
-        if (!r.session.empty()) {
+        const std::string snap = !r.state_file.empty() ? r.state_file : r.session.empty() ? std::string() : snaps.path(r.session);
+        if (!snap.empty()) {
             SideInfo si;
-            if (!snaps.exists(r.session)) return sink.error(404, "no snapshot is named " + r.session, "not_found");
-            if (!side_read(snaps.path(r.session) + ".json", si, true) || si.key.empty() || !same_build(si.build, build))
+            if (!file_exists(snap)) return sink.error(404, "no snapshot is named " + r.session, "not_found");
+            if (!side_read(snap + ".json", si, true) || si.key.empty() || !same_build(si.build, build))
                 return sink.error(409, "the snapshot " + r.session + " was made by another build, checkpoint or --kv mode", "session_incompatible");
             const size_t sn = (size_t)std::max(0ll, si.tokens);
             if (!(from >= sn && hex16(state_key(ids, cur_sig, sn)) == si.key)) {
@@ -4157,7 +4235,7 @@ struct EngineGenerator : Generator {
                     return sink.error(409, "the conversation does not start with the snapshot " + r.session, "session_mismatch");
                 if ((int)ids.size() < ctx) {
                     Timer tl;
-                    if (const std::string e = load_state(snaps.path(r.session), true, si.key, si.conv); !e.empty())
+                    if (const std::string e = load_state(snap, true, si.key, si.conv); !e.empty())
                         return sink.error(500, "the snapshot could not be loaded: " + e);
                     session_ms = tl.ms();
                     if (by_msgs) render_after(n);
@@ -4165,7 +4243,24 @@ struct EngineGenerator : Generator {
                     how = "snapshot";
                 }
             }
-        } else if (!cont_state && !extends && (int)ids.size() < ctx) {
+        } else if (!r.forced && !cont_state && !extends && (int)ids.size() < ctx && park_ok && (size_t)park.tokens > from &&
+                   (parked_by_msgs(r) || parked_by_ids(ids, cur_sig))) {
+            // the conversation that was put aside for a job (the engine thread is the only writer of park)
+            Timer tl;
+            const bool by_msgs = parked_by_msgs(r);
+            const SavedConv conv = park.conv;
+            if (const std::string e = load_state(park_path, false, park.key, conv); e.empty()) {
+                if (by_msgs) render_after(conv.msgs.size());
+                from = held.size();
+                how = "put aside for a job";
+                session_ms = tl.ms();
+            } else {
+                fprintf(stderr, "warning: the conversation put aside for a job could not be read back: %s\n", e.c_str());
+                from = held_is_prefix() ? held.size() : 0;
+                if (from == 0) how = "reset";
+            }
+            park_drop();
+        } else if (!r.forced && !cont_state && !extends && (int)ids.size() < ctx) {
             // A14: a longer prefix of the request on the disk than in the engine
             if (const CacheHit h = find_cached(r, ids, cur_sig, from); h.ok) {
                 Timer tl;
@@ -4175,7 +4270,7 @@ struct EngineGenerator : Generator {
                     how = "prompt cache";
                     pc_tokens = h.e.tokens;
                     pc_ms = tl.ms();
-                    cache.touch(h.e.key);
+                    if (!r.incognito) cache.touch(h.e.key);
                 } else {
                     fprintf(stderr, "warning: prompt cache: entry %s dropped: %s\n", h.e.key.c_str(), e.c_str());
                     cache.drop(h.e.key);
@@ -4195,6 +4290,18 @@ struct EngineGenerator : Generator {
         }
         if ((int)ids.size() >= ctx)
             return sink.error(400, strf("the prompt has %zu tokens, the context %d", ids.size(), ctx), "context_length_exceeded");
+        // the internals API (opt-in): the file is opened before anything is sent, so that a refusal is a plain error
+        const InternalsRequest& iq = r.internals;
+        internals::Shape ish;
+        PassRecord srec;
+        std::unique_ptr<internals::Store::Writer> iw;
+        struct RecordOff { Engine& e; ~RecordOff() { e.set_record(nullptr); } } record_off{eng};     // every way out
+        if (iq.any() && iq.file) {
+            int st = 500;
+            std::string msg;
+            iw = recordings.create(r.id, st, msg);
+            if (!iw) return sink.error(st, msg, st == 507 ? "storage_quota" : st == 501 ? "not_implemented" : "");
+        }
         if (from == 0) { eng.reset(); drop_state(); }
         // from here on the state belongs to this request (last.eos comes back when its answer is complete)
         last = SavedConv();
@@ -4202,6 +4309,9 @@ struct EngineGenerator : Generator {
         else last.msgs = strip_images(r.cont ? std::vector<ChatMessage>(r.messages.begin(), r.messages.end() - 1) : r.messages);
         last.effort = r.reasoning_effort;
         last.tools_json = r.tools_json;
+        last.conv_id = r.incognito ? std::string() : r.conversation;
+        incog = r.incognito;
+        held_by_client = !r.background;
         Usage u;
         u.prompt_tokens = (int)ids.size();
         u.cached_tokens = (int)from;
@@ -4215,6 +4325,18 @@ struct EngineGenerator : Generator {
         sp.seed = (r.has_seed || r.seed_drawn) ? (u64)r.seed : (u64)std::chrono::steady_clock::now().time_since_epoch().count();
         Sampler smp(sp);
         if (cont_state) smp.set_rng(prev_cut->smp.rng().s);      // A11: the random draws go on (seed ignored)
+        if (r.forced) {
+            const u64 st[4] = {r.forced->rng[0], r.forced->rng[1], r.forced->rng[2], r.forced->rng[3]};
+            smp.set_rng(st);
+        }
+        std::shared_ptr<RunTrace> tr;
+        if (r.want_trace) {
+            tr = std::make_shared<RunTrace>();
+            tr->prompt = ids;
+            tr->cached = n_cached;
+            for (int k = 0; k < 4; k++) tr->rng[k] = smp.rng().s[k];
+            tr->images = std::any_of(cur_sig.begin(), cur_sig.end(), [](u64 v) { return v != 0; });
+        }
         // A12: what made this answer (the first request's seed on the state path)
         u.seed_known = true;
         u.seed_used = cont_state ? prev_cut->seed : sp.seed;
@@ -4262,14 +4384,14 @@ struct EngineGenerator : Generator {
         const int n_new = (int)ids.size() - n_cached;
         const char* ing_how = "token steps";
         std::string ing_result = "token_steps", ing_note;      // usage.engine "ingest" / "ingest_note" (run report's ingest.result)
-        {
-            const int n_pass = (int)(ids.size() - from) - 1;
-            sink.progress(0, n_new, 0);
-            if (g_ing.pass_for(n_pass)) {
+        sink.progress(0, n_new, 0);
+        // the next n_pass tokens in one pass; false: cancelled (the state is empty then)
+        auto run_pass = [&](const int n_pass) {
                 IngestOptions io = g_ing.io;
                 io.cancel = [&sink] { return sink.cancelled(); };
+                const int before = (int)from - n_cached;
                 io.progress = [&](int b, int nb) {        // A4: an estimate, by blocks
-                    const int done = (int)((long long)n_pass * b / nb);
+                    const int done = before + (int)((long long)n_pass * b / nb);
                     sink.counts(u.prompt_tokens, n_cached, done, 0, 0);
                     sink.progress(done, n_new, t_pf.ms());
                 };
@@ -4281,10 +4403,11 @@ struct EngineGenerator : Generator {
                     if (s.eng->options().verbose)
                         fprintf(stderr, "serve: %s cancelled during the ingestion pass (%d new tokens, %.2f s; the engine was free %.0f ms after the cancel)\n",
                                 r.id.c_str(), n_pass, ist.sec, ist.sec_cancel * 1e3);
-                    return;
+                    return false;
                 }
-                if (s.eng->options().verbose) fprintf(stderr, "serve: %s: %s\n", r.id.c_str(), ingest_line(ist).c_str());
+                if (s.eng->options().verbose && !r.incognito) fprintf(stderr, "serve: %s: %s\n", r.id.c_str(), ingest_line(ist).c_str());
                 if (got == n_pass) {
+                    feed_add(held_feed, 'p', n_pass);
                     held.insert(held.end(), ids.begin() + (long long)from, ids.begin() + (long long)from + n_pass);
                     held_sig.insert(held_sig.end(), cur_sig.begin() + (long long)from, cur_sig.begin() + (long long)from + n_pass);
                     from += (size_t)n_pass;
@@ -4296,32 +4419,63 @@ struct EngineGenerator : Generator {
                     ing_note = ist.note;
                     warn_ingest_refused(ist);
                 }
-            }
-        }
-        for (size_t i = from; i < ids.size(); i++) {
+                return true;
+        };
+        // token steps up to (not including) token `to`; false: cancelled
+        auto run_steps = [&](const size_t to) {
+          for (size_t i = from; i < to; i++) {
             if (sink.cancelled()) {             // every token (an atomic read), not every 16: ~0.4 s at 40 tokens/s
-                if (s.eng->options().verbose) fprintf(stderr, "serve: %s cancelled during the prompt (%zu of %zu new tokens fed)\n", r.id.c_str(), i - from, ids.size() - from);
-                return;                                            // held stays equal to what was fed
+                if (s.eng->options().verbose) fprintf(stderr, "serve: %s cancelled during the prompt (%zu of %zu new tokens fed)\n", r.id.c_str(), i - (size_t)n_cached, ids.size() - (size_t)n_cached);
+                return false;                                      // held stays equal to what was fed
             }
             const f32* ov = overrides.empty() ? nullptr : overrides[i];
             // A14: the state before the last prompt token (regenerate, compare and branch switches start again from it)
-            if (i + 1 == ids.size() && cache.enabled() && (r.save_prompt_state || !r.stop.empty()) && !r.cont) pc_saved = cache_state(last);
+            if (i + 1 == ids.size() && cache.enabled() && (r.save_prompt_state || !r.stop.empty()) && !r.cont && !r.incognito && !r.background) pc_saved = cache_state(last);
+            if (i + 1 == ids.size() && iq.any()) {       // from here on: the pass that produces the first generated token
+                srec.experts = iq.experts;
+                srec.attention = iq.attention;
+                eng.set_record(&srec);
+            }
             if (i + 1 == ids.size()) step_logits(ids[i], ov);
             else if (ov) eng.step_embed(ov, false);
             else eng.step(ids[i], false);
+            feed_add(held_feed, 's', 1);
             held.push_back(ids[i]);
             held_sig.push_back(cur_sig[i]);
             sink.counts(u.prompt_tokens, n_cached, (int)(i + 1) - n_cached, 0, 0);
             sink.progress((int)(i + 1) - n_cached, n_new, t_pf.ms());
-        }
+          }
+          from = std::max(from, to);
+          return true;
+        };
+        if (r.forced) {          // replay: segment by segment, as it was
+            size_t at = 0;
+            for (const FeedSeg& f : r.forced->feed) {
+                const size_t end = std::min(at + (size_t)f.n, ids.size());
+                if (f.how == 'p' && from == at && end > at && end < ids.size()) {
+                    if (!run_pass((int)(end - at))) return;
+                    if (from != end && tr) tr->note = "a pass of the recorded run could not be repeated: " + ing_note;
+                }
+                if (from < end && !run_steps(end)) return;
+                at = end;
+            }
+        } else if (const int n_pass = (int)(ids.size() - from) - 1; g_ing.pass_for(n_pass) && !run_pass(n_pass)) return;
+        if (!run_steps(ids.size())) return;
+        if (tr) tr->feed = held_feed;
         const double s_pf = t_pf.sec();
         OutputParser p = cont_state ? prev_cut->parser : OutputParser(tok);
         if (r.cont && !cont_state && r.messages.back().content.empty() && !r.messages.back().reasoning.empty()) {
             p.state = OutputParser::REASONING;          // A11 rendered: the answer goes on inside the open [THINK]
             p.saw_think = true;
         }
+        if (r.forced && r.forced->parser_state == (int)OutputParser::REASONING) { p.state = OutputParser::REASONING; p.saw_think = true; }
         // A10 thinking budget (on the state path it counts the reasoning of the whole answer)
-        const int reasoning_base = cont_state ? prev_cut->reasoning_tokens : 0;
+        const int reasoning_base = cont_state ? prev_cut->reasoning_tokens : r.forced ? r.forced->reasoning_base : 0;
+        if (tr) {
+            tr->parser_state = (int)p.state;
+            tr->reasoning_base = reasoning_base;
+            tr->penalties_carried = cont_state && !gen_counts.empty();
+        }
         std::vector<int> gen_ids = cont_state ? prev_cut->gen_ids : std::vector<int>();
         u64 out_hash = 0xCBF29CE484222325ull;
         int last_t = -1;
@@ -4356,6 +4510,72 @@ struct EngineGenerator : Generator {
             // a name is complete once [ARGS] arrived (A6) or a later call began
             announce((int)p.tool_calls.size() - (p.state == OutputParser::TOOL_ARGS ? 1 : 2));
         };
+        // ---- the internals API: one record per generated token, of the pass that produced it. Reading the hidden state or
+        // the whole logits row leaves the engine and the sampler as they were: the tokens are the same.
+        bool rec_on = iq.any();
+        int rec_n = 0;
+        u64 rec_bytes = 0;
+        double rec_ms = 0;
+        std::vector<f32> rec_hidden, rec_top_v;
+        std::vector<int> rec_order, rec_top;
+        if (rec_on) {
+            const ModelConfig& mc = eng.cfg();
+            ish.moe_blocks = srec.moe_blocks;
+            ish.attn_blocks = srec.attn_blocks;
+            ish.top_k = mc.top_k;
+            ish.n_experts = mc.n_experts;
+            ish.attn_topk = mc.idx_topk;
+            ish.dim = mc.dim;
+            ish.vocab = mc.vocab;
+            ish.n_top = std::min(iq.top_logits, mc.vocab);
+            ish.parts = (iq.experts ? (u32)internals::EXPERTS : 0u) | (iq.attention ? (u32)internals::ATTENTION : 0u) |
+                        (iq.hidden ? (u32)internals::HIDDEN : 0u) | (ish.n_top > 0 ? (u32)internals::TOP_LOGITS : 0u);
+            const std::string h = internals::header_json(ish, r.id, (long long)std::time(nullptr), id, build, r.incognito ? std::string() : r.conversation);
+            if (iw) iw->header(h);
+            else sink.internals("{\"header\":" + h + "}");
+            if (iq.hidden) rec_hidden.resize((size_t)mc.dim);
+        }
+        auto record_token = [&](int index, int t, bool forced) {
+            Timer tr;
+            internals::Token k;
+            k.index = index;
+            k.position = srec.pos;
+            k.input_id = srec.token;
+            k.token_id = t;
+            k.forced = forced;
+            k.expert = srec.ids.data();
+            k.weight = srec.weights.data();
+            k.tier = srec.tier.data();
+            k.n_attended = srec.n_sel;
+            k.attended = srec.sel;
+            if (iq.hidden && !eng.read_hidden(rec_hidden.data())) die("serve: internal error: no hidden state to record");
+            k.hidden = rec_hidden.data();
+            if (ish.n_top > 0) {
+                const f32* row = logits ? logits : eng.fetch_logits();
+                rec_order.resize((size_t)ish.vocab);
+                for (int i = 0; i < ish.vocab; i++) rec_order[(size_t)i] = i;
+                auto val = [&](int i) { return std::isnan(row[i]) ? -INFINITY : row[i]; };
+                std::partial_sort(rec_order.begin(), rec_order.begin() + ish.n_top, rec_order.end(),
+                                  [&](int a, int b) { const f32 x = val(a), y = val(b); return x > y || (x == y && a < b); });
+                rec_top.assign(rec_order.begin(), rec_order.begin() + ish.n_top);
+                rec_top_v.resize((size_t)ish.n_top);
+                for (int i = 0; i < ish.n_top; i++) rec_top_v[(size_t)i] = row[rec_top[(size_t)i]];
+                k.top_id = rec_top.data();
+                k.top_logit = rec_top_v.data();
+            }
+            const std::string b = internals::encode(ish, k);
+            if (iw) {
+                if (!iw->append(b)) {        // no room: the answer goes on without recording
+                    rec_on = false;
+                    eng.set_record(nullptr);
+                    rec_ms += tr.ms();
+                    return;
+                }
+            } else sink.internals(strf("{\"index\":%d,\"token_id\":%d,\"record\":\"", index, t) + internals::base64(b) + "\"}");
+            rec_n++;
+            rec_bytes += b.size();
+            rec_ms += tr.ms();
+        };
         FinishReason why = FinishReason::Length;
         u64 st0[5] = {};                              // usage.engine: the tier counters of the generation loop
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st0);
@@ -4363,7 +4583,9 @@ struct EngineGenerator : Generator {
         bool cancelled = false;
         // --draft-head: certified tokens from DraftGen (it settles the engine when it goes out of scope, also on an exception)
         std::unique_ptr<DraftGen> dg;
-        if (gs && r.max_tokens > 1) dg = draft_gen(eng, smp, delta, tok.eos);      // gs: no penalties, bias, ban or logprobs
+        // gs: no penalties, bias, ban or logprobs; a request that records the internals reads the pass of each token, and the
+        // draft head runs passes ahead of the tokens it hands out
+        if (gs && !rec_on && r.max_tokens > 1) dg = draft_gen(eng, smp, delta, tok.eos);
         int dtok = -1;
         u64 rng0[4] = {};                            // the random state before dtok was drawn
         for (int k = 0; k < r.max_tokens; k++) {
@@ -4396,8 +4618,10 @@ struct EngineGenerator : Generator {
             if (t_ref >= 0 && t_ref != t) die("head2 verify: serve token %d sampled %d from the candidates, %d from the full row", k, t, t_ref);
             if (!gen_counts.empty() && t >= 0 && t < (int)gen_counts.size()) gen_counts[(size_t)t]++;
             gen_ids.push_back(t);
+            if (tr) tr->output.push_back(t);
             out_hash = ids_hash(&t, 1, out_hash);
             last_t = t;
+            if (rec_on) record_token(k, t, forced);
             u.completion_tokens++;
             if (live) { live->tokens++; live->publish(s); }
             const bool was_r = p.state == OutputParser::REASONING;
@@ -4419,6 +4643,7 @@ struct EngineGenerator : Generator {
                 logits = nullptr;
                 dtok = dg->next(t, budget);
             } else step_logits(t);
+            feed_add(held_feed, 's', 1);
             held.push_back(t);
             held_sig.push_back(0);
         }
@@ -4427,7 +4652,7 @@ struct EngineGenerator : Generator {
         u64 st1[5] = {};
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st1);
         if (live) { live->sample_vram(); live->publish(s); }      // the end of an answer: the VRAM figures too
-        if (s.eng->options().verbose)
+        if (s.eng->options().verbose && !r.incognito)
             fprintf(stderr, "serve: %s: %d prompt tokens, %d reused (%s), %zu ingested in %.2f s (%.1f tokens/s, %s); %d generated (%d reasoning) in %.2f s "
                     "(%.2f tokens/s)%s; context %d\n", r.id.c_str(), u.prompt_tokens, u.cached_tokens, how, ids.size() - (size_t)u.cached_tokens, s_pf,
                     s_pf > 0 ? (double)(ids.size() - (size_t)u.cached_tokens) / s_pf : 0.0, ing_how, u.completion_tokens, u.reasoning_tokens, s_gen,
@@ -4446,6 +4671,13 @@ struct EngineGenerator : Generator {
         u.engine_json += ",\"ingest\":";
         json_quote(u.engine_json, ing_result);
         u.ingest = ing_result;
+        if (iq.any()) {
+            if (iw && !iw->finish()) rec_n = 0;
+            u.internals_json = strf("{\"output\":\"%s\",", iw ? "file" : "stream");
+            if (iw) u.internals_json += "\"id\":\"" + r.id + "\",\"file_bytes\":" + std::to_string(iw->bytes()) + ",";
+            u.internals_json += strf("\"records\":%d,\"bytes\":%llu,\"truncated\":%s,\"record_ms\":%.1f}", rec_n, (unsigned long long)rec_bytes,
+                                     rec_n < u.completion_tokens ? "true" : "false", rec_ms);
+        }
         u.output_ids_hash = strf("%016llx", (unsigned long long)out_hash);
         if (!u.continue_mode.empty()) { u.engine_json += ",\"continue\":"; json_quote(u.engine_json, u.continue_mode); }
         u.engine_json += strf(",\"prompt_cache\":\"%s\",\"prompt_cache_tokens\":%lld", !cache.enabled() ? "off" : pc_tokens ? "hit" : "miss", pc_tokens);
@@ -4513,6 +4745,14 @@ struct EngineGenerator : Generator {
         // (last.eos stays false; the held ids can still match as a token prefix, which is exact)
         if (stopped) sink.stop_matched(stopm.which());
         if (why != FinishReason::Length && !stopped && !sink.cancelled()) last.eos = true;
+        if (tr && !r.save_to.empty() && last.eos && why == FinishReason::ToolCalls) {      // a job: its state after this step
+            const u64 fr = disk_free_bytes(r.save_to);
+            SideInfo si;
+            si.conv = last;
+            tr->note = fr && fr < state_bytes(held.size()) + ((u64)2 << 30) ? "not enough free space on the disk" : save_state(r.save_to, si);
+            tr->saved = tr->note.empty();
+        }
+        u.trace = tr;
         sink.finish(why, u);
     }
 };
@@ -4630,6 +4870,13 @@ static int cmd_serve(const Args& a) {
         if (!(cgb >= 0 && cgb <= 1e6)) die("serve: --prompt-cache-gb must be >= 0 (0 = off)");
         if (cmin < 2) die("serve: --prompt-cache-min must be >= 2");
         gen.snaps.open(data + "\\sessions", (u64)(sgb * 1073741824.0));
+        // recordings of the internals API: only written when a request asks for one
+        const double igb = a.num("internals-gb", 2);
+        if (!(igb >= 0 && igb <= 1e6)) die("serve: --internals-gb must be >= 0 (0 = no files)");
+        gen.recordings.open(data + "\\internals", (u64)(igb * 1073741824.0));
+        gen.recordings.add_keeper();
+        hooks::add_route("/api/internals", [&gen](const hooks::HttpCall& c, hooks::HttpReply& rp) { return gen.recordings.route(c, rp); });
+        hooks::add_feature("internals", [] { return true; });
         gen.cache.open(data + "\\prompt-cache", (u64)(cgb * 1073741824.0), cmin);
         // A15 request log: counts, times and hashes, one line per job; text only with --log-content
         const std::string rl = a.str("request-log", data + "\\logs\\requests.jsonl");
@@ -4668,7 +4915,16 @@ static int cmd_serve(const Args& a) {
     caps::set_data_dir(a.str("data-dir"));
     caps::set_tools(a.str("tools", "on") == "on");
     caps::start_mcp(a.str("mcp", "off") == "on");
+    // recorded runs and jobs (src/runs/jobs.h)
+    if (a.has("record") && a.str("record") != "on" && a.str("record") != "off") die("serve: --record must be on or off");
+    const double rgb = a.num("record-gb", 2);
+    if (!(rgb > 0 && rgb <= 1e6)) die("serve: --record-gb must be above 0 (--record off records nothing)");
+    runs::open(data_dir, a.str("record", "on") == "on", rgb);
+    if (runs::recorder().on()) o.on_step = [](const StepRecord& r) { runs::recorder().step(r); };
+    gen.park_path = data_dir + "\\runs\\parked.ncsess";
+    gen.park_drop();                             // left by a server that was killed
     ApiServer srv(gen, o);
+    privacy::start(&gen.snaps, &gen.cache, &reqlog);       // "forget this" works while the model loads
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
     // the token of this start, for scripts of this account (guard.h); deleted at every exit
     atexit(guard::remove_token_file);
@@ -4711,6 +4967,8 @@ static int cmd_serve(const Args& a) {
     srv.set_ready(build_json(bid), system_fingerprint(bid));
     hooks::set_load("ready", 1);
     watch_device();
+    runs::start({[&srv](const LocalChat& q) { return srv.local_chat(q); }, [&srv] { return srv.build_json(); },
+                 [&tok](const std::vector<int>& ids) { return tok.decode(ids, true); }, {}});
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     // the line starts with "serve: http" (scripts wait for it); the product names itself after the address
     fprintf(stderr, "serve: http://%s:%d/ (ChonkStream; model %s, context %d, queue %d%s%s%s)\n", host.c_str(), srv.port(), gen.id.c_str(),
@@ -4731,6 +4989,9 @@ static int cmd_serve(const Args& a) {
     // complete (I/O threads joined), so that the request cancelled by the stop is in the statistics below (it was
     // missing: "27 chat requests: 18 completed, 2 cancelled, 6 errors")
     srv.stop();
+    runs::stop();
+    gen.park_drop();
+    privacy::stop();
     guard::remove_token_file();
     caps::stop_mcp();
     SetConsoleCtrlHandler(on_ctrl, FALSE);

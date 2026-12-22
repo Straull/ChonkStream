@@ -8,8 +8,8 @@
 //   * the name, description and input schema of every tool, with their SHA-256.
 // client.cpp compares all of it at every start and at every tool listing. A difference stops the server until the user
 // approves the diff. A server that is not in the file, or whose program or configuration changed, first runs in
-// quarantine: sandbox level 0, none of its folders, no network, whatever mcp.json asks, only to list its tools; then it
-// is stopped and waits for the approval. A lock file that cannot be read approves nothing.
+// quarantine: sandbox level 0, none of its folders (empty ones take their place), no network, whatever mcp.json asks, only
+// to list its tools; then it is stopped and waits for the approval. A lock file that cannot be read approves nothing.
 //
 // Not covered: the other files the program loads (modules, DLLs), and what a server answers to a call. pin_notes() says so
 // where it matters. See docs/next/security.md.

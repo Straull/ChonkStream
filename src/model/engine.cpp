@@ -448,6 +448,8 @@ struct Engine::Impl {
     // doorbell (EngineOptions::bell, engine.cpp "doorbell")
     u32* bell_h = nullptr; dptr bell_d = 0;        // the doorbell: the host writes the number of the gate it releases
     u32* bres_h = nullptr; dptr bres_d = 0;        // the gates' outcome: 2 g (released) or 2 g + 1 (given up)
+    int* sel_h = nullptr; dptr sel_d = 0;          // Engine::set_record: selected positions [attention blocks][idx_topk], then
+    std::vector<int> rec_moe, rec_att;             // one flag word (unused); per block: its index in the record, or -1
     u32* bspin_h = nullptr; dptr bspin_d = 0;      // per MoE ordinal: how long its last gate waited (us)
     dptr brun_d = 0;                               // run-if word of the kernels behind the current gate (device)
     u32 bseq = 0;                                  // gates numbered from 1
@@ -941,7 +943,7 @@ Engine::~Engine() {
                    m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd, m.brun_d, m.u2b})
         if (p) gpu::release(p);
     for (void* p : {(void*)m.gd_h, (void*)m.flag_h, (void*)m.zc_h, (void*)m.emb_h, (void*)m.yc_h, (void*)m.bell_h, (void*)m.bres_h,
-                    (void*)m.bspin_h})      // after gpu::sync() above
+                    (void*)m.bspin_h, (void*)m.sel_h})      // after gpu::sync() above
         if (p) gpu::free_pinned(p);
     for (Impl::GapEv& e : m.gap_ev)
         for (gpu::Event v : {e.a, e.b, e.c, e.r}) if (v) gpu::event_destroy(v);
@@ -972,6 +974,38 @@ void Engine::set_gap_probe(bool on) {
     m_->gap_pend.clear();
     m_->gap_wait_submit = false;
     m_->gap_wait_r = -1;
+}
+
+void Engine::set_record(PassRecord* r) {
+    rec_ = r;
+    if (!r) return;
+    Impl& m = *m_;
+    r->top_k = cfg_.top_k;
+    r->attn_topk = cfg_.idx_topk;
+    r->moe_blocks.clear();
+    r->attn_blocks.clear();
+    m.rec_moe.assign((size_t)n_run_, -1);
+    m.rec_att.assign((size_t)n_run_, -1);
+    for (int b = 0; b < n_run_; b++) {
+        const BlockSpec& s = m.blk[(size_t)b].spec;
+        if (s.ffn == 'E') { m.rec_moe[(size_t)b] = (int)r->moe_blocks.size(); r->moe_blocks.push_back(b); }
+        if (s.mixer == '*') { m.rec_att[(size_t)b] = (int)r->attn_blocks.size(); r->attn_blocks.push_back(b); }
+    }
+    const size_t n = r->experts ? r->moe_blocks.size() * (size_t)cfg_.top_k : 0;
+    r->ids.assign(n, 0);
+    r->weights.assign(n, 0.0f);
+    r->tier.assign(n, (u8)PassRecord::UNKNOWN);
+    r->pos = r->token = -1;
+    r->n_sel = 0;
+    r->sel = nullptr;
+    if (r->attention && !r->attn_blocks.empty() && !m.sel_h)      // kept until the engine ends (64 KB for Nano)
+        m.sel_h = (int*)gpu::alloc_mapped(r->attn_blocks.size() * (size_t)cfg_.idx_topk * sizeof(int) + 64, &m.sel_d);
+}
+
+bool Engine::read_hidden(f32* out) {
+    if (logits_state_ == 0) return false;
+    gpu::download(out, m_->h, (size_t)cfg_.dim * sizeof(f32));
+    return true;
 }
 
 int Engine::lookahead_p_max() const { return (int)m_->la_ids.size(); }
@@ -1373,6 +1407,13 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     if (trace) { trace_.f.clear(); trace_.i.clear(); }
     const u64 launches0 = gpu::launch_count();
     logits_state_ = 0;
+    PassRecord* const rec = rec_;
+    if (rec) {
+        rec->pos = pos_;
+        rec->token = embed_override ? -1 : token;
+        rec->n_sel = rec->attention && !rec->attn_blocks.empty() && pos_ + B > c.idx_topk ? c.idx_topk : 0;
+        rec->sel = rec->n_sel ? m.sel_h : nullptr;
+    }
 
     auto now = [] { return std::chrono::steady_clock::now(); };
     m.t_last = now();
@@ -1483,6 +1524,11 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             if (opt_.time_attn) { gpu::sync(); tc.reset(); }
             gpu::attn_step(k.att, m.qkv, m.ikw, sparse ? m.iq : 0, m.o, B, pos_);
             if (opt_.time_attn) { gpu::sync(); stats_.attn_core_sec += tc.sec(); }
+            if (rec && rec->n_sel) {   // the same scratch, copied in stream order; repeated with the rest behind a gate that gave up
+                const size_t n = (size_t)c.idx_topk;
+                gpu::to_host(gpu::attn_dbg_sel(k.att), m.sel_d + (dptr)((size_t)m.rec_att[(size_t)b] * n * sizeof(int)), (int)n,
+                             m.sel_d + (dptr)(rec->attn_blocks.size() * n * sizeof(int)), 1);
+            }
             if (trace && sparse) {     // the scratch is shared by all attention cores: read it before the next sparse step
                 std::vector<int>& sel = trace_.i[pre(b, "sel")];
                 sel.resize((size_t)c.idx_topk);
@@ -1550,6 +1596,17 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             }
             stats_.ranked_blocks++;
         } else prov_->begin(k.spec.moe_ord, m.h_ids.data(), m.h_w.data(), K, m.g_slots, m.g_weights);
+        if (rec && rec->experts) {
+            const size_t at = (size_t)m.rec_moe[(size_t)b] * (size_t)K;
+            u32 ssd = 0;
+            const bool known = rk && prov_->miss_ranks(&ssd);
+            for (int i = 0; i < K; i++) {
+                rec->ids[at + (size_t)i] = (u16)m.h_ids[(size_t)i];
+                rec->weights[at + (size_t)i] = m.h_w[(size_t)i];
+                rec->tier[at + (size_t)i] = (u8)(rk && ((gmask >> i) & 1u) ? PassRecord::VRAM : !known ? PassRecord::UNKNOWN
+                                                 : ((ssd >> i) & 1u) ? PassRecord::SSD : PassRecord::RAM);
+            }
+        }
         const int n_gpu = (int)m.g_slots.size();
         if (n_gpu > K || (!rk && m.g_weights.size() != m.g_slots.size())) die("engine: the provider returned %d GPU pairs for top_k = %d", n_gpu, K);
         if (n_gpu > 0 && !slab_) die("engine: the provider returned GPU pairs but the engine has no slab (vram_slots = 0)");

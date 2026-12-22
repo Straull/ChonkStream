@@ -16,11 +16,13 @@
 #include <string>
 #include <thread>
 
+#include "common/winpath.h"
 #include "server/hooks.h"
 #include "server/http.h"
 #include "net/egress_text.h"
 #include "tools/calc.h"
 #include "tools/settings.h"
+#include "tools/taint.h"
 #include "tools/tjson.h"
 #include "tools/toolbox.h"
 #include "tools/web.h"
@@ -169,6 +171,16 @@ int main(int argc, char** argv) {
         CHECK(names == "calculator fs_list fs_read fs_search fs_write ", "%s", names.c_str());
         CHECK(t2.body.find("\"fs_write\":{\"risk\":\"write\",\"asks\":\"always\"") != std::string::npos, "%s", t2.body.c_str());
         CHECK(route("GET", "/api/tools").body == t2.body, "stable bytes");
+        // the data folder and what holds it, under any name
+        const std::string dd = fwd(tools::data_dir()), up = dd.substr(0, dd.find_last_of('/'));
+        std::vector<std::string> names2 = {dd, up, dd + "/..", "//?/" + dd};
+        const std::string share = "//localhost/" + dd.substr(0, 1) + "$";
+        if (tools::is_directory(share)) for (const std::string& x : {share, share + up.substr(2), share + dd.substr(2), share + fwd(notes).substr(2)}) names2.push_back(x);
+        else printf("  (no administrative share here: the network names are not tested)\n");
+        for (const std::string& p : names2) {
+            auto x = route("PUT", "/api/tools/settings", "{\"folders\":[{\"name\":\"x\",\"path\":" + tj::quoted(p) + "}]}");
+            CHECK(x.status == 400 && x.body.find("data folder") != std::string::npos, "%s: %d %s", p.c_str(), x.status, x.body.c_str());
+        }
         auto m = route("DELETE", "/api/tools/settings");
         CHECK(m.status == 405, "%d", m.status);
     }
@@ -250,6 +262,57 @@ int main(int argc, char** argv) {
         CHECK(st == 410 || st == 404, "expired: %d", st);
         tools::set_approval_ttl_ms(300000);
         CHECK(read_file_s(out + "\\late.txt") == "<missing>", "not written");
+
+        // a hard link is another name of a file outside
+        CHECK(CreateHardLinkW(tools::widen(out + "\\hl.txt").c_str(), tools::widen(secret + "\\s.txt").c_str(), nullptr), "hard link: %lu", GetLastError());
+        for (const char* mode : {"overwrite", "append"}) {
+            r = call("fs_write", std::string("{\"path\":\"out/hl.txt\",\"content\":\"PWNED\",\"mode\":\"") + mode + "\"}");
+            d = decide(r.str_or("approval_id", ""), "allow_once", &st);
+            CHECK(d.bool_or("is_error", false) && d.str_or("code", "") == "path_not_allowed" && read_file_s(secret + "\\s.txt") == "TOP SECRET\n", "%s: %s", mode, d.dump().c_str());
+        }
+        // device names
+        for (const char* p : {"out/CON", "out/nul.txt", "out/Com1.log.txt", "out/LPT9 .x", "out/aux/a.txt"}) {
+            r = call("fs_write", std::string("{\"path\":\"") + p + "\",\"content\":\"x\"}");
+            CHECK(r.str_or("status", "") == "done" && r.bool_or("is_error", false) && r.str_or("content", "").find("device name") != std::string::npos, "%s: %s", p, r.dump().c_str());
+        }
+        r = call("fs_write", R"({"path":"out/console.txt","content":"x"})");
+        CHECK(r.str_or("status", "") == "needs_approval" && r.int_or("summary_hidden", -1) == 0, "control: %s", r.dump().c_str());
+        decide(r.str_or("approval_id", ""), "deny", &st);
+        // a cut summary says how much it hides
+        r = call("fs_write", "{\"path\":\"out/long.txt\",\"content\":\"" + std::string(4000, ' ') + "THE END\"}");
+        CHECK(r.int_or("summary_hidden", 0) == 7 && r.str_or("summary", "").find("THE END") == std::string::npos, "%s", r.dump().c_str());
+        decide(r.str_or("approval_id", ""), "deny", &st);
+        // a symbolic link to a pipe (as to a share) is refused before anything is opened
+        const std::string pipe = "\\\\.\\pipe\\nc_t_caps_tools_" + std::to_string(GetCurrentProcessId());
+        if (CreateSymbolicLinkW(tools::widen(out + "\\sym.txt").c_str(), tools::widen(pipe).c_str(), 2)) {
+            HANDLE ph = CreateNamedPipeA(pipe.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_NOWAIT, 1, 64, 64, 0, nullptr);
+            r = call("fs_read", R"({"path":"out/sym.txt"})");
+            CHECK(r.str_or("code", "") == "path_not_allowed", "%s", r.dump().c_str());
+            r = call("fs_write", R"({"path":"out/sym.txt","content":"x","mode":"overwrite"})");
+            d = decide(r.str_or("approval_id", ""), "allow_once", &st);
+            CHECK(d.str_or("code", "") == "path_not_allowed", "%s", d.dump().c_str());
+            ConnectNamedPipe(ph, nullptr);
+            CHECK(GetLastError() == ERROR_PIPE_LISTENING, "the link was opened");
+            CloseHandle(ph);
+            DeleteFileW(tools::widen(out + "\\sym.txt").c_str());
+        } else printf("  (this account may not make symbolic links: not tested)\n");
+        const std::wstring rt = winpath::final_folder(tools::widen(notes));
+        CHECK(winpath::links_stay_inside(rt, rt + L"\\sub\\b.txt") && winpath::links_stay_inside(rt, rt + L"\\missing\\x") && !winpath::links_stay_inside(rt, rt + L"\\link\\s.txt") &&
+              !winpath::links_stay_inside(rt, rt + L"2\\x"), "links");
+    }
+
+    printf("--- a record of outside text that cannot be written stays in memory\n");
+    {
+        const std::string dir = scratch + "\\data\\tools\\untrusted", away = dir + "_away";
+        tools::make_dirs(dir);
+        MoveFileW(tools::widen(dir).c_str(), tools::widen(away).c_str());
+        write_file(dir, "a file where the folder should be");
+        taint::add("conv_unsaved", "web", "https://a.example/", "text");
+        for (int k = 0; k < 300; k++) taint::tainted("conv_clean" + std::to_string(k));
+        CHECK(taint::tainted("conv_unsaved") && !taint::tainted("conv_clean1"), "still strict after 300 other conversations");
+        DeleteFileW(tools::widen(dir).c_str());
+        MoveFileW(tools::widen(away).c_str(), tools::widen(dir).c_str());
+        taint::forget("conv_unsaved");
     }
 
     printf("--- URLs and addresses refused before any question\n");
