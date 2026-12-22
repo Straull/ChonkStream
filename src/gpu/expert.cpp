@@ -311,6 +311,12 @@ extern "C" __global__ void __launch_bounds__(32) ey_p1(PairListY pl, const float
     const unsigned char* W = (const unsigned char*)pl.rec[p];
     const unsigned char* S = W + W1S_OFF;
     const bool active = lane < NB1;
+#if W2PRE
+    {   // the pair's W2 and its scales, which phase 2 reads next: this block's share of the 32-byte sectors, into the L2
+        const u32 nl = (u32)((REC_BYTES - W2_OFF) / 32);
+        for (u32 i = (u32)rg * 32u + lane; i < nl; i += NBLK1 * 32u) asm volatile("prefetch.global.L2 [%0];" :: "l"(W + W2_OFF + 32ull * i));
+    }
+#endif
     int dE[3][4], dO[3][4];
     float hs = 0.0f;
     if (active) {
@@ -341,13 +347,33 @@ extern "C" __global__ void __launch_bounds__(32) ey_p1(PairListY pl, const float
         for (int t = 0; t < 3; ++t) for (int q = 0; q < 4; ++q) { dE[t][q] = 0; dO[t][q] = 0; }
     }
     const int r0 = rg * R1, rn = min(R1, HIDDEN - r0);
+#if PIPE
+    // the loads of the next RU1 rows are issued before the current ones are consumed
+    uint4 wn[RU1]; u32 wsn[RU1];
+    if (active) {
+        for (int u = 0; u < RU1; ++u) {
+            const size_t row = (size_t)(r0 + min(u, rn - 1));
+            wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+            wsn[u] = S[row * NB1 + lane];
+        }
+    }
+#endif
     for (int rl = 0; rl < rn; rl += RU1) {
         uint4 wa[RU1]; u32 ws[RU1];
         if (active) {
             for (int u = 0; u < RU1; ++u) {
+#if PIPE
+                wa[u] = wn[u]; ws[u] = wsn[u];
+                const size_t row = (size_t)(r0 + min(rl + RU1 + u, rn - 1));
+                if (rl + RU1 < rn) {
+                    wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+                    wsn[u] = S[row * NB1 + lane];
+                }
+#else
                 const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
                 wa[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
                 ws[u] = S[row * NB1 + lane];
+#endif
             }
         }
         for (int u = 0; u < RU1; ++u) {
@@ -452,6 +478,9 @@ struct ExpertSlab {
     ExpertTune tune;
     // canonical kernels, compiled on first use
     Fn y1 = nullptr, y2 = nullptr;
+    struct YKern { ExpertYTune t; Fn y1, y2; };
+    std::vector<YKern> ykern;     // compiled variants (experty_tune may change between calls)
+    ExpertYTune ytune;
     u32 ynblk1 = 0, ynblk2 = 0, yt2 = 0;
     size_t ypl_bytes = 0;
     std::vector<u64> yplbuf;
@@ -693,9 +722,24 @@ void experts_run(ExpertSlab* s, dptr r, dptr z, int B, const int* n, const int* 
 }
 
 // ---- canonical per-expert outputs
-static const int YR1 = 32, YRU1 = 4, YR2 = 4, YRU2 = 4;
-static void y_init(ExpertSlab* s) {
-    if (s->y1) return;
+ExpertYTune experty_tune;
+static void y_init(ExpertSlab* s, int n) {
+    ExpertYTune t = experty_tune;
+    // measured on cold records (tests/t_chain): against 32 rows per block without the read-ahead, 16 rows are 2 to 5 us
+    // faster for 1 to 3 pairs and slower from 6; the read-ahead with 32 rows is 1.4 us faster for 5 and equal for 8
+    if (t.r1 == 0) {
+        if (s->ykern.empty()) {                              // both variants compiled at the first call, not in the middle of a text
+            experty_tune = ExpertYTune(); experty_tune.r1 = 16; y_init(s, n);
+            experty_tune = ExpertYTune(); experty_tune.pipe = 1; y_init(s, n);
+            experty_tune = t;
+        }
+        t = ExpertYTune();
+        if (n <= 3) t.r1 = 16; else t.pipe = 1;
+    }
+    if (s->y1 && !memcmp(&t, &s->ytune, sizeof t)) return;
+    s->ytune = t;
+    const int YR1 = t.r1, YRU1 = t.ru1, YR2 = t.r2, YRU2 = t.ru2;
+    if (YR1 < 1 || YRU1 < 1 || YR1 % YRU1 || YRU1 > 32 || YR2 < 1 || YRU2 < 1 || YR2 % YRU2) die("experts_run_y: bad geometry %d/%d, %d/%d", YR1, YRU1, YR2, YRU2);
     if (s->latent > 1024) die("experts_run_y: latent = %d > 1024 is not supported (one warp per row in phase 1)", s->latent);
     const int nb1 = s->latent / 32, nb2 = s->hidden / 32;
     const int nw2 = (nb2 + 31) / 32, nt2 = (nb2 + 1) / 2;
@@ -703,6 +747,7 @@ static void y_init(ExpertSlab* s) {
     s->ynblk2 = (u32)((s->latent + YR2 - 1) / YR2);
     s->yt2 = (u32)nw2 * 32;
     s->ypl_bytes = ((size_t)s->maxp * 12 + 4 + 7) & ~(size_t)7;
+    for (const ExpertSlab::YKern& k : s->ykern) if (!memcmp(&k.t, &t, sizeof t)) { s->y1 = k.y1; s->y2 = k.y2; return; }
     // the pair list is always passed by value here (experts_run falls back to an upload beyond the limit)
     if (s->ypl_bytes > PL_BYVAL_MAX_BYTES)
         die("experts_run_y: top_k = %d needs a pair list of %zu bytes, more than a kernel argument may hold (%zu)", s->top_k, s->ypl_bytes, PL_BYVAL_MAX_BYTES);
@@ -714,10 +759,11 @@ static void y_init(ExpertSlab* s) {
         strf("LATENT=%d", s->latent), strf("HIDDEN=%d", s->hidden), strf("NB1=%d", nb1), strf("NB2=%d", nb2), strf("NW2=%d", nw2),
         strf("NT2=%d", nt2), strf("R1=%d", YR1), strf("RU1=%d", YRU1), strf("R2=%d", YR2), strf("RU2=%d", YRU2),
         strf("NBLK1=%u", s->ynblk1), strf("NBLK2=%u", s->ynblk2), strf("MAXP=%d", s->maxp), strf("W1S_OFF=%zuull", w1s_off),
-        strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off)};
+        strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off), strf("REC_BYTES=%zuull", s->rec_bytes), strf("PIPE=%d", t.pipe), strf("W2PRE=%d", t.w2pre)};
     Module* m = compile("experty", EXPERTY_KSRC, defs);
     s->y1 = function(m, "ey_p1");
     s->y2 = function(m, "ey_p2");
+    s->ykern.push_back({t, s->y1, s->y2});
 }
 
 void experts_run_y(ExpertSlab* s, dptr r, dptr Y, int n, const int* slots, const int* rows, f32 clamp) {
@@ -726,7 +772,7 @@ void experts_run_y(ExpertSlab* s, dptr r, dptr Y, int n, const int* slots, const
     if (n < 0 || n > s->maxp) die("experts_run_y: n = %d out of range [0, %d]", n, s->maxp);
     if (n == 0) return;
     if (!slots || !rows) die("experts_run_y: null slots / rows");
-    y_init(s);
+    y_init(s, n);
     u64* rec = s->yplbuf.data();
     i32* row = (i32*)(rec + s->maxp);
     for (int p = 0; p < n; p++) {

@@ -42,6 +42,12 @@ namespace nc {
 // Placement only: the generated tokens do not depend on it.
 enum class IngestHeat { legacy, exact, mix, automatic };
 
+// When the VRAM slots that the pass had taken from the experts are filled again (placement and timing only).
+//   before: at once, in ingest_end(): the first token waits for it.
+//   after:  in one go at the end of the second token step, i.e. behind the first token shown.
+//   spread: TierProviderOptions::refill_per_token at a time, beside the tokens.
+enum class IngestRefill { before, after, spread };
+
 struct TierProviderOptions {
     int rebalance_moves = 1;      // promotions per rebalance call; 0 = never rebalance
     int rebalance_every = 1;      // tokens between rebalance calls (>= 1)
@@ -85,6 +91,10 @@ struct TierProviderOptions {
     // refilled at once with the prompt's hottest experts (refill_vram + promote_async in a loop, on the engine thread)
     // for at most this many milliseconds; 0 = only the per-token refill above (refill_per_token per token).
     int ingest_refill_ms = 3000;
+    IngestRefill ingest_refill = IngestRefill::after;
+    // true: the experts of the slots that an ingestion pass takes become SSD experts at once instead of moving into the RAM
+    // arena (Tiers::shrink_vram drop)
+    bool ingest_vacate_drop = true;
     IngestHeat heat_mode = IngestHeat::legacy;    // weighting of an ingested prompt's routing (IngestHeat above)
     double heat_alpha = 0.75;     // IngestHeat::mix: the share of the even spread, in [0, 1]
     int heat_auto_tokens = 16384; // IngestHeat::automatic: prompts of at least this many tokens use mix, shorter ones legacy
@@ -118,6 +128,12 @@ class TierProvider : public ExpertProvider {
     }
     void finish_y(const f32* r, f32* y) override { t_.finish_y(r, y); }
     void start_y(const f32* r, f32* y) override { t_.start_y(r, y); }
+    int max_rows() const override { return t_.max_rows(); }
+    void begin_rows(int moe_ord, const int* ids, int k, int B, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) override {
+        t_.begin_rows(moe_ord, ids, k, B, gpu_slots, gpu_ranks);
+    }
+    void start_rows(const f32* const* r, int B, f32* y) override { t_.start_rows(r, B, y); }
+    void finish_rows(const f32* const* r, int B, f32* y) override { t_.finish_rows(r, B, y); }
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     int pending_misses() const override { return t_.pending_misses(); }
@@ -148,6 +164,7 @@ class TierProvider : public ExpertProvider {
         } else if (due) t_.rebalance(moves);
     }
     void end_token_rest() {
+        if (burst_in_ > 0 && --burst_in_ == 0) refill_now();
         // free VRAM slots: start filling them (issued by the next token's promote_async).
         // Only with asynchronous promotions. With rebalance_async = false the next token's Tiers::rebalance
         // drains — i.e. CANCELS — every fill prepared here before it could be issued (refilling there would start up to
@@ -239,19 +256,22 @@ class TierProvider : public ExpertProvider {
 
     // VRAM hand-over: the engine (Engine::set_vram_vacate) asks the provider to stop using slab slots >= keep before it
     // releases them. Tiers::shrink_vram does the bookkeeping (see tier.h).
-    int vacate_vram(int keep) { return t_.shrink_vram(keep); }
+    int vacate_vram(int keep) { return t_.shrink_vram(keep, in_pass_ && o_.ingest_vacate_drop); }
     // the slab grew back (Engine::set_vram_grow): the new slots are managed and refilled between the next tokens
     int grow_vram(int n) { const int a = t_.grow_vram(n); if (a > 0) refill_due_ = true; return a; }
-    void sequence_reset() override { t_.conversation_end(); refill_due_ = true; }
+    void sequence_reset() override { t_.conversation_end(); refill_due_ = true; burst_in_ = 0; }
 
     // ---- layer-major ingestion (provider.h "LAYER-MAJOR INGESTION"): VRAM residents are read in place by the pass,
     // RAM residents are converted back to canonical bytes on the pass's reader threads, the rest is read from the SSD.
     void ingest_begin() override {
         doc_n_ = 0;
+        burst_in_ = 0;
+        in_pass_ = true;
         t_.promote_drain();
         t_.prefetch_wait();
         if (!t_.quiescent()) die("TierProvider::ingest_begin: the tier manager is not quiescent after promote_drain / prefetch_wait");
     }
+    void ingest_vram_loan() override { in_pass_ = false; }           // vacate_vram moves the experts into the RAM arena
     bool ingest_source() const override { return true; }
     int ingest_slot(int moe_ord, int e) const override {
         const int g = moe_ord * t_.experts_per_ordinal() + e;
@@ -298,6 +318,7 @@ class TierProvider : public ExpertProvider {
         }
     }
     void ingest_end(const u32* counts_old, int n_old, const u32* counts_recent, int n_recent) override {
+        in_pass_ = false;
         const int n = (counts_old ? n_old : 0) + (counts_recent ? n_recent : 0), M = t_.n_managed();
         if (n > 0 && !o_.heat_snapshot.empty()) write_heat_snapshot(n);
         // exact / mix: the new heat from the earlier heat (read before add_counts moves the decay clock) and the weights
@@ -329,6 +350,13 @@ class TierProvider : public ExpertProvider {
         last_ingest_fills_ = 0;
         last_ingest_refill_ms_ = 0;
         if (o_.ingest_refill_ms <= 0 || !o_.rebalance_async || !counts_old) return;
+        if (o_.ingest_refill == IngestRefill::before) refill_now();
+        else if (o_.ingest_refill == IngestRefill::after) burst_in_ = 2;
+    }
+
+  private:
+    // fills the free VRAM slots with the hottest experts, for at most ingest_refill_ms, on the engine thread; between steps
+    void refill_now() {
         Timer t;
         int iters = 0, started_all = 0;
         for (;;) {
@@ -351,6 +379,8 @@ class TierProvider : public ExpertProvider {
                             "%d of %d VRAM slots hold an expert\n", last_ingest_fills_, last_ingest_refill_ms_, started_all, iters, in_vram, t_.n_vram_slots());
         }
     }
+
+  public:
     int last_ingest_fills() const { return last_ingest_fills_; }
     double last_ingest_refill_ms() const { return last_ingest_refill_ms_; }
 
@@ -370,6 +400,7 @@ class TierProvider : public ExpertProvider {
     void set_state(const State& s) {
         tokens_ = s.tokens; tokens_starved_ = s.tokens_starved; last_loads_ = s.last_loads; tokens_on_ = s.tokens_on; switches_ = s.switches;
         want_ = s.want; used_ = s.used; refill_due_ = s.refill_due; ema_ = s.ema;
+        burst_in_ = 0;
     }
     const TierProviderOptions& options() const { return o_; }
     void set_options(const TierProviderOptions& o) {
@@ -407,6 +438,8 @@ class TierProvider : public ExpertProvider {
     bool refill_due_ = true;           // free VRAM slots may exist: try refill_vram at the end of the tokens
     double ema_ = 0;
     u64 last_loads_ = 0, tokens_on_ = 0, switches_ = 0;
+    bool in_pass_ = false;             // between ingest_begin() and ingest_end(), a pass (not a loan of VRAM only)
+    int burst_in_ = 0;                 // IngestRefill::after: token steps until refill_now() (0 = none due)
     int last_ingest_fills_ = 0;         // VRAM slots filled by the refill after the last ingestion
     double last_ingest_refill_ms_ = 0;
     // IngestHeat exact / mix during a pass: prompt length (0 = nothing reported yet), per-token weights, their sum, and

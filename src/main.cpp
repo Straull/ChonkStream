@@ -206,6 +206,13 @@ static const char* const USAGE =
     "                          work, end of a CPU expert call, L2 prefetch in the GPU mat-vecs)\n"
     "                          --ram-classes N (slots of N sizes in a compact RAM arena: a few more records in the same bytes;\n"
     "                          default 1)\n"
+    "            GPU chain (time only, same values): --gpu-ahead N (0..31, sum of: 1 the doorbell gate reads the next weights into the\n"
+    "                          GPU's L2 while it waits, 2 the residual behind the experts, 4 the router readback, 8 the GDP step,\n"
+    "                          16 the residual behind the mixer; default 21, 0 off)  --gpu-ahead-mix-mb X (MB of the mixer\n"
+    "                          matrix, default 24)  --gpu-ahead-min-cpu N (1 only for blocks with a demand read or N experts on the\n"
+    "                          CPU, default 6)  --ffn1-w2pre on|off (default off)  --expert-geo auto|r1,ru1,r2,ru2,pipe,w2pre (thread\n"
+    "                          geometry of the GPU experts, default 32,4,4,4,0,0)\n"
+    "                          --inject-gate N, --inject-mix N (measurement: N empty kernels behind the gate / behind the mixer)\n"
     "            CPU threads: --threads N (CPU expert threads, the engine thread included; tier provider: default one per\n"
     "                          usable physical core minus one, see --thread-placement; direct provider: default 4)\n"
     "                          --thread-placement on|off (tier provider; on: the usable cores are taken from the process affinity\n"
@@ -229,6 +236,9 @@ static const char* const USAGE =
     "                          readback, z_cpu and the embedding are read from host-mapped memory; old = the earlier order)\n"
     "            --fuse on|off (fused small kernels, default on)  --fuse-db on|off (one mat-vec for wqkvg|wdb, default on; with\n"
     "                          --pack12 on it moves the logits in their last bits and can change the generated ids)\n"
+    "            --lookup N (0 to 3, default 0 = off: N tokens that followed an earlier occurrence of the last --lookup-min tokens,\n"
+    "                          default 6, are computed in the same pass and kept when the sampler draws them: same tokens;\n"
+    "                          nc run and nc abbench only; the draft head is not used then)\n"
     "            --gpu-sample on|off (run / bench: the sampler's candidates are selected on the GPU, default on; the whole\n"
     "                          logits row is downloaded only when they do not fit, with min_p = 0 or with bench --logits)\n"
     "            --rank-sum on|off (default on: every routed expert is evaluated UNWEIGHTED in the canonical arithmetic of\n"
@@ -288,7 +298,10 @@ static const char* const USAGE =
     "                          exact blended with the prompt's flat counts by --ingest-heat-alpha X in [0, 1], default 0.75; the\n"
     "                          generated tokens do not depend on it; auto = mix after prompts of at least --ingest-heat-tokens N\n"
     "                          tokens (default 16384; 0 when the RAM arena is below 19 GiB), legacy after shorter ones;\n"
-    "                          default auto)  --heat-snapshot FILE (diagnostic: the placement\n"
+    "                          default auto)  --ingest-refill before|after|spread (when the VRAM slots taken by the pass are filled\n"
+    "                          with experts again: before the first token, in one go behind it, or a few per token; default after)\n"
+    "                          --ingest-vacate ram|drop (the experts of those slots move into the RAM arena before the pass, or are\n"
+    "                          left on the SSD; default drop)  --heat-snapshot FILE (diagnostic: the placement\n"
     "                          and heat before the refill of every pass, overwritten each time)\n"
     "            configuration: --config FILE|off (default nc.toml in the root folder: the folder of nc.exe, or its parent\n"
     "                          when that folder is named build; read when it exists; off = none)  --profile NAME (a [profile.NAME]\n"
@@ -354,9 +367,9 @@ static Args parse_args() {
                                                  "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
                                                  "vram-test", "record", "record-gb",
                                                  // 1.2, speed of the generation
-                                                 "ingest-heat-tokens", "pf-prio", "lookahead-wrap",
+                                                 "ingest-heat-tokens", "ingest-refill", "ingest-vacate", "pf-prio", "lookahead-wrap",
                                                  "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
-                                                 "evict-by", "host-trim", "pool-tail", "l2-entry"};
+                                                 "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "lookup", "lookup-min", "draft-probe"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
                                                 "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
@@ -522,6 +535,8 @@ static const bool kDefaultIngestGraded = true;
 // prompt when the RAM arena is smaller than kIngestHeatSmallArenaGib. It is the default: at --ram-gb 17 the VRAM hits of
 // the 256 tokens after a prompt went from 60 to 63 % (16K) and from 50 to 58 % (64K, +2.2 tokens/s on average of 2 pairs).
 static const char* const kDefaultIngestHeat = "auto";
+static const char* const kDefaultIngestRefill = "after";         // before | after | spread
+static const char* const kDefaultIngestVacate = "drop";          // ram | drop
 static const double kDefaultIngestHeatAlpha = 0.75;
 static const int kDefaultIngestHeatTokens = 16384;
 // SSD reads and placement: timing only, the tokens never depend on these. Each was measured with paired runs; only the
@@ -539,6 +554,17 @@ static const char* const kDefaultEvictBy = "use";
 static const bool kDefaultHostTrim = true;
 static const bool kDefaultPoolTail = false;
 static const bool kDefaultL2Entry = false;
+// GPU chain (EngineOptions::gpu_ahead, linear_tune.ffn1_w2pre, gpu::experty_tune): time only, docs/next/opt.md
+static const int kDefaultGpuAhead = 21, kDefaultGpuAheadMixMb = 24, kDefaultGpuAheadMinCpu = 6;
+static const bool kDefaultFfn1W2pre = false;
+static const char* const kDefaultExpertGeo = "32,4,4,4,0,0";
+// "auto" (by the number of experts) or "r1,ru1,r2,ru2,pipe,w2pre" (gpu::ExpertYTune)
+static gpu::ExpertYTune expert_geo(const std::string& s) {
+    gpu::ExpertYTune t;
+    if (s == "auto") { t.r1 = 0; return t; }
+    if (sscanf(s.c_str(), "%d,%d,%d,%d,%d,%d", &t.r1, &t.ru1, &t.r2, &t.ru2, &t.pipe, &t.w2pre) != 6) die("--expert-geo: six numbers r1,ru1,r2,ru2,pipe,w2pre");
+    return t;
+}
 static bool on_off(const Args& a, const char* k, bool def) {
     const std::string v = a.str(k, def ? "on" : "off");
     if (v != "on" && v != "off") die("--%s must be on or off", k);
@@ -594,6 +620,31 @@ static DraftFault parse_draft_fault(const std::string& v) {
 static std::unique_ptr<DraftGen> draft_gen(Engine& eng, Sampler& smp, f32 delta, int eos) {
     if (!g_draft_head || !eng.draft_ready() || eng.options().head2_verify) return nullptr;
     return std::unique_ptr<DraftGen>(new DraftGen(eng, smp, delta, eos, g_draft_fault));
+}
+// Lookup drafts (--lookup N, off by default): the tokens that followed the last occurrence of the recent suffix (at least
+// `min_match` tokens) are proposed and computed in the same pass as the current one (Engine::step_rows, EXACT: same tokens).
+struct LookupDrafts {
+    int n = 0;                                   // proposed tokens per pass, 0 = off
+    int min_match = 6;
+    int probe = 0;                               // abbench: 1 / 2 = every pass gets the right / a wrong next token (known from an earlier run)
+    const std::vector<int>* known = nullptr;     // ... the generated ids of that run
+    u64 passes = 0, proposed = 0, accepted = 0;
+};
+static LookupDrafts g_lookup;
+// the tokens that followed the most recent of the longest matches (up to 16 tokens) of h's suffix, searched in its last 32768 tokens
+static void lookup_propose(const std::vector<int>& h, int min_match, int n, std::vector<int>& out) {
+    out.clear();
+    const int N = (int)h.size();
+    if (N < min_match + 1) return;
+    int best = min_match - 1, at = -1;
+    const int last = h[(size_t)N - 1], lo = std::max(0, N - 32768);
+    for (int e = N - 2; e >= lo && best < 16; e--) {
+        if (h[(size_t)e] != last) continue;
+        int l = 1;
+        while (l < 16 && e - l >= 0 && h[(size_t)(e - l)] == h[(size_t)(N - 1 - l)]) l++;
+        if (l > best) { best = l; at = e; }
+    }
+    for (int i = 1; at >= 0 && i <= n && at + i < N; i++) out.push_back(h[(size_t)(at + i)]);
 }
 
 // layer-major ingestion of prompts (Engine::ingest, src/prefill; docs/DESIGN.md section 2, the layer-major ingestion pass). auto: a
@@ -839,8 +890,25 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.lookahead_split = on_off(a, "lookahead-split", kDefaultLookaheadSplit);
         eo.lookahead_skip = a.integer("lookahead-skip", kDefaultLookaheadSkip);
         eo.emb_cache = a.integer("emb-cache", kDefaultEmbCache);
+        g_lookup.n = a.integer("lookup", 0);
+        g_lookup.min_match = a.integer("lookup-min", 6);
+        if (g_lookup.n < 0 || g_lookup.n > 3) die("--lookup must be in [0, 3]");
+        if (g_lookup.min_match < 1 || g_lookup.min_match > 16) die("--lookup-min must be in [1, 16]");
+        if (g_lookup.n && a.cmd != "run") die("--lookup works with nc run and nc abbench");
+        if (g_lookup.n && a.str("provider", "tier") == "tier") eo.max_rows = 1 + g_lookup.n;
+        if (g_lookup.n && !a.has("draft-head")) eo.draft_head = g_draft_head = false;      // generate() uses one of the two: no VRAM for the other
         eo.host_trim = on_off(a, "host-trim", kDefaultHostTrim);
         gpu::linear_tune.p12_l2pre = on_off(a, "l2-entry", kDefaultL2Entry);
+        eo.gpu_ahead = a.integer("gpu-ahead", kDefaultGpuAhead);
+        eo.gpu_ahead_mix_mb = a.integer("gpu-ahead-mix-mb", kDefaultGpuAheadMixMb);
+        eo.gpu_ahead_min_cpu = a.integer("gpu-ahead-min-cpu", kDefaultGpuAheadMinCpu);
+        eo.inject_gate = a.integer("inject-gate", 0);
+        eo.inject_mix = a.integer("inject-mix", 0);
+        gpu::linear_tune.ffn1_w2pre = on_off(a, "ffn1-w2pre", kDefaultFfn1W2pre);
+        gpu::experty_tune = expert_geo(a.str("expert-geo", kDefaultExpertGeo));
+        if (eo.gpu_ahead < 0 || eo.gpu_ahead > 31) die("--gpu-ahead must be in [0, 31]");
+        if (eo.gpu_ahead_mix_mb < 0 || eo.gpu_ahead_mix_mb > 40) die("--gpu-ahead-mix-mb must be in [0, 40]");
+        if (eo.inject_gate < 0 || eo.inject_gate > 8 || eo.inject_mix < 0 || eo.inject_mix > 8) die("--inject-gate / --inject-mix must be in [0, 8]");
         if (eo.emb_cache < 0 || eo.emb_cache > 65536) die("--emb-cache must be in [0, 65536]");
         if (eo.lookahead_skip < 0 || eo.lookahead_skip > 1) die("--lookahead-skip must be 0 or 1");
     }
@@ -964,6 +1032,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             to.expfile_vram = xv == "on";
             to.expfile_spot = a.integer("expfile-spot", to.expfile_spot);
             to.miss_split = a.integer("miss-split", kDefaultMissSplit);
+            to.max_rows = s.eng->options().max_rows;
             to.debug_miss_delay_ms = a.integer("miss-delay-ms", 0);       // fault injection: slower demand reads (tests)
             if (to.miss_split < 1 || to.miss_split > 16) die("--miss-split must be in [1, 16]");
             if (to.expfile_spot < 0 || to.expfile_spot > 1000) die("--expfile-spot must be in [0, 1000]");
@@ -1040,6 +1109,11 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             tpo.heat_alpha = a.num("ingest-heat-alpha", kDefaultIngestHeatAlpha);
             if (!(tpo.heat_alpha >= 0.0 && tpo.heat_alpha <= 1.0)) die("--ingest-heat-alpha must be in [0, 1]");
             tpo.heat_snapshot = a.str("heat-snapshot", "");
+            const std::string rf = a.str("ingest-refill", kDefaultIngestRefill), vc = a.str("ingest-vacate", kDefaultIngestVacate);
+            if (rf != "before" && rf != "after" && rf != "spread") die("--ingest-refill must be before, after or spread");
+            if (vc != "ram" && vc != "drop") die("--ingest-vacate must be ram or drop");
+            tpo.ingest_refill = rf == "before" ? IngestRefill::before : rf == "after" ? IngestRefill::after : IngestRefill::spread;
+            tpo.ingest_vacate_drop = vc == "drop";
         }
         s.tprov.reset(new TierProvider(*s.tiers, tpo));
         s.base = s.tprov.get();
@@ -1264,6 +1338,46 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
             logits = eng.step(tk, true);
         }
     };
+    // lookup drafts (or abbench's forced ones): `dr` = the proposed tokens of the open pass, `di` of them confirmed
+    LookupDrafts& LK = g_lookup;
+    const bool rows = gs && (LK.n > 0 || LK.probe) && eng.options().max_rows > 1 && !C.force && !C.after_token && !eng.options().head2_verify;
+    std::vector<int> hist, dr;
+    size_t di = 0;
+    bool open = false;
+    if (rows) hist = feed;
+    auto next_logits = [&](int tk, int room) {      // step_logits, or a pass of several rows / its next row; room: tokens that may still be fed
+        if (!rows) { step_logits(tk); return; }
+        hist.push_back(tk);
+        if (open && di < dr.size() && dr[di] == tk) {
+            di++;
+            LK.accepted++;
+            cd = eng.row_next(delta);
+            logits = cd ? nullptr : eng.fetch_logits();
+            return;
+        }
+        if (open) { eng.rows_end(); open = false; }
+        dr.clear();
+        if (LK.probe && LK.known) {
+            const std::vector<int>& kn = *LK.known;
+            const size_t i = (size_t)g.n_gen;            // the token sampled next has this index
+            if (i < kn.size()) {
+                int w = kn[i];
+                for (size_t j = 1; LK.probe == 2 && w == kn[i] && j < kn.size(); j++) w = kn[(i + 37 * j) % kn.size()];
+                dr.push_back(w);
+            }
+        } else if (LK.n > 0) lookup_propose(hist, LK.min_match, std::min(LK.n, eng.options().max_rows - 1), dr);
+        const int fit = std::min(room, eng.options().max_ctx - eng.pos()) - 1;
+        if ((int)dr.size() > fit) dr.resize((size_t)std::max(fit, 0));
+        if (dr.empty()) { step_logits(tk); return; }
+        std::vector<int> batch(1, tk);
+        batch.insert(batch.end(), dr.begin(), dr.end());
+        LK.passes++;
+        LK.proposed += dr.size();
+        di = 0;
+        open = true;
+        cd = eng.step_rows(batch.data(), (int)batch.size(), delta);
+        logits = cd ? nullptr : eng.fetch_logits();
+    };
     size_t first = 0;
     // everything but the last prompt token through the layer-major pass when the policy says so (the last token is a
     // token step: its logits, the sampler and the provider are the token path's own); when the pass is not run (plan does
@@ -1305,9 +1419,10 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         *m = s.misses;
         *l = s.misses + s.pf_used_inflight;
     };
-    // --draft-head: the tokens after the first come certified out of DraftGen, the same ones as from the loop below
+    // --draft-head: the tokens after the first come certified out of DraftGen, the same ones as from the loop below. Not with
+    // lookup drafts: both propose the next tokens, each in its own way
     std::unique_ptr<DraftGen> dg;
-    if (gs && !C.force && max_new > 1) dg = draft_gen(eng, smp, delta, eos);
+    if (gs && !rows && !C.force && max_new > 1) dg = draft_gen(eng, smp, delta, eos);
     struct Unset { std::function<void()>& f; ~Unset() { f = nullptr; } } unset{C.settle};
     if (dg) C.settle = [&] { dg->settle(); };
     int dtok = -1;
@@ -1361,11 +1476,12 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         if ((dg ? dg->pos() : eng.pos()) >= eng.options().max_ctx) { g.ctx_full = true; break; }
         counters(&m0, &l0);
         if (dg) { cd = nullptr; logits = nullptr; dtok = dg->next(tok, max_new - g.n_gen); }
-        else step_logits(tok);
+        else next_logits(tok, max_new - g.n_gen);
         if (C.fed) C.fed->push_back(tok);
         *unfed = -1;
     }
     if (dg) dg->settle();
+    if (open) eng.rows_end();
     if (g.n_gen > 0) C.c2 = cpu_snap();         // end of the generation window (the last sample + its on_token)
     return g;
 }
@@ -1722,6 +1838,8 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         cf.str("ingest_heat", s.tpo.heat_mode == IngestHeat::legacy ? "legacy" : s.tpo.heat_mode == IngestHeat::exact ? "exact"
                               : s.tpo.heat_mode == IngestHeat::mix ? "mix" : "auto");
         cf.num("ingest_heat_alpha", s.tpo.heat_alpha);
+        cf.str("ingest_refill", s.tpo.ingest_refill == IngestRefill::before ? "before" : s.tpo.ingest_refill == IngestRefill::after ? "after" : "spread");
+        cf.str("ingest_vacate", s.tpo.ingest_vacate_drop ? "drop" : "ram");
     }
     cf.str("effort", r.effort);
     cf.num("temperature", (double)r.sp.temperature);
@@ -2520,7 +2638,7 @@ static int cmd_bench(const Args& a) {
 // that every run replays the same conversation (prompt, seed, sampler) from the same state. Only options that can
 // change on a loaded engine are allowed in a configuration.
 namespace {
-struct AbConv { std::string name, file, effort; u64 seed = 0; std::vector<int> ids; };
+struct AbConv { std::string name, file, effort; u64 seed = 0; std::vector<int> ids; std::vector<int> gen; };   // gen: ids of the first full run (--draft-probe)
 struct AbCfg { std::string name; Args a; };
 struct AbRun {
     int conv = 0, cfg = 0, round = 0, pos = 0;
@@ -2546,7 +2664,7 @@ const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
                                   "threads", "thread-placement", "lookahead-wrap", "pf-prio", "lookahead-skip", "lookahead-split",
                                   "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "pf-inflight", "pf-queue", "emb-cache",
-                                  "evict-by", "host-trim", "pool-tail", "l2-entry"};
+                                  "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "lookup", "lookup-min", "draft-probe"};
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && isspace((unsigned char)s[a])) a++;
@@ -2749,9 +2867,22 @@ static int cmd_abbench(const Args& a_in) {
         E.set_lookahead_split(onoff("lookahead-split", eo0.lookahead_split));
         E.set_lookahead_skip(c.integer("lookahead-skip", eo0.lookahead_skip));
         E.set_emb_cache(c.integer("emb-cache", eo0.emb_cache));
+        g_lookup.n = c.integer("lookup", 0);                 // (a configuration without it runs without drafts)
+        g_lookup.min_match = c.integer("lookup-min", 6);
+        if (g_lookup.n < 0 || g_lookup.n >= eo0.max_rows + (eo0.max_rows == 1)) die("--configs: --lookup %d: start abbench with at least that --lookup", g_lookup.n);
+        {
+            const std::string v = c.str("draft-probe", "off");
+            if (v != "off" && v != "right" && v != "wrong") die("--configs: --draft-probe must be off, right or wrong");
+            if (v != "off" && eo0.max_rows < 2) die("--configs: --draft-probe needs abbench started with --lookup 1 or more");
+            g_lookup.probe = v == "right" ? 1 : v == "wrong" ? 2 : 0;
+        }
         E.set_host_trim(onoff("host-trim", eo0.host_trim));
         s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), onoff("pool-tail", on_off(a, "pool-tail", kDefaultPoolTail)));
         gpu::linear_tune.p12_l2pre = onoff("l2-entry", on_off(a, "l2-entry", kDefaultL2Entry));
+        E.set_gpu_ahead(c.integer("gpu-ahead", eo0.gpu_ahead), c.integer("gpu-ahead-mix-mb", eo0.gpu_ahead_mix_mb), c.integer("gpu-ahead-min-cpu", eo0.gpu_ahead_min_cpu));
+        E.set_inject(c.integer("inject-gate", eo0.inject_gate), c.integer("inject-mix", eo0.inject_mix));
+        gpu::linear_tune.ffn1_w2pre = onoff("ffn1-w2pre", on_off(a, "ffn1-w2pre", kDefaultFfn1W2pre));
+        gpu::experty_tune = expert_geo(c.str("expert-geo", a.str("expert-geo", kDefaultExpertGeo)));
         {
             const std::string v = c.str("evict-by", s.to.evict_by_use ? "use" : "heat");
             if (v != "heat" && v != "use") die("--configs: --evict-by must be heat or use");
@@ -2842,9 +2973,19 @@ static int cmd_abbench(const Args& a_in) {
         ctl.tiers = &T;
         u64 h = 0xCBF29CE484222325ull;
         int unfed = -1;
+        std::vector<int> got;
+        g_lookup.known = &cv.gen;
+        g_lookup.passes = g_lookup.proposed = g_lookup.accepted = 0;
         GenStats g = generate(E, smp, cv.ids, n_new, tok.eos, &unfed, [&](int t) {
             for (int i = 0; i < 4; i++) h = (h ^ (u64)((t >> (8 * i)) & 0xFF)) * 0x100000001B3ull;
+            got.push_back(t);
         }, false, &tl, &ctl);
+        g_lookup.known = nullptr;
+        if (got.size() > convs[(size_t)vi].gen.size()) convs[(size_t)vi].gen = got;
+        if (g_lookup.passes)
+            fprintf(stderr, "abbench drafts: %s/%s passes of several rows %llu, proposed %llu, accepted %llu, generated %d, misses %llu, wall %.4f s\n",
+                    cfgs[(size_t)ci].name.c_str(), cv.name.c_str(), (unsigned long long)g_lookup.passes, (unsigned long long)g_lookup.proposed,
+                    (unsigned long long)g_lookup.accepted, g.n_gen, (unsigned long long)(T.stats().misses - ctl.t1.misses), g.t_gen);
         if (!out) return;
         const Tiers::Stats t2 = T.stats();
         const EngineStats& es = E.stats();

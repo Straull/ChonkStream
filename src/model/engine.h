@@ -196,6 +196,15 @@ struct EngineOptions {
     int bell_fault = 0;
     double bell_fault_ms = 0;
     int bell_fault_every = 1;
+    // Weight run-ahead (gpu/cuda.h): which small kernels prefetch the weights that the next matrix products read into the
+    // GPU's L2 while they run (hints: no value depends on them). Bits: 1 the doorbell gate while it waits (up projection,
+    // next router, head of the next mixer matrix), 2 the residual pass behind up (next router), 4 the router readback (the head of the mixer matrix),
+    // 8 the GDP step (its output projection), 16 the residual pass behind the mixer (first matrix of the shared expert).
+    int gpu_ahead = 0;
+    int gpu_ahead_mix_mb = 8;  // how much of the mixer matrix (bits 1 and 4)
+    int gpu_ahead_min_cpu = 0; // bit 1 only for blocks with a demand read or at least this many experts on the CPU
+    // Measurement: empty kernels queued per MoE block behind the routed sum / in front of the GDP step
+    int inject_gate = 0, inject_mix = 0;
     // ---- early start of the CPU experts (schedule D, rank-order sum). In a MoE block with CPU work, the CPU pool's
     // helpers start on the block's RAM residents (ExpertProvider::start_y) right after the routing, before the GPU experts
     // are queued and submitted and before the lookahead's host part; without it they start where the doorbell starts
@@ -203,6 +212,10 @@ struct EngineOptions {
     // computed by the same canonical arithmetic into the same place: results are bit-identical. Changeable between steps
     // (set_early_cpu). EngineStats::early_cpu counts the blocks.
     bool early_cpu = false;
+    // ---- several rows per pass (engine_rows.inl): step_rows() runs up to max_rows consecutive tokens through every block
+    // together, the first one known and the others proposed (drafts). 1 = off: no memory, no code path. Fixed at construction:
+    // the scratch buffers hold max_rows rows, and max_rows - 1 copies of the GDP states are kept for the rejected drafts.
+    int max_rows = 1;
 };
 
 // Candidates of the last step_cands (gpu::logits_cand): every id whose logit is >= max + delta - slack, ascending.
@@ -279,6 +292,7 @@ struct EngineStats {
         u64 steps = 0, wide = 0, skipped = 0, retries = 0, rows = 0, passes = 0, at_gate = 0, at_end = 0, wrong = 0, restores = 0, replayed = 0, full = 0;
         u64 slot[4] = {};        // the wrong ones by place in their window
     } dh;
+    u64 row_passes = 0, row_rows = 0, row_kept = 0;      // step_rows: passes, rows computed, rows kept (`tokens` counts a pass once)
     int sched = 1;
     bool fuse = true, fuse_db = false;
     bool ffn1 = false;                       // some FFN runs as one launch on a column-stored W2 (EngineOptions::ffn1)
@@ -519,6 +533,18 @@ class Engine {
     void ckpt_save(int k);
     void ckpt_load(int k, int pos);          // pos: what pos() was at the ckpt_save
     void draft_warm();                       // compiles the kernels (between steps)
+    // ---- several rows per pass (EngineOptions::max_rows; schedule D, rank-order sum, a provider with max_rows() >= B).
+    // step_rows(toks, B, delta) computes tokens toks[0 .. B) at positions pos() .. pos() + B - 1 and returns row 0's
+    // candidates as step_cands(toks[0], delta) would (nullptr: fetch_logits()); pos() advances by one. While the token
+    // sampled from the last returned row equals the next proposed one, row_next(delta) returns the next row's candidates
+    // (pos() + 1 again). rows_end() ends the pass: the rows after the last returned one leave no trace in the sequence
+    // state (GDP states restored, attention rows dropped). Required before any other step. EXACT: a returned row and
+    // the state behind it are the bits of single steps: every row's GDP step and attention step is a launch of its own
+    // with the arguments a single step has (so the partition of the attention sum is that of its own context length), the
+    // matrix products compute each row of a batch as they compute it alone, and the experts' rows and sums are per row.
+    const LogitCands* step_rows(const int* toks, int B, f32 delta);
+    const LogitCands* row_next(f32 delta);
+    void rows_end();
     // The whole logits row of the last step (downloaded now if step_cands kept it on the GPU), or nullptr if that step
     // computed no logits.
     const f32* fetch_logits();
@@ -598,6 +624,8 @@ class Engine {
     void set_bell_one_submit(bool on) { opt_.bell_one_submit = on; }
     void set_bell_blocks(int which) { if (which < 0 || which > 2) die("engine: bell_blocks = %d (0, 1, 2)", which); opt_.bell_blocks = which; }
     void set_gap_probe(bool on);
+    void set_gpu_ahead(int mask, int mix_mb, int min_cpu) { opt_.gpu_ahead = mask; opt_.gpu_ahead_mix_mb = mix_mb; opt_.gpu_ahead_min_cpu = min_cpu; }    // EngineOptions::gpu_ahead
+    void set_inject(int gate, int mix) { opt_.inject_gate = gate; opt_.inject_mix = mix; }
     // P of the routing lookahead (depth 1), 1 .. the P the engine was built with (its buffers); 0 is not allowed here:
     // set_lookahead(false) pauses it. The second prediction's P (lookahead_depth 2) stays the lookahead2 given at
     // construction, or follows p when none was given (< 0), whatever calls came before
@@ -641,6 +669,7 @@ class Engine {
     void h2_verify_(f32 delta);         // EngineOptions::head2_verify
     bool draft_step_(f32 delta);        // the end of a step_draft: true = cands_ holds the draft's candidates
     void cert_piece_();                 // queues the next piece of the certified pass
+    const LogitCands* row_head_(f32 delta);     // the candidates of row h_row_ of the open pass
     void tr(const std::string& key, unsigned long long src, size_t n);
     void reset_state();
     void kv_commit(int tokens);                        // commit the caches for `tokens` rows (may hand VRAM over)
@@ -681,6 +710,8 @@ class Engine {
     int cert_bank_ = 0, cert_n_ = 0, cert_left_ = 0;   // the certified pass in progress: pieces not yet queued
     f32 cert_delta_ = 0;
     LogitCands cert_cands_;
+    int rows_n_ = 0, rows_kept_ = 0;   // step_rows: rows of the open pass (0 = none open), rows returned so far
+    int h_row_ = 0;            // the row of the hidden states whose logits are asked for (0 outside a pass of several rows)
     bool in_ingest_ = false;   // inside the pass: a slab hand-over must not happen (dies)
 };
 

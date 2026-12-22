@@ -571,7 +571,23 @@ extern "C" __global__ void __launch_bounds__(256, MINB) ffn1(
                     }
             __threadfence();
             __syncwarp();
+#if W2PRE
+            // the warp that completes a block of 32 hidden units prefetches the columns of W2 that phase 2 will read
+            // (hidden value not +0) and the block's scale bytes
+            {
+                int done = 0;
+                if (lane == 0) done = atomicAdd(&ctr[CTR_D + row0 / 32], 1u) == 32 / R1 - 1;
+                if (__shfl_sync(FULL, done, 0)) {
+                    __threadfence();
+                    const int b = row0 / 32;
+                    const bool nz = __float_as_uint(__ldcg(tmp + 32 * (size_t)b + lane)) != 0u;
+                    for (int o = 32 * lane; o < D; o += 1024) asm volatile("prefetch.global.L2 [%0];" :: "l"(ST + (size_t)b * D + o));
+                    if (nz) for (int o = 0; o < D; o += 32) asm volatile("prefetch.global.L2 [%0];" :: "l"(WT + (size_t)(32 * b + lane) * D + o));
+                }
+            }
+#else
             if (lane == 0) atomicAdd(&ctr[CTR_D + row0 / 32], 1u);
+#endif
         } else {
             // ------------------------------------------------ phase 2: subtree q (positions LPS q ..) of group g,
             // output rows [32 RPL rc, +32 RPL)
@@ -1130,14 +1146,15 @@ Ffn1Geo ffn1_geo(int B, int H) {
         die("ffn: phase-2 geometry rows per lane %d (4 or 8), blocks per item %d (1, 2 or 4), loads %d (1..32)", g.rpl, g.lps, g.cb);
     return g;
 }
-struct Ffn1Key { int B, rpl, lps, cb, minb; KFn f; };
+struct Ffn1Key { int B, rpl, lps, cb, minb, pre; KFn f; };
 std::vector<Ffn1Key> g_ffn1;
 KFn ffn1_fn(int B, int H) {
     const Ffn1Geo g = ffn1_geo(B, H);
-    for (const Ffn1Key& k : g_ffn1) if (k.B == B && k.rpl == g.rpl && k.lps == g.lps && k.cb == g.cb && k.minb == g.minb) return k.f;
-    Module* m = compile(strf("ffn1_b%d_r%d_l%d_c%d_m%d", B, g.rpl, g.lps, g.cb, g.minb).c_str(), FFN1_SRC,
-                        {strf("NBATCH=%d", B), strf("R1=%d", kFfn1R1), strf("RPL=%d", g.rpl), strf("LPS=%d", g.lps), strf("CB=%d", g.cb), strf("MINB=%d", g.minb)});
-    g_ffn1.push_back({B, g.rpl, g.lps, g.cb, g.minb, make_kfn(m, "ffn1")});
+    const int pre = linear_tune.ffn1_w2pre && B == 1 ? 1 : 0;
+    for (const Ffn1Key& k : g_ffn1) if (k.pre == pre && k.B == B && k.rpl == g.rpl && k.lps == g.lps && k.cb == g.cb && k.minb == g.minb) return k.f;
+    Module* m = compile(strf("ffn1_b%d_r%d_l%d_c%d_m%d%s", B, g.rpl, g.lps, g.cb, g.minb, pre ? "_pre" : "").c_str(), FFN1_SRC,
+                        {strf("NBATCH=%d", B), strf("R1=%d", kFfn1R1), strf("RPL=%d", g.rpl), strf("LPS=%d", g.lps), strf("CB=%d", g.cb), strf("MINB=%d", g.minb), strf("W2PRE=%d", pre)});
+    g_ffn1.push_back({B, g.rpl, g.lps, g.cb, g.minb, pre, make_kfn(m, "ffn1")});
     if (!g_colrows) g_colrows = function(m, "colrows");
     return g_ffn1.back().f;
 }
@@ -1405,6 +1422,11 @@ size_t p12_row_bytes(int cols) {
     return ((size_t)cols + (size_t)cols / 2 + (size_t)cols / 32 + 15) & ~(size_t)15;
 }
 bool mat_is_p12(const Mat& W) { return p12_find(W, "mat_is_p12") != nullptr; }
+void run_ahead_mat(const Mat& W, size_t max_bytes) {
+    if (!W.w) return;
+    const P12Info* in = p12_find(W, "run_ahead_mat");
+    run_ahead(W.w, std::min(max_bytes, in ? (size_t)W.rows * in->rb : (size_t)W.rows * W.cols * (W.kind == MatKind::FP8 ? 1 : 2)));
+}
 size_t mat_vram_bytes(const Mat& W) {
     if (const P12Info* in = p12_find(W, "mat_vram_bytes")) return in->wbytes + in->tbytes;
     const size_t n = (size_t)W.rows * W.cols;

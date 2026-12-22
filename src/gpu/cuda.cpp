@@ -739,3 +739,46 @@ u64 spin_u32(const volatile u32* p, u32 value, double timeout_s) {
 }
 
 } // namespace nc::gpu
+
+// ---- weight run-ahead (cuda.h)
+namespace nc::gpu {
+AheadTune ahead_tune;
+static thread_local AheadArg g_ahead{};
+static thread_local int g_ahead_n = 0;
+void run_ahead(dptr p, size_t bytes) {
+    if (!p || g_ahead_n >= kAheadRanges) return;
+    size_t have = 0;
+    for (int i = 0; i < g_ahead_n; i++) have += (size_t)g_ahead.n[i] * 32;
+    bytes = std::min(bytes, have < kAheadMaxBytes ? kAheadMaxBytes - have : 0);
+    if (bytes < 32) return;
+    g_ahead.p[g_ahead_n] = p & ~(dptr)31;
+    g_ahead.n[g_ahead_n++] = (u32)(bytes / 32);             // whole sectors inside the range
+}
+bool ahead_pending() { return g_ahead_n > 0; }
+int ahead_take(AheadArg* a, int grid, int threads) {
+    memset(a, 0, sizeof *a);
+    if (!g_ahead_n) return 0;
+    *a = g_ahead;
+    size_t lines = 0;
+    for (int i = 0; i < g_ahead_n; i++) lines += g_ahead.n[i];
+    g_ahead = AheadArg{};
+    g_ahead_n = 0;
+    a->first = grid;
+    a->blocks = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(1, ahead_tune.blocks), (lines + (size_t)threads - 1) / (size_t)threads));
+    a->loads = std::max(1, ahead_tune.loads);
+    return a->blocks;
+}
+const char* const AHEAD_KSRC = R"KS(
+struct AheadArg { unsigned long long p[4]; unsigned n[4]; int first, blocks, loads, pad; };
+__device__ __forceinline__ bool ahead_block(const AheadArg& a) {
+    if ((int)blockIdx.x < a.first) return false;
+    unsigned i = (blockIdx.x - a.first) * blockDim.x + threadIdx.x;
+    const unsigned step = a.blocks * blockDim.x;
+    for (int r = 0; r < 4; ++r) {
+        for (; i < a.n[r]; i += step) asm volatile("prefetch.global.L2 [%0];" :: "l"(a.p[r] + 32ull * i));
+        i -= a.n[r];
+    }
+    return true;
+}
+)KS";
+} // namespace nc::gpu

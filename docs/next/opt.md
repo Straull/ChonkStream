@@ -170,3 +170,207 @@ The small GPU kernels no longer build their option strings on every launch (no o
 - Keeping reused experts in the L3, non-temporal reads of the others and an L3 pre-touch: not built. At most about 28 of the
   130 RAM evaluations of a token could find their record in the L3, which bounds the gain at about 0.16 ms.
 - Large pages for the RAM arena: they need the Windows right "Lock pages in memory", which the process does not have.
+
+## GPU chain
+
+All numbers: official files, `--ram-gb 17`, 500 tokens, paired `nc abbench`; pairs disturbed by other programs left out;
+negative is faster. Every configuration gave the reference ids of each conversation it was run on.
+
+### Weights read ahead into the GPU's L2: `--gpu-ahead` (default 21)
+
+A 12-bit mat-vec whose matrix is already in the GPU's L2 is 3.6 to 5.6 microseconds faster (up projection 10.1 to 6.5, router
+12.1 to 8.5, output projection of the GDP 14.1 to 8.5). Some small kernels therefore get extra thread blocks that read the
+weights of the kernels queued behind them. These blocks compute nothing and write only one scratch word, so no value can
+change. The option is a sum of bits:
+
+| Bit | What reads | What it reads | Default |
+|---|---|---|---|
+| 1 | the doorbell gate, while it waits for the CPU experts | up projection, next router, 24 MB of the next mixer matrix | on |
+| 2 | the residual behind the experts | the next router | off |
+| 4 | the copy of the router output to the host | 8 MB of the mixer matrix of the same block | on |
+| 8 | the GDP step | its output projection | off |
+| 16 | the residual behind the mixer | the first matrix of the shared expert | on |
+
+- Bit 1 pays only when the gate really waits. In a benchmark of the chain from the gate to the mixer product, it costs 4 to 6
+  microseconds with the doorbell already rung, gains about 4 to 6 after a wait of 20 and about 22 after a wait of 60. It is therefore used
+  only for blocks with a demand read from the SSD or at least 6 experts on the CPU (`--gpu-ahead-min-cpu 6`): -0.15 ms per
+  token (4 of 4 pairs), against -0.08 without that rule. The extra blocks stop when the doorbell rings or when their
+  ranges are read; the time limit of the gate is unchanged, so the display is as safe as before.
+- Bit 4 on top (with `--expert-geo auto` in the same run, which alone gave 0.00): -0.06 ms (4 of 4 pairs).
+- Final comparison on four conversations against `--gpu-ahead 0`: 5 (bits 1 and 4) -0.16 ms (4 of 5 pairs), 21 (bits 1, 4 and
+  16) **-0.27 ms, 7 of 7 pairs**. Bit 16 was not compared alone with 5 in the engine; by itself it is within the noise in the chain
+  benchmark (-0.6, +1.3 and -0.3 microseconds per block in three runs).
+- Bits 2 and 8 are slower or equal in the chain benchmark (0 to +2 and +1.4 to +3.3 microseconds per block): off.
+- `--gpu-ahead-mix-mb X`: how much of the mixer matrix (default 24; bit 4 never takes more than 8).
+
+A prefetch instruction per 128 bytes brings only part of the line into the L2; one per 32 bytes is needed. Behind the gate
+the blocks use loads and wait for them, because prefetches alone run far ahead of what the memory delivers.
+
+### Options kept, off
+
+- `--ffn1-w2pre on`: phase 1 of the shared expert prefetches the columns of the second matrix. 3.3 to 4.7 microseconds SLOWER
+  per block.
+- `--expert-geo auto` or `r1,ru1,r2,ru2,pipe,w2pre`: thread geometry of the GPU experts, and a phase 1 that asks for the next
+  rows before it uses the current ones. In a benchmark with cold records 1.4 to 5.9 microseconds per call faster for 1 to 5 experts,
+  equal for 8. In the engine 0.00 ms per token (4 pairs, 2 of each sign).
+
+### Cost of a launch: `--inject-gate N`, `--inject-mix N` (measurement only)
+
+N empty kernels per block behind the gate, or behind the mixer. Undisturbed pairs only: 56 more launches per token behind the
+gate cost 0.14 ms (one pair), 40 more behind the mixer 0.04 ms (mean of 3 pairs, from -0.08 to +0.11). That is 1 to 2.5 microseconds per
+launch, so a kernel that merged the four or five launches between the gate and the router readback could save about 0.1 to
+0.3 ms per token at most.
+
+### Not built
+
+- One kernel for sum, up projection, residual, router and readback. See the bound above; part of it is what bit 1 already
+  takes.
+- The first block's table and the timing of the residual kernel on its own.
+- The output head was already stored in 12 bits.
+
+`tests/t_chain.cpp <checkpoint dir> [--reps N] [--no-experts]` compares all variants bit for bit on real weights and times them.
+
+## Fixed costs around the ingestion pass
+
+A long prompt goes through the layer-major pass, which borrows VRAM slots from the experts. Two things were done on the
+engine thread before the first token and are not needed by it: moving the experts of those slots into the RAM arena before the
+pass, and filling the slots again after it.
+
+| Option | What | Default |
+|---|---|---|
+| `--ingest-vacate drop` (was: `ram`) | the experts of the borrowed slots become SSD experts at once. Before, each was copied out of the VRAM, encoded and put in the place of a colder RAM expert, so the pass read as many experts from the SSD either way | **drop** |
+| `--ingest-refill after` (was: `before`) | the slots are filled again with the prompt's hottest experts at the end of the second token step, so behind the first token shown. `spread` fills 12 per token instead | **after** |
+
+Why exact: both decide only where an expert is held and when it is copied; a slot is handed out after its copy is queued.
+Every run below gave the same tokens for its prompt in every mode, the 500-token reference conversation keeps
+its ids hash (`127858a998403ae7`), and the logits of rows 480 to 599 of the 600-token text are byte-identical to the earlier binary.
+
+Measured with separate processes, `--ram-gb 17`, 257 generated tokens, means. "Total" is the time to the first token plus the
+generation:
+
+| Prompt | | First token | Generation | Total | Runs |
+|---|---|---:|---:|---:|---|
+| 4K | before + ram | 7.20 s | 3.79 s | 10.99 s | 2 |
+| | **after + drop** | **6.59 s** | 4.08 s | 10.67 s | 2 |
+| | spread + drop | 6.57 s | 4.09 s | 10.66 s | 2 |
+| 16K | before + ram | 13.19 s | 3.73 s | 16.92 s | 2 |
+| | **after + drop** | **12.57 s** | 4.16 s | 16.72 s | 2 |
+| | spread + drop | 12.55 s | 4.27 s | 16.81 s | 2 |
+| 64K | before + ram | 50.68 s | 3.96 s | 54.63 s | 1 |
+| | **after + drop** | **49.77 s** | 4.48 s | 54.25 s | 1 |
+
+- The refill (0.22 to 0.34 s) is now a pause behind the second token, so the tokens/s shown for a short answer after a long
+  prompt are lower (4K: 62.8 instead of 67.7 over 257 tokens) although the answer is complete earlier.
+- `drop` leaves fewer of the prompt's experts in RAM: 2.1 to 2.5 % of the routed experts of the answer are read from the SSD instead of 1.8
+  to 2.3 %. That costs 0.1 to 0.2 s over 256 tokens and is included in the totals. `--ingest-refill before --ingest-vacate ram`
+  restores the previous behaviour.
+- `t_tier` V4d checks the new hand-over; `t_ingest` runs with both defaults.
+
+## Several tokens per pass and lookup drafts: `--lookup N` (option, off)
+
+What: `--lookup N` (1 to 3) proposes the N tokens that followed an earlier occurrence of the last `--lookup-min` tokens
+(default 6; the longest match up to 16 tokens, the most recent one on a tie) in the prompt and the text generated since. The
+current token and the proposed ones go through the model in one pass. The sampler then draws as usual from the first row; if
+it draws the proposed token, the next row's logits are already there, and so on. At the first difference the rest is thrown
+away. It helps when the answer copies its context: editing a given piece of code, quoting a document. Works with `nc run`
+(chat included; only the current turn's prompt is searched) and `nc abbench`; refused by the other commands. Recommended
+setting: `--lookup 3`.
+
+Exact how: the tokens are those of a run without it. In a pass of several rows the matrix products read the weights once and
+compute each row as they do alone. Everything whose result could depend on the grouping runs once per row with the arguments
+of a single step: the GDP step (the state behind every row but the last is copied, and restored when the next rows are
+rejected), the attention step (so the partial sums are cut by that row's own context length), the routing, the experts'
+outputs and their sum, and the output head. The experts of all rows are one step for the tier manager, so their SSD reads are
+in flight together. Checked: all four reference conversations give their reference ids with every next token proposed
+correctly, with every one proposed wrongly, and with lookup drafts of 1 and 3 tokens. The three copying conversations also give
+the same ids with and without it. Contexts longer than about 3,200 tokens were not tried.
+
+Measured: `--ram-gb 17`, paired `nc abbench`, median, ms per generated token.
+
+| Conversations | `--lookup 1 --lookup-min 3` | `--lookup 3 --lookup-min 3` | `--lookup 3` (match of 6) |
+|---|---|---|---|
+| edit a given program (1) | 14.6 to 12.6 | 14.7 to 11.5 | 14.6 to **11.5** (68 to 87 tokens/s) |
+| edit a given program (2) | 15.5 to 13.7 | 15.5 to 12.9 | 15.5 to **12.9** (64 to 78 tokens/s) |
+| quote a document | 13.3 to 12.5 | 13.3 to 12.3 | 13.3 to **12.5** (75 to 80 tokens/s) |
+| the four reference conversations | -0.04, 6 of 8 pairs faster | not run | -0.05, 6 of 8 pairs faster |
+
+Default: off. On ordinary text the gain is at the 0.05 ms guide, and the option takes 32 MB of VRAM per proposed token for the
+state copies (about 12 experts each).
+
+Cost of the second row (the number that decides whether a draft model could pay): with a proposed token in every pass, a pass
+takes 5.6 to 7.9 ms more than a single step of 11.6 to 13.9 ms when the token is right, and 4.5 to 5.4 ms more when it is wrong,
+with 1.3 to 4.2 more SSD misses. Without the misses that is 3.1 ms (straight-line fit over the eight averages, 1.1 ms per miss)
+to 4.1 ms (at the 0.74 ms per miss measured earlier). A draft model would need about 3.0 ms or less at this speed: not built.
+
+For developers: `Engine::step_rows`, `row_next`, `rows_end` (`src/model/engine_rows.inl`), `EngineOptions::max_rows`,
+`TierOptions::max_rows`, `begin_rows` / `start_rows` / `finish_rows` of the provider. With `max_rows` 1, the default, no memory
+is taken and no such code runs. `nc abbench --lookup 1 --configs "A: --draft-probe off; B: --draft-probe right; C: --draft-probe
+wrong"` repeats the measurement above; A must run first, because it records the ids the others propose.
+
+## Lossless coding of the expert records below 12 bits: dropped
+
+The expert codes carry 11.66 bits per 12-bit symbol. The limit for trying was 11.3 bits: a decoder on the read path would
+cost more than the 3 % of bytes it could save.
+
+## The branch against 1.1.0
+
+"Base" is the engine this branch started from plus the unused kernel probe. Both at `--ram-gb 17` (about 23 GiB of RAM was free,
+too little for the 21 GiB setting), official files, separate processes in the order base, branch, branch, base; each process
+measured the four conversations once after a lead-in run. 500 tokens.
+
+| Conversation | Base | Branch | SSD misses, base to branch |
+|---|---:|---:|---|
+| code | 68.4 tokens/s | 72.1 | 2,668 to 2,488 |
+| French | 69.9 (one run; the other was disturbed) | 73.6 | 2,678 to 2,478 |
+| story | 80.7 (both runs disturbed) | 86.5 | 1,659 to 1,273 |
+| math | 71.0 | 75.9 | 2,413 to 2,113 |
+
+Paired difference: **median -0.80 ms per token** (-1.01 to -0.69) over the 5 undisturbed pairs; the 3 disturbed pairs are faster
+too. Same ids everywhere, equal to the reference hashes.
+
+Ingestion, once each, kernel cache filled, 257 generated tokens:
+
+| Prompt | First token, base | First token, branch | Prompt + 257 tokens |
+|---|---:|---:|---|
+| 4K | 7.25 s | **6.58 s** | 11.06 to 10.63 s |
+| 16K | 13.39 s | **12.53 s** | 17.28 to 16.69 s |
+| 64K | 51.32 s | **49.67 s** | 55.68 to 54.10 s |
+
+Final binary: logits of rows 480 to 599 of the 600-token text byte-identical to the base, code conversation
+`127858a998403ae7`, `t_engine` and `t_tier --no-perf` pass.
+
+## Summary of the lane
+
+Gains are ms per token at 17 GiB (negative is faster), each measured against the defaults of its own stage: do not add them up.
+
+| Idea | Measured | Result |
+|---|---|---|
+| Stricter promotions, `--promote-margin 10` | -0.36 | **default** |
+| Eviction by the use of this conversation, `--evict-by use` | -0.30 / -0.20 | **default** |
+| Weights read ahead into the L2, `--gpu-ahead 21` | -0.27 | **default** |
+| Promotions off the critical path, `--promote-stream`, `--promote-tail` | -0.14 | **default** |
+| Less work on the engine thread, `--host-trim` | -0.06 / -0.03 | **default** |
+| Heat after a long prompt, `--ingest-heat auto` | +0.9 (16K) and +2.2 (64K) tokens/s | **default** |
+| Nothing moved before the pass, refill behind the first token (`--ingest-vacate`, `--ingest-refill`) | first token -0.6 s (4K, 16K), -0.9 s (64K) | **default** |
+| Lookup drafts, `--lookup 3` | -0.8 to -3.1 when copying, -0.05 otherwise | option |
+| Embedding rows in RAM, `--emb-cache` | -0.03 | option |
+| Slots of several sizes in RAM, `--ram-classes` | about -0.1, then under 0.05 | option |
+| Lookahead over the token boundary, `--lookahead-wrap` | -0.03 | option |
+| Router read back before the prediction, `--lookahead-split` | +0.08 | option |
+| Stronger lookahead | +2.2 | option |
+| Needed reads before speculative ones, `--pf-prio low` | +4.2 | option |
+| I/O ring, `--miss-io ring` | -0.01 | option |
+| Evicted VRAM expert kept in RAM, `--demote ram` | +0.17 | option |
+| Last tasks of an expert call, `--pool-tail` | +0.08 / -0.03 | option |
+| L2 prefetch at the entry of a mat-vec, `--l2-entry` | -0.02 | option |
+| Thread geometry of the GPU experts, `--expert-geo` | 0.00 | option |
+| Prefetch in the shared expert, `--ffn1-w2pre` | 3 to 5 microseconds slower per block | option |
+| Refill spread over the tokens, `--ingest-refill spread` | equal at 4K, 0.09 s slower at 16K | option |
+| W2 passes for other column counts | 0.3 to 2.3 microseconds slower per call | dropped |
+| Entropy coding of the expert records | 11.66 bits per 12-bit symbol | dropped |
+| 7-bit packing of the FP8 matrices | 1.3 % exceptions, limit about 1 % | dropped |
+| Digit reuse, L3 retention, non-temporal reads | bounds of 0.001 and 0.16 | not built |
+| One kernel from the gate to the router readback | bound of 0.1 to 0.3, partly taken by `--gpu-ahead` | not built |
+| Draft model (MTP) | second row costs 3.1 to 4.1 ms, about 3.0 needed | not built |
+| Large pages | the process lacks the Windows right | not available |
+| Packed output head | already packed | nothing to do |

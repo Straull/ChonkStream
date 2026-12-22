@@ -151,12 +151,15 @@ struct LinearTune {
     // ---- single-launch FFN knobs (0 = automatic)
     int ffn1_threads = 0;             // threads per thread block (multiple of 32; 0 = 256)
     int ffn1_rpl = 0, ffn1_lps = 0, ffn1_cb = 0;   // phase-2 geometry (0 = default): rows per lane, blocks per item, loads in flight
+    bool ffn1_w2pre = false;          // phase 1 prefetches into the L2 the columns of W2 that phase 2 will read (B = 1; same values)
     int ffn1_minb = 0;                // minimum resident thread blocks per SM asked of the compiler (register cap; 0 = default)
     int ffn1_blocks_per_sm = 0;       // resident thread blocks per SM the grid is sized for
     int ffn1_mode = 0;                // BENCHMARK: 0 = one launch, 1 = W1 by kernel C then the column kernel (two launches), 2 = phase 1 only (y not written)
     int ffn1_fault = 0;               // TEST ONLY (wrong results): 1 = denormal hidden values skipped too, 2 = groups added in reverse order
 };
 extern LinearTune linear_tune;
+// cuda.h "WEIGHT RUN-AHEAD": run_ahead() for the first max_bytes of a matrix's weights
+void run_ahead_mat(const Mat& W, size_t max_bytes = ~(size_t)0);
 
 // =====================================================================================================================
 // PACKED 12-BIT BF16 ("p12") — a bit-exact, lossless re-encoding of BF16 matrices that the mat-vec reads instead of

@@ -322,6 +322,7 @@ struct TierOptions {
     int vram_slots = 0;              // slots [0, vram_slots) of the slab are managed (0 or a null slab: no VRAM tier)
     std::string usage_path;          // persistent usage counts; "" = none
     int n_moe = 0;                   // MoE ordinals managed: 0 = cfg.n_moe (trunk only); cfg.n_moe + 1 adds the MTP block
+    int max_rows = 1;                // most rows of one step (begin_rows); each one above 1 adds top_k read requests with their staging buffers
     bool lock_memory = true;         // pin the arena and the staging buffers in physical memory
     bool interleave = false;         // load_initial: ties (no usage file) interleaved across the ordinals instead of
                                      // ascending id (see "Initial placement": measured slower on this model)
@@ -458,6 +459,14 @@ class Tiers {
     // manager (the engine queues GPU kernels). Same rows, bit for bit. Does nothing when the step has no RAM resident.
     void start_y(const f32* r, f32* y);
 
+    // Several rows in one step (src/model/provider.h "SEVERAL ROWS"): begin_ranked() over the B * k ids of all rows, so the
+    // reads of all rows are queued together; start_rows() starts the RAM residents of the first row that has some;
+    // finish_rows() evaluates every position with the input of its own row.
+    int max_rows() const;
+    void begin_rows(int moe_ord, const int* ids, int k, int B, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks);
+    void start_rows(const f32* const* r, int B, f32* y);
+    void finish_rows(const f32* const* r, int B, f32* y);
+
     // Hint: ordinal moe_ord will probably route ids[0..n) soon (most likely first; duplicates and residents are
     // ignored). Never blocks; legal at any time after load_initial(), also between begin() and finish(). See "prefetch".
     void prefetch(int moe_ord, const int* ids, int n);
@@ -500,7 +509,10 @@ class Tiers {
     // pinned, and the GPU pairs it returned were read by kernels that the download waits for) — but NOT between a
     // begin() and the queueing of the gpu::experts_run for the GPU pairs it returned (those slots may be released).
     // Returns the number of experts that were in the vacated slots.
-    int shrink_vram(int keep);
+    // drop: every one of them simply becomes an SSD expert: no download, no conversion, and no RAM resident is evicted for
+    // it, so the number of experts left on the SSD is the same (for the ingestion pass, which reads every expert once and
+    // is followed by a refill). Ignored when every managed expert can be resident (VRAM slots + RAM records >= experts).
+    int shrink_vram(int keep, bool drop = false);
 
     // Writes the totals (and the conversation counts: file version 2) to usage_path: temporary file, flushed,
     // then an atomic rename (MoveFileEx REPLACE_EXISTING | WRITE_THROUGH), so a crash leaves the old or the new file, never

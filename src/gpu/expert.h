@@ -109,6 +109,14 @@ void experts_run(ExpertSlab*, dptr r, dptr z, int B, const int* n, const int* sl
 // r: latent floats (4-byte aligned); Y: 16-byte aligned, rows of latent floats. 0 <= n <= 4 * top_k (rounded up to even).
 // Two launches (none if n == 0); shares the slab's scratch with experts_run (stream order). latent <= 1024.
 void experts_run_y(ExpertSlab*, dptr r, dptr Y, int n, const int* slots, const int* rows, f32 clamp);
+// Launch geometry and load scheduling of experts_run_y (time only, same values); read at every call, variants are kept.
+struct ExpertYTune {
+    int r1 = 32, ru1 = 4;      // (r1 = 0: chosen by the number of pairs, see y_init) phase 1: hidden units per thread block, rows whose loads are issued together
+    int r2 = 4, ru2 = 4;       // phase 2: output rows per thread block, rows whose loads are issued together
+    int pipe = 0;              // phase 1 issues the loads of the next ru1 rows before it consumes the current ones
+    int w2pre = 0;             // phase 1 prefetches the pairs' W2 into the L2
+};
+extern ExpertYTune experty_tune;
 
 int    slab_slots(const ExpertSlab*);                      // current number of slots (reduced by slab_shrink)
 int    slab_top_k(const ExpertSlab*);
