@@ -2616,7 +2616,7 @@ int Tiers::promote_outstanding() const {
 }
 
 // ====================================================================================================================
-int Tiers::shrink_vram(int keep) {
+int Tiers::shrink_vram(int keep, bool drop) {
     Impl& I = *im;
     if (keep < 0) die("Tiers::shrink_vram: keep = %d", keep);
     if (keep >= I.n_vram) return 0;
@@ -2632,6 +2632,7 @@ int Tiers::shrink_vram(int keep) {
             }
         }
     if (!I.pending) I.promo_poll(false);
+    if (I.n_vram + I.n_ram >= I.n) drop = false;
     // the experts of the vacated slots, hottest first
     std::vector<std::pair<f32, int>> out;                     // (heat, vram slot)
     for (int s = keep; s < I.n_vram; s++) {
@@ -2645,7 +2646,7 @@ int Tiers::shrink_vram(int keep) {
     // a slot is pinned only while its step has CPU work pending — ram_pin == epoch also holds for every slot before the
     // first begin(), and for the slots of the last step after its finish())
     std::vector<std::pair<f32, int>> cand;
-    for (int s = 0; s < I.n_ram; s++) {
+    for (int s = 0; s < I.n_ram && !drop; s++) {
         const i32 g = I.ram_owner[(size_t)s];
         if (g < 0 || (I.pending && I.ram_pin[(size_t)s] == I.epoch) || I.ram_pf[(size_t)s] == PF_FRESH || I.tier[(size_t)g] != RAM ||
             I.ram_prot[(size_t)s])
@@ -2657,7 +2658,7 @@ int Tiers::shrink_vram(int keep) {
     for (const auto& o : out) {
         const int vs = o.second;
         const int v = I.vram_owner[(size_t)vs];
-        int rs = I.pop_free(v);
+        int rs = drop ? -1 : I.pop_free(v);
         size_t cj = ci;                                                 // the coldest one left whose slot takes V
         if (rs < 0) while (cj < cand.size() && (cand[cj].second < 0 || !I.fits(v, cand[cj].second))) cj++;
         if (rs < 0 && cj < cand.size() && o.first > cand[cj].first) {   // hotter than the coldest evictable resident

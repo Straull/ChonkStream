@@ -499,7 +499,10 @@ class Tiers {
     // pinned, and the GPU pairs it returned were read by kernels that the download waits for) — but NOT between a
     // begin() and the queueing of the gpu::experts_run for the GPU pairs it returned (those slots may be released).
     // Returns the number of experts that were in the vacated slots.
-    int shrink_vram(int keep);
+    // drop: every one of them simply becomes an SSD expert: no download, no conversion, and no RAM resident is evicted for
+    // it, so the number of experts left on the SSD is the same (for the ingestion pass, which reads every expert once and
+    // is followed by a refill). Ignored when every managed expert can be resident (VRAM slots + RAM records >= experts).
+    int shrink_vram(int keep, bool drop = false);
 
     // Writes the totals (and the conversation counts: file version 2) to usage_path: temporary file, flushed,
     // then an atomic rename (MoveFileEx REPLACE_EXISTING | WRITE_THROUGH), so a crash leaves the old or the new file, never

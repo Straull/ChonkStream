@@ -1562,6 +1562,36 @@ static void test_vacate(Harness& H) {
                     (unsigned long long)B.stats().vac_evictions, we));
         gpu::slab_free(s2);
     }
+    // ---- V4d: the same with drop (what the ingestion pass uses): SSD experts at once, the RAM tier untouched
+    {
+        gpu::ExpertSlab* s2 = gpu::slab_create(c, NV, CH);
+        TierOptions o2 = o;
+        o2.usage_path = up;
+        Tiers B(H.ck, s2, *H.cpu, o2);
+        B.load_initial();
+        std::vector<int> tail, ram0, ram1;
+        for (int g = 0; g < B.n_managed(); g++) {
+            if (B.tier_of(g) == Tiers::VRAM && B.slot_of(g) >= NV - CH) tail.push_back(g);
+            ram0.push_back(B.tier_of(g) == Tiers::RAM ? B.slot_of(g) : -1);
+        }
+        const int nv = B.shrink_vram(NV - CH, true);
+        gpu::slab_shrink(s2, NV - CH);
+        int on_ssd = 0;
+        for (int g : tail) on_ssd += B.tier_of(g) == Tiers::SSD;
+        for (int g = 0; g < B.n_managed(); g++) ram1.push_back(B.tier_of(g) == Tiers::RAM ? B.slot_of(g) : -1);
+        const bool tab = tables_ok(B);
+        double we = 0;
+        if (!tail.empty()) {
+            H.slab = s2;
+            std::vector<int> id2;
+            for (size_t i = 0; i < tail.size() && (int)i < K; i++) id2.push_back(tail[i] % NE);
+            we = H.step(B, tail[0] / NE, id2, rand_weights(rg, (int)id2.size()), 2).err;
+            H.slab = saved;
+        }
+        report("V4d: shrink with drop: the vacated experts go to the SSD, no RAM resident moves, steps exact", tab && nv == CH && on_ssd == CH &&
+               ram0 == ram1 && B.stats().vac_evictions == 0 && B.stats().vac_to_ssd == (u64)CH && we <= 1e-4, strf("(%d on the SSD, step error %.2e)", on_ssd, we));
+        gpu::slab_free(s2);
+    }
     DeleteFileW(widen(up).c_str());
 }
 

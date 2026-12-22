@@ -229,3 +229,39 @@ launch, so a kernel that merged the four or five launches between the gate and t
 - The output head was already stored in 12 bits.
 
 `tests/t_chain.cpp <checkpoint dir> [--reps N] [--no-experts]` compares all variants bit for bit on real weights and times them.
+
+## Fixed costs around the ingestion pass
+
+A long prompt goes through the layer-major pass, which borrows VRAM slots from the experts. Two things were done on the
+engine thread before the first token and are not needed by it: moving the experts of those slots into the RAM arena before the
+pass, and filling the slots again after it.
+
+| Option | What | Default |
+|---|---|---|
+| `--ingest-vacate drop` (was: `ram`) | the experts of the borrowed slots become SSD experts at once. Before, each was copied out of the VRAM, encoded and put in the place of a colder RAM expert, so the pass read as many experts from the SSD either way | **drop** |
+| `--ingest-refill after` (was: `before`) | the slots are filled again with the prompt's hottest experts at the end of the second token step, so behind the first token shown. `spread` fills 12 per token instead | **after** |
+
+Why exact: both decide only where an expert is held and when it is copied; a slot is handed out after its copy is queued.
+Every run below gave the same tokens for its prompt in every mode, the 500-token reference conversation keeps
+its ids hash (`127858a998403ae7`), and the logits of rows 480 to 599 of the 600-token text are byte-identical to the earlier binary.
+
+Measured with separate processes, `--ram-gb 17`, 257 generated tokens, means. "Total" is the time to the first token plus the
+generation:
+
+| Prompt | | First token | Generation | Total | Runs |
+|---|---|---:|---:|---:|---|
+| 4K | before + ram | 7.20 s | 3.79 s | 10.99 s | 2 |
+| | **after + drop** | **6.59 s** | 4.08 s | 10.67 s | 2 |
+| | spread + drop | 6.57 s | 4.09 s | 10.66 s | 2 |
+| 16K | before + ram | 13.19 s | 3.73 s | 16.92 s | 2 |
+| | **after + drop** | **12.57 s** | 4.16 s | 16.72 s | 2 |
+| | spread + drop | 12.55 s | 4.27 s | 16.81 s | 2 |
+| 64K | before + ram | 50.68 s | 3.96 s | 54.63 s | 1 |
+| | **after + drop** | **49.77 s** | 4.48 s | 54.25 s | 1 |
+
+- The refill (0.22 to 0.34 s) is now a pause behind the second token, so the tokens/s shown for a short answer after a long
+  prompt are lower (4K: 62.8 instead of 67.7 over 257 tokens) although the answer is complete earlier.
+- `drop` leaves fewer of the prompt's experts in RAM: 2.1 to 2.5 % of the routed experts of the answer are read from the SSD instead of 1.8
+  to 2.3 %. That costs 0.1 to 0.2 s over 256 tokens and is included in the totals. `--ingest-refill before --ingest-vacate ram`
+  restores the previous behaviour.
+- `t_tier` V4d checks the new hand-over; `t_ingest` runs with both defaults.

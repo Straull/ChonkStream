@@ -249,7 +249,10 @@ static const char* const USAGE =
     "                          exact blended with the prompt's flat counts by --ingest-heat-alpha X in [0, 1], default 0.75; the\n"
     "                          generated tokens do not depend on it; auto = mix after prompts of at least --ingest-heat-tokens N\n"
     "                          tokens (default 16384; 0 when the RAM arena is below 19 GiB), legacy after shorter ones;\n"
-    "                          default auto)  --heat-snapshot FILE (diagnostic: the placement\n"
+    "                          default auto)  --ingest-refill before|after|spread (when the VRAM slots taken by the pass are filled\n"
+    "                          with experts again: before the first token, in one go behind it, or a few per token; default after)\n"
+    "                          --ingest-vacate ram|drop (the experts of those slots move into the RAM arena before the pass, or are\n"
+    "                          left on the SSD; default drop)  --heat-snapshot FILE (diagnostic: the placement\n"
     "                          and heat before the refill of every pass, overwritten each time)\n"
     "defaults:   --effort high, --max-tokens 512, --temp 1.0, --top-p 1.0, --min-p 0.005, --top-k 0 (off), --tokens 128\n";
 
@@ -302,7 +305,7 @@ static Args parse_args() {
                                                  "bell", "bell-limit-us", "bell-sleep-ns", "bell-fault", "miss-delay-ms", "bell-submit", "bell-blocks",
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
-                                                 "ingest-heat-tokens", "pf-prio", "lookahead-wrap",
+                                                 "ingest-heat-tokens", "ingest-refill", "ingest-vacate", "pf-prio", "lookahead-wrap",
                                                  "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
                                                  "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
@@ -451,6 +454,8 @@ static const bool kDefaultIngestGraded = true;
 // prompt when the RAM arena is smaller than kIngestHeatSmallArenaGib. It is the default: at --ram-gb 17 the VRAM hits of
 // the 256 tokens after a prompt went from 60 to 63 % (16K) and from 50 to 58 % (64K, +2.2 tokens/s on average of 2 pairs).
 static const char* const kDefaultIngestHeat = "auto";
+static const char* const kDefaultIngestRefill = "after";         // before | after | spread
+static const char* const kDefaultIngestVacate = "drop";          // ram | drop
 static const double kDefaultIngestHeatAlpha = 0.75;
 static const int kDefaultIngestHeatTokens = 16384;
 // SSD reads and placement: timing only, the tokens never depend on these. Each was measured with paired runs; only the
@@ -963,6 +968,11 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             tpo.heat_alpha = a.num("ingest-heat-alpha", kDefaultIngestHeatAlpha);
             if (!(tpo.heat_alpha >= 0.0 && tpo.heat_alpha <= 1.0)) die("--ingest-heat-alpha must be in [0, 1]");
             tpo.heat_snapshot = a.str("heat-snapshot", "");
+            const std::string rf = a.str("ingest-refill", kDefaultIngestRefill), vc = a.str("ingest-vacate", kDefaultIngestVacate);
+            if (rf != "before" && rf != "after" && rf != "spread") die("--ingest-refill must be before, after or spread");
+            if (vc != "ram" && vc != "drop") die("--ingest-vacate must be ram or drop");
+            tpo.ingest_refill = rf == "before" ? IngestRefill::before : rf == "after" ? IngestRefill::after : IngestRefill::spread;
+            tpo.ingest_vacate_drop = vc == "drop";
         }
         s.tprov.reset(new TierProvider(*s.tiers, tpo));
         s.base = s.tprov.get();
@@ -1622,6 +1632,8 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         cf.str("ingest_heat", s.tpo.heat_mode == IngestHeat::legacy ? "legacy" : s.tpo.heat_mode == IngestHeat::exact ? "exact"
                               : s.tpo.heat_mode == IngestHeat::mix ? "mix" : "auto");
         cf.num("ingest_heat_alpha", s.tpo.heat_alpha);
+        cf.str("ingest_refill", s.tpo.ingest_refill == IngestRefill::before ? "before" : s.tpo.ingest_refill == IngestRefill::after ? "after" : "spread");
+        cf.str("ingest_vacate", s.tpo.ingest_vacate_drop ? "drop" : "ram");
     }
     cf.str("effort", r.effort);
     cf.num("temperature", (double)r.sp.temperature);
