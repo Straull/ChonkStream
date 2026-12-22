@@ -166,8 +166,8 @@
 //                   (Stats::pf_wasted) — unless a later step uses it first (Stats::pf_used_later). A queued
 //                   prediction whose target ordinal is routed without it is dropped (Stats::pf_cancelled).
 //   Bounds          at most TierOptions::prefetch_queue predictions are queued (the least urgent are dropped:
-//                   Stats::pf_dropped); slots that are being loaded or protected never exceed n_ram_slots() - top_k,
-//                   so a step of top_k misses always finds its slots.
+//                   Stats::pf_dropped); slots that are being loaded or protected never exceed n_ram_slots() - top_k *
+//                   TierOptions::max_rows, so a step of only misses always finds its slots.
 //   Demand gate     whether the engine predicts at all is decided token by token by the provider (tprov.h, "lookahead
 //                   gate"): with nothing to load every speculative read is wasted (measured on a sequence whose experts
 //                   are resident: 1.8 reads per token, none used, generation 3.6-4.4 % slower than without lookahead),
@@ -246,7 +246,7 @@
 // arena, see "NOT measured" below). A read whose sector superset reaches past the end of its shard is cut short by the file system; it
 // is accepted when it still covers the whole record (4 experts of the Nano checkpoint end like that).
 // Host memory besides the arena (never more than ram_bytes): the staging buffers, max(load_inflight, top_k +
-// prefetch_inflight) * (record rounded up to 4 KB + 4 KB) = 54 MB with the defaults, pinned with the arena; two scratch records (6.7 MB)
+// prefetch_inflight) + top_k * (max_rows - 1), times (record rounded up to 4 KB + 4 KB) = 54 MB with the defaults, pinned with the arena; two scratch records (6.7 MB)
 // after the first rebalance swap; a few bytes of tables per expert; during load_initial only, with the VRAM fill read
 // from the expert file, one conversion buffer per request (54 MB, pageable, freed at the end of load_initial).
 //
@@ -318,7 +318,7 @@
 namespace nc {
 
 struct TierOptions {
-    size_t ram_bytes = 0;            // RAM arena; rounded down to whole records. Must hold at least cfg.top_k records.
+    size_t ram_bytes = 0;            // RAM arena; rounded down to whole records. Must hold at least cfg.top_k * max_rows records.
     int vram_slots = 0;              // slots [0, vram_slots) of the slab are managed (0 or a null slab: no VRAM tier)
     std::string usage_path;          // persistent usage counts; "" = none
     int n_moe = 0;                   // MoE ordinals managed: 0 = cfg.n_moe (trunk only); cfg.n_moe + 1 adds the MTP block
@@ -528,7 +528,7 @@ class Tiers {
     int grow_vram(int n);
     // refill_vram(max): starts filling up to `max` free VRAM slots with the hottest experts not in VRAM (heat > 0): RAM
     // residents are prepared like promotions (from_record on an I/O thread), SSD experts are read (unbuffered, one request
-    // each, never more than leave top_k + prefetch_inflight requests for the misses of a step) into a page-locked buffer;
+    // each, never more than leave top_k * max_rows + prefetch_inflight requests for the misses of a step) into a page-locked buffer;
     // promote_async() uploads the finished ones into free slots, asynchronously on the engine's stream. An SSD expert
     // routed while its fill is in flight is an ordinary miss (the fill is dropped). Returns the jobs started. Between
     // tokens only (dies between begin() and finish()). Uses the promotion jobs (TierOptions::promote_jobs).

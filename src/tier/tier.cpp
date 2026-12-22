@@ -261,6 +261,7 @@ struct Tiers::Impl {
     u32 epoch = 0;
     struct Hit { int slot; f32 w; int rank; };
     struct Miss { int g; int slot; f32 w; int rank; };
+    int step_k = 0;                          // most experts one step may name: top_k * TierOptions::max_rows
     std::vector<Hit> hits;
     std::vector<Miss> miss;
     std::vector<std::pair<int, int>> dups;  // ranked steps: (position, miss index) of a duplicate of a miss
@@ -485,7 +486,7 @@ struct Tiers::Impl {
         cnt[0] = (int)((budget - used) / cs[0]);
         int sum = 0;
         for (int k : cnt) sum += k;
-        if (sum <= n_ram || sum >= n - n_vram || cnt[0] < 8 * top_k + opt.promote_jobs) return;
+        if (sum <= n_ram || sum >= n - n_vram || cnt[0] < 8 * step_k + opt.promote_jobs) return;
         csize = cs;
         gcls.assign((size_t)n, 0);
         for (int g = 0; g < n; g++)
@@ -929,7 +930,7 @@ struct Tiers::Impl {
         }
     }
     // Starts queued speculative reads while the rules of tier.h allow it: no real read outstanding, at most
-    // prefetch_inflight speculative ones, loading + protected slots < n_ram - top_k. The RAM slot is chosen (and its
+    // prefetch_inflight speculative ones, loading + protected slots < n_ram - step_k. The RAM slot is chosen (and its
     // resident evicted) only now, so a prediction that is cancelled before its read starts costs nothing.
     // While real reads are outstanding ONE request is prepared and armed instead (see `armed`).
     void start_spec(Req* q) {
@@ -947,7 +948,7 @@ struct Tiers::Impl {
             const Spec sp = specq.front();
             specq.erase(specq.begin());
             if (tier[(size_t)sp.g] != SSD) { st.pf_cancelled++; continue; }      // defensive: became resident some other way
-            if (spec_out + pf_fresh + promo_busy >= n_ram - top_k) { st.pf_dropped++; continue; }
+            if (spec_out + pf_fresh + promo_busy >= n_ram - step_k) { st.pf_dropped++; continue; }
             pf_gs.assign(1, sp.g);
             take_ram_slots(pf_gs, pf_slots, true);
             if (pf_slots.empty()) { st.pf_dropped++; continue; }
@@ -1065,9 +1066,9 @@ struct Tiers::Impl {
                 // The quota is what the system refuses FIRST when physical memory is short (the request is a
                 // guarantee of resident pages): a shrink fallback that only covered a VirtualLock failing inside the
                 // arena would still end, on a refused quota, in the pageable arena whose every page is touched. With
-                // lock_fallback_shrink the request is stepped down (arena part * 7/8, never below top_k records) until the
+                // lock_fallback_shrink the request is stepped down (arena part * 7/8, never below step_k records) until the
                 // system grants it; VirtualLock then stops at the quota and the pinned prefix becomes the arena (below).
-                const size_t floor_bytes = stage_total + std::min(arena_bytes, (size_t)top_k * stride);
+                const size_t floor_bytes = stage_total + std::min(arena_bytes, (size_t)step_k * stride);
                 size_t ask = need;
                 DWORD qerr = 0;
                 for (;;) {
@@ -1115,7 +1116,7 @@ struct Tiers::Impl {
             }
             // the arena could not be pinned whole: do NOT fall back to touching every page of a pageable
             // arena (that is exactly when the system is short of memory: the path that froze the machine). Keep the pinned
-            // prefix as a smaller arena if it holds at least top_k records; otherwise stop with a precise message.
+            // prefix as a smaller arena if it holds at least step_k records; otherwise stop with a precise message.
             // ... also when not even the staging buffers could be locked (the quota was refused: stage_locked is
             // false and no arena chunk was tried): the prefix is then empty and the manager stops (that case must not fall
             // through to the pageable fallback below, which touches every page).
@@ -1136,7 +1137,7 @@ struct Tiers::Impl {
                 const size_t pbytes = std::min(arena_bytes, prefix * chunk);
                 int n_new = 0;                                   // the slots that end inside the pinned prefix
                 while (n_new < n_ram && slot_end(n_new) <= pbytes) n_new++;
-                if (n_new < top_k) {
+                if (n_new < step_k) {
                     for (size_t c = 0; c < prefix; c++) VirtualUnlock(arena + c * chunk, std::min(chunk, arena_bytes - c * chunk));
                     if (stage_locked) VirtualUnlock(stage_mem, stage_total);
                     if (ws_changed) { SetProcessWorkingSetSize(proc, ws_min0, ws_max0); ws_changed = false; }
@@ -1421,6 +1422,8 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     const ModelConfig& c = I.cfg;
     I.n_exp = c.n_experts;
     I.top_k = c.top_k;
+    if (opt.max_rows < 1 || opt.max_rows > 8) die("Tiers: max_rows = %d (1 .. 8)", opt.max_rows);
+    I.step_k = I.top_k * opt.max_rows;
     I.latent = c.latent;
     I.n_ord_all = c.n_moe + (c.has_mtp ? 1 : 0);
     I.n_ord = opt.n_moe > 0 ? opt.n_moe : c.n_moe;
@@ -1568,9 +1571,9 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
 
     // ---- RAM arena
     I.n_ram = (int)std::min<size_t>(opt.ram_bytes / I.stride, (size_t)I.n);
-    if (I.n_ram < I.top_k)
-        die("Tiers: ram_bytes = %zu holds %d record(s) of %zu bytes; at least top_k = %d are required (a step may consist of misses only)",
-            opt.ram_bytes, I.n_ram, I.stride, I.top_k);
+    if (I.n_ram < I.step_k)
+        die("Tiers: ram_bytes = %zu holds %d record(s) of %zu bytes; at least top_k * rows = %d are required (a step may consist of misses only)",
+            opt.ram_bytes, I.n_ram, I.stride, I.step_k);
     I.arena_bytes = (size_t)I.n_ram * I.stride;
     if (opt.ram_classes < 1 || opt.ram_classes > 8) die("Tiers: ram_classes = %d out of range [1, 8]", opt.ram_classes);
     if (opt.promote_jobs < 1 || opt.promote_jobs > 256) die("Tiers: promote_jobs = %d out of range [1, 256]", opt.promote_jobs);
@@ -1594,9 +1597,8 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     for (int s = I.n_ram - 1; s >= 0; s--) I.ram_free.push_back(s);
 
     // ---- staging buffers + requests (a step may need top_k requests while prefetch_inflight speculative ones are allocated)
-    if (opt.max_rows < 1 || opt.max_rows > 8) die("Tiers: max_rows = %d (1 .. 8)", opt.max_rows);
-    if (I.n_ram < I.top_k * opt.max_rows) die("Tiers: %d RAM records cannot hold the misses of %d rows", I.n_ram, opt.max_rows);
-    const int nreq = std::max(opt.load_inflight, I.top_k * opt.max_rows + opt.prefetch_inflight);
+    // and as many more for each further row: what is left beyond a step of only misses is what refill_vram may have in flight
+    const int nreq = std::max(opt.load_inflight, I.top_k + opt.prefetch_inflight) + (I.step_k - I.top_k);
     I.stage_one = I.stage_one_bytes();      // holds a raw record read from a shard (with its skew), a version-1 or a compact record
     I.stage_total = I.stage_one * (size_t)nreq;
     I.stage_mem = (u8*)VirtualAlloc(nullptr, I.stage_total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -2551,7 +2553,7 @@ int Tiers::promote_async(int prepare) {
     }
     if (issued) gpu::flush();                                                // submit the copies now (WDDM batches)
     // 3. prepare the next ones: the hottest RAM experts that pass the hysteresis against the coldest VRAM expert, while
-    //    a step of top_k misses still finds its RAM slots (spec_out + pf_fresh + promo_busy < n_ram - top_k)
+    //    a step of only misses still finds its RAM slots (spec_out + pf_fresh + promo_busy < n_ram - step_k)
     if (prepare > 0 && I.n_vram > 0) {
         int n_prep = 0;
         for (auto& j : I.promos) n_prep += j->state == PR_PREP;
@@ -2573,7 +2575,7 @@ int Tiers::promote_async(int prepare) {
                 if ((int)best.size() > prepare) best.pop_back();
             }
             for (const auto& b : best) {
-                if (I.spec_out + I.pf_fresh + I.promo_busy + 1 > I.n_ram - I.top_k) break;
+                if (I.spec_out + I.pf_fresh + I.promo_busy + 1 > I.n_ram - I.step_k) break;
                 Promo* j = I.promo_alloc();
                 if (!j) break;
                 j->p = I.ram_owner[(size_t)b.second];
@@ -2619,12 +2621,12 @@ int Tiers::refill_vram(int max_prepare) {
         if ((int)best.size() > want) best.pop_back();
     }
     int started = 0;
-    const int req_cap = (int)I.reqs.size() - I.top_k - I.opt.prefetch_inflight;     // a step of top_k misses always finds its requests
+    const int req_cap = (int)I.reqs.size() - I.step_k - I.opt.prefetch_inflight;    // a step of only misses always finds its requests
     for (const auto& b : best) {
         const int g = b.second;
         if (I.tier[(size_t)g] == RAM) {
             const int s = I.slot[(size_t)g];
-            if (I.spec_out + I.pf_fresh + I.promo_busy + 1 > I.n_ram - I.top_k) continue;
+            if (I.spec_out + I.pf_fresh + I.promo_busy + 1 > I.n_ram - I.step_k) continue;
             Promo* j = I.promo_alloc();
             if (!j) break;
             j->p = g; j->ps = s; j->v = j->vs = -1; j->fill = false;
@@ -2935,7 +2937,7 @@ u8* Tiers::borrow_ram(size_t bytes) {
     int first = I.n_ram - 1;                                  // slot by slot: they may have several sizes (TierOptions::ram_classes)
     while (first >= 0 && I.slot_end(I.n_ram - 1) - (size_t)(I.ram_ptr(first) - I.arena) < bytes) first--;
     const int k = I.n_ram - first;
-    if (bytes == 0 || first < 0 || k > I.n_ram / 2 || first < I.top_k + 2) return nullptr;
+    if (bytes == 0 || first < 0 || k > I.n_ram / 2 || first < I.step_k + 2) return nullptr;
     I.lent_g.clear();
     for (int s = first; s < I.n_ram; s++) {
         const i32 g = I.ram_owner[(size_t)s];

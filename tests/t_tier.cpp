@@ -1221,6 +1221,60 @@ static void test_fill_storm(Harness& H) {
                 hot.size(), hot_gpu_rows, rows, gpu_rows, bad_rows, started2, (unsigned long long)(s2.fill_cancelled - s1.fill_cancelled), started3));
 }
 
+// A step of several rows (TierOptions::max_rows) that consists of misses only, while refill_vram is at work: it must find a
+// read request and a RAM slot for each of them, whatever the refill took. The hottest experts are on the SSD (fills hold
+// requests), then in the RAM arena, which is hardly larger than the step (prepared promotions hold slots).
+static void test_rows_refill(Harness& H, int B) {
+    const ModelConfig& c = H.cfg;
+    const int K = c.top_k, NE = c.n_experts, L = c.latent, W = K * B;
+    if (!H.slab || !H.cpu->fast() || 4 * W > NE) { report("G3: a step of several rows during a refill", true, "(skipped)"); return; }
+    const int NS = 64, CH = 16;
+    gpu::ExpertSlab* slab = gpu::slab_create_dims(c.latent, c.exp_hidden, c.top_k, NS, nullptr, CH);
+    int started[2] = {}, bad = 0, misses = 0;
+    bool ok = true;
+    for (int ram = 0; ram < 2; ram++) {
+        TierOptions o;
+        o.max_rows = B;
+        o.ram_bytes = (size_t)(W + 4) * ((H.rec + 63) & ~(size_t)63);
+        o.vram_slots = NS;
+        o.n_moe = 1;
+        o.verbose = false;
+        Tiers T(H.ck, slab, *H.cpu, o);
+        T.load_initial();
+        T.shrink_vram(CH);
+        T.grow_vram(NS);
+        std::vector<u32> counts((size_t)T.n_managed(), 0);
+        int hot = 0;
+        for (int g = 0; g < T.n_managed() && hot < 12; g++)
+            if (T.tier_of(g) == (ram ? Tiers::RAM : Tiers::SSD)) { counts[(size_t)g] = 1000; hot++; }
+        T.add_counts(counts.data(), 1, false);
+        std::vector<int> ids;                                       // W distinct experts on the SSD that no fill is reading
+        for (int g = 0; g < T.n_managed() && (int)ids.size() < W; g++) if (T.tier_of(g) == Tiers::SSD && !counts[(size_t)g]) ids.push_back(g);
+        started[ram] = T.refill_vram(12);
+        std::vector<int> gs, gr;
+        T.begin_rows(0, ids.data(), K, B, gs, gr);
+        misses += T.pending_misses();
+        std::vector<f32> y((size_t)W * (size_t)L);
+        const f32* rin[8];
+        for (int b = 0; b < B; b++) rin[b] = H.rs[(size_t)(b % 3)].data();
+        T.start_rows(rin, B, y.data());
+        T.finish_rows(rin, B, y.data());
+        std::vector<u8> can(H.rec);
+        std::vector<f32> ref((size_t)L);
+        for (int i = 0; i < W; i++) {
+            H.read_canonical(ids[(size_t)i], can.data());
+            canon::eval_canonical(can.data(), L, c.exp_hidden, c.act_clamp, rin[i / K], ref.data());
+            bad += memcmp(ref.data(), y.data() + (size_t)i * (size_t)L, (size_t)L * sizeof(f32)) != 0;
+        }
+        ok &= gs.empty() && tables_ok(T);
+        T.promote_drain();
+        gpu::sync();
+    }
+    gpu::slab_free(slab);
+    report(strf("G3: a step of %d rows, all misses, during a refill", B).c_str(), ok && bad == 0 && misses == 2 * W && started[0] > 0 && started[1] > 0,
+           strf("(%d misses; %d fills from the SSD, then %d promotions from the RAM under way; %d of %d rows differ)", misses, started[0], started[1], bad, 2 * W));
+}
+
 // usage file version 2 (conversation counts) is written and read back; a version-1 file still loads
 static void test_usage_v2(Harness& H, const std::string& path) {
     const ModelConfig& c = H.cfg;
@@ -4184,7 +4238,7 @@ static void run_all(Harness& H, const std::string& tmp_dir, bool only_prefetch =
 
 int main(int argc, char** argv) {
     bool use_gpu = true, do_perf = true, do_corr = true, do_scan = false, do_adv = true, do_pf = true, x8_only = false, vac_only = false, promo_only = false;
-    bool c3_only = false, die_child = false, xf_only = false, xf_given = false;
+    bool c3_only = false, rows_only = false, die_child = false, xf_only = false, xf_given = false;
     std::string xf_arg;
     const char* env = getenv("NC_CKPT");
     std::string dir = env && *env ? env : "<NC_CKPT not set>";
@@ -4200,6 +4254,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--vac-only")) { vac_only = true; do_corr = do_perf = do_perf_in_A = do_adv = do_pf = false; }
         else if (!strcmp(argv[i], "--promo-only")) { promo_only = true; do_corr = do_perf = do_perf_in_A = do_pf = false; }
         else if (!strcmp(argv[i], "--c3-only")) { c3_only = true; do_corr = do_perf = do_perf_in_A = do_adv = do_pf = false; }
+        else if (!strcmp(argv[i], "--rows-only")) { rows_only = true; do_corr = do_perf = do_perf_in_A = do_adv = do_pf = false; }
         else if (!strcmp(argv[i], "--lock-die-child")) die_child = true;      // the child of test D4
         else if (!strcmp(argv[i], "--xf-only")) { xf_only = true; do_corr = do_perf = do_perf_in_A = do_adv = do_pf = false; }
         else if (!strcmp(argv[i], "--xf") && i + 1 < argc) { xf_arg = argv[++i]; xf_given = true; }       // a file, or "off"
@@ -4277,6 +4332,7 @@ int main(int argc, char** argv) {
         test_conv_counts(H, exe_dir() + "/c3_rev_t_tier_usage_u2.bin");
         if (use_gpu) test_grow(H);
         if (use_gpu) test_fill_storm(H);
+        if (use_gpu) for (int B : {1, 2, 4}) test_rows_refill(H, B);
         test_provider(H, S, true);
         test_provider(H, S, false);
         test_provider(H, S, true, true);
@@ -4286,6 +4342,7 @@ int main(int argc, char** argv) {
         DeleteFileW(widen(usage).c_str());
         printf("reference: %llu experts read and evaluated by the scalar reference\n", (unsigned long long)H.ref_reads);
     }
+    if (rows_only && use_gpu) for (int B : {1, 2, 4}) test_rows_refill(H, B);
     if (vac_only) { test_vacate(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
     if (c3_only) {
         test_lock_shrink(H);
@@ -4296,6 +4353,7 @@ int main(int argc, char** argv) {
         test_conv_counts(H, exe_dir() + "/c3_rev_t_tier_usage_u2.bin");
         if (use_gpu) test_grow(H);
         if (use_gpu) test_fill_storm(H);
+        if (use_gpu) for (int B : {1, 2, 4}) test_rows_refill(H, B);
     }
     if (xf_only && !do_perf) s1::test_expfile(H);
     if (do_pf) {
