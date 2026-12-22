@@ -11,6 +11,7 @@
 // NaN logits never win and never survive a filter. One max pass over the vocabulary, one filter pass, then all work
 // is on the survivors only.
 #pragma once
+#include <utility>
 #include <vector>
 
 #include "../common/base.h"
@@ -23,6 +24,20 @@ struct SamplerParams {
     int top_k = 0;           // 0 disables
     f32 top_p = 1.0f;        // 1 disables
     u64 seed = 0;
+};
+
+// Opt-in logit adjustments of the server (presence / frequency penalties, logit_bias). Applied by Sampler::adjust to a
+// COPY of the raw logits before the chain above: l_i += bias_i - presence * [c_i > 0] - frequency * c_i, where c_i is the
+// number of times id i was generated in this request. A bias of -100 or less bans the token (-inf). With neutral values
+// (active() false) nothing is applied and the caller keeps the unadjusted 1.1.0 path (GPU candidates allowed).
+struct LogitAdjust {
+    float presence = 0, frequency = 0;
+    std::vector<std::pair<int, float>> bias;      // (token id, bias); ids outside [0, n) are ignored by adjust()
+    bool active() const {
+        if (presence != 0.0f || frequency != 0.0f) return true;
+        for (const auto& b : bias) if (b.second != 0.0f) return true;
+        return false;
+    }
 };
 
 struct Rng {                 // xoshiro256** seeded through splitmix64
@@ -53,6 +68,9 @@ class Sampler {
     static int pick(const std::vector<int>& ids, const std::vector<double>& probs, double u);
 
     static int argmax(const f32* logits, int n);      // lowest id among equal maxima; NaN never wins; -1 if all NaN
+
+    // LogitAdjust (see above) on row[0, n) in place. counts: [n] or empty (no penalties). Does not draw.
+    void adjust(f32* row, int n, const LogitAdjust& a, const std::vector<int>& counts) const;
 
     // ---- sampling from GPU candidates (gpu::logits_cand in src/gpu/small.h, Engine::step_cands).
     // cand_delta: the delta (<= 0) to pass to gpu::logits_cand so that its candidates contain every token filter() can

@@ -13,6 +13,9 @@ if (-not ($dlls | Where-Object { $_.Name -like 'nvrtc64_*' }) -or -not ($dlls | 
 $dist = Join-Path $env:NC_ROOT 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item -LiteralPath $exe $dist -Force
+# the tool sandbox: nc.exe starts scripts and local MCP servers only through it, and refuses to run them without it
+$sbx = Join-Path $env:NC_ROOT 'build\nc-sandbox.exe'
+if (Test-Path -LiteralPath $sbx) { Copy-Item -LiteralPath $sbx $dist -Force } else { Write-Warning 'build\nc-sandbox.exe not found: the program tools and local MCP servers will be refused' }
 # the DLLs go next to both copies of nc.exe: dist\nc.exe runs anywhere, build\nc.exe runs without NC_NVRTC
 foreach ($d in $dist, (Split-Path $exe)) { foreach ($f in $dlls) { Copy-Item -LiteralPath $f.FullName $d -Force } }
 Get-ChildItem $dist | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Format-Table -AutoSize

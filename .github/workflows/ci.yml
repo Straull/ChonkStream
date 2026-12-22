@@ -1,0 +1,209 @@
+# Pull-request and main-branch checks of ChonkStream that need neither model weights nor a GPU.
+#
+#   - builds nc.exe, xf_expfile2.exe and the CPU-only test programs with the toolchain of the release workflow
+#     (same llvm-mingw archive, same SHA-256 verification, same build.ps1, same x86-64-v3 target)
+#   - runs the tests that touch neither the GPU nor the model files
+#   - runs the numpy reference (ref/ncref.py --selftest) and the tiny synthetic checkpoint (ref/make_tiny.py)
+#   - runs the chat-page relay against the mock engine (tests/test_relay.py)
+#   - checks that every PowerShell script parses and every Python file compiles
+#   - checks that every option printed by "nc help" is described in docs/USAGE.md
+#
+# Safety: GitHub-hosted runners only (never a self-hosted machine, so a pull request from a fork never runs on a
+# private PC), the plain pull_request event (fork pull requests get a read-only token and no secrets), read-only
+# permissions, no secret used anywhere. The GPU tests and the reference-hash runs on the real model stay manual
+# (see CONTRIBUTING.md).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-checks:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      LLVM_MINGW_TAG: '20261215'
+      LLVM_MINGW_NAME: 'llvm-mingw-20261215-ucrt-x86_64'
+      LLVM_MINGW_SHA256: '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797'
+      NC_TC: 'C:\nc-tc'
+      NC_MARCH: 'x86-64-v3'
+      NUMPY_VERSION: '2.2.6'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install numpy (the only Python dependency of the reference)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check "numpy==$env:NUMPY_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "pip install numpy failed ($LASTEXITCODE)" }
+
+      - name: Download and verify llvm-mingw toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force $env:NC_TC | Out-Null
+          $zip = Join-Path $env:NC_TC "$env:LLVM_MINGW_NAME.zip"
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_TAG/$env:LLVM_MINGW_NAME.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:LLVM_MINGW_SHA256) {
+            throw "SHA-256 mismatch for $env:LLVM_MINGW_NAME.zip: expected $env:LLVM_MINGW_SHA256, got $got"
+          }
+          tar -xf $zip -C $env:NC_TC
+          Rename-Item (Join-Path $env:NC_TC $env:LLVM_MINGW_NAME) 'llvm-mingw'
+          Remove-Item $zip -Force
+          & (Join-Path $env:NC_TC 'llvm-mingw\bin\clang++.exe') --version
+
+      - name: Check that every PowerShell script parses
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bad = 0
+          foreach ($f in Get-ChildItem -Recurse -File -Include '*.ps1' | Where-Object { $_.FullName -notmatch '\\(build|\.git)\\' }) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) {
+              $bad++
+              foreach ($e in $errors) { Write-Host "$($f.FullName):$($e.Extent.StartLineNumber): $($e.Message)" }
+            }
+          }
+          if ($bad) { throw "$bad PowerShell script(s) do not parse" }
+          Write-Host 'every PowerShell script parses'
+
+      - name: Compile every Python file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -Recurse -File -Filter '*.py' | Where-Object { $_.FullName -notmatch '\\(build|\.git)\\' } | ForEach-Object { $_.FullName })
+          # compile() only: nothing is written next to the sources
+          python -I -c "import sys`nfor f in sys.argv[1:]: compile(open(f, 'rb').read(), f, 'exec')`nprint('compiled', len(sys.argv) - 1, 'Python files')" @files
+          if ($LASTEXITCODE -ne 0) { throw "a Python file does not compile ($LASTEXITCODE)" }
+
+      - name: Build nc.exe, xf_expfile2.exe and the CPU-only tests (x86-64-v3 dynamic dispatch)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targets = @('nc', 'xf_expfile2', 't_cpucheck', 't_tok', 't_npzw', 't_server', 't_vision', 't_workspace', 't_load', 't_placement', 't_avx2', 't_compact')
+          & .\build.ps1 @targets -Jobs 4
+
+      - name: Run the tests that need neither a GPU nor the model
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scratch = Join-Path $env:RUNNER_TEMP 'nc-check'
+          New-Item -ItemType Directory -Force $scratch | Out-Null
+
+          $env:NC_CPUCHECK_TEST = 'report'
+          & build\t_cpucheck.exe
+          if ($LASTEXITCODE -ne 0) { throw "t_cpucheck failed ($LASTEXITCODE)" }
+          # a simulated processor without AVX2 must stop at the check: its fatal line only, exit 1
+          $env:NC_CPUCHECK_TEST = 'lack:avx2'
+          $ErrorActionPreference = 'Continue'
+          $out = (& build\t_cpucheck.exe 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          $env:NC_CPUCHECK_TEST = $null
+          if ($code -ne 1 -or $out -notmatch 'fatal:' -or $out -match 'static initialiser') { throw "t_cpucheck lack:avx2: expected exit 1 and the fatal line only, got exit $code`n$out" }
+
+          # the optional part 6 of t_load reads the tiny checkpoint of ref/make_tiny.py at $NC_ROOT\build\tl_reftiny
+          $env:NC_ROOT = $PWD.Path
+          python -I ref\make_tiny.py build\tl_reftiny
+          if ($LASTEXITCODE -ne 0) { throw "make_tiny.py failed ($LASTEXITCODE)" }
+
+          # the CPU part of "build.ps1 check", with the same arguments, plus t_placement
+          $list = @(@('t_tok'), @('t_npzw', $scratch), @('t_server'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_placement'), @('t_avx2'), @('t_compact', '--no-real'))
+          $failed = @()
+          foreach ($c in $list) {
+            $exe = Join-Path $PWD "build\$($c[0]).exe"
+            $a = @($c | Select-Object -Skip 1)
+            Write-Host "=== $($c -join ' ')"
+            Push-Location $scratch
+            try { & $exe @a; $code = $LASTEXITCODE } finally { Pop-Location }
+            if ($c[0] -eq 't_npzw' -and $code -eq 0) { python -I tests\t_npzw.py $scratch; $code = $LASTEXITCODE }
+            if ($code -ne 0) { $failed += "$($c -join ' ') ($code)" }
+          }
+
+          # xf_expfile2 selftest needs no model folder (encoder probe and size-class programme only)
+          & build\xf_expfile2.exe selftest
+          if ($LASTEXITCODE -ne 0) { $failed += "xf_expfile2 selftest ($LASTEXITCODE)" }
+
+          if ($failed.Count) { throw "failed: $($failed -join ', ')" }
+          Write-Host 'every CPU-only test passed'
+
+      - name: Reference model selftest and tiny synthetic checkpoint
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I ref\ncref.py --selftest
+          if ($LASTEXITCODE -ne 0) { throw "ncref.py --selftest failed ($LASTEXITCODE)" }
+          $tiny = Join-Path $env:RUNNER_TEMP 'nc-tiny'
+          python -I ref\make_tiny.py $tiny --seed 1
+          if ($LASTEXITCODE -ne 0) { throw "make_tiny.py failed ($LASTEXITCODE)" }
+          $dump = Join-Path $env:RUNNER_TEMP 'nc-tiny-dump.npz'
+          python -I ref\ncref.py $tiny --ids 1,17,300,42 --gen 4 --mtp 2 --out $dump --quiet
+          if ($LASTEXITCODE -ne 0) { throw "ncref.py on the tiny checkpoint failed ($LASTEXITCODE)" }
+          python -I -c "import numpy as np, sys; d = np.load(sys.argv[1]); g = d['gen_ids']; assert g.shape == (4,), g.shape; assert np.isfinite(d['logits']).all(); print('tiny checkpoint: generated', g.tolist())" $dump
+          if ($LASTEXITCODE -ne 0) { throw "tiny checkpoint dump check failed ($LASTEXITCODE)" }
+
+      - name: Chat-page relay against the mock engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pagePort = 8090; $enginePort = 8091
+          $journal = Join-Path $env:RUNNER_TEMP 'relay-journal.jsonl'
+          $mock = Start-Process python -ArgumentList @('-I', 'tests\mock_engine.py', '--port', "$enginePort", '--journal', "`"$journal`"") -PassThru -NoNewWindow
+          $relay = Start-Process python -ArgumentList @('-I', 'web\relay.py', '--port', "$pagePort", '--engine-port', "$enginePort") -PassThru -NoNewWindow
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            foreach ($port in $enginePort, $pagePort) {
+              while ($true) {
+                $tcp = New-Object System.Net.Sockets.TcpClient
+                try { $tcp.Connect('127.0.0.1', $port); break } catch { } finally { $tcp.Dispose() }
+                if ((Get-Date) -gt $deadline) { throw "nothing listens on port $port after 30 s" }
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            python -I tests\test_relay.py --port $pagePort --journal $journal
+            if ($LASTEXITCODE -ne 0) { throw "test_relay.py failed ($LASTEXITCODE)" }
+          } finally {
+            foreach ($p in $relay, $mock) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+          }
+
+      - name: Every option of "nc help" is described in docs/USAGE.md
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $help = (& build\nc.exe help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "nc help failed ($LASTEXITCODE)" }
+          $opts = @([regex]::Matches($help, '(?<![A-Za-z0-9-])--[a-z0-9][a-z0-9-]*') | ForEach-Object Value | Sort-Object -Unique)
+          if ($opts.Count -lt 20) { throw "only $($opts.Count) options found in the help text: the extraction is broken" }
+          $usage = Get-Content -Raw docs\USAGE.md
+          # options that were undocumented when this check was introduced: the list may only shrink
+          $known = @(Get-Content .github\undocumented-options.txt | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+          $missing = @($opts | Where-Object { $usage -notmatch ([regex]::Escape($_) + '(?![a-z0-9-])') })
+          $new = @($missing | Where-Object { $known -notcontains $_ })
+          $done = @($known | Where-Object { $missing -notcontains $_ })
+          Write-Host "$($opts.Count) options in the help text, $($missing.Count) not in docs/USAGE.md ($($known.Count) listed as known gaps)"
+          if ($done.Count) { Write-Host "::notice::now documented or gone, remove from .github/undocumented-options.txt: $($done -join ' ')" }
+          if ($new.Count) { throw "options printed by 'nc help' but not described in docs/USAGE.md: $($new -join ' ')" }

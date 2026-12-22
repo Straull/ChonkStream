@@ -19,8 +19,8 @@ What it does:
                                When the browser goes away (Stop button, tab closed) the connection to the engine
                                is closed at once, which cancels the generation. Bodies are passed on byte for byte:
                                extra fields of the engine (e.g. the "engine" statistics) reach the page as sent.
-It listens on 127.0.0.1 only, refuses requests whose Host header is not local (as the engine does), adds no CORS
-header, and never writes a file. --quit-on-stdin: stops on "quit" or the end of standard input (used by start.ps1).
+It listens on 127.0.0.1 only, refuses requests whose Host header is not local or that come from a page of another origin
+(as the engine does), adds no CORS header, and never writes a file. --quit-on-stdin: stops on "quit" or the end of standard input (used by start.ps1).
 """
 import argparse
 import http.client
@@ -36,12 +36,12 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
-       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+CSP = ("default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; style-src-attr 'unsafe-inline'; "
+       "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 # response headers of the engine that are passed on to the browser
 PASS_HEADERS = ("content-type", "cache-control", "retry-after", "www-authenticate", "allow", "x-accel-buffering")
 # request headers of the browser that are passed on to the engine
-FWD_HEADERS = ("content-type", "authorization", "accept")
+FWD_HEADERS = ("content-type", "authorization", "accept", "x-nc-token")
 
 
 def process_alive(pid):
@@ -104,6 +104,27 @@ def host_is_local(h):
     return host in ("localhost", "127.0.0.1", "[::1]")
 
 
+def foreign_origin(headers):
+    """True for a request of a web page of another origin (as guard.cpp of the engine, which sees only this relay)."""
+    host = headers.get("Host") or ""
+    for o in headers.get_all("Origin") or []:
+        if o.lower() not in ("http://" + host.lower(), "https://" + host.lower()):
+            return True
+    return any(s.lower() not in ("same-origin", "none") for s in headers.get_all("Sec-Fetch-Site") or [])
+
+
+def engine_token(port):
+    """The token of the /api/ routes, new at each start of the engine: it is in the page the engine itself serves."""
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        c.request("GET", "/")
+        m = re.search(rb'<meta name="nc-token" content="([0-9a-f]+)">', c.getresponse().read(8 << 20))
+        c.close()
+        return m.group(1) if m else b""
+    except (OSError, http.client.HTTPException):
+        return b""
+
+
 class Relay(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False      # Windows: SO_REUSEADDR would let two servers share the port
@@ -150,14 +171,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not host_is_local(self.headers.get("Host")):
             return self._error(403, "the Host header must name this machine (localhost)", None, "permission_error")
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html") and self.command in ("GET", "HEAD"):
+        is_page = path in ("/", "/index.html") and self.command in ("GET", "HEAD")
+        if foreign_origin(self.headers) and not (is_page and not self.headers.get("Origin") and
+                                                 self.headers.get("Sec-Fetch-Mode") == "navigate" and self.headers.get("Sec-Fetch-Dest") == "document"):
+            return self._error(403, "requests from a web page of another origin are refused", "foreign_origin", "permission_error")
+        if is_page:
             try:
                 with open(self.opts.page, "rb") as f:
                     page = f.read()
             except OSError as e:
                 return self._error(500, "cannot read the chat page %s: %s" % (self.opts.page, e.strerror), "no_page")
+            nonce = os.urandom(16).hex()
+            page = page.replace(b"__NC_NONCE__", nonce.encode()).replace(b"__NC_TOKEN__", engine_token(self.opts.engine_port))
             return self._send(200, "text/html; charset=utf-8", page,
-                              [("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"),
+                              [("Content-Security-Policy", CSP % (nonce, nonce)), ("X-Content-Type-Options", "nosniff"),
                                ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")])
         self._forward(path)
 

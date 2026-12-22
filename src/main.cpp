@@ -1,4 +1,4 @@
-// main.cpp — the `nc` command line of ChonkStream: run (chat / one prompt), serve (local server), score, bench, check
+// main.cpp â€” the `nc` command line of ChonkStream: run (chat / one prompt), serve (local server), score, bench, check
 // (validation against ref/ncref.py), usage, tokens, logits, help.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -13,6 +13,8 @@
 #include <set>
 #include <thread>
 
+#include "common/config.h"
+#include "common/opsrt.h"
 #include "gpu/linear.h"
 #include "load/json.h"
 #include "model/check.h"
@@ -24,10 +26,16 @@
 #include "model/sampler.h"
 #include "model/session.h"
 #include "server/api.h"
+#include "server/guard.h"
+#include "server/hooks.h"
+#include "server/reqlog.h"
+#include "server/sessions.h"
 #include "tok/chat.h"
+#include "common/version.h"
 #include "cpu/cpuexp.h"
 #include "tier/tier.h"
 #include "tier/tprov.h"
+#include "tier/vmode.h"
 #include "vision/vision.h"
 
 using namespace nc;
@@ -58,10 +66,25 @@ static const char* const USAGE =
     "            projects, conversations and attached files on disk under --workspace-dir (default data\\workspace);\n"
     "            GET /health: state and engine statistics. Tier options as for run. --queue: requests that may wait\n"
     "            behind the running one. A non-loopback --host needs --allow-remote.\n"
+    "            --allow-host NAME[,NAME] (more names accepted in the address of the server; default: localhost and, with\n"
+    "            --allow-remote, IP addresses). The /api/ routes need the header X-NC-Token: the page has it, scripts of\n"
+    "            this Windows account find it in data\\run\\server-PORT.json while the server runs\n"
     "            --page FILE: serve FILE at GET / instead of the built-in chat page (for example web\\chat.html; read once\n"
-    "            at start, at most 4 MB, UTF-8; same headers and content security policy as the built-in page)\n"
+    "            at start, at most 4 MB, UTF-8; same headers and content security policy as the built-in page, so its\n"
+    "            <script> and <style> tags need nonce=\"__NC_NONCE__\")\n"
     "            --quit-on-stdin: a line \"quit\" or the end of stdin stops the server cleanly (the usage file is saved): the\n"
     "            way scripts stop it\n"
+    "            --sessions-gb N (disk quota of the named snapshots in data\\sessions, default 64)\n"
+    "            --prompt-cache-gb N (on-disk prompt cache in data\\prompt-cache; default 0 = off)  --prompt-cache-min T (the\n"
+    "                          shortest prompt, in tokens, whose state is cached; default 4096)\n"
+    "            --request-log FILE|off (one JSON line per request, default data\\logs\\requests.jsonl; off = none)\n"
+    "            --log-content (the request log also keeps the messages and answers; default: sizes and timings only)\n"
+    "            --tools on|off (the server's tools; default on, every tool still needs to be enabled in data\\tools.json)\n"
+    "            --mcp on|off (connect to the MCP servers of data\\mcp.json; default off)\n"
+    "            --game-mode off|auto (auto: while a full-screen game runs, the expert slab in VRAM shrinks to --game-vram-gb\n"
+    "                          and grows back 30 s after it ends; same tokens, slower; default off)  --game-vram-gb N (default 2)\n"
+    "            POST /api/admin/vram {\"mode\":\"reduced\",\"vram_gb\":N} (or mode normal / freed) switches it by hand\n"
+    "            (test: nc run --vram-test \"N:MODE[:GB],...\" switches after generated token N; MODE normal|reduced|freed|regrow)\n"
     "  nc score  --ids-file FILE --out S.npz --kv fp32|fp8 --iq fp32|fp8 [--full-pos FILE] [--topk K (64)]\n"
     "            teacher-forced scoring written as an NPZ archive: row i = after ids[i], target ids[i+1]; float64 summaries\n"
     "            (logprob_target, entropy, logsumexp, min_logprob), top-K ids and logits, fp32 full rows (full_logits) at\n"
@@ -104,6 +127,12 @@ static const char* const USAGE =
     "            a usage file (version 2: uses and conversation counts; read first if it exists)\n"
     "  nc tokens --prompt TEXT [--system TEXT] [--effort E] [--out ids.txt]     prints the prompt's token ids\n"
     "  nc logits --ids-file FILE --out FILE [--from N]   teacher-forced logits of rows >= N as raw f32 [rows][vocab]\n"
+    "  nc config [show] [serve|run|bench] [--config FILE|off] [--profile NAME]\n"
+    "            prints every option the command line and the configuration file set for that command (default serve),\n"
+    "            with where each value comes from (cli, profile:NAME, file), then the data folders\n"
+    "  nc mcp    [--url URL (http://127.0.0.1:8080)] [--api-key K | env NC_API_KEY] [--allow-dir \"A;B\" (the current folder)]\n"
+    "            an MCP server on stdin / stdout that forwards to a running nc serve\n"
+    "  nc version, nc --version   prints the version and the build's commit\n"
     "  nc help   this text\n"
     "common:     --ckpt DIR (default %NC_CKPT%)  --params FILE (when DIR has no params.json)\n"
     "            --provider tier|direct   tier (default for run / bench / serve / logits / score): experts tiered over VRAM /\n"
@@ -229,11 +258,19 @@ static const char* const USAGE =
     "                          exact blended with the prompt's flat counts by --ingest-heat-alpha X in [0, 1], default 0.75; the\n"
     "                          generated tokens do not depend on it; default legacy)  --heat-snapshot FILE (diagnostic: the placement\n"
     "                          and heat before the refill of every pass, overwritten each time)\n"
+    "            configuration: --config FILE|off (default nc.toml in the root folder: the folder of nc.exe, or its parent\n"
+    "                          when that folder is named build; read when it exists; off = none)  --profile NAME (a [profile.NAME]\n"
+    "                          of the file; default: its default-profile, if any). The file sets options by their long names\n"
+    "                          without -- (ram-gb = 17), at the top level, in [serve] [run] [bench] or in a profile; the command\n"
+    "                          line wins. Unknown keys are errors. See nc config.\n"
+    "            --data-dir DIR (the data folder: workspace, sessions, prompt-cache, tools, retrieval, logs, tools.json,\n"
+    "                          mcp.json; default data in the root folder; --workspace-dir still sets the workspace)\n"
     "defaults:   --effort high, --max-tokens 512, --temp 1.0, --top-p 1.0, --min-p 0.005, --top-k 0 (off), --tokens 128\n";
 
 // ------------------------------------------------------------------------------------------------ arguments
 struct Args {
     std::string cmd;
+    bool serving = false;            // open_session for nc serve (cmd is then "run": serve uses the run defaults)
     std::map<std::string, std::string> kv;
     bool has(const char* k) const { return kv.count(k) != 0; }
     std::string str(const char* k, const std::string& def = "") const { auto it = kv.find(k); return it == kv.end() ? def : it->second; }
@@ -272,25 +309,34 @@ static Args parse_args() {
                                                  "rebalance-starved", "starved-loads", "sched", "fuse", "fuse-db", "gpu-sample",
                                                  "rank-sum", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
                                                  "json", "force-ids", "save-session", "load-session", "save-at", "session-verify",
-                                                 "port", "host", "api-key", "queue", "model-name", "full-pos", "topk",
+                                                 "port", "host", "allow-host", "api-key", "queue", "model-name", "full-pos", "topk",
                                                  "expfile", "expfile-vram", "expfile-spot", "miss-split", "expfile2", "expfile2-spot",
                                                  "ingest", "ingest-min", "ingest-segment", "ingest-seg-max", "gemm-order", "ingest-sets",
                                                  "ingest-source", "ingest-threads", "ingest-io", "ingest-keep-gb",
                                                  "thread-placement", "page", "early-flush", "gap-probe", "head2", "draft-head", "draft-fault", "ffn1", "configs", "order", "convs",
                                                  "bell", "bell-limit-us", "bell-sleep-ns", "bell-fault", "miss-delay-ms", "bell-submit", "bell-blocks",
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
-                                                 "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir"};
+                                                 "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
+                                                 // 1.2 (every lane; options of features absent from a build are accepted and unused)
+                                                 "data-dir", "sessions-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
+                                                 "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
+                                                 "vram-test"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
-                                                "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify"};
+                                                "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
+                                                "version", "log-content"};
     int argc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);       // wide argv -> UTF-8
     if (!wargv) die("CommandLineToArgvW failed");
     Args a;
+    std::string positional;              // the words after a hook command (hooks::commands(), e.g. nc config show)
     for (int i = 1; i < argc; i++) {
         std::string s = narrow(wargv[i]);
         if (i == 1 && s.rfind("--", 0) != 0) { a.cmd = s; continue; }
-        if (s.rfind("--", 0) != 0) die("unexpected argument \"%s\"\n%s", s.c_str(), USAGE);
+        if (s.rfind("--", 0) != 0) {
+            if (!a.cmd.empty() && hooks::commands().count(a.cmd)) { positional += (positional.empty() ? "" : "\n") + s; continue; }
+            die("unexpected argument \"%s\"\n%s", s.c_str(), USAGE);
+        }
         std::string k = s.substr(2);
         if (flags.count(k)) { a.kv[k] = "1"; continue; }
         if (!valued.count(k)) die("unknown option --%s\n%s", k.c_str(), USAGE);
@@ -298,6 +344,17 @@ static Args parse_args() {
         a.kv[k] = narrow(wargv[++i]);
     }
     LocalFree(wargv);
+    // nc.toml (src/common/config.h): the file's options for the keys the command line did not give. Not read for help,
+    // so that a broken file never hides the help text.
+    if (!(a.cmd.empty() || a.cmd == "help" || a.has("help") || a.has("version"))) {
+        const std::string e = config::apply(a.cmd, a.kv, config::Options{valued, flags});
+        if (!e.empty()) die("%s", e.c_str());
+    }
+    if (!positional.empty()) a.kv["_args"] = positional;
+    // --data-dir moves the workspace with it (contract 0.6); --workspace-dir still wins
+    if (a.has("data-dir") && !a.has("workspace-dir")) a.kv["workspace-dir"] = a.str("data-dir") + "\\workspace";
+    if (a.has("game-mode") && a.str("game-mode") != "off" && a.str("game-mode") != "auto") die("--game-mode must be off or auto");
+    if (a.has("game-vram-gb") && !(a.num("game-vram-gb", 0) >= 0)) die("--game-vram-gb must be a number of GB >= 0");
     return a;
 }
 
@@ -327,7 +384,7 @@ static std::vector<int> parse_ids(const std::string& s, int vocab) {
 }
 
 // Default of --lookahead (the P of the routing lookahead, 0 = off) for run / bench with the tier provider. Measured
-// (docs/DESIGN.md §2 "Routing lookahead"): P = 4..10 gives +3 % generated tokens/s, P >= 16 gives nothing (the
+// (docs/DESIGN.md Â§2 "Routing lookahead"): P = 4..10 gives +3 % generated tokens/s, P >= 16 gives nothing (the
 // low-ranked predictions are mostly wrong and their reads get in the way of the real misses). Second series: +4.3 % at 2249 +
 // 3624 experts in VRAM + RAM, +2.9 % at 2249 + 4145, +1.4 % at 2249 + 5461, with the gate below.
 static const int kDefaultLookahead = 6;
@@ -348,7 +405,7 @@ static const char* const kDefaultKv = "fp8";
 // compositor, which shares this GPU, without room (a display driver timeout, LiveKernelEvent 141, was seen): 1024 since.
 static const double kDefaultVramReserveMb = 1024.0;
 // 12-bit lossless packing of the BF16 matrices for run / bench (every weight verified bit-identical at load, -1.3..-1.4
-// ms per token of floor, 1.43 GB of dense VRAM freed = +427 expert slots, +0.7 s start-up: docs/DESIGN.md §3 "12-bit
+// ms per token of floor, 1.43 GB of dense VRAM freed = +427 expert slots, +0.7 s start-up: docs/DESIGN.md Â§3 "12-bit
 // packing"). check / logits keep plain BF16 unless asked (exception rows sum in another
 // fp32 order: see DESIGN.md).
 static const bool kDefaultPack12 = true;
@@ -555,6 +612,7 @@ static std::string exe_dir() {
 static const u64 kKernelCacheMaxBytes = 512ull << 20;
 static std::string g_kcache_opt = "auto";      // what was asked (run.json)
 static void configure_kernel_cache(const Args& a) {
+    if (a.cmd == "serve") opsrt::start_serve();                  // GPU status, keep-awake, sleep / resume, device loss
     std::string v = a.str("kernel-cache");
     if (v.empty()) { const char* e = getenv("NC_KERNEL_CACHE"); if (e && *e) v = e; }
     if (v.empty()) v = "auto";
@@ -730,6 +788,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
     }
     gpu::init();                     // what Engine's constructor does first; here so that the kernel cache is reported before the load
     if (eo.verbose) fprintf(stderr, "kernel cache: %s\n", gpu::kernel_cache_desc().c_str());
+    hooks::set_load("checkpoint", -1);    // the dense weights are read and uploaded, the expert slab allocated
     s.eng.reset(new Engine(s.ck, eo));
     eo.vram_slots = s.eng->slab_slots();
     if (a.has("route-log")) {       // binary trace of the routing: per MoE block evaluation, int32 block then top_k int32 expert ids
@@ -839,8 +898,10 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
                     n_exp, (double)rec / 1e6, eo.vram_slots, (double)eo.vram_slots * (double)rec / 1e9, (double)to.ram_bytes / gib,
                     to.ram_bytes / rec, (double)ms.ullAvailPhys / gib,
                     n_exp - (size_t)eo.vram_slots - std::min(n_exp - (size_t)eo.vram_slots, to.ram_bytes / rec));
+        hooks::set_load("experts", -1);   // the VRAM slab and the RAM arena are filled
         s.tiers.reset(new Tiers(s.ck, s.eng->slab(), *s.cpu, to));
         s.tiers->load_initial();
+        hooks::set_load("tiers", -1);
         if (eo.lookahead > 0 && !a.has("lookahead") && (size_t)s.tiers->n_vram_slots() + (size_t)s.tiers->n_ram_slots() >= n_exp) {
             s.eng->set_lookahead(false);       // every expert is resident: nothing to prefetch, so do not pay for the prediction
             if (eo.verbose) fprintf(stderr, "lookahead: off (no expert on the SSD)\n");
@@ -900,8 +961,17 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         s.tpo = tpo;
         s.la_min = la_min;
         s.slab_start = s.eng->slab_slots();
+        // game mode (src/tier/vmode.h): the server's engine thread calls the slot between jobs
+        if (a.serving && s.eng->slab()) {
+            hooks::vram_ctl() = [sp](const std::string& mode, double gb) { return vmode::set_vram_mode(*sp->eng, sp->tiers.get(), mode, gb); };
+            vmode::attach(*s.eng, s.tiers.get(), a.str("game-mode", "off") == "auto", a.num("game-vram-gb", 2.0));
+        }
+        hooks::set_load("kernels", -1);
         return;
     }
+    if (a.serving && a.str("game-mode", "off") == "auto")
+        fprintf(stderr, "warning: --game-mode auto needs the tier provider (--provider tier); game mode is off\n");
+    hooks::set_load("kernels", -1);
     s.eo = eo;
     s.slab_start = s.eng->slab_slots();
     s.dopt.cache_records = a.integer("cache", 320);
@@ -1463,6 +1533,7 @@ struct RunInfo {
     std::string measurement = "free";
 };
 
+static std::string build_json_of(const Args& a, Session& s);      // the "build" object (A1), defined below
 static std::string run_json(const Args& a, Session& s, const GenStats& g, const GenCtl& C, const RunInfo& r) {
     const EngineOptions& eo = s.eng->options();
     const bool tier = s.tiers != nullptr;
@@ -1538,6 +1609,7 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     JObj o;
     o.str("schema", "nc-run/1");
     o.str("command", r.command);
+    o.raw("build", build_json_of(a, s));
     o.raw("config", cf.done());
     o.u64v("seed", r.sp.seed);
     o.str("reasoning", r.effort);
@@ -1754,6 +1826,31 @@ static u64 checkpoint_identity(const Checkpoint& ck) {        // session_identit
     return g_ident;
 }
 
+// The kernel-source hash of the GPU layer (16 hex), when the build has one.
+static std::string kernel_hash_text() {
+#ifdef NC_HAVE_KERNEL_HASH
+    return strf("%016llx", (unsigned long long)gpu::kernel_source_hash());
+#else
+    return "unknown";
+#endif
+}
+static BuildIdentity build_identity_of(Session& s) {
+    BuildIdentity b;
+    b.kv = s.eng && !s.eng->options().kv_fp8 ? "fp32" : "fp8";
+    b.checkpoint_id = strf("%016llx", (unsigned long long)checkpoint_identity(s.ck));
+    b.kernel_hash = kernel_hash_text();
+    return b;
+}
+static std::string build_json_of(const Args&, Session& s) { return build_json(build_identity_of(s)); }
+// FILE.json next to a saved session: {"build":{...}} (A1). A failure is reported, never fatal: the session is saved.
+static void write_session_sidecar(const std::string& path, const std::string& build) {
+    const std::string side = path + ".json", text = "{\"build\":" + build + "}\n";
+    FILE* f = _wfopen(widen_path(side).c_str(), L"wb");
+    bool ok = f && fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f && fclose(f) != 0) ok = false;
+    if (!ok) fprintf(stderr, "warning: cannot write the session sidecar %s\n", side.c_str());
+}
+
 // SessionMeta::extra of the command line: the chat and sampler settings (adopted by a load unless given again) and
 // what the pending token is.
 static std::string session_extra(const std::string& effort, const std::string& system, const SamplerParams& sp, const ConvState& cs) {
@@ -1805,7 +1902,9 @@ static bool session_save_conv(Session& s, const std::string& path, const ConvSta
     m.has_rng = true;
     for (int i = 0; i < 4; i++) m.rng[i] = smp.rng().s[i];
     m.extra.assign(extra.begin(), extra.end());
-    return session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), err, {}, st);
+    const bool ok = session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), err, {}, st);
+    if (ok) write_session_sidecar(path, build_json(build_identity_of(s)));
+    return ok;
 }
 
 // Loads a session into the engine (no reset first: session_load waits for the queued GPU work and empties the cores
@@ -2035,6 +2134,8 @@ static int cmd_run(const Args& a_in) {
                 sj.integer("saved_at_token", n);
                 cs.pending = -1;
             };
+        // game mode test (ops lane, src/tier/vmode.h): switch the VRAM mode between generated tokens
+        if (a.has("vram-test")) ctl.after_token = vmode::test_plan(a.str("vram-test"), *s.eng, s.tiers.get(), ctl.after_token);
         GenStats g;
         if (!ids.empty()) {
             g = generate(*s.eng, smp, ids, max_new, tok.eos, &unfed, [&](int t) {
@@ -3125,20 +3226,40 @@ struct LiveStats {
         vram_pub.store(vram_known, std::memory_order_relaxed);
         seq.store(q + 2, std::memory_order_release);
     }
+    // any thread: one consistent publication; false before the first one
+    bool read(u64 val[N], bool& vk) const {
+        for (int tries = 0;; tries++) {
+            const u64 q1 = seq.load(std::memory_order_acquire);
+            if (q1 == 0) return false;
+            if (q1 & 1) { if (tries > 1000) return false; std::this_thread::yield(); continue; }
+            for (int i = 0; i < N; i++) val[i] = v[i].load(std::memory_order_relaxed);
+            vk = vram_pub.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_relaxed) == q1) return true;
+            if (tries > 1000) return false;
+        }
+    }
+    // any thread: the tier counters of /metrics ("" without tiers or before the first publication)
+    std::string metrics() const {
+        u64 val[N];
+        bool vk = false;
+        if (!tiers || !read(val, vk)) return std::string();
+        std::string o;
+        auto one = [&](const char* name, const char* help, u64 n) {
+            o += strf("# HELP %s %s\n# TYPE %s counter\n%s %llu\n", name, help, name, name, (unsigned long long)n);
+        };
+        one("nc_expert_lookups_total", "Expert lookups", val[LOOKUPS]);
+        one("nc_vram_hits_total", "Expert lookups served from VRAM", val[VRAM_HITS]);
+        one("nc_ram_hits_total", "Expert lookups served from RAM", val[RAM_HITS]);
+        one("nc_ssd_loads_total", "Expert lookups that waited for the SSD", val[SSD_LOADS]);
+        one("nc_ssd_bytes_read_total", "Expert bytes read from the SSD", val[SSD_BYTES]);
+        return o;
+    }
     // any thread: the JSON object of /health "engine" ("" until the first publication)
     std::string json() const {
         u64 val[N];
         bool vk = false;
-        for (int tries = 0;; tries++) {
-            const u64 q1 = seq.load(std::memory_order_acquire);
-            if (q1 == 0) return std::string();
-            if (q1 & 1) { if (tries > 1000) return std::string(); std::this_thread::yield(); continue; }
-            for (int i = 0; i < N; i++) val[i] = v[i].load(std::memory_order_relaxed);
-            vk = vram_pub.load(std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (seq.load(std::memory_order_relaxed) == q1) break;
-            if (tries > 1000) return std::string();
-        }
+        if (!read(val, vk)) return std::string();
         std::string r = strf("{\"uptime_ms\":%llu,\"tokens_generated\":%llu", (unsigned long long)val[UPTIME], (unsigned long long)val[TOKENS]);
         if (tiers)
             r += strf(",\"expert_lookups\":%llu,\"vram_hits\":%llu,\"ram_hits\":%llu,\"ssd_loads\":%llu,\"ssd_bytes_read\":%llu,"
@@ -3163,25 +3284,60 @@ struct EngineGenerator : Generator {
     const Tekken& tok;
     std::string id;
     std::unique_ptr<vision::VisionEncoder> vision;
-    std::vector<CachedImage> img_cache;   // LRU cache of encoded images (up to 16)
+    std::vector<CachedImage> img_cache;   // LRU cache of encoded images (up to 16, and at most kImgCacheBytes)
     u64 img_clock = 0;
+    u64 img_pin = 0;                      // entries used after this clock value belong to the current request
+    static constexpr size_t kImgCacheBytes = (size_t)256 << 20;
     std::vector<int> held;        // exactly the ids the engine has consumed since its last reset
     std::vector<u64> held_sig;    // parallel to held: 0 for text tokens, image-patch signature for [IMG] tokens
-    std::vector<ChatMessage> last_msgs;
-    std::string last_effort, last_content, last_reasoning;
-    bool last_eos = false;
+    // the conversation the state belongs to: the messages of the last request and the answer after them (calls: raw name
+    // and arguments; hidden: include_reasoning:false, its reasoning was not sent). eos = the answer is complete.
+    SavedConv last;
+    // A13 / A14: the files. build = the running build (version.h build_json; "" while loading), under pub_mu.
+    SnapshotStore snaps;
+    PromptCache cache;
+    std::string build;
+    long long saved_len = 0;      // tokens of the state that a file already holds (autosave: growth since then)
+    // A11: the answer that the last request cut by length, as the engine still holds it (held = everything but the
+    // pending token). Immutable once made; the next chat request takes it (whatever that request is).
+    struct Cut {
+        std::vector<ChatMessage> msgs;    // the conversation before the answer (image bytes stripped)
+        std::string effort, tools_json, content, reasoning;   // content / reasoning: the whole answer so far, as sent
+        bool hidden = false;              // its reasoning was not sent (include_reasoning:false)
+        int pending = -1;                 // the last sampled token, not fed
+        Sampler smp{SamplerParams{}};     // its random state
+        OutputParser parser;
+        std::vector<int> gen_ids;         // every generated id of the answer (pending included)
+        int reasoning_tokens = 0;
+        u64 seed = 0;
+        bool seeded = false;              // the first request had a seed
+        bool reproducible = false;
+        explicit Cut(const Tekken& t) : parser(t) {}
+    };
+    std::shared_ptr<const Cut> cut;
     int default_max = 2048;
     EngineGenerator(Session& s_, const Tekken& t, std::string i) : s(s_), tok(t), id(std::move(i)) {}
-    GeneratorInfo info() const override {
+    GeneratorInfo info() const override {           // also before the model is loaded (nc serve answers while it loads)
         GeneratorInfo g;
         g.model_id = id;
-        g.context_length = s.eng->options().max_ctx;
+        g.context_length = s.eng ? s.eng->options().max_ctx : 0;
         g.default_max_tokens = default_max;
         g.default_min_p = 0.005f;
         g.vision = vision != nullptr;
         return g;
     }
-    std::string check(const ChatRequest& r) const override { return chat_error(r.messages, r.reasoning_effort); }
+    std::string check(const ChatRequest& r) const override {
+        if (r.cont && !r.messages.empty()) {
+            // A11: the partial answer may be empty (include_reasoning:false and cut while still thinking)
+            const ChatMessage& a = r.messages.back();
+            if (a.role == "assistant" && a.content.empty() && a.reasoning.empty() && a.tool_calls.empty()) {
+                std::vector<ChatMessage> msgs = strip_images(r.messages);
+                msgs.back().content = "-";
+                return chat_error(msgs, r.reasoning_effort);
+            }
+        }
+        return chat_error(r.messages, r.reasoning_effort);
+    }
     static bool same_parts(const std::vector<ContentPart>& a, const std::vector<ContentPart>& b) {
         if (a.size() != b.size()) return false;
         for (size_t i = 0; i < a.size(); i++) {
@@ -3195,8 +3351,325 @@ struct EngineGenerator : Generator {
         }
         return true;
     }
+    static bool same_calls(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++)
+            if (strip_space(a[i].name) != strip_space(b[i].name) || strip_space(a[i].arguments) != strip_space(b[i].arguments)) return false;
+        return true;
+    }
     static bool same(const ChatMessage& a, const ChatMessage& b) {
-        return a.role == b.role && a.content == b.content && a.reasoning == b.reasoning && same_parts(a.parts, b.parts);
+        return a.role == b.role && a.content == b.content && a.reasoning == b.reasoning && same_parts(a.parts, b.parts) &&
+               same_calls(a.tool_calls, b.tool_calls);
+    }
+    // The message-level continuation (1.1.0, extended by A6): the request is the previous conversation + the answer we
+    // produced (same content, reasoning and tool calls; call ids are not compared; with calls, the content is compared
+    // stripped, since the server sends null for white space) + EITHER one user message OR one or more tool messages.
+    // A10: after include_reasoning:false, the assistant message may come without its reasoning (hidden).
+    static bool extends_last(const ChatRequest& r, const SavedConv& c, bool have_state) {
+        const size_t n = c.msgs.size();
+        if (r.cont || !have_state || !extends_saved(r, c)) return false;
+        if (r.messages[n + 1].role == "user") return r.messages.size() == n + 2;
+        for (size_t i = n + 1; i < r.messages.size(); i++) if (r.messages[i].role != "tool") return false;
+        return true;
+    }
+    // A13 / A14: the request is the saved conversation + its answer + ANY further messages (an older saved state of the
+    // same conversation): the state goes on with EOS and the messages after that answer. Effort and tools must be equal.
+    static bool extends_saved(const ChatRequest& r, const SavedConv& c) {
+        const size_t n = c.msgs.size();
+        if (!c.eos || r.reasoning_effort != c.effort || r.tools_json != c.tools_json || r.messages.size() < n + 2) return false;
+        const ChatMessage& a = r.messages[n];
+        if (a.role != "assistant" || !(a.reasoning == c.reasoning || (c.hidden && a.reasoning.empty())) || !same_calls(a.tool_calls, c.calls)) return false;
+        if (c.calls.empty() ? a.content != c.content : strip_space(a.content) != strip_space(c.content)) return false;
+        const std::string& next = r.messages[n + 1].role;
+        if (next != "user" && !(next == "tool" && !c.calls.empty())) return false;
+        return std::equal(c.msgs.begin(), c.msgs.end(), r.messages.begin(), same);
+    }
+    // A11 state path: "continue" of exactly the cut answer (same conversation, effort, tools; the partial answer as sent)
+    // (an answer cut inside a character ends with U+FFFD, as in 1.1.0; the client may drop it, since the continuation
+    // starts with the whole character)
+    static bool same_cut_text(const std::string& got, const std::string& sent) { return got == sent || got + "\xEF\xBF\xBD" == sent; }
+    static bool cut_matches(const ChatRequest& r, const Cut& c) {
+        if (!r.cont || r.messages.size() != c.msgs.size() + 1 || r.reasoning_effort != c.effort || r.tools_json != c.tools_json) return false;
+        const ChatMessage& a = r.messages.back();
+        if (a.role != "assistant" || !a.parts.empty() || !a.tool_calls.empty() || !same_cut_text(a.content, c.content)) return false;
+        if (!(same_cut_text(a.reasoning, c.reasoning) || (c.hidden && a.reasoning.empty()))) return false;
+        return std::equal(c.msgs.begin(), c.msgs.end(), r.messages.begin(), same);
+    }
+    static std::vector<ChatMessage> strip_images(std::vector<ChatMessage> msgs) {     // keep hash + size, not the bytes
+        for (ChatMessage& lm : msgs)
+            for (ContentPart& lp : lm.parts)
+                if (lp.kind == ContentPart::IMAGE) {
+                    const size_t sz = lp.image.size();
+                    lp.image.clear();
+                    lp.image.shrink_to_fit();
+                    lp.text = std::to_string(sz);
+                }
+        return msgs;
+    }
+    static u64 ids_hash(const int* p, size_t n, u64 h = 0xCBF29CE484222325ull) {     // FNV-1a 64 over 4 LE bytes per id
+        for (size_t i = 0; i < n; i++)
+            for (int b = 0; b < 4; b++) { h ^= (u64)(((u32)p[i] >> (8 * b)) & 0xFF); h *= 0x100000001B3ull; }
+        return h;
+    }
+    // ---- A13 / A14: saved states. state_key: the key of the first n ids (sessions.h): their hash, continued over the
+    // (index, signature) pairs of image tokens.
+    static u64 state_key(const std::vector<int>& ids, const std::vector<u64>& sig, size_t n) {
+        u64 h = ids_hash(ids.data(), n);
+        for (size_t i = 0; i < n && i < sig.size(); i++)
+            if (sig[i]) { const u64 p[2] = {(u64)i, sig[i]}; h = fnv64(p, 16, h); }
+        return h;
+    }
+    static std::string hex16(u64 v) { return strf("%016llx", (unsigned long long)v); }
+    std::string build_now() const { std::lock_guard<std::mutex> g(pub_mu); return build; }
+    // The longest cache entry of more than `more_than` tokens that the request extends: by its ids (by_msgs false), or as
+    // an earlier turn of the same conversation (by_msgs true, conv = that turn). Any thread: files and const data only.
+    struct CacheHit { bool ok = false, by_msgs = false; CacheEntry e; SavedConv conv; };
+    CacheHit find_cached(const ChatRequest& r, const std::vector<int>& ids, const std::vector<u64>& sig, size_t more_than) const {
+        CacheHit h;
+        if (!cache.enabled()) return h;
+        std::vector<CacheEntry> es = cache.entries();
+        const std::string bk = build_key(build_now());
+        std::sort(es.begin(), es.end(), [](const CacheEntry& a, const CacheEntry& b) { return a.tokens > b.tokens; });
+        std::map<long long, std::string> keys;       // prefix keys of the request, one pass over its ids
+        const bool img = std::any_of(sig.begin(), sig.end(), [](u64 v) { return v != 0; });
+        for (const CacheEntry& e : es) if (e.tokens < (long long)ids.size()) keys[e.tokens];
+        {
+            u64 hh = FNV64_INIT;
+            size_t at = 0;
+            for (auto& k : keys) {
+                if (img) { k.second = hex16(state_key(ids, sig, (size_t)k.first)); continue; }
+                hh = ids_hash(ids.data() + at, (size_t)k.first - at, hh);
+                at = (size_t)k.first;
+                k.second = hex16(hh);
+            }
+        }
+        std::vector<u64> ch;
+        for (const CacheEntry& e : es) {
+            if (e.tokens <= (long long)more_than) break;
+            if (e.build != bk || bk.empty()) continue;
+            if (auto k = keys.find(e.tokens); k != keys.end() && k->second == e.key) { h.ok = true; h.e = e; return h; }
+            if (e.conv.empty() || e.n_msgs < 0 || (size_t)e.n_msgs + 2 > r.messages.size()) continue;
+            if (ch.empty()) ch = conv_hashes(r.reasoning_effort, r.tools_json, r.messages);
+            SideInfo si;
+            if (hex16(ch[(size_t)e.n_msgs]) != e.conv || !side_read(cache.path(e.key) + ".json", si, true) || !extends_saved(r, si.conv)) continue;
+            h.ok = h.by_msgs = true;
+            h.e = e;
+            h.conv = std::move(si.conv);
+            return h;
+        }
+        return h;
+    }
+    void drop_state() { held.clear(); held_sig.clear(); last = SavedConv(); cut.reset(); saved_len = 0; }
+    // Saves the state the engine holds as path + path.json (engine thread) and fills in si. "" or an error.
+    std::string save_state(const std::string& path, SideInfo& si) {
+        Timer t;
+        SamplerParams sp;
+        sp.min_p = 0.005f;
+        ConvState cs;
+        cs.pending_prompt = !si.conv.eos;         // nc run --load-session: no EOS before the next turn of an open state
+        SessionMeta m;
+        m.pos = s.eng->pos();
+        if ((int)held.size() != m.pos) die("session save: %zu ids recorded for position %d (internal error)", held.size(), m.pos);
+        m.tokens.assign(held.begin(), held.end());
+        std::string sg;
+        for (size_t i = 0; i < held_sig.size(); i++) if (held_sig[i]) sg += strf("%zu,%llx;", i, (unsigned long long)held_sig[i]);
+        std::string x = session_extra(si.conv.effort, !si.conv.msgs.empty() && si.conv.msgs[0].role == "system" ? si.conv.msgs[0].content : "", sp, cs);
+        x.resize(x.find_last_of('}'));
+        x += ",\"sig\":\"" + sg + "\"}";
+        m.extra.assign(x.begin(), x.end());
+        std::string err;
+        SessionStats st;
+        if (!::nc::session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), &err, {}, &st)) return err;
+        si.created = (long long)std::time(nullptr);
+        si.tokens = (long long)held.size();
+        si.bytes = st.file_bytes;
+        si.effort = si.conv.effort;
+        si.build = build;
+        si.ids_hash = hex16(ids_hash(held.data(), held.size()));
+        si.key = hex16(state_key(held, held_sig, held.size()));
+        if (!write_file_atomic(path + ".json", side_json(si, true))) return "cannot write the sidecar " + path + ".json";
+        if (s.eng->options().verbose)
+            fprintf(stderr, "serve: saved %lld tokens, %.1f MB in %.0f ms: %s\n", si.tokens, si.bytes / 1048576.0, t.ms(), path.c_str());
+        return "";
+    }
+    // Replaces the state by a saved one; the loaded ids must have the key the sidecar gives. "" or an error (the state is
+    // then the previous one, when the file was refused before it was touched, or empty).
+    std::string load_state(const std::string& path, bool verify, const std::string& key, const SavedConv& conv) {
+        Timer t;
+        ConvState cs;
+        SessionMeta m;
+        SessionStats st;
+        std::string err;
+        bool kept = false;
+        if (!session_load_conv(s, path, verify, cs, m, &st, &err, &kept)) {
+            if (!kept) drop_state();
+            return err;
+        }
+        drop_state();
+        held = std::move(cs.fed);
+        held_sig.assign(held.size(), 0);
+        const std::string_view x((const char*)m.extra.data(), m.extra.size());
+        if (!x.empty() && json_validate(x).empty()) {
+            const Json j = Json::parse(x.data(), x.size());
+            const std::string sg = j.is_object() ? j.string_or("sig", "") : "";
+            for (const char* p = sg.c_str(); *p;) {
+                char* e = nullptr;
+                const size_t i = (size_t)strtoull(p, &e, 10);
+                if (*e != ',') break;
+                const u64 v = strtoull(e + 1, &e, 16);
+                if (*e != ';' || i >= held_sig.size()) break;
+                held_sig[i] = v;
+                p = e + 1;
+            }
+        }
+        if (!key.empty() && hex16(state_key(held, held_sig, held.size())) != key) {
+            s.eng->reset();
+            drop_state();
+            return "the state does not match its sidecar";
+        }
+        last = conv;
+        saved_len = (long long)held.size();
+        if (s.eng->options().verbose)
+            fprintf(stderr, "serve: loaded %zu tokens, %.1f MB in %.0f ms: %s\n", held.size(), st.file_bytes / 1048576.0, t.ms(), path.c_str());
+        return "";
+    }
+    u64 state_bytes(size_t tokens) const {        // the file size of a state of that many tokens (+ room for its sidecar)
+        return session_file_bytes(s.eng->gdp_cores(), s.eng->attn_cores(), (int)tokens, tokens, 4096) + ((u64)1 << 20);
+    }
+    // A14: the held state becomes an entry. "saved" | "exists" | "too_short" | "failed"
+    const char* cache_state(const SavedConv& conv) {
+        if ((long long)held.size() < (long long)cache.min_tokens()) return "too_short";
+        const std::string key = hex16(state_key(held, held_sig, held.size()));
+        saved_len = (long long)held.size();        // also after a failure: not tried again at every answer
+        for (const CacheEntry& x : cache.entries())
+            if (x.key == key && x.build == build_key(build) && (!conv.eos || !x.conv.empty())) { cache.touch(key); return "exists"; }
+        std::string err = cache.make_room(state_bytes(held.size()));
+        SideInfo si;
+        si.conv = conv;
+        if (err.empty()) err = save_state(cache.path(key), si);
+        if (!err.empty()) { fprintf(stderr, "warning: prompt cache: state not saved: %s\n", err.c_str()); return "failed"; }
+        CacheEntry e;
+        e.key = key;
+        e.tokens = si.tokens;
+        e.bytes = si.bytes + side_json(si, true).size();
+        e.build = build_key(build);
+        if (conv.eos) {
+            e.conv = hex16(conv_hashes(conv.effort, conv.tools_json, conv.msgs).back());
+            e.n_msgs = (int)conv.msgs.size();
+        }
+        cache.add(e);
+        return "saved";
+    }
+    void idle() override {        // A14 autosave: the client has its answer and nobody waits
+        const long long n = (long long)held.size(), mn = cache.min_tokens();
+        if (!cache.enabled() || n < mn || n - saved_len < mn || !(last.eos || cut)) return;
+        cache_state(last);
+    }
+    // ---- /api/sessions, /api/prompt-cache
+    bool can_sessions() const override { return snaps.enabled(); }
+    bool can_prompt_cache() const override { return cache.enabled(); }
+    bool session_name_ok(const std::string& n) const override { return snaps.enabled() && SnapshotStore::valid_name(n); }
+    void sessions_list(ApiReply& a) override {
+        if (!snaps.enabled()) return a.fail(501, "snapshots are off on this server (--sessions-gb 0)", "not_implemented");
+        a.body = snaps.list_json(build_now());
+    }
+    void session_read(const std::string& name, ApiReply& a) override {
+        SideInfo si;
+        if (!snaps.exists(name)) return a.fail(404, "no snapshot has this name", "not_found", "name");
+        if (!side_read(snaps.path(name) + ".json", si, true)) return a.fail(500, "the sidecar of this snapshot is missing or unreadable");
+        si.name = name;
+        a.body = side_json(si, true);
+    }
+    void session_delete(const std::string& name, ApiReply& a) override {
+        bool existed = false;
+        const bool ok = snaps.remove(name, existed);
+        if (!existed) return a.fail(404, "no snapshot has this name", "not_found", "name");
+        if (!ok) return a.fail(409, "the snapshot is in use; retry in a moment", "session_busy", "name");
+        a.body = "{\"deleted\":true,\"name\":\"" + name + "\"}";
+    }
+    void prompt_cache(bool wipe, ApiReply& a) override {
+        a.body = wipe ? strf("{\"deleted\":%d}", cache.clear()) : cache.json();
+    }
+    void session_save(const SessionSave& q, TokenSink& sink, ApiReply& a) override {
+        struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};
+        if (snaps.exists(q.name) && !q.overwrite) return a.fail(409, "a snapshot with this name exists (send \"overwrite\": true to replace it)", "name_taken", "name");
+        std::vector<int> ids;
+        if (q.from_messages) {
+            ids = build_prompt(tok, q.prompt.messages, q.prompt.reasoning_effort, q.prompt.tools_json);
+            if ((int)ids.size() >= s.eng->options().max_ctx)
+                return a.fail(400, strf("the messages have %zu tokens, the context %d", ids.size(), s.eng->options().max_ctx), "context_length_exceeded", "messages");
+        } else if (held.empty()) return a.fail(409, "the engine holds no conversation to save", "no_state");
+        const u64 need = state_bytes(q.from_messages ? ids.size() : held.size()), used = snaps.used(q.name);
+        if (used + need > snaps.quota())
+            return a.fail(507, strf("%.2f GB more would exceed the quota of the snapshots (%.2f of %.2f GB used; --sessions-gb)", need / 1e9, used / 1e9, snaps.quota() / 1e9),
+                          "storage_quota");
+        if (!snaps.make_dir()) return a.fail(500, "cannot create the folder of the snapshots");
+        const u64 fr = disk_free_bytes(snaps.dir());
+        if (fr && fr < need + ((u64)1 << 30)) return a.fail(507, "not enough free space on the disk", "storage_quota");
+        SideInfo si;
+        si.name = q.name;
+        si.title = q.title;
+        if (q.from_messages && !feed_prefix(q.prompt, ids, sink)) return;        // cancelled
+        si.conv = last;
+        if (const std::string e = save_state(snaps.path(q.name), si); !e.empty()) return a.fail(500, "the snapshot could not be saved: " + e);
+        a.status = 201;
+        a.body = side_json(si, false);
+    }
+    // Feeds every id of a rendered prompt prefix (A13 "messages"): what the engine or the prompt cache holds of it is reused.
+    bool feed_prefix(const ChatRequest& r, const std::vector<int>& ids, TokenSink& sink) {
+        Engine& eng = *s.eng;
+        const std::vector<u64> sig(ids.size(), 0);
+        auto held_len = [&]() -> size_t {
+            return !held.empty() && held.size() <= ids.size() && held_sig.size() == held.size() && std::equal(held.begin(), held.end(), ids.begin()) &&
+                   std::equal(held_sig.begin(), held_sig.end(), sig.begin()) ? held.size() : 0;
+        };
+        size_t from = held_len();
+        if (from < ids.size())
+            if (const CacheHit h = find_cached(r, ids, sig, from); h.ok && !h.by_msgs) {
+                if (load_state(cache.path(h.e.key), false, h.e.key, SavedConv()).empty()) cache.touch(h.e.key);
+                else cache.drop(h.e.key);
+                from = held_len();
+            }
+        cut.reset();
+        last = SavedConv();
+        if (from == 0) { eng.reset(); drop_state(); }
+        const int total = (int)ids.size(), cached = (int)from, n = total - cached;
+        sink.counts(total, cached, 0, 0, 0);
+        if (g_ing.pass_for(n)) {
+            IngestOptions io = g_ing.io;
+            io.cancel = [&sink] { return sink.cancelled(); };
+            io.progress = [&](int b, int nb) { sink.counts(total, cached, (int)((long long)(n - 1) * b / nb), 0, 0); };
+            IngestStats ist;
+            const int got = eng.ingest(ids.data() + from, n, io, &ist);
+            if (got < 0) { drop_state(); return false; }
+            if (got == n) {
+                held.insert(held.end(), ids.begin() + (long long)from, ids.end());
+                from += (size_t)n;
+            } else warn_ingest_refused(ist);
+        }
+        for (; from < ids.size(); from++) {
+            if (sink.cancelled()) { held_sig.assign(held.size(), 0); return false; }
+            eng.step(ids[from], false);
+            held.push_back(ids[from]);
+            sink.counts(total, cached, (int)from + 1 - cached, 0, 0);
+        }
+        held_sig.assign(held.size(), 0);
+        last.msgs = r.messages;
+        last.effort = r.reasoning_effort;
+        last.tools_json = r.tools_json;
+        return true;
+    }
+    void session_load(const std::string& name, TokenSink&, ApiReply& a) override {
+        struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};
+        Timer t;
+        SideInfo si;
+        if (!snaps.exists(name)) return a.fail(404, "no snapshot has this name", "not_found", "name");
+        if (!side_read(snaps.path(name) + ".json", si, true) || !same_build(si.build, build))
+            return a.fail(409, "the snapshot was made by another build, checkpoint or --kv mode", "session_incompatible", "name");
+        if (si.tokens >= s.eng->options().max_ctx)
+            return a.fail(400, strf("the snapshot has %lld tokens, the context %d", si.tokens, s.eng->options().max_ctx), "context_length_exceeded", "name");
+        if (const std::string e = load_state(snaps.path(name), true, si.key, si.conv); !e.empty()) return a.fail(500, "the snapshot could not be loaded: " + e);
+        a.body = "{\"name\":\"" + name + strf("\",\"tokens\":%zu,\"load_ms\":%.0f}", held.size(), t.ms());
     }
     const vision::EncodedImage* find_cached_image(u64 hash) {
         for (auto& c : img_cache) {
@@ -3207,6 +3680,18 @@ struct EngineGenerator : Generator {
     const vision::EncodedImage* put_cached_image(u64 hash, vision::EncodedImage&& enc) {
         for (auto& c : img_cache) {
             if (c.hash == hash) { c.enc = std::move(enc); c.last_used = ++img_clock; return &c.enc; }
+        }
+        // byte cap: drop the least recently used entries that the current request does not use
+        const size_t need = enc.embeds.size() * sizeof(f32);
+        for (;;) {
+            size_t total = need;
+            for (const auto& c : img_cache) total += c.enc.embeds.size() * sizeof(f32);
+            if (total <= kImgCacheBytes) break;
+            auto it = img_cache.end();
+            for (auto k = img_cache.begin(); k != img_cache.end(); ++k)
+                if (k->last_used <= img_pin && (it == img_cache.end() || k->last_used < it->last_used)) it = k;
+            if (it == img_cache.end()) break;
+            img_cache.erase(it);
         }
         if (img_cache.size() >= 16) {
             auto it = std::min_element(img_cache.begin(), img_cache.end(),
@@ -3221,10 +3706,109 @@ struct EngineGenerator : Generator {
         u64 v = img_hash ^ ((u64)(patch_idx + 1) * 0x9E3779B97F4A7C15ull);
         return v ? v : 1ull;
     }
+    // ---- /v1/tokenize, /v1/detokenize: I/O threads, concurrently with chat(). They read only the const tokenizer, the
+    // const vision configuration and the copy of the state that the engine thread publishes after every job (pub_*).
+    mutable std::mutex pub_mu;
+    std::vector<int> pub_held;
+    std::vector<u64> pub_sig;
+    SavedConv pub_last;
+    std::shared_ptr<const Cut> pub_cut;
+    void publish_state() {
+        std::lock_guard<std::mutex> g(pub_mu);
+        pub_held = held;
+        pub_sig = held_sig;
+        pub_last = last;
+        pub_cut = cut;
+    }
+    int context_tokens() const override { std::lock_guard<std::mutex> g(pub_mu); return (int)pub_held.size(); }
+    bool can_tokenize() const override { return true; }
+    void count_text(std::string_view t, std::vector<int>& ids) const override { ids.clear(); tok.encode(t, ids); }
+    int vocab_size() const override { return tok.vocab_size; }
+    std::string detokenize(const std::vector<int>& ids, bool keep_special) const override { return tok.decode(ids, keep_special); }
+    std::string count_chat(const ChatRequest& r, TokenCount& out) const override {
+        std::vector<ImageLayout> layouts;
+        std::vector<u64> img_hash;
+        for (const ChatMessage& m : r.messages)
+            for (const ContentPart& p : m.parts) {
+                if (p.kind != ContentPart::IMAGE) continue;
+                if (!vision) return "this model does not have a vision encoder";
+                vision::RgbImage rgb;
+                std::string derr;
+                if (!vision::decode_image_bytes(p.image.data(), p.image.size(), rgb, &derr)) return strf("image %zu: %s", layouts.size(), derr.c_str());
+                const VisionConfig& vc = vision->config();
+                int w = 0, h = 0;
+                vision::pixtral_target_size(rgb.width, rgb.height, vc.patch_size, vc.spatial_merge_size, vc.max_image_size, w, h);
+                layouts.push_back({h / vc.patch_size / vc.spatial_merge_size, w / vc.patch_size / vc.spatial_merge_size});
+                img_hash.push_back(p.hash);
+            }
+        const int img_id = vision ? (tok.find_special("[IMG]") >= 0 ? tok.find_special("[IMG]") : vision->config().image_token_id) : 10;
+        const int img_brk = vision ? (tok.find_special("[IMG_BREAK]") >= 0 ? tok.find_special("[IMG_BREAK]") : vision->config().image_break_token_id) : 12;
+        const int img_end = vision ? (tok.find_special("[IMG_END]") >= 0 ? tok.find_special("[IMG_END]") : vision->config().image_end_token_id) : 13;
+        std::vector<PromptEmbedRef> refs;
+        if (!r.cont) out.ids = build_prompt_counted(tok, r.messages, r.reasoning_effort, img_id, img_brk, img_end, layouts, refs, out.parts, r.tools_json);
+        else {      // A11: the last assistant message rendered open
+            const std::vector<ChatMessage> prefix(r.messages.begin(), r.messages.end() - 1);
+            out.ids = build_prompt_counted(tok, prefix, r.reasoning_effort, img_id, img_brk, img_end, layouts, refs, out.parts, r.tools_json);
+            PromptCounts::Msg e;
+            e.index = (int)r.messages.size() - 1;
+            e.role = "assistant";
+            const size_t a0 = out.ids.size();
+            chat_assistant_open(tok, r.messages.back(), out.ids);
+            e.tokens = (int)(out.ids.size() - a0);
+            if (!r.messages.back().reasoning.empty()) e.reasoning_tokens = 1 + (int)tok.encode(r.messages.back().reasoning).size() + (r.messages.back().content.empty() ? 0 : 1);
+            out.parts.messages.push_back(std::move(e));
+        }
+        std::vector<u64> sig(out.ids.size(), 0);
+        for (const PromptEmbedRef& rf : refs) sig[rf.token_index] = patch_sig(img_hash[(size_t)rf.image_ordinal], rf.patch_index);
+        // what chat() would reuse: the message-level continuation, else the held ids as a proper prefix
+        if (const CacheHit h = find_cached(r, out.ids, sig, 0); h.ok) out.cache_hit_tokens = (int)h.e.tokens;
+        std::lock_guard<std::mutex> g(pub_mu);
+        const bool extends = extends_last(r, pub_last, !pub_held.empty());
+        if (extends || (pub_cut && !pub_held.empty() && cut_matches(r, *pub_cut))) out.reusable_tokens = (int)pub_held.size();
+        else if (!pub_held.empty() && pub_held.size() < out.ids.size() && pub_sig.size() == pub_held.size() &&
+                 std::equal(pub_held.begin(), pub_held.end(), out.ids.begin()) && std::equal(pub_sig.begin(), pub_sig.end(), sig.begin()))
+            out.reusable_tokens = (int)pub_held.size();
+        return "";
+    }
+    // A8: log-softmax of the raw row (temperature 1, no filter, no penalty) in double, for token t and the `top` most
+    // likely ids (ties: lower id first). NaN logits count as -inf.
+    TokenLogprob token_logprob(const f32* row, int n, int t, int top) const {
+        double mx = -INFINITY;
+        for (int i = 0; i < n; i++) if (row[i] > mx) mx = (double)row[i];
+        double sum = 0.0;
+        if (std::isfinite(mx)) for (int i = 0; i < n; i++) { const double v = (double)row[i]; if (v > -INFINITY) sum += std::exp(v - mx); }
+        const double lse = std::isfinite(mx) && sum > 0 ? mx + std::log(sum) : 0.0;
+        auto lp = [&](int i) { const double v = (double)row[i]; return v > -INFINITY && std::isfinite(lse) ? v - lse : -INFINITY; };
+        TokenLogprob out;
+        out.bytes = tok.token_bytes(t);
+        out.logprob = lp(t);
+        if (top > 0) {
+            auto before = [&](int a, int b) {
+                const f32 va = std::isnan(row[a]) ? -INFINITY : row[a], vb = std::isnan(row[b]) ? -INFINITY : row[b];
+                return va > vb || (va == vb && a < b);
+            };
+            std::vector<int> best;          // a small sorted list: one pass over the row
+            best.reserve((size_t)top + 1);
+            for (int i = 0; i < n; i++) {
+                if ((int)best.size() == top && !before(i, best.back())) continue;
+                best.insert(std::upper_bound(best.begin(), best.end(), i, before), i);
+                if ((int)best.size() > top) best.pop_back();
+            }
+            for (int i : best) out.top.push_back({tok.token_bytes(i), lp(i)});
+        }
+        return out;
+    }
     void chat(const ChatRequest& r, TokenSink& sink) override {
+        struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};     // every way out
+        chat_impl(r, sink);
+    }
+    void chat_impl(const ChatRequest& r, TokenSink& sink) {
         Engine& eng = *s.eng;
         const int ctx = eng.options().max_ctx;
         Timer t_all;
+        // A11: every request takes the cut answer; only a "continue" of exactly that answer uses it (state path)
+        const std::shared_ptr<const Cut> prev_cut = std::move(cut);
+        bool cont_state = prev_cut && !held.empty() && cut_matches(r, *prev_cut);
 
         // ---- 1. Multimodal image preparation & encoding (if any image parts are present)
         const bool has_img = chat_has_images(r.messages);
@@ -3239,6 +3823,7 @@ struct EngineGenerator : Generator {
                 for (const ContentPart& p : m.parts)
                     if (p.kind == ContentPart::IMAGE) img_parts.push_back(&p);
             encoded_imgs.assign(img_parts.size(), nullptr);
+            img_pin = img_clock;
             // Decode & preprocess uncached images on CPU first (fast; validates images before borrowing VRAM)
             struct PendingImg {
                 size_t ordinal;
@@ -3260,6 +3845,23 @@ struct EngineGenerator : Generator {
                     return sink.error(400, strf("image %zu: %s", i, derr.c_str()), "invalid_image");
                 pending.push_back({i, h, vision::preprocess_pixtral(rgb, vision->config())});
                 seen_pending.push_back(h);
+            }
+            // Context check before any encode: the prompt length only needs the image layouts, which preprocessing
+            // already gives (a request that cannot fit never borrows VRAM nor spends encoder time).
+            {
+                std::vector<ImageLayout> pre_layouts(img_parts.size());
+                for (size_t i = 0; i < img_parts.size(); i++) {
+                    if (encoded_imgs[i]) { pre_layouts[i] = {encoded_imgs[i]->merged_h, encoded_imgs[i]->merged_w}; continue; }
+                    for (const auto& pi : pending)
+                        if (pi.hash == img_parts[i]->hash) { pre_layouts[i] = {pi.pre.merged_h, pi.pre.merged_w}; break; }
+                }
+                const int img_id0 = tok.find_special("[IMG]") >= 0 ? tok.find_special("[IMG]") : vision->config().image_token_id;
+                const int img_brk0 = tok.find_special("[IMG_BREAK]") >= 0 ? tok.find_special("[IMG_BREAK]") : vision->config().image_break_token_id;
+                const int img_end0 = tok.find_special("[IMG_END]") >= 0 ? tok.find_special("[IMG_END]") : vision->config().image_end_token_id;
+                std::vector<PromptEmbedRef> refs0;
+                const size_t n0 = build_prompt_mm(tok, r.messages, r.reasoning_effort, img_id0, img_brk0, img_end0, pre_layouts, refs0).size();
+                if ((int)n0 >= ctx)
+                    return sink.error(400, strf("the prompt has %zu tokens, the context %d", n0, ctx), "context_length_exceeded");
             }
             if (!pending.empty()) {
                 size_t max_vram = 0;
@@ -3300,48 +3902,112 @@ struct EngineGenerator : Generator {
         std::vector<u64> cur_sig;
         std::vector<PromptEmbedRef> embed_refs;
         size_t from = 0;
-        const size_t n = last_msgs.size();
-        const bool extends = last_eos && !held.empty() && r.reasoning_effort == last_effort && r.messages.size() == n + 2 &&
-                             r.messages[n].role == "assistant" && r.messages[n].content == last_content && r.messages[n].reasoning == last_reasoning &&
-                             r.messages[n + 1].role == "user" && std::equal(last_msgs.begin(), last_msgs.end(), r.messages.begin(), same);
+        long long pc_tokens = 0;      // A14: the cache entry in use
+        double pc_ms = 0;
+        const char* pc_saved = nullptr;
+        const bool extends = !cont_state && extends_last(r, last, !held.empty());
         const char* how = "reset";
-        if (extends) {
+        // the ids of the request on top of the held state: EOS, then the messages after the answer messages[n]
+        auto render_after = [&](size_t n) {
             ids = held;
             cur_sig = held_sig;
+            embed_refs.clear();
             ids.push_back(tok.eos);
-            cur_sig.push_back(0);
-            if (r.messages[n + 1].parts.empty()) {
-                chat_user(tok, r.messages[n + 1].content, ids);
-                cur_sig.resize(ids.size(), 0);
+            int img_cursor = 0;      // the images of the earlier messages come first in img_layouts
+            for (size_t i = 0; i <= n; i++)
+                for (const ContentPart& p : r.messages[i].parts)
+                    if (p.kind == ContentPart::IMAGE) img_cursor++;
+            for (size_t i = n + 1; i < r.messages.size(); i++) {
+                const ChatMessage& m = r.messages[i];
+                if (m.role == "tool") chat_tool_result(tok, m.content, ids);
+                else if (m.role == "user") chat_user_mm(tok, m, img_id, img_brk, img_end, img_layouts, img_cursor, ids, embed_refs);
+                else if (r.cont && i + 1 == r.messages.size()) chat_assistant_open(tok, m, ids);
+                else chat_assistant(tok, m, ids);
+            }
+            cur_sig.resize(ids.size(), 0);
+            for (const PromptEmbedRef& rf : embed_refs)
+                cur_sig[rf.token_index] = patch_sig(img_parts[(size_t)rf.image_ordinal]->hash, rf.patch_index);
+        };
+        // the whole conversation rendered from its messages (A11 rendered path: the partial answer left open)
+        auto render_all = [&] {
+            std::vector<ChatMessage> prefix;
+            embed_refs.clear();
+            if (r.cont) prefix.assign(r.messages.begin(), r.messages.end() - 1);
+            const std::vector<ChatMessage>& rm = r.cont ? prefix : r.messages;
+            if (!has_img) {
+                ids = build_prompt(tok, rm, r.reasoning_effort, r.tools_json);
+                cur_sig.assign(ids.size(), 0);
             } else {
-                // Count how many images appeared in earlier messages so img_cursor starts at the new turn's first image
-                int img_cursor = 0;
-                for (size_t i = 0; i <= n; i++)
-                    for (const ContentPart& p : r.messages[i].parts)
-                        if (p.kind == ContentPart::IMAGE) img_cursor++;
-                chat_user_mm(tok, r.messages[n + 1], img_id, img_brk, img_end, img_layouts, img_cursor, ids, embed_refs);
-                cur_sig.resize(ids.size(), 0);
+                ids = build_prompt_mm(tok, rm, r.reasoning_effort, img_id, img_brk, img_end, img_layouts, embed_refs, r.tools_json);
+                cur_sig.assign(ids.size(), 0);
                 for (const PromptEmbedRef& rf : embed_refs)
                     cur_sig[rf.token_index] = patch_sig(img_parts[(size_t)rf.image_ordinal]->hash, rf.patch_index);
             }
+            if (r.cont) {
+                chat_assistant_open(tok, r.messages.back(), ids);
+                cur_sig.resize(ids.size(), 0);
+            }
+        };
+        auto held_is_prefix = [&] {
+            return !held.empty() && held.size() < ids.size() && std::equal(held.begin(), held.end(), ids.begin()) &&
+                   held_sig.size() == held.size() && std::equal(held_sig.begin(), held_sig.end(), cur_sig.begin());
+        };
+        if (cont_state) {          // A11 state path: the pending token comes back as the only new prompt token
+            ids = held;
+            cur_sig = held_sig;
+            ids.push_back(prev_cut->pending);
+            cur_sig.push_back(0);
+            from = held.size();
+            how = "continue, state";
+        } else if (extends) {
+            render_after(last.msgs.size());
             from = held.size();
             how = "message-level";
         } else {
-            if (!has_img) {
-                ids = build_prompt(tok, r.messages, r.reasoning_effort);
-                cur_sig.assign(ids.size(), 0);
-            } else {
-                ids = build_prompt_mm(tok, r.messages, r.reasoning_effort, img_id, img_brk, img_end, img_layouts, embed_refs);
-                cur_sig.assign(ids.size(), 0);
-                for (const PromptEmbedRef& rf : embed_refs)
-                    cur_sig[rf.token_index] = patch_sig(img_parts[(size_t)rf.image_ordinal]->hash, rf.patch_index);
+            render_all();
+            if (held_is_prefix()) { from = held.size(); how = "token-level"; }
+        }
+        // A13: the snapshot the request starts from. Nothing to do when the state in use already begins with it.
+        double session_ms = 0;
+        if (!r.session.empty()) {
+            SideInfo si;
+            if (!snaps.exists(r.session)) return sink.error(404, "no snapshot is named " + r.session, "not_found");
+            if (!side_read(snaps.path(r.session) + ".json", si, true) || si.key.empty() || !same_build(si.build, build))
+                return sink.error(409, "the snapshot " + r.session + " was made by another build, checkpoint or --kv mode", "session_incompatible");
+            const size_t sn = (size_t)std::max(0ll, si.tokens);
+            if (!(from >= sn && hex16(state_key(ids, cur_sig, sn)) == si.key)) {
+                const size_t n = si.conv.msgs.size();
+                const bool by_msgs = extends_saved(r, si.conv);
+                if (cont_state || extends) { render_all(); cont_state = false; from = 0; }      // back to the messages
+                if (!by_msgs && !(sn < ids.size() && hex16(state_key(ids, cur_sig, sn)) == si.key))
+                    return sink.error(409, "the conversation does not start with the snapshot " + r.session, "session_mismatch");
+                if ((int)ids.size() < ctx) {
+                    Timer tl;
+                    if (const std::string e = load_state(snaps.path(r.session), true, si.key, si.conv); !e.empty())
+                        return sink.error(500, "the snapshot could not be loaded: " + e);
+                    session_ms = tl.ms();
+                    if (by_msgs) render_after(n);
+                    from = held.size();
+                    how = "snapshot";
+                }
             }
-            if (!held.empty() && held.size() < ids.size() &&
-                std::equal(held.begin(), held.end(), ids.begin()) &&
-                held_sig.size() == held.size() &&
-                std::equal(held_sig.begin(), held_sig.end(), cur_sig.begin())) {
-                from = held.size();
-                how = "token-level";
+        } else if (!cont_state && !extends && (int)ids.size() < ctx) {
+            // A14: a longer prefix of the request on the disk than in the engine
+            if (const CacheHit h = find_cached(r, ids, cur_sig, from); h.ok) {
+                Timer tl;
+                if (const std::string e = load_state(cache.path(h.e.key), false, h.e.key, h.conv); e.empty()) {
+                    if (h.by_msgs) render_after(h.conv.msgs.size());
+                    from = held.size();
+                    how = "prompt cache";
+                    pc_tokens = h.e.tokens;
+                    pc_ms = tl.ms();
+                    cache.touch(h.e.key);
+                } else {
+                    fprintf(stderr, "warning: prompt cache: entry %s dropped: %s\n", h.e.key.c_str(), e.c_str());
+                    cache.drop(h.e.key);
+                    from = held_is_prefix() ? held.size() : 0;
+                    if (from == 0) how = "reset";
+                }
             }
         }
         std::vector<const f32*> overrides;
@@ -3353,22 +4019,57 @@ struct EngineGenerator : Generator {
                 overrides[rf.token_index] = ei->embeds.data() + (size_t)rf.patch_index * (size_t)dim;
             }
         }
-        last_eos = false;
         if ((int)ids.size() >= ctx)
             return sink.error(400, strf("the prompt has %zu tokens, the context %d", ids.size(), ctx), "context_length_exceeded");
-        if (from == 0) { eng.reset(); held.clear(); held_sig.clear(); }
+        if (from == 0) { eng.reset(); drop_state(); }
+        // from here on the state belongs to this request (last.eos comes back when its answer is complete)
+        last = SavedConv();
+        if (cont_state) last.msgs = prev_cut->msgs;
+        else last.msgs = strip_images(r.cont ? std::vector<ChatMessage>(r.messages.begin(), r.messages.end() - 1) : r.messages);
+        last.effort = r.reasoning_effort;
+        last.tools_json = r.tools_json;
         Usage u;
         u.prompt_tokens = (int)ids.size();
         u.cached_tokens = (int)from;
+        const int n_cached = (int)from;
+        sink.counts(u.prompt_tokens, n_cached, 0, 0, 0);
         SamplerParams sp;
         sp.temperature = r.temperature;
         sp.top_p = r.top_p;
         sp.min_p = r.min_p;
         sp.top_k = r.top_k;
-        sp.seed = r.has_seed ? (u64)r.seed : (u64)std::chrono::steady_clock::now().time_since_epoch().count();
+        sp.seed = (r.has_seed || r.seed_drawn) ? (u64)r.seed : (u64)std::chrono::steady_clock::now().time_since_epoch().count();
         Sampler smp(sp);
+        if (cont_state) smp.set_rng(prev_cut->smp.rng().s);      // A11: the random draws go on (seed ignored)
+        // A12: what made this answer (the first request's seed on the state path)
+        u.seed_known = true;
+        u.seed_used = cont_state ? prev_cut->seed : sp.seed;
+        const bool seeded = cont_state ? prev_cut->seeded : r.has_seed;
+        const bool repro = (r.temperature == 0.0f || seeded) && (cont_state ? prev_cut->reproducible : !r.cont);
+        u.reproducible = repro ? 1 : 0;
+        u.prompt_ids_hash = strf("%016llx", (unsigned long long)ids_hash(ids.data(), ids.size()));
+        u.continue_mode = !r.cont ? "" : cont_state ? "state" : "rendered";
         f32 delta = 0;
-        const bool gs = g_gpu_sample && smp.cand_delta(&delta);
+        // tool_choice "none" (A6, opt-in): [TOOL_CALLS] gets logit -inf, so the full row is needed (no GPU candidates)
+        const int ban = r.tool_choice_none ? tok.find_special("[TOOL_CALLS]") : -1;
+        std::vector<f32> banned_row;
+        // A9 (opt-in): penalties / logit_bias on a copy of the raw row; A8: logprobs of the raw row. Both need the
+        // whole row (no GPU candidates); with neither, the 1.1.0 path runs unchanged.
+        LogitAdjust adj;
+        adj.presence = r.presence_penalty;
+        adj.frequency = r.frequency_penalty;
+        adj.bias = r.logit_bias;
+        const bool adjust = adj.active();
+        std::vector<int> gen_counts;
+        if (adjust && (adj.presence != 0.0f || adj.frequency != 0.0f)) {
+            gen_counts.assign((size_t)eng.cfg().vocab, 0);
+            if (cont_state)      // A11: the counts of the answer so far
+                for (int g : prev_cut->gen_ids) if (g >= 0 && g < (int)gen_counts.size()) gen_counts[(size_t)g]++;
+        }
+        const bool want_lp = r.logprobs;
+        StopMatcher stopm(r.stop);
+        bool stopped = false;
+        const bool gs = g_gpu_sample && ban < 0 && !adjust && !want_lp && smp.cand_delta(&delta);
         const f32* logits = nullptr;
         const LogitCands* cd = nullptr;
         auto step_logits = [&](int tk, const f32* emb = nullptr) {
@@ -3384,19 +4085,25 @@ struct EngineGenerator : Generator {
         // the new part of the prompt but its last token through the layer-major pass when the policy says so; the
         // client vanishing (or the server stopping) during the pass is checked before every block of it: the sequence is
         // then reset (its state is undefined) and the next request starts from scratch
+        const int n_new = (int)ids.size() - n_cached;
         const char* ing_how = "token steps";
         std::string ing_result = "token_steps", ing_note;      // usage.engine "ingest" / "ingest_note" (run report's ingest.result)
         {
             const int n_pass = (int)(ids.size() - from) - 1;
+            sink.progress(0, n_new, 0);
             if (g_ing.pass_for(n_pass)) {
                 IngestOptions io = g_ing.io;
                 io.cancel = [&sink] { return sink.cancelled(); };
+                io.progress = [&](int b, int nb) {        // A4: an estimate, by blocks
+                    const int done = (int)((long long)n_pass * b / nb);
+                    sink.counts(u.prompt_tokens, n_cached, done, 0, 0);
+                    sink.progress(done, n_new, t_pf.ms());
+                };
                 IngestStats ist;
                 const f32* const* ov = overrides.empty() ? nullptr : overrides.data() + from;
                 const int got = eng.ingest(ids.data() + from, n_pass, io, &ist, ov);
                 if (got < 0) {
-                    held.clear();
-                    held_sig.clear();
+                    drop_state();
                     if (s.eng->options().verbose)
                         fprintf(stderr, "serve: %s cancelled during the ingestion pass (%d new tokens, %.2f s; the engine was free %.0f ms after the cancel)\n",
                                 r.id.c_str(), n_pass, ist.sec, ist.sec_cancel * 1e3);
@@ -3407,6 +4114,7 @@ struct EngineGenerator : Generator {
                     held.insert(held.end(), ids.begin() + (long long)from, ids.begin() + (long long)from + n_pass);
                     held_sig.insert(held_sig.end(), cur_sig.begin() + (long long)from, cur_sig.begin() + (long long)from + n_pass);
                     from += (size_t)n_pass;
+                    sink.counts(u.prompt_tokens, n_cached, (int)from - n_cached, 0, 0);
                     ing_how = "layer-major pass";
                     ing_result = "pass";
                 } else {
@@ -3422,24 +4130,57 @@ struct EngineGenerator : Generator {
                 return;                                            // held stays equal to what was fed
             }
             const f32* ov = overrides.empty() ? nullptr : overrides[i];
+            // A14: the state before the last prompt token (regenerate, compare and branch switches start again from it)
+            if (i + 1 == ids.size() && cache.enabled() && (r.save_prompt_state || !r.stop.empty()) && !r.cont) pc_saved = cache_state(last);
             if (i + 1 == ids.size()) step_logits(ids[i], ov);
             else if (ov) eng.step_embed(ov, false);
             else eng.step(ids[i], false);
             held.push_back(ids[i]);
             held_sig.push_back(cur_sig[i]);
+            sink.counts(u.prompt_tokens, n_cached, (int)(i + 1) - n_cached, 0, 0);
+            sink.progress((int)(i + 1) - n_cached, n_new, t_pf.ms());
         }
         const double s_pf = t_pf.sec();
-        OutputParser p(tok);
+        OutputParser p = cont_state ? prev_cut->parser : OutputParser(tok);
+        if (r.cont && !cont_state && r.messages.back().content.empty() && !r.messages.back().reasoning.empty()) {
+            p.state = OutputParser::REASONING;          // A11 rendered: the answer goes on inside the open [THINK]
+            p.saw_think = true;
+        }
+        // A10 thinking budget (on the state path it counts the reasoning of the whole answer)
+        const int reasoning_base = cont_state ? prev_cut->reasoning_tokens : 0;
+        std::vector<int> gen_ids = cont_state ? prev_cut->gen_ids : std::vector<int>();
+        u64 out_hash = 0xCBF29CE484222325ull;
+        int last_t = -1;
         std::vector<OutputParser::Delta> d;
         std::string content, reasoning;
-        bool other_channel = false;
+        int announced = -1;           // tool calls whose name was given to the sink (sink.tool_call)
+        // A7: content goes through the stop matcher; its held text is given out when another channel speaks or at the end
+        auto give_content = [&](const std::string& t) { if (!t.empty()) { sink.content(t); content += t; } };
+        auto flush_stop = [&] { if (stopm.enabled()) give_content(stopm.flush()); };
+        auto announce = [&](int upto) {
+            while (announced < upto && announced + 1 < (int)p.tool_calls.size()) {
+                announced++;
+                flush_stop();
+                sink.tool_call(announced, strip_space(p.tool_calls[(size_t)announced].name));
+            }
+        };
         auto emit = [&] {
             for (auto& x : d) {
-                if (x.channel == OutputParser::REASONING) { sink.reasoning(x.text); reasoning += x.text; }
-                else if (x.channel == OutputParser::CONTENT) { sink.content(x.text); content += x.text; }
-                else other_channel = true;
+                if (stopped) break;
+                if (x.channel == OutputParser::REASONING) { flush_stop(); sink.reasoning(x.text); reasoning += x.text; }
+                else if (x.channel == OutputParser::CONTENT) {
+                    if (!stopm.enabled()) give_content(x.text);
+                    else {
+                        give_content(stopm.push(x.text));
+                        if (stopm.matched()) stopped = true;
+                    }
+                }
+                else if (x.channel == OutputParser::TOOL_ARGS) { announce(x.tool_index); sink.tool_args(x.tool_index, x.text); }
             }
             d.clear();
+            if (stopped) return;
+            // a name is complete once [ARGS] arrived (A6) or a later call began
+            announce((int)p.tool_calls.size() - (p.state == OutputParser::TOOL_ARGS ? 1 : 2));
         };
         FinishReason why = FinishReason::Length;
         u64 st0[5] = {};                              // usage.engine: the tier counters of the generation loop
@@ -3448,31 +4189,62 @@ struct EngineGenerator : Generator {
         bool cancelled = false;
         // --draft-head: certified tokens from DraftGen (it settles the engine when it goes out of scope, also on an exception)
         std::unique_ptr<DraftGen> dg;
-        if (gs && r.max_tokens > 1) dg = draft_gen(eng, smp, delta, tok.eos);
+        if (gs && r.max_tokens > 1) dg = draft_gen(eng, smp, delta, tok.eos);      // gs: no penalties, bias, ban or logprobs
         int dtok = -1;
+        u64 rng0[4] = {};                            // the random state before dtok was drawn
         for (int k = 0; k < r.max_tokens; k++) {
             if (sink.cancelled()) { cancelled = true; break; }
+            // A10: the budget is spent and the answer is still thinking: [/THINK] is forced (no draw)
+            const bool forced = r.max_reasoning_tokens > 0 && p.id_end_think >= 0 && p.state == OutputParser::REASONING &&
+                                reasoning_base + u.reasoning_tokens >= r.max_reasoning_tokens;
             int t_ref = -1;
-            if (cd && eng.options().head2_verify && eng.head2_active()) {   // the full row's token, from a copy of the sampler
+            if (!forced && cd && eng.options().head2_verify && eng.head2_active()) {   // the full row's token, from a copy of the sampler
                 Sampler ref = smp;
                 t_ref = ref.sample(eng.fetch_logits(), eng.cfg().vocab);
             }
-            int t = dtok >= 0 ? dtok : cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+            if (forced && dtok >= 0) {                // the draft head has drawn for this position: undo it, a forced token draws nothing
+                smp.set_rng(rng0);
+                dg->settle();
+                dtok = -1;
+            }
+            int t = forced ? p.id_end_think : dtok >= 0 ? dtok : cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : -1;
+            if (forced) u.reasoning_truncated = true;
             if (t < 0) {
                 if (!logits) logits = eng.fetch_logits();
-                t = smp.sample(logits, eng.cfg().vocab);
+                const int V = eng.cfg().vocab;
+                if ((ban >= 0 && ban < V) || adjust) {
+                    banned_row.assign(logits, logits + V);
+                    if (adjust) smp.adjust(banned_row.data(), V, adj, gen_counts);
+                    if (ban >= 0 && ban < V) banned_row[(size_t)ban] = -INFINITY;
+                    t = smp.sample(banned_row.data(), V);
+                } else t = smp.sample(logits, V);
             }
             if (t_ref >= 0 && t_ref != t) die("head2 verify: serve token %d sampled %d from the candidates, %d from the full row", k, t, t_ref);
+            if (!gen_counts.empty() && t >= 0 && t < (int)gen_counts.size()) gen_counts[(size_t)t]++;
+            gen_ids.push_back(t);
+            out_hash = ids_hash(&t, 1, out_hash);
+            last_t = t;
             u.completion_tokens++;
             if (live) { live->tokens++; live->publish(s); }
             const bool was_r = p.state == OutputParser::REASONING;
+            const bool was_c = p.state == OutputParser::CONTENT;
+            if (want_lp && logits && !tok.is_special(t) && (was_r || was_c)) sink.logprob(was_r ? 1 : 0, token_logprob(logits, eng.cfg().vocab, t, r.top_logprobs));
             const bool more = p.feed(t, &d);
-            if (was_r || p.state == OutputParser::REASONING) u.reasoning_tokens++;
+            if (!forced && (was_r || p.state == OutputParser::REASONING)) u.reasoning_tokens++;     // a forced [/THINK] is not reasoning
+            sink.counts(u.prompt_tokens, n_cached, u.prompt_tokens - n_cached, u.completion_tokens, u.reasoning_tokens);
             emit();
-            if (!more) { why = FinishReason::Stop; break; }          // EOS: not fed (the next prompt contains it)
+            if (stopped) { why = FinishReason::Stop; break; }         // A7: a stop string; this token is not fed
+            if (!more) { why = p.tool_calls.empty() ? FinishReason::Stop : FinishReason::ToolCalls; break; }   // EOS: not fed (the next prompt contains it)
             if (k + 1 == r.max_tokens || (dg ? dg->pos() : eng.pos()) >= ctx) break;     // the last token is not fed either
-            if (dg) { cd = nullptr; logits = nullptr; dtok = dg->next(t, r.max_tokens - k - 1); }
-            else step_logits(t);
+            if (dg) {
+                int budget = r.max_tokens - k - 1;
+                if (r.max_reasoning_tokens > 0 && p.id_end_think >= 0 && p.state == OutputParser::REASONING)      // nothing is drafted past a forced [/THINK]
+                    budget = std::max(1, std::min(budget, r.max_reasoning_tokens - (reasoning_base + u.reasoning_tokens)));
+                std::memcpy(rng0, smp.rng().s, sizeof rng0);
+                cd = nullptr;
+                logits = nullptr;
+                dtok = dg->next(t, budget);
+            } else step_logits(t);
             held.push_back(t);
             held_sig.push_back(0);
         }
@@ -3486,15 +4258,26 @@ struct EngineGenerator : Generator {
                     "(%.2f tokens/s)%s; context %d\n", r.id.c_str(), u.prompt_tokens, u.cached_tokens, how, ids.size() - (size_t)u.cached_tokens, s_pf,
                     s_pf > 0 ? (double)(ids.size() - (size_t)u.cached_tokens) / s_pf : 0.0, ing_how, u.completion_tokens, u.reasoning_tokens, s_gen,
                     u.completion_tokens > 1 && s_gen > 0 ? (u.completion_tokens - 1) / s_gen : 0.0,
-                    cancelled ? ", CANCELLED (client gone)" : why == FinishReason::Stop ? ", stop" : ", length", eng.pos());
+                    cancelled ? ", CANCELLED (client gone)" : why == FinishReason::Stop ? ", stop" : why == FinishReason::ToolCalls ? ", tool calls" : ", length", eng.pos());
         if (cancelled) return;
         // usage.engine: exact figures of this answer (fields absent when not available: --provider direct has no tiers)
         u.engine_json = strf("{\"prompt_ms\":%.1f,\"generation_ms\":%.1f,\"tokens_per_second\":%.2f", s_pf * 1e3, s_gen * 1e3,
                              u.completion_tokens > 1 && s_gen > 0 ? (u.completion_tokens - 1) / s_gen : 0.0);
+        u.prompt_ms = s_pf * 1e3;
+        u.generation_ms = s_gen * 1e3;
+        u.tokens_per_second = u.completion_tokens > 1 && s_gen > 0 ? (u.completion_tokens - 1) / s_gen : 0.0;
+        u.prompt_cache_hit = pc_tokens > 0;
         if (vision_encoded_count > 0)
             u.engine_json += strf(",\"vision_ms\":%.1f,\"vision_images\":%d", vision_ms, vision_encoded_count);
         u.engine_json += ",\"ingest\":";
         json_quote(u.engine_json, ing_result);
+        u.ingest = ing_result;
+        u.output_ids_hash = strf("%016llx", (unsigned long long)out_hash);
+        if (!u.continue_mode.empty()) { u.engine_json += ",\"continue\":"; json_quote(u.engine_json, u.continue_mode); }
+        u.engine_json += strf(",\"prompt_cache\":\"%s\",\"prompt_cache_tokens\":%lld", !cache.enabled() ? "off" : pc_tokens ? "hit" : "miss", pc_tokens);
+        if (pc_tokens) u.engine_json += strf(",\"prompt_cache_load_ms\":%.0f", pc_ms);
+        if (pc_saved) u.engine_json += strf(",\"prompt_state\":\"%s\"", pc_saved);
+        if (!r.session.empty()) { u.engine_json += ",\"session\":"; json_quote(u.engine_json, r.session); u.engine_json += strf(",\"session_load_ms\":%.0f", session_ms); }
         if (!ing_note.empty()) { u.engine_json += ",\"ingest_note\":"; json_quote(u.engine_json, ing_note); }
         if (s.tiers && st1[0] >= st0[0] && st1[1] >= st0[1] && st1[2] >= st0[2] && st1[3] >= st0[3] && st1[4] >= st0[4]) {
             u.engine_json += strf(",\"expert_lookups\":%llu,\"vram_hits\":%llu,\"ram_hits\":%llu,\"ssd_loads\":%llu,\"ssd_bytes_read\":%llu",
@@ -3510,24 +4293,52 @@ struct EngineGenerator : Generator {
             u.engine_json += strf(",\"ram_experts_bytes\":%llu", (unsigned long long)s.tiers->n_ram_slots() * (unsigned long long)s.tiers->ram_stride());
         }
         u.engine_json += "}";
+        const OutputParser p_cut = p;      // A11: before the flush, so that a character split by the cut can still complete
         p.finish(&d);
         emit();
-        if (why == FinishReason::Stop && !other_channel && !sink.cancelled()) {
-            // Strip raw encoded image bytes from last_msgs (only keep hash + size so RAM isn't wasted)
-            last_msgs = r.messages;
-            for (ChatMessage& lm : last_msgs)
-                for (ContentPart& lp : lm.parts)
-                    if (lp.kind == ContentPart::IMAGE) {
-                        const size_t sz = lp.image.size();
-                        lp.image.clear();
-                        lp.image.shrink_to_fit();
-                        lp.text = std::to_string(sz);   // keep length info out of raw bytes
-                    }
-            last_effort = r.reasoning_effort;
-            last_content = content;
-            last_reasoning = reasoning;
-            last_eos = true;
+        // the answer as a whole (A11: a continue extends the partial answer it was given, or the cut one)
+        std::string full_content = content, full_reasoning = reasoning;
+        bool hidden = !r.include_reasoning;
+        if (cont_state) {
+            const ChatMessage& a = r.messages.back();      // the texts as the client holds them
+            full_content = a.content + content;
+            full_reasoning = (a.reasoning.empty() ? prev_cut->reasoning : a.reasoning) + reasoning;
+            hidden = hidden || prev_cut->hidden;
+        } else if (r.cont) {
+            full_content = r.messages.back().content + content;
+            full_reasoning = r.messages.back().reasoning + reasoning;
         }
+        last.content = full_content;
+        last.reasoning = full_reasoning;
+        last.calls = p.tool_calls;
+        last.hidden = hidden;
+        // A11: an answer cut by max_tokens that the engine can go on with (not after a stop string or a tool call)
+        if (why == FinishReason::Length && !stopped && last_t >= 0 && p.tool_calls.empty() && eng.pos() + 1 < ctx) {
+            auto c = std::make_shared<Cut>(tok);
+            c->msgs = last.msgs;
+            c->effort = r.reasoning_effort;
+            c->tools_json = r.tools_json;
+            c->content = full_content;
+            c->reasoning = full_reasoning;
+            c->hidden = hidden;
+            c->pending = last_t;
+            c->smp = smp;
+            c->parser = p_cut;
+            c->gen_ids = std::move(gen_ids);
+            c->reasoning_tokens = reasoning_base + u.reasoning_tokens;
+            c->seed = u.seed_used;
+            c->seeded = seeded;
+            c->reproducible = repro;
+            cut = std::move(c);
+        }
+        if (!stopped) {
+            announce((int)p.tool_calls.size() - 1);      // a call cut before its [ARGS] (length) is still reported
+            flush_stop();
+        }
+        // A7: after a stop string the engine state holds text the client never sees: no message-level continuation
+        // (last.eos stays false; the held ids can still match as a token prefix, which is exact)
+        if (stopped) sink.stop_matched(stopm.which());
+        if (why != FinishReason::Length && !stopped && !sink.cancelled()) last.eos = true;
         sink.finish(why, u);
     }
 };
@@ -3547,7 +4358,36 @@ static BOOL WINAPI on_ctrl(DWORD type) {
     return TRUE;
 }
 
+// A fatal error while the model loads (die -> exit(1)): /health shows "error" for 5 s, then the process ends with 1.
+static std::atomic<bool> g_serve_loading{false};
+static void serve_load_failed() {           // atexit
+    if (!g_serve_loading.exchange(false)) return;
+    {
+        hooks::LoadState& ls = hooks::load_state();
+        std::lock_guard<std::mutex> g(ls.mu);
+        if (ls.error.empty()) ls.error = "the model could not be loaded (the reason is in the server log)";
+    }
+    fflush(stderr);
+    Sleep(5000);
+    guard::remove_token_file();
+    _exit(1);                                // the HTTP threads still run: no static destruction under them
+}
+
+// The GPU layer reports a lost device through hooks::device_lost(): the server answers 503 device_lost for 2 s, then the
+// process ends with exit code 3 (start.ps1 starts it again). The engine thread may hang in the driver by then.
+static void watch_device() {
+    std::thread([] {
+        while (!hooks::device_lost().load()) Sleep(200);
+        fprintf(stderr, "serve: the GPU is no longer available: stopping with exit code 3\n");
+        fflush(stderr);
+        Sleep(2000);
+        guard::remove_token_file();
+        _exit(3);
+    }).detach();
+}
+
 static int cmd_serve(const Args& a) {
+    fprintf(stderr, "nc %s (commit %s) serve\n", build_version().c_str(), build_commit().c_str());
     // bind address: loopback unless a non-loopback --host is asked for explicitly together with --allow-remote
     const std::string host = a.str("host", "127.0.0.1");
     if (!http::is_loopback_address(host) && !a.has("allow-remote"))
@@ -3576,55 +4416,127 @@ static int cmd_serve(const Args& a) {
         if (got != (size_t)n) die("serve: cannot read --page %s (read %zu of %lld bytes)", pf.c_str(), got, n);
         if (!utf8_valid(page)) die("serve: --page %s is not valid UTF-8", pf.c_str());
     }
+    // The HTTP server answers before the model is loaded (A2): /health reports the load phase, the engine routes answer
+    // 503 model_loading, the page and the workspace work. The generator and the tokenizer are filled in below, before
+    // set_ready(); until then the server reads neither.
     Session s;
-    s.ck = Checkpoint::open(ckpt_dir(a), a.str("params"));
-    Tekken tok = Tekken::load(s.ck.dir() + "/tekken.json");
-    tok.check_model_vocab(s.ck.cfg.vocab);
-    Args aa = a;
-    aa.cmd = "run";              // the run defaults (FP8 caches, lookahead, 12-bit packing)
-    open_session(aa, s, false, -1, "tier");
-    warm_up(s, tok.bos, g_gpu_sample);
+    Tekken tok;
     EngineGenerator gen(s, tok, a.str("model-name", "mistral-5-nano"));
     gen.default_max = default_max;
-    if (vision::VisionEncoder::available(s.ck)) {
-        gen.vision.reset(new vision::VisionEncoder(s.ck));
-    }
-    LiveStats live;                               // /health "engine"
-    live.tiers = s.tiers != nullptr;
-    live.sample_vram();
-    live.publish(s);
-    gen.live = &live;
+    RequestLog reqlog;                            // A15; outlives the server
+    LiveStats live;                               // /health "engine" ("" until the first publication)
+    BuildIdentity bid;
+    bid.kv = a.str("kv", kDefaultKv);
     ApiOptions o;
+    o.start_loading = true;
+    o.version_json = build_json(bid);
     o.page_html = std::move(page);
     o.health_extra = [&live] { return live.json(); };
+    o.metrics_extra = [&live] { return live.metrics(); };
+    o.on_shutdown = [] { std::thread(stop_server).detach(); };       // stop() joins the I/O threads: not on one of them
     o.http.bind = host;
     o.http.port = port;
     o.http.max_body_bytes = (size_t)64 << 20;     // 64 MiB for multi-image base64 chat payloads and file uploads
+    std::string data_dir;
     {
-        std::string wd = a.str("workspace-dir");
-        if (wd.empty()) {
+        std::string data = a.str("data-dir");      // default <root>\data; <root> = the folder of nc.exe, or its parent if that is "build"
+        if (data.empty()) {
             const std::string d = exe_dir();
             const size_t cut = d.find_last_of("\\/");
             const std::string leaf = cut == std::string::npos ? d : d.substr(cut + 1);
             const std::string parent = cut == std::string::npos ? std::string(".") : d.substr(0, cut);
             const bool in_build = http::iequals(leaf, "build");
-            wd = (in_build ? parent : d) + "\\data\\workspace";
+            data = (in_build ? parent : d) + "\\data";
         }
+        data_dir = data;
+        // A13 snapshots, A14 prompt cache (off by default)
+        const double sgb = a.num("sessions-gb", 64), cgb = a.num("prompt-cache-gb", 0);
+        const int cmin = a.integer("prompt-cache-min", 4096);
+        if (!(sgb >= 0 && sgb <= 1e6)) die("serve: --sessions-gb must be >= 0 (0 = no snapshots)");
+        if (!(cgb >= 0 && cgb <= 1e6)) die("serve: --prompt-cache-gb must be >= 0 (0 = off)");
+        if (cmin < 2) die("serve: --prompt-cache-min must be >= 2");
+        gen.snaps.open(data + "\\sessions", (u64)(sgb * 1073741824.0));
+        gen.cache.open(data + "\\prompt-cache", (u64)(cgb * 1073741824.0), cmin);
+        // A15 request log: counts, times and hashes, one line per job; text only with --log-content
+        const std::string rl = a.str("request-log", data + "\\logs\\requests.jsonl");
+        if (!http::iequals(rl, "off")) {
+            if (const std::string e = reqlog.open(rl); e.empty()) {
+                o.request_log = [&reqlog](std::string l) { reqlog.write(std::move(l)); };
+                o.log_content = a.has("log-content");
+                if (o.log_content) fprintf(stderr, "serve: --log-content: the request log holds the text of the conversations\n");
+            } else if (a.has("request-log")) die("serve: --request-log: %s", e.c_str());
+            else fprintf(stderr, "warning: no request log: %s\n", e.c_str());
+        }
+        std::string wd = a.str("workspace-dir");
+        if (wd.empty()) wd = data + "\\workspace";
         if (!http::iequals(wd, "off") && !http::iequals(wd, "none")) o.workspace_dir = wd;
     }
     o.api_key = a.str("api-key", "");
     if (o.api_key.empty())
         if (const char* k = getenv("NC_API_KEY")) o.api_key = k;
+    // --allow-host NAME[,NAME]: more names in the Host header (a name of this PC on the network, a reverse proxy)
+    for (std::string l = a.str("allow-host"), n; !l.empty();) {
+        const size_t c = std::min(l.find_first_of(",;"), l.size());
+        n = l.substr(0, c);
+        l.erase(0, c + 1);
+        n.erase(std::remove(n.begin(), n.end(), ' '), n.end());
+        if (n.empty()) continue;
+        if (n.find_first_of(":/*[]") != std::string::npos) die("serve: --allow-host %s: give the name alone, without http://, port or wildcard", n.c_str());
+        o.allow_hosts.push_back(n);
+    }
     o.max_queue = queue;
     o.log = [](const std::string& l) { fprintf(stderr, "%s\n", l.c_str()); };
     if (!http::is_loopback_address(o.http.bind) && o.api_key.empty())
         fprintf(stderr, "warning: %s is reachable from the network and no --api-key is set\n", o.http.bind.c_str());
+    // the model's tools (src/tools/register.h): settings and logs in --data-dir, the sandbox clean-up, the MCP servers
+    for (const char* k : {"tools", "mcp"})
+        if (a.has(k) && a.str(k) != "on" && a.str(k) != "off") die("serve: --%s must be on or off", k);
+    caps::set_data_dir(a.str("data-dir"));
+    caps::set_tools(a.str("tools", "on") == "on");
+    caps::start_mcp(a.str("mcp", "off") == "on");
     ApiServer srv(gen, o);
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
+    // the token of this start, for scripts of this account (guard.h); deleted at every exit
+    atexit(guard::remove_token_file);
+    if (std::string e = guard::write_token_file(data_dir, strf("http://%s:%d", host.find(':') != std::string::npos ? ("[" + host + "]").c_str() : host.c_str(), srv.port()),
+                                                srv.port(), srv.token()); !e.empty())
+        fprintf(stderr, "warning: no token file for scripts: %s\n", e.c_str());
+    if (!o.page_html.empty() && o.page_html.find("__NC_NONCE__") == std::string::npos)
+        fprintf(stderr, "warning: --page: the page has no __NC_NONCE__: its scripts and styles are blocked (docs: write <script nonce=\"__NC_NONCE__\">)\n");
     {
-        std::lock_guard<std::mutex> g(g_srv_mu);
+        static bool registered = false;
+        if (!registered) { atexit(serve_load_failed); registered = true; }
+    }
+    g_serve_loading = true;
+    hooks::set_load("checkpoint", -1);
+    s.ck = Checkpoint::open(ckpt_dir(a), a.str("params"));
+    tok = Tekken::load(s.ck.dir() + "/tekken.json");
+    tok.check_model_vocab(s.ck.cfg.vocab);
+    hooks::tokenize() = [&tok](std::string_view t) { return tok.encode(t); };      // const Tekken: thread-safe
+    Args aa = a;
+    aa.cmd = "run";              // the run defaults (FP8 caches, lookahead, 12-bit packing)
+    aa.serving = true;           // game mode
+    open_session(aa, s, false, -1, "tier");
+    hooks::set_load("warmup", -1);
+    warm_up(s, tok.bos, g_gpu_sample);
+    if (vision::VisionEncoder::available(s.ck)) {
+        gen.vision.reset(new vision::VisionEncoder(s.ck));
+    }
+    live.tiers = s.tiers != nullptr;
+    live.sample_vram();
+    live.publish(s);
+    gen.live = &live;
+    gen.publish_state();
+    bid = build_identity_of(s);
+    { std::lock_guard<std::mutex> g(gen.pub_mu); gen.build = build_json(bid); }      // constant from here on
+    g_serve_loading = false;
+    {
+        std::lock_guard<std::mutex> g(g_srv_mu);      // before set_ready(): POST /api/admin/shutdown needs it
         g_srv = &srv;
     }
+    srv.set_ready(build_json(bid), system_fingerprint(bid));
+    hooks::set_load("ready", 1);
+    watch_device();
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     // the line starts with "serve: http" (scripts wait for it); the product names itself after the address
     fprintf(stderr, "serve: http://%s:%d/ (ChonkStream; model %s, context %d, queue %d%s%s%s)\n", host.c_str(), srv.port(), gen.id.c_str(),
@@ -3645,6 +4557,8 @@ static int cmd_serve(const Args& a) {
     // complete (I/O threads joined), so that the request cancelled by the stop is in the statistics below (it was
     // missing: "27 chat requests: 18 completed, 2 cancelled, 6 errors")
     srv.stop();
+    guard::remove_token_file();
+    caps::stop_mcp();
     SetConsoleCtrlHandler(on_ctrl, FALSE);
     {
         std::lock_guard<std::mutex> g(g_srv_mu);
@@ -3654,6 +4568,7 @@ static int cmd_serve(const Args& a) {
     fprintf(stderr, "serve: stopped; %llu chat requests: %llu completed, %llu cancelled, %llu busy, %llu errors\n", st.chat_requests, st.completed,
             st.cancelled, st.rejected_busy, st.errors);
     if (quit.joinable()) quit.detach();          // may still be blocked in fgets; the process ends below
+    hooks::tokenize() = nullptr;                 // tok goes out of scope
     s.finish();                                  // saves the usage file
     return 0;
 }
@@ -3690,7 +4605,17 @@ int main() {
         if (GetConsoleMode(h, &m)) SetConsoleMode(h, m | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
     Args a = parse_args();
+    if (a.cmd == "version" || a.has("version")) { printf("%s\n", version_line().c_str()); return 0; }     // loads nothing
     if (a.cmd.empty() || a.cmd == "help" || a.has("help")) { fputs(USAGE, stdout); return a.cmd.empty() && !a.has("help") ? 2 : 0; }
+    {   // "nc <name>" commands of the other parts (hooks.h): they need no model
+        static const std::set<std::string> builtin = {"run", "bench", "abbench", "check", "tokens", "usage", "logits", "score", "serve"};
+        auto it = hooks::commands().find(a.cmd);
+        if (!builtin.count(a.cmd) && it != hooks::commands().end() && it->second) {
+            std::map<std::string, std::string> kv = a.kv;
+            if (!kv.count("_args")) kv["_args"] = "";
+            return it->second(kv);
+        }
+    }
     configure_kernel_cache(a);           // before any GPU work (gpu::init)
     if (a.cmd == "run") return cmd_run(a);
     if (a.cmd == "bench") return cmd_bench(a);

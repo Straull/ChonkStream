@@ -437,6 +437,7 @@ struct ExpertSlab {
     int latent = 0, hidden = 0, top_k = 0, n_slots = 0;
     size_t rec_bytes = 0, stride = 0;
     int slots_per_chunk = 0;
+    int limit = -1;               // slab_set_limit: slab_grow never goes past this many slots (-1 = no limit)
     std::vector<dptr> chunks;
     std::vector<size_t> chunk_bytes;  // size of each chunk's allocation
     std::vector<u8> filled;
@@ -597,7 +598,12 @@ size_t slab_shrink(ExpertSlab* s, int keep) {
     return freed;
 }
 
+void slab_set_limit(ExpertSlab* s, int max_slots) { s->limit = max_slots < 0 ? -1 : max_slots; }
+int slab_limit(const ExpertSlab* s) { return s->limit; }
+size_t slab_stride(const ExpertSlab* s) { return s->stride; }
+
 int slab_grow(ExpertSlab* s, int n_slots, size_t min_free) {
+    if (s->limit >= 0 && n_slots > s->limit) n_slots = s->limit;
     int added = 0;
     while (s->n_slots < n_slots) {
         const int cnt = std::min(s->slots_per_chunk, n_slots - s->n_slots);

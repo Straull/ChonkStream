@@ -1,0 +1,34 @@
+# Security policy
+
+## Threat model
+
+ChonkStream is a local, single-user inference engine. Its design assumptions:
+
+- `nc serve` and the chat-page relay bind to **127.0.0.1** by default and are meant to be used by the person sitting at
+  the machine. Binding them to another address is an explicit choice of the user; the engine then has no user
+  accounts and only the optional API key, so it should only be done on a trusted network.
+- Inputs that are treated as untrusted and must never crash the engine, run code, read or write files outside the
+  places the user chose, or reach the network: HTTP requests to the local server (including from web pages open in a
+  browser on the same machine: cross-site requests), prompts, images and files sent through the API, session and
+  workspace files.
+- Trusted: the model checkpoint and the expert files the user chose to load, the command line, and the machine
+  itself. A malicious checkpoint is out of scope beyond "the loader refuses malformed files with an error".
+- The engine sends nothing anywhere: no telemetry, no update check. Downloads (toolchain, NVRTC, weights) happen only
+  in `install.ps1` and `tools\setup_toolchain.ps1`, after the user confirms, with checksums where the source publishes
+  them.
+
+In scope, for example: a request that crashes the server or makes it read a file it should not, a web page that can
+drive the local server from a browser, a path traversal in the workspace store, the engine opening a network
+connection on its own.
+
+## Reporting a vulnerability
+
+Please report privately, not in a public issue: use GitHub's **private vulnerability reporting** (the "Report a
+vulnerability" button in the Security tab of the repository). Include what you did, what happened, the version or
+commit, and, if you can, a minimal reproduction.
+
+## What to expect
+
+This is a spare-time project maintained by one person. I will try to acknowledge a report within a week and to fix a
+confirmed issue in the next release, and I will credit you in the changelog unless you prefer otherwise. Only the
+latest release is supported.

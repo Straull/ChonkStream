@@ -123,6 +123,21 @@ void Sampler::tail_(f32 lmax, std::vector<int>& ids, std::vector<double>& probs)
     for (int i = 0; i < m; i++) probs[(size_t)i] /= tot;
 }
 
+void Sampler::adjust(f32* row, int n, const LogitAdjust& a, const std::vector<int>& counts) const {
+    if (a.presence != 0.0f || a.frequency != 0.0f) {
+        const int m = std::min(n, (int)counts.size());
+        for (int i = 0; i < m; i++) {
+            const int c = counts[(size_t)i];
+            if (c > 0) row[i] -= a.presence + a.frequency * (f32)c;
+        }
+    }
+    for (const auto& b : a.bias) {
+        if (b.first < 0 || b.first >= n || b.second == 0.0f) continue;
+        if (b.second <= -100.0f) row[b.first] = -INFINITY;     // banned
+        else row[b.first] += b.second;
+    }
+}
+
 bool Sampler::cand_delta(f32* delta) const {
     if (p_.temperature == 0.0f) { *delta = 0.0f; return true; }
     if (!(p_.min_p > 0.0f)) return false;              // every finite logit survives min_p: the whole row is needed

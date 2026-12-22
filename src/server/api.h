@@ -5,11 +5,31 @@
 // Endpoints
 //   GET  /                     one self-contained chat page (inline HTML/JS/CSS, streaming, no external resource), or
 //                              ApiOptions::page_html (nc serve --page FILE) with the same headers and content policy
-//   GET  /health               {"status":"ok","model":...,"busy":bool,"queued":n[,"engine":{...}]}          (no key needed)
+//   GET  /health               (no key needed) {"status":"ok"|"loading"|"error"|"device_lost","model":...,"busy":bool,
+//                              "queued":n[,"loading":{"phase":...,"progress":p,"elapsed_ms":t[,"error":...]}],"vision":bool,
+//                              "workspace":bool[,"context_length":n],"version":{...},"features":{"tokenize":bool,
+//                              "sessions":bool,<hooks::features()>}[,<hooks::health() members>][,"engine":{...}]}
 //                              "engine": ApiOptions::health_extra, when set and not empty
-//   GET  /v1/models            {"object":"list","data":[{"id":...,"object":"model","created":...,"owned_by":"nc"}]}
+//   GET  /v1/models            {"object":"list","data":[{"id":...,"object":"model","created":...,"owned_by":"nc",
+//                              ...,"system_fingerprint":...}]}
 //   GET  /v1/models/<id>       the model object, 404 for another id
 //   POST /v1/chat/completions  OpenAI chat completions, stream false (JSON) or true (server-sent events)
+//   POST /v1/tokenize          {"text":s} | {"texts":[s,...]} | {"messages":[...],...} -> token counts (Generator::count_*)
+//   POST /v1/detokenize        {"ids":[...],"keep_special":bool} -> {"object":"detokenize","text":...}
+//   GET  /v1/requests          the running job and the queued ones (id, kind, state, position, token counts)
+//   POST /v1/requests/<id>/cancel   removes a queued job or cancels the running one; 404 if finished or unknown
+//   GET  /api/sessions         named snapshots (A13): list; POST saves the engine's state, or renders and reads "messages"
+//   GET | DELETE /api/sessions/<name>   its sidecar / deletes it;  POST /api/sessions/<name>/load   restores it
+//   GET | DELETE /api/prompt-cache      the on-disk prompt cache (A14): index and totals / wipes it
+//   GET  /metrics              Prometheus text (A15): requests, tokens, tiers, queue, hooks::metrics()
+//   POST /api/admin/vram       {"mode":"normal"|"reduced"|"freed"[,"vram_gb":x]} (A16): an engine job calling
+//                              hooks::vram_ctl(); 501 when the slot is empty
+//   POST /api/admin/shutdown   {} -> 202 {"stopping":true}, then ApiOptions::on_shutdown; loopback clients only
+//   /api/<prefix>...           routes registered in hooks::routes() (src/server/hooks.h), after the built-in ones
+//
+// Loading (ApiOptions::start_loading): the server answers before the model is ready. Until set_ready(): /health says
+// "loading" with hooks::load_state(), /v1/*, /api/sessions* and /api/admin/* answer 503 model_loading (Retry-After: 2);
+// GET /, the workspace routes and the hook routes work. Chat responses carry X-Request-Id (errors included).
 //   HEAD on every GET route (headers only), OPTIONS on every route (204 + Allow). Anything else: 404 / 405 (JSON).
 //
 // Request body of /v1/chat/completions (Content-Type application/json, UTF-8; anything not listed is ignored):
@@ -18,14 +38,39 @@
 //                       (joined with "\n"; any other part type -> 400). An assistant message may carry its earlier
 //                       reasoning in "reasoning_content" (or "reasoning"): it is replayed as [THINK]...[/THINK], which
 //                       keeps the conversation a token prefix of the engine state (see "state reuse" below).
-//                       role "tool"/"function" and "tool_calls" -> 400 (not supported yet).
+//                       An assistant message may carry "tool_calls":[{"id","type":"function","function":{"name",
+//                       "arguments":"<string>"}}] (content null or a string; arguments as an object -> 400 invalid_tools).
+//                       role "tool" {"tool_call_id","content"}: content a string or text parts; it must follow an
+//                       assistant message with tool_calls or another tool message (else 400 invalid_conversation).
+//   tools               array of at most 128 {"type":"function","function":{"name","description"?,"parameters"?}}
+//                       (name ^[A-Za-z0-9_-]{1,64}$; else 400 invalid_tools), rendered as [AVAILABLE_TOOLS] with
+//                       tools_json_canonical() (src/tok/chat.h). tool_choice "auto" (default) | "none" (the tools block
+//                       is still rendered, [TOOL_CALLS] is banned: full-logit sampling, opt-in); "required" or an
+//                       object -> 400 not_supported. parallel_tool_calls is ignored.
 //   max_tokens | max_completion_tokens   integer >= 1; default GeneratorInfo::default_max_tokens; clamped to
 //                       ApiOptions::max_tokens_cap (0 = the context length)
 //   temperature [0,2], top_p (0,1], seed (integer, any int64), stream (bool), stream_options.include_usage (bool)
 //   reasoning_effort    extension: "low" | "high" | "max" (default GeneratorInfo::default_effort)
 //   top_k (integer >= 0), min_p [0,1)    extensions (same meaning as the CLI sampler)
-//   accepted only with their neutral value (else 400): n = 1, stop = null/""/[], presence_penalty = frequency_penalty
-//   = 0, logprobs = false, tools = null/[], response_format = {"type":"text"}, logit_bias = {}.
+//   stop                a string or an array of at most 4 strings of 1..256 bytes ("" / [] / null = none): the answer
+//                       ends before the earliest match in the CONTENT (never streamed); the choice gets "stop_reason"
+//                       (the matched string, or null) whenever the request had stop strings.
+//   logprobs (bool), top_logprobs 0..20 (> 0 needs logprobs): choice "logprobs":{"content":[...],"reasoning_content":
+//                       [...]} of the raw logits (full-row sampling, same tokens); per chunk when streaming.
+//   presence_penalty, frequency_penalty [-2, 2]; logit_bias {"<id>": [-100, 100]} (at most 1024, -100 = banned):
+//                       opt-in, they change the tokens (full-row sampling).
+//   max_reasoning_tokens integer >= 1 (A10, opt-in): once that many reasoning tokens were generated, [/THINK] is
+//                       forced (no draw); the choice gets "reasoning_truncated":true.
+//   include_reasoning   bool, default true (A10): false sends no reasoning (usage still counts it).
+//   continue            bool (A11): the last message is an assistant message, the partial answer to continue (its
+//                       tool_calls -> 400 not_supported). usage.engine.continue = "state" (exact continuation of the
+//                       answer the engine still holds) or "rendered" (the partial answer rendered open).
+//   no seed             the server draws one in [0, 2^53) and reports it in "recipe" (A12).
+//   session             "NAME" (A13): the snapshot the conversation starts from; it is loaded unless the engine already
+//                       holds it. 404 not_found, 409 session_incompatible, 409 session_mismatch (not a prefix).
+//   save_prompt_state   bool (A14): the state after the prompt goes to the prompt cache before the first token.
+//   stream_options.include_progress  bool (A4), with stream: ": progress {...}" comment lines while the prompt is read.
+//   accepted only with their neutral value (else 400): n = 1, response_format = {"type":"text"}.
 // Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
 // wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local),
 // 404, 405, 413 (body > http.max_body_bytes), 415 (not application/json), 503 (queue full, Retry-After: 1).
@@ -34,12 +79,19 @@
 //
 // Response (stream false):
 //   {"id":"chatcmpl-...","object":"chat.completion","created":unix,"model":id,"choices":[{"index":0,
-//    "message":{"role":"assistant","content":"...","reasoning_content":"..."(only if any)},"finish_reason":"stop"|"length"}],
+//    "message":{"role":"assistant","content":"..."|null,"reasoning_content":"..."(only if any)[,"tool_calls":[{"id":"call_<24 hex>",
+//    "type":"function","function":{"name":...,"arguments":"<the generated text, white space stripped>"}}]]},
+//    "finish_reason":"stop"|"length"|"tool_calls"}],      (content is null when calls exist and it is only white space)
 //    "usage":{"prompt_tokens":p,"completion_tokens":c,"total_tokens":p+c,"prompt_tokens_details":{"cached_tokens":k},
-//             "completion_tokens_details":{"reasoning_tokens":r}[,"engine":{...}]}}   (engine: Usage::engine_json, when set)
+//             "completion_tokens_details":{"reasoning_tokens":r}[,"engine":{...}]},   (engine: Usage::engine_json, when set)
+//    "recipe":{"seed","temperature","top_p","min_p","top_k","reasoning_effort","max_tokens","max_reasoning_tokens",
+//              "penalties","system_fingerprint","prompt_tokens","cached_tokens","ingest","prompt_ids_hash",
+//              "output_ids_hash","reproducible"}}    (A12; also on the final chunk, the one with finish_reason)
 // Response (stream true): 200 text/event-stream, chunked; events "data: <json>\n\n":
 //   {"object":"chat.completion.chunk",...,"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
-//   then deltas {"content":"..."} or {"reasoning_content":"..."}, then {"delta":{},"finish_reason":"stop"|"length"},
+//   then deltas {"content":"..."} or {"reasoning_content":"..."} or, for a tool call, {"tool_calls":[{"index":i,"id":...,
+//   "type":"function","function":{"name":...,"arguments":""}}]} once its name is complete, then {"tool_calls":[{"index":i,
+//   "function":{"arguments":"<piece>"}}]}, then {"delta":{},"finish_reason":"stop"|"length"|"tool_calls"},
 //   then (stream_options.include_usage) a chunk with "choices":[] and "usage", then "data: [DONE]".
 //   The headers are sent when the generator produces its first event, so an error raised before any text (e.g. a
 //   prompt longer than the context) is still a plain HTTP error; an error after text is sent as
@@ -95,7 +147,8 @@
 namespace nc {
 
 // ------------------------------------------------------------------------------------------------ generator API
-enum class FinishReason { Stop, Length };      // "stop" (EOS) | "length" (max_tokens or context full)
+// "stop" (EOS) | "length" (max_tokens or context full) | "tool_calls" (EOS after at least one tool call)
+enum class FinishReason { Stop, Length, ToolCalls };
 
 struct Usage {
     int prompt_tokens = 0;        // tokens of the rendered prompt (all of them, reused or not)
@@ -104,6 +157,17 @@ struct Usage {
     int reasoning_tokens = 0;     // generated tokens inside [THINK]...[/THINK]
     std::string engine_json;      // "" = none; else a JSON object text built by the generator (numbers only), sent as
                                   // usage.engine after the standard fields (JSON answer and final usage chunk)
+    // A10-A12, filled by the generator (defaults: "not known", the server then uses the request's values)
+    bool reasoning_truncated = false;    // A10: the thinking budget forced [/THINK]
+    std::string continue_mode;           // A11: "" (not a continue), "state" or "rendered"
+    std::string ingest;                  // A12 recipe "ingest" ("token_steps", "pass", "not_run"; "" = null)
+    std::string prompt_ids_hash, output_ids_hash;   // A12: FNV-1a 64 of the prompt / generated ids, 16 hex ("" = null)
+    bool seed_known = false;             // A12: seed_used is the seed of the sampler that produced the answer (the
+    unsigned long long seed_used = 0;    //      first request's on the state path of a continue)
+    // A15, filled by the generator (< 0 = not known)
+    double prompt_ms = -1, generation_ms = -1, tokens_per_second = -1;
+    bool prompt_cache_hit = false;
+    int reproducible = -1;               // A12: -1 = the server decides from the request; 0 / 1 = the generator knows
 };
 
 struct ChatRequest {
@@ -118,7 +182,43 @@ struct ChatRequest {
     bool has_seed = false;
     unsigned long long seed = 0;
     bool stream = false;                 // informative only (the sink is the same)
+    std::string tools_json;              // "" = no tools; else tools_json_canonical() of the request's "tools"
+    bool tool_choice_none = false;       // tool_choice "none" with tools: [TOOL_CALLS] is banned (full-logit path)
+    // A7: up to 4 stop strings (1..256 bytes each), matched on the decoded content only (StopMatcher). Empty = none.
+    std::vector<std::string> stop;
+    // A8: log-probabilities of the raw logits (forces the full-row path; the tokens are unchanged)
+    bool logprobs = false;
+    int top_logprobs = 0;                // 0..20, > 0 only with logprobs
+    // A9 (opt-in, changes the tokens): penalties in [-2, 2]; logit_bias (token id, [-100, 100]), zero entries dropped
+    float presence_penalty = 0.0f, frequency_penalty = 0.0f;
+    std::vector<std::pair<int, float>> logit_bias;
+    // A10: thinking budget (0 = none; opt-in, changes the tokens) and include_reasoning (false: no reasoning sent)
+    int max_reasoning_tokens = 0;
+    bool include_reasoning = true;
+    // A11: "continue": true — the last message is an assistant message, the partial answer to continue
+    bool cont = false;
+    // A12: no "seed" given: the server drew `seed` in [0, 2^53) (has_seed stays false: the request is not seeded)
+    bool seed_drawn = false;
+    std::string session;                 // A13: "" = none; else a valid snapshot name
+    bool save_prompt_state = false;      // A14: save the state after the prompt in the prompt cache
+    bool include_progress = false;       // A4: the sink forwards progress() to the client
     std::string id;                      // "chatcmpl-..." (for logs)
+};
+
+// A8: one generated token. bytes = its exact bytes; logprob = log-softmax of the raw logits (temperature 1, before any
+// filter or penalty) in double; top = the top_logprobs most likely tokens (bytes, logprob), most likely first.
+struct TokenLogprob {
+    std::string bytes;
+    double logprob = 0;
+    std::vector<std::pair<std::string, double>> top;
+};
+
+// POST /v1/tokenize with "messages": the rendered prompt and the size of its parts (see PromptCounts in chat.h).
+struct TokenCount {
+    std::vector<int> ids;
+    PromptCounts parts;
+    int reusable_tokens = 0;             // ids the engine holds now that a request with these ids would not recompute
+    int cache_hit_tokens = 0;            // the longest prompt-cache entry that is a prefix (0: no prompt cache)
 };
 
 // Receives the output of one generation. All calls come from the generation thread.
@@ -130,10 +230,28 @@ class TokenSink {
     virtual bool cancelled() const = 0;
     virtual void content(std::string_view utf8) = 0;     // answer text delta (may split UTF-8 characters: handled)
     virtual void reasoning(std::string_view utf8) = 0;   // [THINK] text delta
+    // Tool calls (index 0, 1, ...): tool_call() once the name of call `index` is complete (stripped), then its argument
+    // text in pieces as generated; the sink strips the surrounding white space. Calls come in index order.
+    virtual void tool_call(int index, std::string_view name) { (void)index; (void)name; }
+    virtual void tool_args(int index, std::string_view piece) { (void)index; (void)piece; }
+    // A8 (only when ChatRequest::logprobs): one generated non-control token of channel 0 (content) or 1 (reasoning),
+    // called BEFORE the text of that token is given to content() / reasoning(). Tool-call tokens are not reported.
+    virtual void logprob(int channel, const TokenLogprob& lp) { (void)channel; (void)lp; }
+    // A7: the stop string that ended the answer, called just before finish(FinishReason::Stop, ...).
+    virtual void stop_matched(std::string_view stop) { (void)stop; }
     // Exactly one of finish() / error() ends a generation; later calls are ignored.
     virtual void finish(FinishReason why, const Usage& usage) = 0;
     // status: 400 for a request the model cannot serve (code e.g. "context_length_exceeded"), 500 for a failure.
     virtual void error(int status, const std::string& message, const std::string& code = "") = 0;
+    // Optional: the token counts of the request so far (GET /v1/requests). prompt = rendered prompt tokens, cached =
+    // those already in the state, ingested = new prompt tokens fed so far (0 .. prompt - cached), generated and
+    // reasoning as in Usage. Cheap (a few relaxed stores): may be called for every token.
+    virtual void counts(int prompt, int cached, int ingested, int generated, int reasoning) {
+        (void)prompt; (void)cached; (void)ingested; (void)generated; (void)reasoning;
+    }
+    // A4: new prompt tokens fed so far (done, an estimate inside a layer-major pass) of the total to feed. May be called
+    // at any rate: the sink limits what it sends. The first call opens the stream, so errors must come before it.
+    virtual void progress(int done, int total, double elapsed_ms) { (void)done; (void)total; (void)elapsed_ms; }
 };
 
 struct GeneratorInfo {
@@ -143,6 +261,26 @@ struct GeneratorInfo {
     std::string default_effort = "high";
     float default_temperature = 1.0f, default_top_p = 1.0f, default_min_p = 0.0f;
     bool vision = false;                 // true when the loaded model has a vision encoder
+};
+
+// The answer of a snapshot / prompt-cache operation: body is the JSON answer (status < 400), or message / param / code
+// describe the error.
+struct ApiReply {
+    int status = 200;
+    std::string body, message, param, code;
+    void fail(int st, std::string msg, std::string c = "", std::string p = "") {
+        status = st;
+        message = std::move(msg);
+        code = std::move(c);
+        param = std::move(p);
+    }
+};
+// POST /api/sessions
+struct SessionSave {
+    std::string name, title;             // name: checked by the server (Generator::session_name_ok)
+    bool overwrite = false;
+    bool from_messages = false;          // true: read `prompt` (messages, effort, tools) and save that state
+    ChatRequest prompt;
 };
 
 class Generator {
@@ -157,6 +295,32 @@ class Generator {
     // sink.error() unless sink.cancelled() (a missing end becomes a 500 for the client). Exceptions are caught and
     // become a 500; die() ends the process.
     virtual void chat(const ChatRequest& req, TokenSink& sink) = 0;
+
+    // ---- tokenizer (POST /v1/tokenize, /v1/detokenize). Called on I/O threads, concurrently with chat(): use only
+    // const data (the tokenizer) and data published under a lock. can_tokenize() false -> 501 not_implemented.
+    virtual bool can_tokenize() const { return false; }
+    virtual void count_text(std::string_view text, std::vector<int>& ids) const { (void)text; ids.clear(); }
+    // the request passed check(); "" or the reason it cannot be rendered (-> 400)
+    virtual std::string count_chat(const ChatRequest& req, TokenCount& out) const { (void)req; (void)out; return "not available"; }
+    virtual int vocab_size() const { return 0; }
+    virtual std::string detokenize(const std::vector<int>& ids, bool keep_special) const { (void)ids; (void)keep_special; return ""; }
+
+    // ---- named snapshots (A13) and the prompt cache (A14). can_sessions() false -> 501 not_implemented. I/O threads,
+    // also while the model loads (files only):
+    virtual bool can_sessions() const { return false; }
+    virtual bool can_prompt_cache() const { return false; }              // the cache is on (/health "features")
+    virtual bool session_name_ok(const std::string& name) const { (void)name; return false; }
+    virtual void sessions_list(ApiReply& a) { a.fail(501, "snapshots are not available", "not_implemented"); }
+    virtual void session_read(const std::string& name, ApiReply& a) { (void)name; sessions_list(a); }
+    virtual void session_delete(const std::string& name, ApiReply& a) { (void)name; sessions_list(a); }
+    virtual void prompt_cache(bool wipe, ApiReply& a) { (void)wipe; a.fail(501, "the prompt cache is not available", "not_implemented"); }
+    // engine thread, as chat(): jobs. The sink is only used for cancelled() and counts().
+    virtual void session_save(const SessionSave& q, TokenSink& sink, ApiReply& a) { (void)q; (void)sink; sessions_list(a); }
+    virtual void session_load(const std::string& name, TokenSink& sink, ApiReply& a) { (void)name; (void)sink; sessions_list(a); }
+    // A15: tokens the conversation state holds now (any thread)
+    virtual int context_tokens() const { return 0; }
+    // engine thread: a job has ended and no other one waits (A14 autosave)
+    virtual void idle() {}
 };
 
 // ------------------------------------------------------------------------------------------------ server
@@ -172,10 +336,26 @@ struct ApiOptions {
     // "" = none; else a JSON object text sent as the "engine" member of /health. Called on I/O threads, concurrently
     // with the generator: it must only read data that is safe to read from any thread (atomics).
     std::function<std::string()> health_extra;
-    // DNS-rebinding guard: with a loopback bind address, requests whose Host is not localhost / 127.0.0.1 / [::1] /
-    // the bind address itself (any port) get 403. Off automatically for any other bind address.
+    // A15: "" or Prometheus lines (each ending with '\n') added to /metrics; same rule as health_extra
+    std::function<std::string()> metrics_extra;
+    // A15: one JSON line per job (chat requests, also the refused ones, snapshots, memory mode); called on any thread,
+    // must not block. log_content adds the messages and the answer text.
+    std::function<void(std::string)> request_log;
+    bool log_content = false;
+    // A16: called on an I/O thread after the 202 of POST /api/admin/shutdown was sent; it must return at once and make
+    // another thread call stop(). Empty: 501.
+    std::function<void()> on_shutdown;
+    // DNS-rebinding guard: requests whose Host is not localhost / 127.0.0.1 / [::1] / the bind address itself / one of
+    // allow_hosts (any port) get 403. With a bind address that is not loopback any IP address is accepted too.
     bool check_host = true;
+    std::vector<std::string> allow_hosts;            // --allow-host: more names of this server, without port
+    std::string token;                               // tests only: a fixed X-NC-Token; "" = a random one (guard.h)
     std::function<void(const std::string&)> log;     // one line per chat request (and server events); may be empty
+    // true: start() serves the loading state until set_ready() (Generator::info() is read again there). false: ready
+    // at once (the generator is complete when the server is constructed).
+    bool start_loading = false;
+    std::string version_json = "{}";     // /health "version" until set_ready() gives the final one
+    std::string system_fingerprint;      // "" = the field is left out (until set_ready() gives one)
 };
 
 // Every chat request ends in exactly one of: completed (the generator finished; also if the client vanished during
@@ -196,11 +376,16 @@ class ApiServer {
     ApiServer& operator=(const ApiServer&) = delete;
 
     std::string start();                 // binds and starts the I/O threads; "" or an error message
+    // Loading state only: the model is ready. Reads Generator::info() again; version_json / fingerprint replace the
+    // ApiOptions values. Call once, from the engine thread, before run().
+    void set_ready(const std::string& version_json, const std::string& system_fingerprint);
+    bool ready() const;
     void run();                          // generation loop on the CALLING thread, until stop()
     // Thread-safe, idempotent (also from a console control handler): queued requests get 503, the running one is
     // cancelled, the I/O threads are joined; run() returns once the generator has returned.
     void stop();
     int port() const;
+    const std::string& token() const;    // the X-NC-Token of this object (every /api/ route needs it, see guard.h)
     ApiStats stats() const;
 
     struct Impl;
@@ -224,6 +409,22 @@ class Utf8Stream {
 // of its own, and nc.exe links both modules.
 std::string api_utf8_sanitize(std::string_view bytes);
 bool utf8_valid(std::string_view bytes);
+// A7: stop strings over a text stream. push() returns the text that can be emitted now: everything before the earliest
+// match (then matched() is true and every later push returns ""), or everything except the longest suffix that could
+// still be the start of a stop string (held back). flush() returns the held text (end of the content channel).
+class StopMatcher {
+  public:
+    explicit StopMatcher(std::vector<std::string> stops = {}) : stops_(std::move(stops)) {}
+    bool enabled() const { return !stops_.empty(); }
+    std::string push(std::string_view text);
+    std::string flush();
+    bool matched() const { return matched_ >= 0; }
+    const std::string& which() const;            // the matched string ("" if none)
+  private:
+    std::vector<std::string> stops_;
+    std::string buf_;
+    int matched_ = -1;
+};
 // Appends `s` as a JSON string literal (with quotes). Invalid UTF-8 becomes U+FFFD; control characters, '"', '\\',
 // U+2028 and U+2029 are escaped; '<' '>' '&' are escaped too, so that the output is safe inside HTML <script>.
 void json_quote(std::string& out, std::string_view s);

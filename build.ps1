@@ -48,14 +48,19 @@ $programs = [ordered]@{
     'xf_expfile'   = 'tools\expfile\xf_expfile.cpp'
     'xf_expfile2'  = 'tools\expfile2\xf_expfile2.cpp'
     'bench_kernel' = 'tools\bench_kernel.cpp'
+    'nc_tray'      = 'tools\tray\nc_tray.cpp'
+    'nc-sandbox'   = 'tools\sandbox\nc_sandbox.cpp'      # the tool sandbox broker; ships next to nc.exe
+    'sb-probe'     = 'tools\sandbox\sb_probe.cpp'        # helper that t_sandbox runs inside the sandbox
 }
 foreach ($f in Get-ChildItem (Join-Path $root 'tests') -Filter 't_*.cpp' | Sort-Object Name) { $programs[$f.BaseName] = "tests\$($f.Name)" }
 $testNames = @($programs.Keys | Where-Object { $_ -like 't_*' })
-$extraLibs = @{ 'xf_expfile' = @('-lbcrypt', '-lsynchronization'); 't_expfile' = @('-lbcrypt', '-lsynchronization') }
+$extraLibs = @{ 'xf_expfile' = @('-lbcrypt', '-lsynchronization'); 't_expfile' = @('-lbcrypt', '-lsynchronization')
+                'nc_tray' = @('-luser32', '-lgdi32', '-lshell32', '-mwindows', '-municode') }      # the notification-area tray (a GUI program)
 $alias = @{ 'test' = 't_engine'; 'canon' = 't_canon'; 'kvadv' = 't_kvadv'; 'tier' = 't_tier'; 'npzw' = 't_npzw'; 'ingest' = 't_ingest'; 'xfadv' = 't_xfadv' }
 # tests that need neither the model nor a generated file, with their arguments ({out} = a scratch folder under build\)
 $checkList = @(
-    @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_base'), @('t_stream'),
+    @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_vision'), @('t_workspace'), @('t_ops_config'), @('t_ops_power'), @('t_ops_game'), @('t_load', '--no-real'), @('t_base'), @('t_stream'),
+    @('t_caps_tools', '{out}\caps_tools'), @('t_caps_mcp'), @('t_sec'), @('t_caps_retrieval', '{out}\caps_retrieval'), @('t_egress'),
     @('t_avx2'), @('t_compact', '--no-real'), @('t_attnb'), @('t_attn'), @('t_gdp'), @('t_gemm'), @('t_ffn1'), @('t_head2'),
     @('t_engine')
 )
@@ -85,6 +90,7 @@ foreach ($t in $Targets) {
         }
     }
 }
+if ($want.Contains('nc') -or $want.Contains('t_caps_tools') -or $want.Contains('t_caps_mcp') -or $want.Contains('t_sec')) { $want.Add('nc-sandbox') }   # nc starts tools only through it
 $want = @($want | Select-Object -Unique)
 
 # ------------------------------------------------------------------------------------------------ sources
@@ -204,6 +210,30 @@ foreach ($n in $want) {
     $plan[$n] = $srcs
     foreach ($s in $srcs) { $units[$s] = 1 }
 }
+# Build identity (src/common/version.h): the sources that include version.h get -DNC_COMMIT="<7 hex>" and
+# -DNC_DIRTY=<0|1> (tracked files changed since that commit), or NC_COMMIT="unknown" without git. Only those sources:
+# the other objects do not depend on the commit. build\obj\buildid.txt keeps the identity of the last build; when it
+# changes, the objects of those sources are deleted so that they are compiled again.
+$ncCommit = 'unknown'; $ncDirty = '0'
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $h = (& git -C $root rev-parse --short=7 HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and "$h" -match '^[0-9a-f]{7}$') {
+        $ncCommit = "$h"
+        $st = (& git -C $root status --porcelain --untracked-files=no 2>$null)
+        if ($st) { $ncDirty = '1' }
+    }
+}
+$idFlags = @("-DNC_COMMIT=\`"$ncCommit\`"", "-DNC_DIRTY=$ncDirty")
+$versionUnits = @{}
+foreach ($s in $units.Keys) { if ([System.IO.File]::ReadAllText($s) -match '#\s*include\s*"[^"]*version\.h"') { $versionUnits[$s] = 1 } }
+$idFile = Join-Path $obj 'buildid.txt'
+$idNow = "$ncCommit $ncDirty"
+$idOld = if (Test-Path -LiteralPath $idFile) { [System.IO.File]::ReadAllText($idFile) } else { $null }
+if ($idOld -ne $idNow) {
+    foreach ($s in $versionUnits.Keys) { Remove-Item -LiteralPath (Get-ObjPath $s) -ErrorAction SilentlyContinue }
+    [System.IO.File]::WriteAllText($idFile, $idNow)
+}
+Write-Host ("build: commit {0}{1}" -f $ncCommit, $(if ($ncDirty -eq '1') { ' (dirty)' } else { '' }))
 $queue = New-Object System.Collections.Queue
 foreach ($s in ($units.Keys | Sort-Object)) { if (Test-Stale $s) { $queue.Enqueue($s) } }
 Write-Host ("build: {0} program(s), {1} source file(s), {2} to compile, {3} at a time" -f $want.Count, $units.Count, $queue.Count, $Jobs)
@@ -219,6 +249,7 @@ while (($queue.Count -gt 0 -and -not $timeUp) -or $running.Count -gt 0) {
               elseif ($s -like '*_avx512.cpp') { $avx512Flags }
               elseif ($s -like '*_avx2.cpp') { $avx2Flags }
               else { $flags }
+        if ($versionUnits.ContainsKey($s)) { $uf = @($uf) + $idFlags }
         $argl = @($uf) + @("`"$prefixMap`"") + @('-I', (Join-Path $root 'src'), '-I', (Join-Path $root 'src\prefill'), '-MMD', '-MF', "`"$o.d`"", '-c', "`"$s`"", '-o', "`"$o`"")
         $p = Start-Process -FilePath $env:NC_CXX -ArgumentList $argl -NoNewWindow -PassThru -RedirectStandardError $log
         $null = $p.Handle          # keeps the handle so that ExitCode is available after exit

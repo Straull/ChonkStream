@@ -426,16 +426,24 @@ static AbMod* get_mod(AttCore* a) {
 
 static size_t pstr_floats(const AttDims& d) { return 2 * (size_t)d.heads + (size_t)d.heads * d.head_dim; }
 
-static size_t scratch_bytes(const AttDims& d, int nblkmax, const AttbOpts& o) {
+// automatic score budget (AttbOpts::score_bytes == 0): one tile of 32 query rows over the whole window, at least the
+// 32 MB of the fixed default it replaced (so every window up to 262,144 tokens keeps exactly the old pass sizes)
+static const size_t SCORE_MIN_ = (size_t)32 << 20;
+size_t attnb_score_budget(const AttCore* a, const AttbOpts& o) {
+    if (o.score_bytes) return o.score_bytes;
+    return std::max(SCORE_MIN_, (size_t)128 * (size_t)attn_max_ctx(a));
+}
+
+static size_t scratch_bytes(const AttDims& d, int nblkmax, const AttbOpts& o, size_t score_bytes) {
     const size_t q = (size_t)o.max_pass_rows;
-    return o.score_bytes + q * d.idx_topk * 4 + q * 3 * HIST_BINS * 4 + q * 8 * 4 + q * SBMAX_ * 2 * 4 +
+    return score_bytes + q * d.idx_topk * 4 + q * 3 * HIST_BINS * 4 + q * 8 * 4 + q * SBMAX_ * 2 * 4 +
            q * d.iq_cols() * 4 + (size_t)o.part_rows * nblkmax * pstr_floats(d) * 4;
 }
 
 size_t attnb_scratch_bytes(const AttCore* a, const AttbOpts& o) {
     int jmax, nblkmax, nt;
     attn_part_geometry(a, &jmax, &nblkmax, &nt);
-    return scratch_bytes(attn_dims(a), nblkmax, o);
+    return scratch_bytes(attn_dims(a), nblkmax, o, attnb_score_budget(a, o));
 }
 
 static void free_scratch(AbMod* s) {
@@ -449,9 +457,9 @@ void attnb_release_scratch() {
     for (auto& kv : mods()) free_scratch(kv.second);
 }
 
-static void ensure_scratch(AbMod* s, const AttDims& d, const AttbOpts& o) {
-    if (s->dpart && s->score_bytes >= o.score_bytes && s->qmax >= o.max_pass_rows && s->prows >= o.part_rows) return;
-    const size_t sb = std::max(s->score_bytes, o.score_bytes);
+static void ensure_scratch(AbMod* s, const AttDims& d, const AttbOpts& o, size_t score_bytes) {
+    if (s->dpart && s->score_bytes >= score_bytes && s->qmax >= o.max_pass_rows && s->prows >= o.part_rows) return;
+    const size_t sb = std::max(s->score_bytes, score_bytes);
     const int qm = std::max(s->qmax, o.max_pass_rows), pr = std::max(s->prows, o.part_rows);
     free_scratch(s);
     const size_t q = (size_t)qm;
@@ -511,13 +519,14 @@ void attn_prefill(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int po
     const AttDims& d = attn_dims(a);
     if (M < 1) die("attn_prefill: M=%d", M);
     if (!qkv || !ikw || !o) die("attn_prefill: null device pointer");
-    if (opts.score_bytes < (size_t)(d.idx_topk + 1) * 4 * 1 || opts.part_rows < 1 || opts.max_pass_rows < 1)
+    const size_t budget = attnb_score_budget(a, opts);
+    if (budget < (size_t)(d.idx_topk + 1) * 4 * 1 || opts.part_rows < 1 || opts.max_pass_rows < 1)
         die("attn_prefill: invalid AttbOpts (score_bytes %zu, part_rows %d, max_pass_rows %d)", opts.score_bytes, opts.part_rows, opts.max_pass_rows);
     const long long Llast = (long long)pos0 + M;
     if (Llast > d.idx_topk && !iq) die("attn_prefill: context %lld > idx_topk=%d needs the indexer queries (iq == 0)", Llast, d.idx_topk);
     AbMod* s = get_mod(a);
     attn_begin_append(a, pos0, M);                       // validates, grows the caches (may call the hook), len = pos0 + M
-    ensure_scratch(s, d, opts);
+    ensure_scratch(s, d, opts, budget);
     dptr K, V, IK;
     attn_cache_ptrs(a, &K, &V, &IK);
     dptr knw = attn_kn_w(a), knb = attn_kn_b(a);

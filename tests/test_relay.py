@@ -113,7 +113,7 @@ def main():
 
     # page
     c = conn(); c.request("GET", "/"); r = c.getresponse(); page = r.read()
-    check("GET / serves chat.html", r.status == 200 and b"<title>ChonkStream chat</title>" in page and b"<script>" in page)
+    check("GET / serves chat.html", r.status == 200 and b"<title>ChonkStream" in page and b"<script nonce=" in page and b"__NC_" not in page)
     check("page has a CSP without network sources", "connect-src 'self'" in (r.getheader("Content-Security-Policy") or ""))
     check("page loads nothing from the network", b"http://" not in page.replace(b"http://127.0.0.1:8080/", b"") and b"https://" not in page)
 
@@ -125,7 +125,7 @@ def main():
     # OPTIONS: no CORS
     c = conn(); c.request("OPTIONS", "/v1/chat/completions", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"})
     r = c.getresponse(); r.read()
-    check("OPTIONS forwarded, no CORS header", r.status == 204 and r.getheader("Access-Control-Allow-Origin") is None,
+    check("OPTIONS from another origin refused, no CORS header", r.status == 403 and r.getheader("Access-Control-Allow-Origin") is None,
           "status %d" % r.status)
 
     # streaming, normal

@@ -118,6 +118,7 @@ jobs:
 
           # Prebuilt binaries (statically linked; NO nvrtc*.dll)
           Copy-Item 'build\nc.exe' (Join-Path $stage 'dist\nc.exe')
+          Copy-Item 'build\nc-sandbox.exe' (Join-Path $stage 'dist\nc-sandbox.exe')
           Copy-Item 'build\xf_expfile.exe' (Join-Path $stage 'dist\xf_expfile.exe')
           Copy-Item 'build\xf_expfile2.exe' (Join-Path $stage 'dist\xf_expfile2.exe')
 

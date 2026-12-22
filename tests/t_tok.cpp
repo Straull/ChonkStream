@@ -1447,6 +1447,17 @@ static void test_chat_random(const Tekken& t1, const Tekken& t2) {
             if (bad++ < 5) printf("FAIL review chat: conversation %d renders differently from the template transcription\n", it);
         }
         n_conv++;
+        {   // /v1/tokenize: the counted rendering gives the same ids, and the counts add up to their number
+            std::vector<PromptEmbedRef> refs;
+            PromptCounts pc;
+            std::vector<int> cnt = build_prompt_counted(t, ms, eff, 10, 12, 13, {}, refs, pc, tools);
+            int sum = pc.header + pc.system + pc.tools;
+            for (const auto& m : pc.messages) sum += m.tokens;
+            if (cnt != got || sum != (int)got.size() || (pc.tools > 0) != !tools.empty()) {
+                fails++;
+                if (bad++ < 5) printf("FAIL tokenize counts: conversation %d (%zu ids, counted %zu, sum %d)\n", it, got.size(), cnt.size(), sum);
+            }
+        }
         // the other direction: what chat_assistant writes for a turn, OutputParser reads back
         for (const ChatMessage& m : ms) {
             if (m.role != "assistant") continue;
@@ -1472,6 +1483,26 @@ static void test_chat_random(const Tekken& t1, const Tekken& t2) {
     EXPECT(build_prompt(t1, {{"user", "x"}}, "high", "[]") == none && build_prompt(t1, {{"user", "x"}}, "high", " [ ]\n") == none);
     EXPECT(build_prompt(t1, {{"user", "x"}}, "high", "null") == none);
     EXPECT(build_prompt(t1, {{"user", "x"}}, "high", "[{}]") != none);
+    {   // images: the counted rendering equals build_prompt_mm (ids and refs); image tokens = h * (w + 1) per image
+        ChatMessage u;
+        u.role = "user";
+        u.content = "look";
+        ContentPart tp, ip;
+        tp.text = "look";
+        ip.kind = ContentPart::IMAGE;
+        u.parts = {tp, ip, tp, ip};
+        std::vector<ChatMessage> ms = {{"system", "s"}, u, {"assistant", "ok", "why"}, {"user", "more"}};
+        std::vector<ImageLayout> ly = {{2, 3}, {1, 4}};
+        std::vector<PromptEmbedRef> r1, r2;
+        PromptCounts pc;
+        std::vector<int> a = build_prompt_mm(t1, ms, "high", 10, 12, 13, ly, r1);
+        std::vector<int> b = build_prompt_counted(t1, ms, "high", 10, 12, 13, ly, r2, pc);
+        bool same_refs = r1.size() == r2.size();
+        for (size_t k = 0; same_refs && k < r1.size(); k++)
+            same_refs = r1[k].token_index == r2[k].token_index && r1[k].image_ordinal == r2[k].image_ordinal && r1[k].patch_index == r2[k].patch_index;
+        EXPECT(a == b && same_refs && pc.messages.size() == 3 && pc.messages[0].index == 1 && pc.messages[0].image_tokens == 2 * 4 + 1 * 5 &&
+               pc.messages[1].reasoning_tokens > 2 && pc.system > 2);
+    }
     printf("  review: %d random conversations == template transcription; %d assistant turns parse back\n", n_conv, n_asst);
 }
 

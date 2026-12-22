@@ -364,6 +364,8 @@ struct IngestOptions {
     // 1.0 refused the pass at default settings on a quiet 32 GB machine (the default arena leaves about 3 GB available and
     // the pass plans 0.7-0.9 GB), so every long prompt was fed by token steps.
     double host_keep_ram_gb = 1.5, host_keep_commit_gb = 3.0;
+    // called next to cancel(): the pass is at block blocks_done of blocks_total (blocks x segments; an estimate, first 0)
+    std::function<void(int blocks_done, int blocks_total)> progress;
     std::function<bool()> cancel;   // polled before every block; true = abandon (the sequence is then reset: pos() = 0)
     bool verbose = false;      // the module's per-segment lines
 };

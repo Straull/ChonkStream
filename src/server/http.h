@@ -92,6 +92,7 @@ struct Options {
     int send_timeout_ms = 30000;
     int max_requests_per_conn = 1000;
     std::string server_name = "nc";  // "Server:" header ("" = none)
+    std::vector<Header> headers;     // added to every response that does not set a header of the same name itself
 };
 
 struct Stats {

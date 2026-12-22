@@ -1,4 +1,5 @@
-// store.h — local on-disk JSON & file workspace store for ChonkStream (/api/projects, /api/conversations, /api/files).
+// store.h — local on-disk JSON & file workspace store for ChonkStream (/api/projects, /api/conversations, /api/files,
+// and, through hooks::add_route, /api/prompts, /api/presets and /api/search).
 // Thread-safe (mutex-guarded), atomic file writes, strict ID validation (no path traversal), zero external dependencies.
 #pragma once
 #include <mutex>
@@ -8,6 +9,7 @@
 
 #include "../common/base.h"
 #include "../load/json.h"
+#include "../tools/taint.h"
 
 namespace nc {
 
@@ -46,6 +48,16 @@ class WorkspaceStore {
     StoreResult upload_file(const Json& body);
     StoreResult delete_file(std::string_view id);
 
+    // Prompts and sampler presets (kind "prompts" or "presets"): small JSON objects, one file each.
+    StoreResult list_items(const std::string& kind);
+    StoreResult get_item(const std::string& kind, std::string_view id);
+    StoreResult create_item(const std::string& kind, const Json& body);
+    StoreResult update_item(const std::string& kind, std::string_view id, const Json& body);
+    StoreResult delete_item(const std::string& kind, std::string_view id);
+
+    // Full-text search over conversation titles, message content and reasoning, and text files (no index).
+    StoreResult search(const std::string& query, int limit);
+
   private:
     std::string root_;
     std::mutex mu_;
@@ -60,6 +72,18 @@ class WorkspaceStore {
     bool atomic_write(const std::string& path, const void* data, size_t len);
     bool read_all(const std::string& path, std::string& out);
     std::vector<std::string> list_json_ids(const std::string& subdir, const char* suffix = ".json");
+    std::string item_path(const std::string& kind, std::string_view id) const;
+    // text from outside in a conversation being saved (see mark_conversation in store.cpp); caller holds mu_
+    std::string file_source(const std::string& id, std::string& name, std::string* text);
+    void add_file(const std::string& conv, const std::string& id, std::string name, std::vector<taint::Source>& v);
+    std::vector<taint::Source> node_sources(const Json& m, const std::string& conv);
+    std::string mark_nodes(const Json& arr, const std::string& conv, std::vector<taint::Source>& all);
+    void mark_conversation(const std::string& conv, const std::string& project, const std::string& sys, const Json& body, const Json* cur,
+                           std::string& msgs_json, std::string& extra);
+    // file ids referenced by any conversation (messages, nodes, file_ids) or project; caller holds mu_
+    void collect_file_refs(std::vector<std::string>& out);
+    // deletes the given files that nothing references any more; caller holds mu_. Returns the number deleted.
+    int delete_orphan_files(const std::vector<std::string>& candidates);
 };
 
 } // namespace nc

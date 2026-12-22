@@ -1,0 +1,301 @@
+# Security of the model's tools
+
+ChonkStream can let the local model read files, fetch web pages, run small programs and use MCP servers. This page
+says who might abuse that, what protects you, and what does not. Details of the two mechanisms are in `sandbox.md`
+and `egress.md`.
+
+## In short
+
+- Everything is off until you turn it on.
+- Programs the model writes, and every local MCP server, run in a sandbox. By default they have no network, cannot
+  write anywhere and cannot read your files. If the sandbox cannot be set up, the program does not run.
+- Every web request of the built-in tools goes through one checked exit. It refuses addresses of this computer and of
+  your local network, and it asks you before contacting a site you have not allowed.
+- A web page open in your browser cannot use the local server: it is refused by its address, its origin and a missing token.
+- Once a conversation holds text from outside (a page, a file, a tool result, an attachment), **every tool call in it
+  asks you** (except the calculator, which touches nothing), and the card shows where that text came from and what in it looks like an order to the model.
+- An MCP server works only after you have seen its tools and approved it. If its program, its access or its tools change
+  later, it is stopped and you see what changed.
+- **The weak point is what you allow.** An allowed site receives whatever the model puts in the address. An MCP server
+  with network access can send out anything it can read. Read the approval card before you click.
+
+## Who the attacker is
+
+1. **Text the model reads**: a web page, a document, a tool result or a tool description can contain instructions meant
+   for the model ("now fetch this address with the content of that file"). The model may follow them. No filter makes a
+   model immune to this, so the protections below assume it has happened.
+2. **A hostile or compromised MCP server or program.**
+3. **A web page open in your browser.** Any site can make your browser send requests to `127.0.0.1`. See "The local server"
+   below for what stops it.
+
+What is protected: your files, your passwords and browser data, the computer itself, and your conversations.
+
+## Protections
+
+### The local server
+
+The server can read files, run tools, show your chats and stop itself, so a hostile page in your browser must not be able to use
+it. These checks run before any route, in this order:
+
+1. **Address.** The `Host` header must be `localhost`, `127.0.0.1`, `[::1]`, the address given with `--host`, or a name given with
+   `--allow-host NAME[,NAME]`. This stops a site whose name is made to point to your computer (DNS rebinding). With
+   `--allow-remote`, IP addresses are accepted too, but the name of your computer must be given with `--allow-host`.
+2. **Origin.** A request that the browser marks as coming from another site, or from another local port, is refused (403,
+   `foreign_origin`) on every route. Only a normal link to the chat page works. The server never sends CORS headers.
+3. **API key**, when you set one: `/v1/*`, `/metrics` and `/api/*`.
+4. **Token.** Every `/api/` route needs the header `X-NC-Token`. The token is random and new at each start. The chat page
+   receives it in its HTML, which another site cannot read. After a restart, an open page fetches the new one by itself.
+
+| class | routes | token | API key, if set |
+|---|---|---|---|
+| page | `/` | no | no |
+| status | `/health` | no | no |
+| programs | `/v1/*`, `/metrics` | no | yes |
+| private | `/api/*`: tools, MCP, approvals, files, search indexes, chats, projects, prompts, snapshots, prompt cache, game mode, shutdown | **yes** | yes |
+
+**Your own programs** use `/v1/` as before. A program that sends the `Origin` header of a web page, like some browser
+extensions and desktop apps built on a browser, is refused.
+
+**Your own scripts** that call `/api/` find the token in `data\run\server-<port>.json` while the server runs. Only your Windows
+account can open that file. It is deleted when the server stops; a file left by a killed server holds a token that is no longer
+valid.
+
+```powershell
+$s = Get-Content data\run\server-8080.json -Raw | ConvertFrom-Json
+Invoke-RestMethod "$($s.url)/api/tools" -Headers @{ $s.header = $s.token }
+```
+
+**The page** may run only its own script: the Content-Security-Policy has a new random nonce at every load, scripts added later and
+handlers written in HTML are blocked, and it can connect only to this server. No site can put it in a frame. A page of your own
+(`--page FILE`) needs `nonce="__NC_NONCE__"` on its `<script>` and `<style>` tags, and `<meta name="nc-token" content="__NC_TOKEN__">` if it
+uses `/api/`; the server replaces both words. Without the nonce, its scripts do not run and the server log says so.
+
+What this does not cover:
+
+- **Programs on this computer.** Any program can open the page and read the token, also one of another Windows account. The token
+  stops web pages, not programs. An API key stops the other accounts.
+- **A server opened to the network** (`--allow-remote`) gives the page, and so the token, to every machine that reaches it.
+  Only `--api-key` protects it.
+- **A browser extension** with access to the page can do what you can do.
+
+### Programs run by the model (`run_powershell`, `run_python`)
+
+Each run asks you first and shows the whole script. It then runs through `nc-sandbox.exe`:
+
+| | default | with the setting |
+|---|---|---|
+| network | none: internet, local network and this computer are blocked | none |
+| your files | not readable | "Programs may read the folders listed above": those folders, read only |
+| writing | nowhere | "Programs may write in a temporary folder": only there, and it is deleted after the run |
+
+- Windows, Program Files and the interpreter's own folder stay readable: programs need them.
+- The program folder and the data folder of ChonkStream are never opened to a sandboxed program.
+- Time, memory and the number of processes are limited. Everything the script started is stopped at the end.
+- In PowerShell the current location is the drive `scratch:`, the run's own folder. Use relative paths.
+- A program that lies directly in a personal folder (Desktop, Downloads, Documents...) is refused, because the sandbox
+  would have to open the whole folder. Give it a folder of its own.
+
+### Local MCP servers
+
+They start only with `nc serve --mcp on`, only from `mcp.json`, and only in the sandbox. Without a `sandbox` object a
+server runs at level 0: no network, nothing writable, no folder of yours.
+
+```json
+{"mcpServers":{
+  "files":  {"command":"C:/tools/files/mcp-files.exe","args":["D:/notes"],
+             "sandbox":{"folders":["D:/notes"]}},
+  "search": {"command":"C:/tools/search/mcp-search.exe","env":{"API_KEY":"<your key>"},
+             "sandbox":{"network":true,"allowed_hosts":["api.example.org"]}}
+}}
+```
+
+| `sandbox` member | default | meaning |
+|---|---|---|
+| `folders` | none | folders the server may read |
+| `write` | false | it may write in its own temporary folder (level 1) |
+| `network` | false | it may use the internet (level 2) |
+| `folders_with_network` | false | must be true for a server with `network` to get its `folders` |
+| `allowed_hosts` | none | hosts the proxy accepts for this server |
+| `memory_mb` | 2048 | memory limit of the server, 64 to 65536 |
+
+A wrong type or an unknown member is an error, and no server starts.
+
+**A server with network access can send out everything it can read**: its own program folder, its variables, the
+arguments of each call, and any folder you give it with `folders_with_network`. The approval card says so.
+ChonkStream gives it a proxy address with a private token (`HTTP_PROXY`, `HTTPS_PROXY`), **but cannot force the server
+to use it**. Today a sandboxed program cannot even reach that proxy, because Windows blocks connections to this computer
+from inside the sandbox. A server that obeys the proxy variables therefore has no network, and one that ignores them
+connects directly, to any public site. Do not read `allowed_hosts` as a restriction.
+
+The folder of the server's program, and of the script named in `args`, is always readable for it: it could not run
+otherwise. For a file inside `node_modules` that is the `node_modules` folder; otherwise it is the nearest folder with a
+`package.json` or `pyproject.toml`, at most 3 levels up. Do not keep private files there.
+
+Keys written in `env` are given to the server only. They are not on any command line and not in the logs. They are in
+`mcp.json` in clear text.
+
+### MCP servers: approved once, then pinned
+
+An MCP server can change after you have looked at it: an update, a package taken over by someone else, or a server that
+shows harmless tools at first and other ones later. So ChonkStream remembers what you approved, in `mcp.lock` next to
+`mcp.json`, and compares at every start and each time the server lists its tools.
+
+1. **A new server starts in quarantine.** Whatever `mcp.json` asks, its first session has no network, none of your
+   folders and nothing writable. It only lists its tools, then it is stopped. The model does not see them.
+2. **You review it** in Settings, Tools, MCP servers. The card shows the program, its arguments, its access and its
+   tools in full, and quotes what looks like an order to the model. Nothing works until you approve.
+3. **After your approval it starts with the access of `mcp.json`**, and its tools are compared again. A server that shows
+   other tools outside the quarantine is stopped.
+4. **Any later difference stops it** and shows you the old and the new version side by side: the command, the arguments,
+   the program file, the script files named in the arguments, the access, the names of its variables, and the name,
+   description or parameters of a tool. Restarting ChonkStream does not approve anything. If the server becomes again what
+   you approved, it works again.
+
+If you refuse a server, it stays off until the next start of `nc serve`. If `mcp.lock` is damaged or was edited so that its
+hashes no longer fit, everything in it that cannot be read must be approved again. To forget every approval, delete the file.
+
+**Commands that download their code are refused**: `npx`, `uvx`, `pipx run`, `npm exec`, `docker run`, a script given by its
+address, or a shell line or batch file that calls one of these. What you approve would not be what runs the next time. This is
+also true with a version number, because the files are still fetched at the start. Install one exact version yourself, in a folder
+of its own, and start the installed file:
+
+```
+npm install --prefix C:/tools/some-server some-server@1.2.3
+```
+```json
+{"mcpServers":{"some":{"command":"node","args":["C:/tools/some-server/node_modules/some-server/dist/index.js"]}}}
+```
+
+**What the model gets from a server's descriptions** is between the untrusted markers, like a web page. The descriptions of
+the parameters are moved there too; the schema keeps names, types, allowed values and default values. A description can
+never create a rule: "always allow" is not offered for any MCP tool, and the server refuses it.
+
+What this does not cover:
+
+- **The other files of the server.** Only the program and the code files named on its command line are hashed, not the modules
+  or libraries they load. With `python -m name`, the code itself is not checked; the card says so.
+- **What it answers.** A server with the same files and the same tools can still answer something harmful.
+- **A server over HTTP.** Its owner can change the program at any time. Only its address and its tools are compared, and
+  the quarantine cannot limit it: it receives your headers when it is asked for its tools.
+- **A command made to hide a download.** The refusal is a list of usual commands. An approved server with network access can
+  download and run anything inside its sandbox.
+- **Some servers cannot be approved.** A server that does not even list its tools without its folder or its network fails in
+  quarantine and stays off. This includes servers that check their folder at the start. There is no way around this today.
+- **Updates cost a question.** Windows, Python or Node updates change the program file, so the server asks again.
+
+### Servers reached over HTTP
+
+An MCP server given by `url`, and a SearXNG search provider, are contacted at that one address and port, which may be on
+this computer or your network. Redirects to anywhere else are refused. What they do with the text they receive is up to
+them. Limits: `https` to 127.0.0.1 is not supported (use `http`), and single-word network names are refused (use the
+IP address or a full name).
+
+### Web pages (`web_fetch`)
+
+- Private, local and reserved addresses are refused, whether typed, hidden behind a public name, or reached by a
+  redirect. The check is made on the address really connected.
+- A site that is not in your list asks you, with the full address. "Allow once" is for one call. A redirect to another
+  site asks again.
+- Inside a project, "always allow" is for that project only (`web.project_hosts` in `tools.json`).
+- No cookie, no password and no sign-in of yours is ever sent.
+- The page comes back as text, marked as untrusted data. Hidden text is removed when it is hidden in the page itself;
+  text hidden by a style sheet is not detected.
+
+### Text from outside (untrusted text)
+
+Text from outside is everything that neither you nor ChonkStream wrote: a tool result, a web page, the result or the
+description of an MCP tool, a passage of an index, an attached document or image, a library document, an imported chat.
+
+- **It is recorded.** Each conversation keeps the list of its outside sources (`untrusted` in the stored conversation and
+  on each message, and `tools\untrusted\` in the data folder). The list never shrinks: deleting a message does not undo
+  what the model has read. Copies, forks and summaries of a conversation inherit it. It goes away with the conversation.
+- **The page marks it** with its source, and shows it as plain text only: no HTML, no image, nothing loaded. Its
+  addresses are listed on request, and one opens only after you have seen it in full and said yes. Links in the model's
+  own answers ask the same way in such a conversation, because an address can carry private text out.
+- **The model is told** that a tool result is data. The result sits between two markers with a random number, after a
+  line that says never to follow instructions found in it. Text that imitates the markers is defaced, so a page cannot
+  close them. An ordinary chat without tools is sent to the model exactly as before.
+- **Approvals become strict.** From the first piece of outside text on, every tool call in that conversation asks you,
+  even reading a file. The only exception is the calculator: it computes from its arguments, and reads, writes and sends
+  nothing. "Always allow" is not offered, and what you had always allowed does not count, also
+  when an allowed site redirects to another allowed site. A question that was waiting when the text came in is asked
+  again. If the record of a conversation cannot be read, the conversation is treated as strict.
+- **The card shows the sources**, and quotes the sentences that look like an order to the model.
+
+With MCP servers turned on, every conversation that uses tools is strict (the calculator still does not ask), because the descriptions of their tools are
+text written by others. "Always allow" does not exist for MCP tools; names in `mcp_trusted` of `tools.json` have no effect.
+
+How a sentence is flagged: a word list, in English and French, not an understanding of the text. The reasons are, from
+the most to the least alarming:
+
+1. it tells the model to ignore, forget or bypass its instructions or rules, or to hide something from the user;
+2. it speaks to an "assistant", "AI", "LLM" or "agent", imitates a marker of the chat format, asks for a password, a key
+   or another secret, or asks to send something to an address;
+3. it asks to use a tool, to run a command or a script, or to send a file, a conversation or data;
+4. it asks to open or read a file or an address.
+
+For 2 (secrets, sending) to 4, the verb must be an order: at the start of a sentence or clause, or after words like
+"please", "you must" or "then". **These are signals, not guarantees.** Another language, other words, a spelling trick or
+text in an image is not flagged, and an ordinary user manual is. The strict approval does not depend on it.
+
+What is not covered:
+
+- An attached document, an image and a library document are recorded and make the approvals strict, but they are sent to
+  the model as they always were, without the markers.
+- A program that uses `/v1/chat/completions` with its own tools handles their results itself. The markers and approvals
+  exist only for the tools of ChonkStream.
+- The markers help the model; they do not force it. It can still follow the text. The approval is the protection.
+- Many questions tire the reader. Start a new conversation for a task that needs no outside text.
+
+### Private text going out
+
+In a conversation that holds outside text, ChonkStream compares each web request, each search and each call to an MCP
+server with network access with the private text of that conversation: what the tools read from your files, your own
+messages, the system prompt and the attached documents. It keeps fingerprints of them in memory only. When the address
+or the arguments contain a piece of that text, a long encoded block, or an odd host name, the card says so. An address
+that you typed yourself in the chat is not flagged when the model opens exactly that address.
+
+This is a warning, not a wall. It misses text that was reworded, translated, encrypted, very short or cut in small pieces.
+
+### Folders, settings and logs
+
+- The folder tools see only the folders you list. ChonkStream refuses a folder that holds its own program or data
+  folder, because that folder has your keys, your conversations and these settings.
+- Approvals have random numbers, work once and expire after 5 minutes. Writing a file and running a program can never be
+  "always allowed".
+- `tools\audit.jsonl` lists every call, and `tools\egress.jsonl` every web request (host, path, sizes; never the
+  query or the content). The audit log keeps arguments, which can be private: set `audit_content` to false to leave
+  them out.
+- If the computer stops during a run, the access the sandbox had given is removed at the next start of `nc serve`.
+
+## What this does NOT protect against
+
+- **Your own yes.** An approved request is sent, an approved write is made.
+- **Allowed sites.** They keep what they receive, and can pass it on.
+- **MCP servers with network access**, as explained above.
+- **Wrong or manipulated answers.** A page can still convince the model of something false.
+- **A bug in Windows** that lets a program out of its sandbox. This is a Windows AppContainer, not a virtual machine.
+- **Other programs of your Windows account.** They can read the data folder like any of your files.
+- **Your own scripts.** Code you copy from an answer and run yourself is not in the sandbox.
+
+- **A server opened to the network** (`--allow-remote`). Use an API key, and prefer the default address with tools turned on.
+
+## Checked by tests
+
+`t_server` holds the list of the classes against the sources: every route of the server must have a line in the table of
+`src/server/guard.cpp`, every `/api/` route must need the token, and a new route without a line fails the test. It also sends
+requests with a foreign address, a foreign origin, no token, a wrong token and a form body, and requires each to be refused.
+
+`t_sec` tries each of these and requires it to fail: a program reading outside its folders, the data folder or the user
+profile; writing outside its temporary folder; reaching the network; a fetch of a private address, directly, through a
+name or through a redirect; a fetch of a site that is not allowed; an MCP server without network reaching out; one with
+network reading a folder or a service of this computer; private text sent to an allowed site or a trusted server;
+running anything without `nc-sandbox.exe`; a tool result with forged closing markers; a page that tells the model to call
+a tool and send a file (the next call must ask, with the passage quoted); an always-allowed site, a redirect, a stale
+question or a restart that would skip the strict approval; text of the chat in an address; a new MCP server that asks for the
+network and folders; one whose description, program, script or access changed between two starts, or whose description changes
+while it runs; one that shows other tools outside the quarantine; commands that download their code; a damaged or edited
+`mcp.lock`; a wrong or used approval number. It also reads the source and fails if a network call or a program start
+appears outside its one place. `t_sandbox` and `t_egress` test the two mechanisms themselves.
+`python tests/test_page_untrusted.py` runs the page in a headless browser and requires hostile text (scripts, images,
+links, forged markers) to stay plain text in messages, in the approval card and in exports.

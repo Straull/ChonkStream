@@ -1,0 +1,59 @@
+name: Divergence report
+description: The engine generated different tokens than it should (between runs, settings or versions, or against the numpy reference).
+labels: ["divergence"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        With the same binary, prompt, options and seed, ChonkStream must generate the same tokens whatever the memory
+        settings, the expert placement or the thread count, and a new version must generate the same tokens as the
+        previous one with the default options. Options that change the arithmetic (see docs/CORRECTNESS.md) may
+        change the text at a near-tie: say whether you used any.
+  - type: input
+    id: version
+    attributes:
+      label: Version(s)
+      description: Release zip name(s), or commit(s) of your build(s) and NC_MARCH.
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What differs
+      options:
+        - Two runs of the same binary with the same options and seed
+        - Same binary, different memory / placement / thread settings
+        - Two versions with the default options
+        - Engine against ref/ncref.py
+        - Other (explain below)
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Command lines
+      description: The exact command line of each run (all options, the seed).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: prompt
+    attributes:
+      label: Prompt
+      description: The prompt file or the prompt token ids. Attach a file if it is long. Nothing private, please.
+    validations:
+      required: true
+  - type: textarea
+    id: ids
+    attributes:
+      label: Token ids
+      description: The generated id sequences of both runs (or their hashes) and the first position where they differ.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor.ps1 -Quick
+      description: Output of "powershell -ExecutionPolicy Bypass -File doctor.ps1 -Quick".
+      render: text

@@ -212,6 +212,7 @@ class Conn {
     }
     bool stopping() const { return m_->self->is_stopping(); }
     const std::string& server_name() const { return m_->self->options().server_name; }
+    const std::vector<Header>& common_headers() const { return m_->self->options().headers; }
 
   private:
     enum Rd { RD_OK, RD_TIMEOUT, RD_CLOSED, RD_STOP };
@@ -525,13 +526,15 @@ bool Exchange::send_head(int status, std::string_view ct, const std::vector<Head
     if (!ct.empty()) { h += "Content-Type: "; h += ct; h += "\r\n"; }
     h += framing;
     h += keep ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
-    for (const Header& x : extra) {
+    auto add = [&](const Header& x) {
         bool ok = !x.name.empty();
         for (char c : x.name) ok = ok && is_tchar((unsigned char)c);
         for (char c : x.value) ok = ok && c != '\r' && c != '\n';
-        if (!ok) continue;                    // never let a caller inject header lines
-        h += x.name + ": " + x.value + "\r\n";
-    }
+        if (ok) h += x.name + ": " + x.value + "\r\n";       // never let a caller inject header lines
+    };
+    for (const Header& x : extra) add(x);
+    for (const Header& x : c_->common_headers())
+        if (std::none_of(extra.begin(), extra.end(), [&](const Header& e) { return iequals(e.name, x.name); })) add(x);
     h += "\r\n";
     return c_->send_all(h.data(), h.size());
 }
