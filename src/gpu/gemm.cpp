@@ -408,6 +408,199 @@ extern "C" __global__ void __launch_bounds__(NT) gemv(
 }
 )KS";
 
+// ------------------------------------------------------------------------------------------------ mat-vec order, wide form
+// Same function as gemv above (same chains, same tree, same warp order: bit-identical), arranged so that few operand
+// loads are needed per product. A thread is HALF of a thread of the mat-vec: two of the four chains (columns c with
+// c & 3 = 2s, 2s + 1) of one 32-column block, for RR = 8 rows of X that stay in registers; the weights of BN = 32 rows
+// are staged in shared memory as bf16 pairs (exact for the three formats) and read by all the warps. The 32 threads of a
+// warp hold the 32 halves of 16 blocks (lanes of one parity of the mat-vec's warp); the tree is then: halves (p0 + p1) +
+// (p2 + p3), FP8 scale, lanes 16, 8, 4, 2 apart by shuffles, lanes 1 apart between two successive passes (P holds the
+// even one), warp sums added to T in order from +0. Each shuffle step halves the outputs a lane holds: every addition of
+// the tree is made once. A thread numbers its outputs relative to its lane (output i ^ lane), so no step selects.
+// (a + b == b + a bit for bit.) Absent blocks past the row's end enter as +0, as in the mat-vec.
+// X is read through a copy in the order the threads want it (gemh_prep): Xt[row][1024-column segment][parity][4][lane].
+const char* GEMH_SRC = R"KS(
+#define NT (32 * NW)
+#define RR 8
+#define CC 4
+#define CG (BN / CC)
+#if KIND == 0
+__device__ __forceinline__ void leafw(const unsigned char* Wr, const unsigned char* Sr, int K, int J, int s, uint4* o, u32* sc) {
+    const uint4* q = (const uint4*)(Wr + 32 * J);
+    const uint4 a = q[0], b = q[1];
+    const u32 r[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    const u32 sb = Sr[J];
+    u32 h[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const u32 w = r[e] >> (16 * s);
+        h[e] = (__float_as_uint(dec8(w & 0xFFu)) >> 16) | __float_as_uint(dec8((w >> 8) & 0xFFu));
+    }
+    o[0] = make_uint4(h[0], h[1], h[2], h[3]); o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    *sc = (__float_as_uint(sc1(sb)) >> 16) | __float_as_uint(sc2(sb));
+}
+#elif KIND == 1
+__device__ __forceinline__ void leafw(const unsigned char* Wr, const unsigned char* Sr, int K, int J, int s, uint4* o, u32* sc) {
+    const uint4* q = (const uint4*)(Wr + 64 * J);
+    const uint4 a = q[0], b = q[1], c = q[2], d = q[3];
+    o[0] = s ? make_uint4(a.y, a.w, b.y, b.w) : make_uint4(a.x, a.z, b.x, b.z);
+    o[1] = s ? make_uint4(c.y, c.w, d.y, d.w) : make_uint4(c.x, c.z, d.x, d.z);
+}
+#else
+__device__ __forceinline__ void leafw(const unsigned char* Wr, const unsigned char* Sr, int K, int J, int s, uint4* o, u32* sc) {
+    // (rows of 768 columns are 8-byte aligned)
+    const uint2 a = *(const uint2*)(Wr + 32 * J), a1 = *(const uint2*)(Wr + 32 * J + 8), b = *(const uint2*)(Wr + 32 * J + 16), b1 = *(const uint2*)(Wr + 32 * J + 24),
+                n = *(const uint2*)(Wr + K + 16 * J), n1 = *(const uint2*)(Wr + K + 16 * J + 8);
+    const u32 E = (u32)Wr[K + (K >> 1) + J] << 7;
+    const u32 r[8] = {a.x, a.y, a1.x, a1.y, b.x, b.y, b1.x, b1.y}, d[4] = {n.x, n.y, n1.x, n1.y};
+    u32 h[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const u32 w = r[e] >> (16 * s), nb = d[e >> 1] >> (16 * (e & 1) + 8 * s);
+        const u32 d0 = nb & 15u, d1 = (nb >> 4) & 15u;
+        const u32 v0 = d0 == 15u ? 0u : ((((w & 0x80u) << 8) | (w & 0x7Fu)) + E) - (d0 << 7);
+        const u32 v1 = d1 == 15u ? 0u : (((w & 0x8000u) | ((w >> 8) & 0x7Fu)) + E) - (d1 << 7);
+        h[e] = (v0 & 0xFFFFu) | (v1 << 16);
+    }
+    o[0] = make_uint4(h[0], h[1], h[2], h[3]); o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+}
+#endif
+extern "C" __global__ void __launch_bounds__(NT) gemh(
+        const float* __restrict__ X, long long ldx, const unsigned char* __restrict__ W, long long rbw,
+        const unsigned char* __restrict__ S, const u32* __restrict__ XP, const u32* __restrict__ XE,
+        float* __restrict__ Y, long long ldy, int M, int N, int K, int jb0, int nbs, int tiles_m, int tiles_n, int group_m,
+        int flags, float clampv, const float* __restrict__ Xt, long long ldt) {
+    extern __shared__ __align__(16) uint4 SH[];                          // [BN][2][32 lanes]
+    float* T = (float*)(SH + BN * 2 * 32);                               // [MG][NW][CG][32]
+    float* P = T + MG * NW * CG * 32;
+    u32* SC = (u32*)(P + MG * NW * CG * 32);                             // [BN][16]
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, side = lane >> 4;
+    const int bid = blockIdx.x, per_group = group_m * tiles_n;
+    const int g = bid / per_group, first_m = g * group_m;
+    const int gs = min(tiles_m - first_m, group_m);
+    const int rem = bid - g * per_group;
+    const int m0 = (first_m + rem % gs) * (RR * NW * MG) + wp * RR, n0 = (rem / gs) * BN;
+#pragma unroll 4
+    for (int i = 0; i < MG * CG; ++i) T[((i / CG) * NW * CG + wp * CG + i % CG) * 32 + lane] = 0.f;
+    const int nw = (nbs + 31) >> 5;
+    for (int w = 0; w < 2 * nw; ++w) {                                   // w = 2 * warp of the mat-vec + parity of its lane
+        const int J = jb0 + (w >> 1) * 32 + (lane & 15) * 2 + (w & 1);
+        const bool present = J - jb0 < nbs;
+        __syncthreads();
+        if (present) {
+            for (int n = wp; n < BN; n += NW) {
+                const size_t row = (size_t)min(n0 + n, N - 1);
+                uint4 o[2]; u32 sc = 0;
+                leafw(W + row * rbw, S + row * (size_t)(K >> 5), K, J, side, o, &sc);
+                SH[(n * 2) * 32 + lane] = o[0]; SH[(n * 2 + 1) * 32 + lane] = o[1];
+#if KIND == 0
+                if (!side) SC[((n >> 2) * 16 + lane) * 4 + ((n ^ lane) & 3)] = sc;      // component j = column j ^ (lane & 3)
+#endif
+            }
+        }
+        __syncthreads();
+        for (int mg = 0; mg < MG; ++mg) {
+            const int mb = m0 + mg * RR * NW;
+            if (mb >= M) break;
+            float x[RR][16];
+            if (present) {
+#pragma unroll
+                for (int i = 0; i < RR; ++i) {
+                    const float4* xp = (const float4*)(Xt + (size_t)min(mb + (i ^ (lane >> 2)), M - 1) * ldt + (size_t)w * 512) + lane;
+#pragma unroll
+                    for (int a = 0; a < 4; ++a) { const float4 f = xp[a * 32]; x[i][4 * a] = f.x; x[i][4 * a + 1] = f.y; x[i][4 * a + 2] = f.z; x[i][4 * a + 3] = f.w; }
+                }
+            }
+            for (int cg = 0; cg < CG; cg += VV) {
+                float v[VV][RR * CC];
+                if (present) {
+#pragma unroll
+                    for (int j = 0; j < VV * CC; ++j) {
+                        const int n = cg * CC + (j ^ (lane & 3));
+                        const uint4 a = SH[(n * 2) * 32 + lane], b = SH[(n * 2 + 1) * 32 + lane];
+                        const u32 z[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                        float p[RR][2];
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float f0 = __uint_as_float(z[e] << 16), f1 = __uint_as_float(z[e] & 0xFFFF0000u);
+#pragma unroll
+                            for (int i = 0; i < RR; ++i) p[i][0] = fmaf(f0, x[i][2 * e], e ? p[i][0] : 0.f);
+#pragma unroll
+                            for (int i = 0; i < RR; ++i) p[i][1] = fmaf(f1, x[i][2 * e + 1], e ? p[i][1] : 0.f);
+                        }
+#pragma unroll
+                        for (int i = 0; i < RR; ++i) v[j / CC][i * CC + j % CC] = __fadd_rn(p[i][0], p[i][1]);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < VV * RR * CC; ++i) v[i / 32][i & 31] = 0.f;
+                }
+#define RS(O) { _Pragma("unroll") for (int i = 0; i < O; ++i) _Pragma("unroll") for (int h = 0; h < VV; ++h) \
+                    v[h][i] = __fadd_rn(v[h][i], __shfl_xor_sync(0xffffffffu, v[h][i + O], O)); }
+                RS(16)                                                    // the leaf: (p0 + p1) + (p2 + p3)
+#if KIND == 0
+                if (present) {
+#pragma unroll
+                    for (int h = 0; h < VV; ++h) {
+                        const uint4 q = *(const uint4*)&SC[((cg + h) * 16 + (lane & 15)) * 4];
+                        const u32 s[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                        for (int j = 0; j < CC; ++j) {
+                            const float f1 = __uint_as_float(s[j] << 16), f2 = __uint_as_float(s[j] & 0xFFFF0000u);
+#pragma unroll
+                            for (int i = 0; i < RR / 2; ++i) v[h][i * CC + j] = __fmul_rn(__fmul_rn(v[h][i * CC + j], f1), f2);
+                        }
+                    }
+                }
+#endif
+                RS(8) RS(4) RS(2) RS(1)                                   // lanes 16, 8, 4, 2 apart in the mat-vec's warp
+#pragma unroll
+                for (int h = 0; h < VV; ++h) {
+                    const int ti = ((mg * NW + wp) * CG + cg + h) * 32 + lane;
+                    if (w & 1) T[ti] = __fadd_rn(T[ti], __fadd_rn(P[ti], v[h][0]));   // lanes 1 apart, then the warps in order
+                    else P[ti] = v[h][0];
+                }
+            }
+        }
+    }
+    for (int mg = 0; mg < MG; ++mg) {
+        const int m = m0 + mg * RR * NW + (lane >> 2);
+        if (m >= M) break;
+        for (int cg = 0; cg < CG; ++cg) {
+            const int n = n0 + cg * CC + (lane & 3);
+            if (n >= N) break;
+            float r = T[((mg * NW + wp) * CG + cg) * 32 + lane];
+            float* yp = Y + (size_t)m * ldy + n;
+#if KIND == 3
+            if (flags & 4) {
+                const u32 e1 = XP[n + 1];
+                for (u32 e = XP[n]; e < e1; ++e) {
+                    const u32 en = XE[e];
+                    r = fmaf(__uint_as_float(en << 16), X[(size_t)m * ldx + (en >> 16)], r);
+                }
+            }
+#endif
+            if (flags & 1) r = __fadd_rn(r, *yp);
+            if (flags & 2) { const float c = clampv * tanhf(r / clampv); r = r > 0.f ? c * c : 0.f; }
+            *yp = r;
+        }
+    }
+}
+
+// Xt[m][seg][h][a][lane] (float4) <- X, seg = 1024 columns: what thread `lane` of pass (seg, h) of gemh reads for row m
+extern "C" __global__ void gemh_prep(const float* __restrict__ X, long long ldx, float* __restrict__ Xt, long long ldt, int K) {
+    const int tid = threadIdx.x, lane = tid & 31, a = (tid >> 5) & 3, h = tid >> 7;
+    const int c = blockIdx.x * 1024 + ((lane & 15) * 2 + h) * 32 + 8 * a + 2 * (lane >> 4);
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (c < K) {
+        const float* x = X + blockIdx.y * ldx + c;
+        const float2 p = *(const float2*)x, q = *(const float2*)(x + 4);
+        v = make_float4(p.x, p.y, q.x, q.y);
+    }
+    *(float4*)(Xt + blockIdx.y * ldt + blockIdx.x * 1024 + tid * 4) = v;
+}
+)KS";
+
 // decode-once: one thread per unit of 4 columns; then (packed-12) one thread per row writes the exception values
 const char* DECK_SRC = R"KS(
 extern "C" __global__ void decf(const unsigned char* __restrict__ W, long long rbw, const unsigned char* __restrict__ S,
@@ -700,6 +893,37 @@ const KFn& gemv_fn(int kind, int cfg) {
     }
     return k;
 }
+// ---- wide mat-vec-order kernels: [kind][MG]; block tile (64 * MG) x 32, 256 threads
+const int MH_NW = 8, MH_BN = 32;
+std::map<std::pair<int, int>, KFn> g_gemh;
+Fn g_gemh_prep = nullptr;
+dptr g_mh_scr = 0;                       // gemm_mv_scratch
+size_t g_mh_bytes = 0;
+struct MhX { dptr X = 0; int ldx = 0, K = 0; long long m0 = 0; int M = 0; } g_mh_x;      // what the scratch holds
+u32 gemh_shared(int kind, int mg) { return (u32)(MH_BN * 1024 + 2 * mg * MH_NW * (MH_BN / 4) * 128 + (kind == K_FP8 ? MH_BN * 64 : 0)); }
+const KFn& gemh_fn(int kind, int mg) {
+    KFn& k = g_gemh[std::make_pair(kind, mg)];
+    if (!k.f) {
+        const std::string src = std::string(DEC_SRC) + GEMH_SRC;
+        Module* m = compile(strf("gemh_k%d_m%d", kind, mg).c_str(), src.c_str(),
+                            {strf("KIND=%d", kind), strf("NW=%d", MH_NW), strf("BN=%d", MH_BN), strf("MG=%d", mg), "VV=2"});
+        k.f = function(m, "gemh");
+        if (!g_gemh_prep) g_gemh_prep = function(m, "gemh_prep");
+        k.max_threads = func_attr(k.f, 0);
+        k.regs = func_attr(k.f, 4);
+        // more than 48 KB of shared memory per block needs the function attribute MAX_DYNAMIC_SHARED_SIZE_BYTES
+        typedef int(__stdcall * SetA)(void*, int, int);
+        const int sh = (int)gemh_shared(kind, mg);
+        if (((SetA)(void*)drv("cuFuncSetAttribute"))(k.f, 8, sh)) k.occ = 0;
+        else {
+            typedef int(__stdcall * Occ)(int*, void*, int, size_t);
+            int v = 0;
+            if (((Occ)(void*)drv("cuOccupancyMaxActiveBlocksPerMultiprocessor"))(&v, k.f, 32 * MH_NW, (size_t)sh)) v = 0;
+            k.occ = k.max_threads >= 32 * MH_NW ? v : 0;
+        }
+    }
+    return k;
+}
 Fn g_decf[4], g_decx;
 Fn dec_fn(int kind) {
     if (!g_decf[kind]) {
@@ -869,12 +1093,55 @@ int mv_plan(int kind, int N, int M) {
     return N < 256 ? 6 : 0;
 }
 
+// The wide form of GEMM_MV: true = done. Needs the scratch of gemm_mv_scratch, whole 256-column groups and >= 256 outputs
+// (smaller products do not fill the GPU with its large tiles); else false, and the plain mat-vec-order kernel runs.
+bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, long long chunk, bool same_x) {
+    if (!g_mh_scr || w.kind == K_F32 || w.cols % 256 || w.rows < 256 || gemm_tune.mv_config >= 0) return false;
+    const bool act = (flags & GEMM_ACT) != 0, acc = (flags & GEMM_ACCUM) != 0;
+    const int nbt = w.cols / 32, segnb = mv_segnb(w.kind, w.cols, act);
+    if (segnb < nbt) return false;                                       // one column segment only
+    const int Kt = (w.cols + 1023) / 1024 * 1024;
+    const long long fit = (long long)(g_mh_bytes / ((size_t)Kt * 4)) / 256 * 256;
+    if (fit < 256) return false;
+    chunk = std::min(fit, std::max(256LL, chunk / 256 * 256));
+    for (int mg : {4, 2}) if (gemh_fn(w.kind, mg).occ < 1) return false;
+    for (long long m0 = 0; m0 < M; m0 += chunk) {
+        int Mc = (int)std::min<long long>(chunk, M - m0), K = w.cols, N = w.rows;
+        long long lx = ldx, lt = Kt, ly = ldy, rbw = w.rbw;
+        dptr Xc = X + (size_t)m0 * ldx * 4, Yc = Y + (size_t)m0 * ldy * 4, Xt = g_mh_scr;
+        if (!(same_x && g_mh_x.X == X && g_mh_x.ldx == ldx && g_mh_x.K == K && g_mh_x.m0 == m0 && g_mh_x.M == Mc)) {
+            void* a[] = {&Xc, &lx, &Xt, &lt, &K};
+            launch(g_gemh_prep, (u32)(Kt / 1024), (u32)Mc, 1, 256, 1, 1, 0, a);
+            g_mh_x.X = X; g_mh_x.ldx = ldx; g_mh_x.K = K; g_mh_x.m0 = m0; g_mh_x.M = Mc;
+        }
+        // tile height: rounds of one block per SM; a block costs its row groups plus about 1/3 of one for the weights
+        int mg = 4;
+        double best = 0;
+        for (int c : {4, 2}) {
+            const long long b = (long long)((Mc + 64 * c - 1) / (64 * c)) * ((N + MH_BN - 1) / MH_BN);
+            const double t = (double)((b + n_sm() - 1) / n_sm()) * (std::min((double)c, Mc / 64.0) + 0.33);
+            if (best == 0 || t < best) { best = t; mg = c; }
+        }
+        const KFn& k = gemh_fn(w.kind, mg);
+        dptr W = w.w, S = w.s, XP = w.xp, XE = w.xe;
+        int jb0 = 0, nbs = nbt, tiles_m = (Mc + 64 * mg - 1) / (64 * mg), tiles_n = (N + MH_BN - 1) / MH_BN, gm = gemm_tune.group_m;
+        const long long blocks = (long long)tiles_m * tiles_n;
+        if (blocks > 0x7FFFFFFFLL) die("gemm(mv): %lld thread blocks (M = %d, N = %d)", blocks, Mc, N);
+        int kf = (acc ? 1 : 0) | (act ? 2 : 0) | (w.kind == K_P12 ? 4 : 0);
+        float cl = clamp;
+        void* args[] = {&Xc, &lx, &W, &rbw, &S, &XP, &XE, &Yc, &ly, &Mc, &N, &K, &jb0, &nbs, &tiles_m, &tiles_n, &gm, &kf, &cl, &Xt, &lt};
+        launch(k.f, (u32)blocks, 1, 1, 32 * MH_NW, 1, 1, gemh_shared(w.kind, mg), args);
+        g_launches += 2;
+    }
+    return true;
+}
+
 void gemm_run(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, const char* who) {
     if (M < 1) die("%s: M = %d", who, M);
     if (!X || !Y) die("%s: null device pointer (X = 0x%llx, Y = 0x%llx)", who, X, Y);
     if ((X & 15) || ldx % 4 || ldx < w.cols) die("%s: X = 0x%llx must be 16-byte aligned with ldx (%d) %% 4 == 0 and ldx >= cols (%d)", who, X, ldx, w.cols);
     if ((Y & 3) || ldy < w.rows) die("%s: Y = 0x%llx must be 4-byte aligned with ldy (%d) >= rows (%d)", who, Y, ldy, w.rows);
-    if (flags & ~(GEMM_ACCUM | GEMM_ACT | GEMM_MV)) die("%s: unknown flags 0x%x", who, flags);
+    if (flags & ~(GEMM_ACCUM | GEMM_ACT | GEMM_MV | GEMM_SAME_X)) die("%s: unknown flags 0x%x", who, flags);
     if ((flags & GEMM_ACT) && !(clamp > 0.0f)) die("%s: GEMM_ACT needs clamp > 0 (got %g)", who, (double)clamp);
     const size_t xb = ((size_t)(M - 1) * ldx + w.cols) * 4, yb = ((size_t)(M - 1) * ldy + w.rows) * 4;
     if (overlaps(X, xb, Y, yb)) die("%s: Y [0x%llx, +%zu bytes) overlaps X [0x%llx, +%zu bytes)", who, Y, yb, X, xb);
@@ -889,6 +1156,9 @@ void gemm_run(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fl
     const double rows_fit = std::min(gemm_tune.max_launch_flop / row_flop, (double)M);
     long long chunk = rows_fit >= (double)M ? (long long)M : (long long)rows_fit / 128 * 128;
     chunk = std::max<long long>(chunk, 128);
+    const bool same_x = (flags & GEMM_SAME_X) != 0;
+    flags &= ~GEMM_SAME_X;
+    if ((flags & GEMM_MV) && mv_wide(w, X, ldx, Y, ldy, M, flags, clamp, chunk, same_x)) return;
     if (flags & GEMM_MV) {
         // mat-vec order: one launch per column segment of gpu::mv (one for every Nano shape) and per M chunk
         const bool act = (flags & GEMM_ACT) != 0, acc = (flags & GEMM_ACCUM) != 0;
@@ -978,6 +1248,13 @@ void gemm_range(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, 
     if (o.w & 15) die("gemm_range: rows from %d of a %d x %d matrix are not 16-byte aligned", r0, W.rows, W.cols);
     o.rows = nr;
     gemm_run(o, X, ldx, Y, ldy, M, flags, clamp, "gemm_range");
+}
+
+void gemm_mv_scratch(dptr p, size_t bytes) {
+    if (p & 15) die("gemm_mv_scratch: 0x%llx is not 16-byte aligned", p);
+    g_mh_scr = p;
+    g_mh_bytes = p ? bytes : 0;
+    g_mh_x = MhX();
 }
 
 int gemm_mv_segment(const Mat& W, bool act) {
