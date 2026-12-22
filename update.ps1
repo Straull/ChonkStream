@@ -1,8 +1,8 @@
 # update.ps1 - ChonkStream: updates this installation from a release ZIP, keeps the previous version for a rollback.
 # It never downloads anything by itself: you give the ZIP, or you ask for a download explicitly with -Fetch.
 #
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 C:\Downloads\ChonkStream-v1.2.0-win-x64.zip
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 C:\Downloads\ChonkStream-v1.2.0-win-x64.zip -DryRun
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.0-win-x64.zip
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.0-win-x64.zip -DryRun
 #   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 #   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.2.0      downloads that release, then updates
 #
