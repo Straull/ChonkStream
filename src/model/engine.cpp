@@ -2514,7 +2514,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
             if (ok(T)) return T;
             int lo = std::min(T, 2048), hi = T;
             if (lo == T || !ok(lo)) return 0;
-            while (hi - lo > 256) { const int mid = lo + (hi - lo) / 512 * 256; if (ok(mid)) lo = mid; else hi = mid; }
+            while (hi - lo > 256) { const int mid = lo + std::max(256, (hi - lo) / 512 * 256); if (ok(mid)) lo = mid; else hi = mid; }
             return lo;
         };
         const long long have = (long long)gpu::mem_free() + (long long)(slab_ && (!prov_seen_ || vacate_) ? gpu::slab_bytes(slab_) : 0);
@@ -2656,7 +2656,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
             const size_t fr = gpu::mem_free();
             int lo = 2048, hi = T;
             while (hi - lo > 256) {
-                const int mid = lo + (hi - lo) / 512 * 256;
+                const int mid = lo + std::max(256, (hi - lo) / 512 * 256);
                 pf->options().segment = mid;
                 if (pf->plan(n, pos_).vram_needed + margin <= fr) lo = mid; else hi = mid;
             }
