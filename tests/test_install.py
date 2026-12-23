@@ -62,9 +62,12 @@ function global:Start-Sleep([int]$Seconds, [int]$Milliseconds) {
 
 
 def powershell(script, **env):
+    # started from PowerShell 7 (as on GitHub), its module folders would hide Get-FileHash from Windows PowerShell 5.1:
+    # without the variable, powershell.exe takes its own folders
+    env = dict({k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}, **env)
     p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", PRELUDE + script],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, stdin=subprocess.DEVNULL,
-                       env=dict(os.environ, **env))
+                       env=env)
     return p.stdout + p.stderr
 
 
