@@ -165,6 +165,8 @@ jobs:
 
           if ($failed.Count) { Write-Host "::error::failed: $(($failed -join ', ') -replace '\r?\n', '%0A')"; throw "failed: $($failed -join ', ')" }
           Write-Host 'every CPU-only test passed'
+          # the runner ends the step with the exit code of the last program, and that one was meant to fail
+          exit 0
 
       - name: Reference model selftest and tiny synthetic checkpoint
         shell: pwsh
