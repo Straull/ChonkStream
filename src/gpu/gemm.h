@@ -154,6 +154,23 @@ int gemm_mv_segment(const Mat& W, bool act);
 // back, the plain kernel then runs). The memory must stay valid until the products queued with it have run. Used for
 // matrices of 256 rows or more whose width is a multiple of 256; the others keep the plain kernel.
 void gemm_mv_scratch(dptr p, size_t bytes);
+// GEMM_MV, wide form with the weights decoded once: 1.2 to 1.5 times faster than the wide form alone, same bits. The caller
+// lends memory (256-byte aligned) for the decoded weights of the matrices it uses again and again, gemm_mv_weights_bytes(W)
+// each (2 bytes per weight); a matrix is decoded at its first product and kept until the memory is full (then all of
+// them are dropped) or gemm_mv_forget() is called: call it when another matrix takes the address of a matrix used before.
+// A matrix that does not fit takes the wide form above. 0, 0 = take the memory back.
+void gemm_mv_weights(dptr p, size_t bytes);
+size_t gemm_mv_weights_bytes(const Mat& W);      // 0 = this matrix does not use the wide form
+void gemm_mv_forget();
+void gemm_mv_forget_at(dptr w);                  // the matrices whose weights start at w only
+// Compiles and loads the kernels that GEMM_MV products of W[r0, r0 + nr) use (wide: with gemm_mv_scratch; decoded: with
+// gemm_mv_weights too), and batch_load those of the element-wise functions below for rows of H and L values. Products of
+// other threads may be running. gemm_mv_form() looks W up in the table of the packed matrices and
+// checks it as the first product would: on the engine's thread.
+struct MvForm { int kind, cols; };
+MvForm gemm_mv_form(const Mat& W);
+void gemm_mv_load(MvForm W, int nr, bool decoded);
+void batch_load(int H, int L);
 long long gemm_launch_count();   // GEMM kernel launches queued so far by this module (tests)
 struct GemmPlan { int config, bk, bm, bn, threads, blocks, occupancy /*blocks per SM*/, regs; };
 GemmPlan gemm_plan(MatKind kind, bool f32_weights, int rows, int cols, int M);   // what gemm would launch

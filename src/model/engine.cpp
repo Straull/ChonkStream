@@ -5,6 +5,7 @@
 #include <psapi.h>
 
 #include "engine.h"
+#include "mtpdraft.h"
 #include "sigmoid_approx.h"
 
 #include <immintrin.h>
@@ -17,10 +18,13 @@
 
 #include "../gpu/attn.h"
 #include "../gpu/gdp.h"
+#include "../gpu/graph.h"
 #include "../gpu/head2.h"
 #include "../gpu/headdraft.h"
 #include "../gpu/linear.h"
+#include "../gpu/mix11.h"
 #include "../gpu/small.h"
+#include "../gpu/vram.h"
 #include "../prefill/prefill.h"
 
 namespace nc {
@@ -37,6 +41,7 @@ using gpu::Mat;
 static void gpu_flush() {
     typedef int(__stdcall * StreamQuery)(void*);
     static StreamQuery q = (StreamQuery)(void*)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuStreamQuery");
+    gpu::graph_cut();
     if (q) q(nullptr);
 }
 
@@ -59,6 +64,7 @@ static bool wait_flag_bell(const volatile u32* flag, u32 seq, const volatile u32
 //   * after kWaitBlock seconds the engine blocks in gpu::sync() like the old schedule did (errors reported by it);
 //   * only a flag that is still missing once EVERYTHING queued has completed is a defect (die).
 static const double kWaitQuery = 0.02, kWaitBlock = 2.0;
+static const int kMtpRows = 4096;          // rows of the vocabulary a guess of the MTP head may keep
 static void wait_flag(const volatile u32* flag, u32 seq) {
     Timer t;
     double next_query = kWaitQuery;
@@ -227,6 +233,27 @@ void print_lookahead(FILE* f, const EngineStats& s) {
                 s.la_tokens ? (double)s.la_ids / (double)s.la_tokens : 0.0);
 }
 
+std::string spec_line(const EngineStats::MtpStats& m, const EngineStats::SpecStats& s) {
+    auto av = [](double x, u64 n) { return n ? x / (double)n : 0.0; };
+    auto places = [](const u64* v) { return strf("%llu %llu %llu %llu, %llu", (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3], (unsigned long long)v[4]); };
+    const u64 k = s.n_kept(), d = s.n_dropped();
+    return strf("%llu guesses (%llu queued ahead, %llu of these in vain) and %llu times none (%.0f us each), %.3f right; steps with one token %llu (%.2f ms), with two: kept %llu (%.2f ms), taken back %llu (%.2f ms), so %.3f right; by place kept (%s) "
+                "taken back (%s); %llu pauses, %llu tokens in them",
+                (unsigned long long)m.drafts, (unsigned long long)m.ahead, (unsigned long long)m.lost, (unsigned long long)m.none, av(1e6 * m.sec, m.drafts + m.none), av((double)s.right, s.seen), (unsigned long long)s.single, av(s.ms_single, s.single), (unsigned long long)k,
+                av(s.ms_kept, k), (unsigned long long)d, av(s.ms_dropped, d), av((double)k, k + d), places(s.kept).c_str(), places(s.dropped).c_str(), (unsigned long long)s.pauses,
+                (unsigned long long)s.paused);
+}
+std::string spec_phases(const EngineStats::SpecStats& s) {
+    static const char* const names[PH_COUNT] = {"embed", "queue", "sync_a", "routing", "lookahead", "cpu_experts", "sync_b", "logits", "end"};
+    const u64 n[3] = {s.single, s.n_kept(), s.n_dropped()};
+    auto av = [&](double x, int k) { return n[k] ? x / (double)n[k] : 0.0; };
+    std::string l = strf("ms per step, one token / two kept / two taken back: SSD loads %.2f / %.2f + %.2f / %.2f + %.2f", av((double)s.by[0].loads, 0), av((double)(s.by[1].loads - s.by[1].loads1), 1),
+                         av((double)s.by[1].loads1, 1), av((double)(s.by[2].loads - s.by[2].loads1), 2), av((double)s.by[2].loads1, 2));
+    for (int p = 0; p < PH_COUNT; p++)
+        if (s.by[0].sec[p] + s.by[1].sec[p] > 0) l += strf(", %s %.3f / %.3f / %.3f", names[p], av(1e3 * s.by[0].sec[p], 0), av(1e3 * s.by[1].sec[p], 1), av(1e3 * s.by[2].sec[p], 2));
+    return l;
+}
+
 void print_breakdown(FILE* f, const EngineStats& s, const char* title) {
     double n = s.tokens ? (double)s.tokens : 1.0;
     fprintf(f, "%s: %llu tokens (%llu with logits), per token:\n", title, (unsigned long long)s.tokens, (unsigned long long)s.logit_steps);
@@ -268,6 +295,10 @@ void print_breakdown(FILE* f, const EngineStats& s, const char* title) {
                 (unsigned long long)s.dh.wide, (unsigned long long)s.dh.skipped, (unsigned long long)s.dh.passes, (unsigned long long)s.dh.at_gate,
                 (unsigned long long)s.dh.at_end, (unsigned long long)s.dh.full, (unsigned long long)s.dh.wrong, (unsigned long long)s.dh.restores,
                 (unsigned long long)s.dh.replayed);
+    if (s.spec.seen) fprintf(f, "  mtp: %s\n", (spec_line(s.mtp, s.spec) + "\n  mtp: " + spec_phases(s.spec)).c_str());
+    if (s.pair.steps)
+        fprintf(f, "  two tokens per step: %llu steps, second token kept %llu times, taken back %llu times\n", (unsigned long long)s.pair.steps,
+                (unsigned long long)s.pair.kept, (unsigned long long)s.pair.dropped);
     if (s.attn_calls)
         fprintf(f, "  attention blocks (time_attn, synchronised): %.3f ms per token in %.1f attention mixers (projections + core + wo), of which "
                 "attn_step %.3f ms\n", s.attn_mixer_sec * 1e3 / n, (double)s.attn_calls / n, s.attn_core_sec * 1e3 / n);
@@ -297,6 +328,19 @@ void print_breakdown(FILE* f, const EngineStats& s, const char* title) {
                 (unsigned long long)b.hist[1], (unsigned long long)b.hist[2], (unsigned long long)b.hist[3], (unsigned long long)b.hist[4],
                 (unsigned long long)b.hist[5], (unsigned long long)b.hist[6], b.queue_us / ng, b.release_us / ng,
                 b.faults ? strf("; %llu injected faults", (unsigned long long)b.faults).c_str() : "");
+    }
+    if (s.tail.blocks) {
+        const EngineStats::TailStats& t = s.tail;
+        fprintf(f, "  experts beside the mixer: %.2f MoE blocks per token with %.2f experts, %.2f more experts queued after the routing (%.2f blocks), "
+                "%llu lists too late (queued again), host waited %.1f us per token\n", (double)t.blocks / n, (double)t.pairs / n, (double)t.late_pairs / n,
+                (double)t.late_blocks / n, (unsigned long long)t.given_up, t.wait_us / n);
+    }
+    {
+        const gpu::GraphStats g = gpu::graph_stats();
+        if (g.launched)
+            fprintf(f, "  graphs since the start: %llu built in %.1f ms, launched %llu times with %.1f kernels each, %.2f of them with new arguments; %llu kernels held and launched alone; %.0f MB of VRAM free\n",
+                    (unsigned long long)g.built, g.build_ms, (unsigned long long)g.launched, (double)g.nodes / (double)g.launched, (double)g.updated / (double)g.launched,
+                    (unsigned long long)g.single, gpu::mem_free() / 1048576.0);
     }
     if (s.early_cpu)
         fprintf(f, "  early start of the CPU experts: %.2f MoE blocks per token (helpers started right after the routing)\n", (double)s.early_cpu / n);
@@ -375,7 +419,25 @@ struct Engine::Impl {
     f32 r_out[3] = {0, 0, 0};
     dptr g_out = 0;
     Mat out{};
-    // device scratch (B = 1)
+    // device scratch (one row per token of a step: EngineOptions::max_rows, two_rows)
+    dptr hcur = 0;                     // the hidden state the head works on: a row of h
+    int rows = 1;                      // rows of every step buffer
+    dptr hout = 0;                     // where the step in progress writes its final hidden states: h, or the MTP head's ring
+    // EngineOptions::mtp
+    std::unique_ptr<MtpDraft> mtp;
+    MtpDraft* mt = nullptr;            // the same while it is in use (Engine::set_mtp)
+    dptr mt_xs = 0, mt_hn = 0;         // draft_prepare's copy of the state and its norm (not used)
+    u32* mt_out_h = nullptr; dptr mt_out_d = 0;    // host-mapped candidate record, and its flag behind it
+    volatile u32* mt_flag_h = nullptr; dptr mt_flag_d = 0;
+    dptr mt_z = 0, mt_scr = 0;         // the guess's own scores and selection scratch: the output head's may still be needed
+    volatile u32* mt_bell_h = nullptr; dptr mt_bell_d = 0;       // {doorbell, the gate's outcome}, on a cache line of its own
+    u32 mt_gate = 0;                   // the last gate queued
+    int mt_armed = -1;                 // position of the token it waits for, -1: none
+    f32 mt_armed_delta = 0;
+    u32 mt_seq = 0;
+    std::vector<int> mt_id;
+    std::vector<f32> mt_val, mt_emb;
+    int mt_emb_tok = -1;               // token whose embedding is in mt_emb
     dptr emb = 0, S = 0, x = 0, xs = 0, f = 0, u = 0, u2 = 0, xn = 0, h = 0, logits = 0;
     dptr gd = 0, zg = 0, zc = 0, z = 0, zn = 0, routed = 0, ftmp = 0;
     dptr qkvg = 0, db = 0, y = 0, qkv = 0, ikw = 0, iq = 0, o = 0;
@@ -405,6 +467,37 @@ struct Engine::Impl {
         if (!r) { read_embedding(ck, token, dst); return; }
         for (int k = 0; k < H; k++) dst[k] = bf16_to_f32(r[k]);
     }
+    // EngineOptions::mix0_cache: the large product of block 0's mixer by token id, the kernel's own output, in host-mapped memory
+    struct Mix0 {
+        int n = 0, built = 0, R = 0;                // entries in use / allocated, floats of one
+        f32* h = nullptr;
+        dptr d = 0;
+        std::unordered_map<int, int> at;            // token id -> entry
+        std::vector<int> id;                        // [entry] token id, -1: empty
+        std::vector<u64> used;
+        u64 clock = 0;
+        dptr entry(int i) const { return d + (dptr)((size_t)i * (size_t)R * sizeof(f32)); }
+        // the entry of a token; *hit = false: the least recently used one, now the token's, to be written
+        int find(int token, bool* hit) {
+            const auto it = at.find(token);
+            *hit = it != at.end();
+            int e = *hit ? it->second : 0;
+            if (!*hit) {
+                for (int i = 1; i < n; i++) if (used[(size_t)i] < used[(size_t)e]) e = i;
+                if (id[(size_t)e] >= 0) at.erase(id[(size_t)e]);
+                id[(size_t)e] = token;
+                at[token] = e;
+            }
+            used[(size_t)e] = ++clock;
+            return e;
+        }
+        void resize(int want) {
+            n = std::min(std::max(want, 0), built);
+            at.clear();
+            id.assign((size_t)n, -1);
+            used.assign((size_t)n, 0);
+        }
+    } mix0;
     std::vector<int> h_ids, g_slots;
     std::vector<f32> g_weights;
     std::chrono::steady_clock::time_point t_last;
@@ -415,6 +508,8 @@ struct Engine::Impl {
     std::vector<u64> la_stamp[2];      // [n_run] step in which la_key[d][block] was written
     u64 stamp = 0;
     std::vector<int> la_ids;
+    std::vector<int> la_ids2;                       // two tokens per step: the second row's prediction, and both merged
+    std::vector<f32> la_key1;
     bool la2_follows = true;                        // EngineOptions::lookahead2 was not given (< 0) at construction
     int la2_built = 0;                              // lookahead2 as resolved at construction (Engine::set_lookahead_p)
     std::vector<f32> la_tmp;
@@ -434,7 +529,7 @@ struct Engine::Impl {
     dptr yg = 0, ycd = 0;
     f32* yc_h = nullptr; dptr yc_d = 0;
     std::vector<f32> h_yc;
-    std::vector<int> g_ranks;
+    std::vector<int> g_ranks, g_rows;
     bool has_moe = false;                          // a MoE block is among the blocks run (an in-step sync point exists)
     // EngineOptions::gap_probe (measurement): timing events per MoE ordinal; the probed blocks of the current step
     struct GapEv { gpu::Event a = nullptr, b = nullptr, c = nullptr, r = nullptr; };
@@ -453,7 +548,16 @@ struct Engine::Impl {
     dptr brun_d = 0;                               // run-if word of the kernels behind the current gate (device)
     u32 bseq = 0;                                  // gates numbered from 1
     u64 bfault_n = 0;                              // gated blocks seen by the fault injection
+    // EngineOptions::expert_tail: the second stream; events behind the large product of the mixer and behind the experts; the
+    // experts queued ahead: ticket of gpu::experts_early_queue, block, whether the host has handed the list over
+    struct Tail { gpu::Stream s = nullptr; gpu::Event mix = nullptr, done = nullptr; u32 t = 0; int b = -1; bool listed = false, side = false; u64 n = 0; } tl;   // side: a branch of the block's graph instead of the second stream
     dptr u2b = 0;                                  // the shared expert's output of odd MoE ordinals while the doorbell is on
+    // two tokens per step: the mixer states after the first of them, all blocks in one buffer; per block where its S and its
+    // history are in it
+    gpu::StateCopy pr_sc;
+    dptr pr_st = 0;
+    dptr pr_at = 0;                                // where the states after the first token of the open pair are: pr_st, or a checkpoint
+    std::vector<std::pair<size_t, size_t>> pr_off;
     // GPU candidates for sampling
     dptr cand_scr = 0, cand_out = 0;
     gpu::Head2Mat h2;                  // the head as two planes (EngineOptions::head2); then `out` is not uploaded
@@ -494,13 +598,34 @@ static dptr upload_f32(const std::vector<f32>& v, size_t expect, const char* wha
 // engine at a time owns the hook (the last one created with kv_grow).
 static bool engine_alloc_hook(size_t bytes_needed, void* user) { return ((Engine*)user)->handover(bytes_needed); }
 
-bool Engine::handover(size_t bytes_needed) { return handover(bytes_needed, opt_.handover_bytes); }
+bool Engine::handover(size_t bytes_needed) {
+    if (handover(bytes_needed, opt_.handover_bytes)) return true;
+    // no expert left to move out: the MTP head only guesses, the context comes first. (A cache grows at the start of a step or of an
+    // ingestion: nothing of the head is in use.)
+    if (!m_->mtp || in_ingest_ || pair_open_) return false;
+    mtp_give_up_(bytes_needed);
+    return true;
+}
+
+void Engine::mtp_give_up_(size_t bytes_needed) {
+    Impl& m = *m_;
+    mtp_cancel_();
+    gpu::sync();
+    const size_t before = gpu::mem_free();
+    m.mt = nullptr;
+    m.mtp.reset();
+    for (dptr* p : {&m.mt_xs, &m.mt_hn, &m.mt_z, &m.mt_scr}) { if (*p) gpu::release(*p); *p = 0; }
+    mtp_on_ = false;
+    mtp_why_ = "given up while running: the context needed its VRAM";
+    fprintf(stderr, "engine: no VRAM left for the context (%.1f MB needed): the MTP head is given up (%.1f MB), generation goes on without its guesses\n",
+            bytes_needed / 1048576.0, (double)(gpu::mem_free() - std::min(before, gpu::mem_free())) / 1048576.0);
+}
 
 bool Engine::handover(size_t bytes_needed, size_t min_release) {
     // the ingestion pass reads slab slots by address (prefill.h ExpertSource::device_record): a hand-over inside it
     // would move records under it. Engine::ingest commits the caches before the pass, so this never fires.
     if (in_ingest_) die("engine: a VRAM hand-over was requested inside the ingestion pass (%.1f MB needed); the caches must be committed before it", bytes_needed / 1048576.0);
-    const size_t fr = gpu::mem_free();
+    const size_t fr = gpu::vram_free();
     if (!slab_ || gpu::slab_slots(slab_) == 0 || (prov_seen_ && !vacate_)) {
         kv_.refused++;
         if (opt_.verbose)
@@ -528,7 +653,7 @@ bool Engine::handover(size_t bytes_needed, size_t min_release) {
     if (opt_.verbose)
         fprintf(stderr, "engine: VRAM hand-over at context %d: %.1f MB needed, %.1f MB free -> expert slab %d -> %d slots (%.1f MB released, %d experts "
                 "moved out, %.1f ms); %.1f MB free now\n", pos_, bytes_needed / 1048576.0, fr / 1048576.0, before, keep, freed / 1048576.0, moved, ms,
-                gpu::mem_free() / 1048576.0);
+                gpu::vram_free() / 1048576.0);
     return freed > 0;
 }
 
@@ -536,6 +661,7 @@ int Engine::slab_to(int n) {
     if (!slab_) return 0;
     const int cur = gpu::slab_slots(slab_);
     if (n == cur) return cur;
+    mtp_cancel_();
     if (n < 0 || n > slab_target_) die("engine: slab_to(%d): 0 .. %d (the slab's size at construction)", n, slab_target_);
     if (n < cur) {
         // as a hand-over: the provider stops using the slots >= n, then the chunks are released (n must be a chunk boundary)
@@ -544,7 +670,7 @@ int Engine::slab_to(int n) {
         gpu::slab_shrink(slab_, n);
     } else {
         if (prov_seen_ && !grow_) die("engine: slab_to(%d): the provider cannot take new slab slots", n);
-        gpu::slab_grow(slab_, n, opt_.vram_reserve);
+        gpu::slab_grow(slab_, n, grow_reserve_());
         if (grow_ && gpu::slab_slots(slab_) > cur) grow_(gpu::slab_slots(slab_));
     }
     vram_slab_ = gpu::slab_bytes(slab_);
@@ -555,11 +681,31 @@ int Engine::ensure_free(size_t bytes) {
     if (bytes == 0) bytes = opt_.vram_reserve;
     const int before = slab_slots();
     if (before == 0 || (prov_seen_ && !vacate_)) return 0;          // nothing that may be given back
+    mtp_cancel_();
     // each hand-over frees at least handover_bytes in whole chunks; stop when nothing more can be released
-    for (int i = 0; i < 64 && gpu::mem_free() < bytes && slab_slots() > 0; i++)
+    for (int i = 0; i < 64 && gpu::vram_free() < bytes && slab_slots() > 0; i++)
         if (!handover(bytes, 1)) break;           // exactly what is missing (whole chunks), not handover_bytes
     return before - slab_slots();
 }
+
+int Engine::keep_floor() {
+    if (in_ingest_ || slab_slots() == 0 || (prov_seen_ && !vacate_) || !gpu::vram_low()) return 0;
+    const int before = slab_slots();
+    const size_t had = gpu::vram_phys_free();
+    // the same steps as for a growing cache, chunk by chunk
+    for (int i = 0; i < 64 && gpu::vram_free() < opt_.vram_reserve && slab_slots() > 0; i++)
+        if (!handover(opt_.vram_reserve, 1)) break;
+    const int gave = before - slab_slots();
+    if (gave > 0) {
+        kv_.floor_gives++;
+        if (opt_.verbose)
+            fprintf(stderr, "engine: other programs took VRAM (%.0f MB physically free, %.0f to keep): %d expert slots given back, %.0f MB free now\n",
+                    had / 1048576.0, opt_.vram_floor / 1048576.0, gave, gpu::vram_phys_free() / 1048576.0);
+    }
+    return gave;
+}
+
+size_t Engine::grow_reserve_() const { return opt_.vram_reserve + (gpu::vram_phys_on() ? EngineOptions::kPhysSlack : 0); }
 
 void Engine::kv_commit(int tokens) {
     tokens = std::min(tokens, opt_.max_ctx);
@@ -592,6 +738,14 @@ bool Engine::kv_progressive() const {
     for (const Blk& k : m_->blk) if (k.att) return gpu::attn_progressive(k.att);
     return false;
 }
+void Engine::set_mix11(bool on) {
+    if (on == opt_.mix11) return;
+    mtp_cancel_();
+    gpu::sync();
+    for (Blk& k : m_->blk)
+        if (k.wqkvg.w && gpu::mat_is_p12(k.wqkvg)) { if (on) gpu::mix11_close(k.wqkvg); else gpu::mix11_reopen(k.wqkvg); }
+    opt_.mix11 = on;
+}
 std::string Engine::kv_line() const {
     const int na = n_attn();
     std::string s = strf("attention caches: %s K/V/indexer key, %s indexer query, %s; context %d of %d tokens; %d blocks x %zu bytes per token; "
@@ -606,7 +760,14 @@ std::string Engine::kv_line() const {
                   kv_.bytes / 1048576.0, kv_.ms, kv_.refused ? strf(", %d REFUSED", kv_.refused).c_str() : "");
     if (kv_.regrows) s += strf("; slab grown back %d times (%d slots; target %d)", kv_.regrows, kv_.regrow_slots, slab_target_);
     s += strf("; %.2f GB VRAM free", (double)gpu::mem_free() / 1e9);
+    if (gpu::vram_phys_on()) s += strf(" (%.0f MB physically, floor %.0f, given back %d times)", gpu::vram_phys_free() / 1048576.0, opt_.vram_floor / 1048576.0, kv_.floor_gives);
     return s;
+}
+
+// VRAM of the MTP head: its experts, its cache, its other weights and buffers (Nano: 552 MB with the defaults)
+static size_t mtp_vram_estimate(const ModelConfig& c, const EngineOptions& o) {
+    const size_t rec = expert_bytes(c), n = (size_t)std::min(o.mtp_experts, c.n_experts), h = (size_t)c.dim * (size_t)c.dim;
+    return n * (o.mtp_bits == 2 ? rec * 9 / 16 : rec) + (size_t)std::min(o.mtp_window, std::max(o.max_ctx, 8)) * (o.kv_fp8 ? 700 : 2600) + 8 * h;
 }
 
 Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(ck.cfg), opt_(opt) {
@@ -622,6 +783,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         gpu::attn_set_alloc_headroom(opt_.vram_headroom);
         hook_owner_ = true;
     }
+    if (opt_.max_rows > 2) opt_.mix11 = false;              // gpu/mix11.h: slower than the 12-bit form with 3 and 4 rows
     n_run_ = opt_.max_blocks < 0 ? c.n_blocks : std::min(opt_.max_blocks, c.n_blocks);
     if (opt_.fault != 0 && (opt_.fault_block < 0 || opt_.fault_block >= n_run_)) die("engine: fault %d needs fault_block in 0..%d", opt_.fault, n_run_ - 1);
     m_ = new Impl();
@@ -655,6 +817,10 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             } else {
                 k.wqkvg = gpu::mat_upload(hb.gdp.wqkvg);
                 k.wdb = gpu::mat_upload(hb.gdp.wdb);
+            }
+            if (opt_.mix11 && gpu::mat_is_p12(k.wqkvg)) {
+                std::string why;
+                if (!gpu::mix11_close(k.wqkvg, &why) && opt_.verbose) fprintf(stderr, "  block %2d mixer matrix kept at 12 bits: %s\n", b, why.c_str());
             }
             k.wo = gpu::mat_upload(hb.gdp.wo);
             k.gdp = gpu::gdp_create(c, hb.gdp.conv, hb.gdp.negA, hb.gdp.dt_bias, hb.gdp.onorm);
@@ -717,6 +883,11 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             fprintf(stderr, "  block %2d %c%c  host %6.2f s  upload %5.2f s  VRAM used %6.3f GB\n", b, k.spec.mixer, k.spec.ffn ? k.spec.ffn : ' ', t_host,
                     t.sec(), (double)(free0 - gpu::mem_free()) / 1e9);
     }
+    if (opt_.verbose && opt_.mix11) {
+        const gpu::Mix11Stats s = gpu::mix11_stats();
+        fprintf(stderr, "  mixers       %d matrices at 11.35 bits (%.1f MB less VRAM, every one opened again and compared), %d kept at 12 bits, %.3f s\n", s.mats,
+                (double)(s.bytes12 - s.bytes11) / 1e6, s.kept, s.sec);
+    }
     {
         Timer t;
         HeadHost hh = load_head(ck_);
@@ -734,6 +905,8 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             else h2_why_ = "not eligible: " + why;
         }
         if (!h2_on_) m.out = gpu::mat_upload(hh.out);
+        if (opt_.mtp && !c.has_mtp) { opt_.mtp = false; mtp_why_ = "the checkpoint has no MTP block"; }
+        if (opt_.mtp && !opt_.draft_head) gpu::draft_upload(hh.out, m.h2, m.dm, nullptr);     // its ranking alone; without it, a full pass
         if (opt_.draft_head) {
             dh_why_.clear();
             dh_on_ = gpu::draft_upload(hh.out, m.h2, m.dm, &dh_why_);
@@ -749,11 +922,13 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             fprintf(stderr, "  head         host %6.2f s  upload %5.2f s  VRAM used %6.3f GB\n", t_host, t.sec(), (double)(free0 - gpu::mem_free()) / 1e9);
     }
     // device scratch, allocated once (every gpu::alloc pointer satisfies the 16-byte alignment rule of linear.h)
-    auto fl = [](size_t n) { return gpu::alloc_n<f32>(n ? n : 4); };
-    const size_t R = (size_t)opt_.max_rows;          // rows per pass (1 unless drafts are wanted): buffers of one row per token hold R
+    // R rows per step (EngineOptions::max_rows, two_rows): every buffer that holds one row per token of a step has R of them
     if (opt_.max_rows < 1 || opt_.max_rows > 4) die("engine: max_rows = %d (1 .. 4)", opt_.max_rows);
+    const size_t R = (size_t)opt_.step_rows();
+    m.rows = (int)R;
+    auto fl = [](size_t n) { return gpu::alloc_n<f32>(n ? n : 4); };
     m.emb = fl(R * H); m.S = fl(R * 3 * H); m.x = fl(R * H); m.xs = fl(R * H); m.f = fl(R * H); m.u = fl(R * H); m.u2 = fl(R * H); m.xn = fl(R * H);
-    m.h = fl(R * H);
+    m.hcur = m.hout = m.h = fl(R * H);
     m.logits = fl((size_t)c.vocab);
     // routing lookahead: targets, gate views, scratch
     if (c.n_moe == 0) opt_.lookahead = 0;
@@ -765,7 +940,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     if (opt_.lookahead_depth == 2 && opt_.lookahead > 0 && opt_.lookahead2 == 0) opt_.lookahead_depth = 1;
     m.la2_built = opt_.lookahead2;
     m.la_off = ((size_t)c.n_experts + (size_t)c.latent + 3) & ~(size_t)3;
-    size_t gd_floats = (size_t)c.n_experts + (size_t)c.latent;
+    size_t gd_floats = R * ((size_t)c.n_experts + (size_t)c.latent);
     if (opt_.lookahead > 0 && c.n_moe > 0) {
         for (int b = 0; b < n_run_; b++) {
             Blk& k = m.blk[(size_t)b];
@@ -774,19 +949,20 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         }
         la_targets(m.blk, n_run_, opt_.lookahead_depth, opt_.lookahead_wrap, opt_.lookahead_skip);
         la_depth_built_ = opt_.lookahead_depth;
-        gd_floats = m.la_off + (size_t)opt_.lookahead_depth * (size_t)c.n_experts;
+        gd_floats = R * (m.la_off + (size_t)opt_.lookahead_depth * (size_t)c.n_experts);
         for (int d = 0; d < opt_.lookahead_depth; d++) {
             m.xla[d] = fl(R * H);
             m.la_key[d].assign((size_t)n_run_ * (size_t)c.n_experts, 0.0f);
             m.la_stamp[d].assign((size_t)n_run_, 0);
         }
         m.la_ids.resize((size_t)std::max(opt_.lookahead, opt_.lookahead2));
+        m.la_ids2.resize(3 * m.la_ids.size());
+        m.la_key1.assign((size_t)c.n_experts, 0.0f);
     }
-    gd_floats *= R;
     m.gd = fl(gd_floats);
     m.zg = fl((size_t)c.latent); m.zc = fl((size_t)c.latent); m.z = fl((size_t)c.latent); m.zn = fl(R * (size_t)c.latent);
-    const size_t kl = R * (size_t)std::max(c.top_k, 1) * (size_t)std::max(c.latent, 1);
-    m.yg = fl(kl);
+    const size_t kl = (size_t)std::max(c.top_k, 1) * (size_t)std::max(c.latent, 1);
+    m.yg = fl(R * kl);
     m.ycd = fl(kl);
     m.h_yc.assign(kl, 0.0f);
     m.routed = fl(R * H);
@@ -798,22 +974,22 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     m.ikw = fl(R * ((size_t)c.idx_dim + (size_t)c.idx_heads));
     m.iq = fl(R * (size_t)c.idx_qdim());
     m.o = fl(R * (size_t)c.att_qdim());
-    if (R > 1) {
+    if (opt_.max_rows > 1) {
         m.gsnap_off.assign((size_t)n_run_, 0);
         for (int b = 0; b < n_run_; b++)
             if (m.blk[(size_t)b].gdp) { m.gsnap_off[(size_t)b] = m.gsnap_total; m.gsnap_total += (gpu::gdp_state_floats(m.blk[(size_t)b].gdp) + 3) & ~(size_t)3; }
-        m.gsnap = fl((R - 1) * m.gsnap_total);
-        m.r_ids.resize(R * (size_t)std::max(c.top_k, 1));
+        m.gsnap = fl(((size_t)opt_.max_rows - 1) * m.gsnap_total);
+        m.r_ids.resize((size_t)opt_.max_rows * (size_t)std::max(c.top_k, 1));
         m.rrun_d = gpu::alloc(16);
         gpu::fill8(m.rrun_d, 0, 16);
-        if (opt_.verbose) fprintf(stderr, "engine: %d rows per pass: %.1f MB for the copies of the GDP states\n", opt_.max_rows, (double)((R - 1) * m.gsnap_total * 4) / 1e6);
+        if (opt_.verbose) fprintf(stderr, "engine: %d rows per pass: %.1f MB for the copies of the GDP states\n", opt_.max_rows, (double)(((size_t)opt_.max_rows - 1) * m.gsnap_total * 4) / 1e6);
     }
     m.h_emb.resize(H);
     m.h_gd.resize(gd_floats);
     m.h_zc.resize((size_t)c.latent);
     m.h_logits.resize((size_t)c.vocab);
-    m.h_ids.resize((size_t)std::max(c.top_k, 1));
-    m.h_w.resize((size_t)std::max(c.top_k, 1));
+    m.h_ids.resize(R * (size_t)std::max(c.top_k, 1));
+    m.h_w.resize(R * (size_t)std::max(c.top_k, 1));
     // schedule D: host-mapped buffers (small; page-locked, cached for the host)
     for (int b = 0; b < n_run_; b++) m.has_moe |= m.blk[(size_t)b].spec.ffn == 'E';
     if (opt_.sched != 0 && opt_.sched != 1) die("engine: sched = %d (0 = old, 1 = D)", opt_.sched);
@@ -827,8 +1003,8 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.seq = 0;
         m.zc_h = (f32*)gpu::alloc_mapped((size_t)std::max(c.n_moe, 1) * (size_t)std::max(c.latent, 1) * sizeof(f32), &m.zc_d);
         m.emb_h = (f32*)gpu::alloc_mapped(R * H * sizeof(f32), &m.emb_d);
-        m.yc_h = (f32*)gpu::alloc_mapped((size_t)std::max(c.n_moe, 1) * kl * sizeof(f32), &m.yc_d);
-        memset(m.yc_h, 0, (size_t)std::max(c.n_moe, 1) * kl * sizeof(f32));
+        m.yc_h = (f32*)gpu::alloc_mapped((size_t)std::max(c.n_moe, 1) * R * kl * sizeof(f32), &m.yc_d);
+        memset(m.yc_h, 0, (size_t)std::max(c.n_moe, 1) * R * kl * sizeof(f32));
         // doorbell: three host-mapped words / rows and the device run-if word (small; allocated whatever the option)
         m.bell_h = (u32*)gpu::alloc_mapped(64, &m.bell_d);
         m.bres_h = (u32*)gpu::alloc_mapped(64, &m.bres_d);
@@ -842,6 +1018,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     }
     if (opt_.bell_limit_us < 1 || opt_.bell_limit_us > 100000) die("engine: bell_limit_us = %d outside 1..100000", opt_.bell_limit_us);
     if (opt_.bell_sleep_ns < 0 || opt_.bell_sleep_ns > 1000000) die("engine: bell_sleep_ns = %d outside 0..1000000", opt_.bell_sleep_ns);
+    if (opt_.expert_tail_limit_us < 1 || opt_.expert_tail_limit_us > 100000) die("engine: expert_tail_limit_us = %d outside 1..100000", opt_.expert_tail_limit_us);
     if (opt_.bell_fault_every < 1) die("engine: bell_fault_every = %d (at least 1)", opt_.bell_fault_every);
     // GPU candidates for sampling
     if (opt_.cand_cap < 1) die("engine: cand_cap = %d", opt_.cand_cap);
@@ -857,6 +1034,28 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.h2_own_scr = need > gpu::cand_scratch_bytes(c.vocab);
         m.h2_scr = m.h2_own_scr ? gpu::alloc(need) : m.cand_scr;
     }
+    // the device buffers of the mixer states, in block order: S and history of every GDP core
+    auto mixer_state = [&](std::vector<std::pair<size_t, size_t>>* off) {
+        std::vector<std::pair<dptr, size_t>> st;
+        size_t at = 0;
+        for (Blk& k : m.blk) {
+            std::pair<size_t, size_t> o{0, 0};
+            if (k.gdp) {
+                const gpu::GdpDims& d = gpu::gdp_dims(k.gdp);
+                const size_t ns = (size_t)d.heads * (size_t)d.dv * (size_t)d.dk, nh = gpu::gdp_state_floats(k.gdp) - ns;
+                st.push_back({gpu::gdp_S(k.gdp), ns * sizeof(f32)});
+                if (nh) st.push_back({gpu::gdp_hist(k.gdp), nh * sizeof(f32)});
+                o = {at, at + ns * sizeof(f32)};
+                at += (ns + nh) * sizeof(f32);
+            }
+            if (off) off->push_back(o);
+        }
+        return st;
+    };
+    if (opt_.two_rows) {
+        m.pr_sc = gpu::state_copy_create(mixer_state(&m.pr_off));
+        m.pr_st = gpu::alloc(m.pr_sc.bytes + 16);
+    }
     if (dh_on_) {
         for (int k = 0; k < 2; k++) {
             m.dh_x4[k] = fl(4 * H);
@@ -866,15 +1065,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         }
         m.dh_u4 = fl(4 * (size_t)c.vocab);
         m.dh_part4 = gpu::alloc(8 * 4 * (size_t)gpu::cert_parts(c.vocab));
-        std::vector<std::pair<dptr, size_t>> st;
-        for (Blk& k : m.blk)
-            if (k.gdp) {
-                const gpu::GdpDims& d = gpu::gdp_dims(k.gdp);
-                const size_t ns = (size_t)d.heads * (size_t)d.dv * (size_t)d.dk;
-                st.push_back({gpu::gdp_S(k.gdp), ns * sizeof(f32)});
-                if (gpu::gdp_state_floats(k.gdp) > ns) st.push_back({gpu::gdp_hist(k.gdp), (gpu::gdp_state_floats(k.gdp) - ns) * sizeof(f32)});
-            }
-        m.dh_sc = gpu::state_copy_create(st);
+        m.dh_sc = gpu::state_copy_create(mixer_state(nullptr));
         for (int k = 0; k < 2; k++) m.dh_ck[k] = gpu::alloc(m.dh_sc.bytes + 16);
         m.dh_out_n = (gpu::cand_out_bytes(opt_.cand_cap) + 63) / 64 * 16;
         m.dh_out_h = (u32*)gpu::alloc_mapped(5 * 4 * m.dh_out_n, &m.dh_out_d);
@@ -884,25 +1075,96 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.ct_val.resize((size_t)opt_.cand_cap);
         if (opt_.verbose) fprintf(stderr, "  head         draft head: two checkpoints of the mixer states, %.1f MB each\n", m.dh_sc.bytes / 1048576.0);
     }
+    if (opt_.mtp) {
+        // it must not take the place of the main model's experts on a card that is nearly full: they need at least as much again
+        const size_t need = mtp_vram_estimate(c, opt_), fr = gpu::mem_free();
+        if (fr < 2 * need + opt_.vram_reserve) {
+            opt_.mtp = false;
+            mtp_why_ = strf("not enough VRAM: %.0f MB free, it takes about %.0f MB and leaves as much for the experts and %.0f MB of reserve", fr / 1048576.0,
+                            need / 1048576.0, opt_.vram_reserve / 1048576.0);
+        }
+    }
+    if (opt_.mtp) {
+        Timer t;
+        if (m.dm.S) {
+            m.mt_z = fl((size_t)c.vocab);
+            m.mt_scr = gpu::alloc(gpu::head2_scratch_bytes(c.vocab, kMtpRows));
+        }
+        MtpDraftOptions mo;
+        mo.experts = std::min(opt_.mtp_experts, c.n_experts);
+        mo.bits = opt_.mtp_bits;
+        mo.window = std::min(opt_.mtp_window, std::max(opt_.max_ctx, 8));
+        mo.kv_fp8 = opt_.kv_fp8;
+        mo.iq_fp8 = opt_.iq_fp8;
+        mo.ffn1 = opt_.ffn1;
+        m.mtp.reset(new MtpDraft(ck_, mo));
+        m.mt = m.mtp.get();
+        m.mt_xs = fl(H);
+        m.mt_hn = fl(4);
+        const size_t rec = (gpu::cand_out_bytes(opt_.cand_cap) + 63) / 64 * 64;
+        m.mt_out_h = (u32*)gpu::alloc_mapped(rec + 128, &m.mt_out_d);
+        m.mt_flag_h = m.mt_out_h + rec / 4;
+        m.mt_flag_d = m.mt_out_d + rec;
+        *m.mt_flag_h = 0;
+        m.mt_bell_h = m.mt_flag_h + 16;
+        m.mt_bell_d = m.mt_flag_d + 64;
+        m.mt_bell_h[0] = 0;
+        m.mt_bell_h[1] = 0;
+        m.mt_id.resize((size_t)opt_.cand_cap);
+        m.mt_val.resize((size_t)opt_.cand_cap);
+        m.mt_emb.resize(H);
+        mtp_on_ = true;
+        mtp_why_ = "on";
+        if (opt_.verbose)
+            fprintf(stderr, "  MTP head     %d of %d experts in %d bits, a cache of %d pairs: %.1f MB of VRAM; ranking %s, %.2f s\n", mo.experts, c.n_experts, mo.bits, mo.window,
+                    m.mtp->vram_bytes() / 1048576.0, m.dm.S ? "1 bit" : h2_on_ ? "certified" : "full pass", t.sec());
+    } else if (opt_.verbose && mtp_why_ != "off") fprintf(stderr, "  MTP head     not available: %s\n", mtp_why_.c_str());
     gpu::sync();
     vram_dense_ = free0 - gpu::mem_free();
+    size_t phys_slots = 0;
     if (opt_.vram_slots < 0) {
         // automatic: what is free now (dense model, scratch and the caches' initial memory are allocated) minus the reserve
         opt_.vram_slots = 0;
         if (c.n_moe > 0) {
             const size_t stride = (gpu::expert_record_bytes(c.latent, c.exp_hidden) + 255) & ~(size_t)255;
             const size_t fr = gpu::mem_free();
-            const size_t avail = fr > opt_.vram_reserve ? fr - opt_.vram_reserve : 0;
+            const size_t rsv = opt_.vram_reserve + (opt_.slab_cols ? (size_t)8 << 20 : 0);       // (the scratch of slab_set_cols)
+            const size_t avail = fr > rsv ? fr - rsv : 0;
             const size_t n_trunk = (size_t)c.n_moe * (size_t)c.n_experts;
-            opt_.vram_slots = (int)std::min<size_t>({avail / stride, n_trunk, (size_t)opt_.vram_slots_max});
+            const size_t most = std::min(n_trunk, (size_t)opt_.vram_slots_max), budget = avail / stride;
+            opt_.vram_slots = (int)std::min(budget, most);
+            if (opt_.vram_floor > 0 && opt_.vram_slots > 0) {
+                const std::string why = gpu::vram_phys_open(opt_.vram_floor, opt_.vram_reserve);
+                if (why.empty()) {
+                    // the slots of today's rule first, whole chunks; the rest once NVML has shown them (below)
+                    const size_t room = rsv + EngineOptions::kPhysSlack + EngineOptions::kPhysLater, pf = gpu::vram_free();
+                    phys_slots = std::min({pf > room ? (pf - room) / stride : 0, budget + EngineOptions::kPhysExtra / stride, most});
+                    const size_t ch = (size_t)opt_.slab_chunk_slots;
+                    if (phys_slots > budget && budget > ch) opt_.vram_slots = (int)(std::min(budget, most) / ch * ch);
+                    else opt_.vram_slots = (int)std::min(phys_slots, (size_t)opt_.vram_slots);
+                } else if (opt_.verbose) fprintf(stderr, "engine: the slab follows cuMemGetInfo (%s)\n", why.c_str());
+            }
         }
     }
     if (opt_.vram_slots > 0) {
         if (c.n_moe == 0) die("engine: vram_slots > 0 but the model has no MoE block");
-        size_t f1 = gpu::mem_free();
         slab_ = gpu::slab_create(c, opt_.vram_slots, opt_.slab_chunk_slots);
-        vram_slab_ = f1 - gpu::mem_free();
+        if (phys_slots > 0 && gpu::vram_phys_check(gpu::slab_bytes(slab_)))
+            gpu::slab_grow(slab_, (int)phys_slots, grow_reserve_() + EngineOptions::kPhysLater + (opt_.slab_cols ? (size_t)8 << 20 : 0));
+        opt_.vram_slots = gpu::slab_slots(slab_);
+        if (opt_.verbose && gpu::vram_phys_on())
+            fprintf(stderr, "engine: expert slab sized by the memory physically free: %d slots, %.0f MB physically free (floor %.0f), %.0f MB by cuMemGetInfo\n",
+                    opt_.vram_slots, gpu::vram_phys_free() / 1048576.0, opt_.vram_floor / 1048576.0, gpu::mem_free() / 1048576.0);
+        gpu::slab_set_cols(slab_, opt_.slab_cols && opt_.rank_sum && gpu::slab_can_cols(c.latent, c.exp_hidden, c.top_k));
+        vram_slab_ = gpu::slab_bytes(slab_);
         slab_target_ = opt_.vram_slots;
+    }
+    if (opt_.mix0_cache > 1 && n_run_ > 0 && m_->blk[0].spec.mixer == 'M' && m_->blk[0].db_fused) {
+        Impl::Mix0& t = m_->mix0;
+        t.R = m_->blk[0].wqkvg.rows;
+        t.built = std::min(opt_.mix0_cache, c.vocab);
+        t.h = (f32*)gpu::alloc_mapped((size_t)t.built * (size_t)t.R * sizeof(f32), &t.d);
+        t.resize(t.built);
     }
     reset_state();
     gpu::sync();
@@ -937,11 +1199,19 @@ void Engine::reset_stats() {
 }
 
 Engine::~Engine() {
+    stop_kernels();
     if (hook_owner_) gpu::attn_set_alloc_hook(nullptr, nullptr);
+    gpu::vram_phys_close();
     if (!m_) return;
     gpu::sync();
+    gpu::graphs_clear();
     if (slab_) gpu::slab_free(slab_);
     Impl& m = *m_;
+    if (m.mix0.h) gpu::free_pinned(m.mix0.h);
+    m.mt = nullptr;
+    m.mtp.reset();
+    for (dptr p : {m.mt_xs, m.mt_hn, m.mt_z, m.mt_scr}) if (p) gpu::release(p);
+    if (m.mt_out_h) gpu::free_pinned(m.mt_out_h);
     for (Blk& k : m.blk) {
         for (dptr p : {k.g_mix, k.g_ffn, k.g_sc, k.lnorm})
             if (p) gpu::release(p);
@@ -956,6 +1226,8 @@ Engine::~Engine() {
     if (m.h2_own_scr && m.h2_scr) gpu::release(m.h2_scr);
     gpu::draft_release(m.dm);
     gpu::state_copy_release(m.dh_sc);
+    gpu::state_copy_release(m.pr_sc);
+    if (m.pr_st) gpu::release(m.pr_st);
     for (dptr p : {m.dh_x4[0], m.dh_x4[1], m.dh_hn[0], m.dh_hn[1], m.dh_u4, m.dh_part4, m.dh_ck[0], m.dh_ck[1]}) if (p) gpu::release(p);
     for (void* p : {(void*)m.dh_out_h, (void*)m.dh_flag_h}) if (p) gpu::free_pinned(p);
     for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
@@ -966,6 +1238,8 @@ Engine::~Engine() {
         if (p) gpu::free_pinned(p);
     for (Impl::GapEv& e : m.gap_ev)
         for (gpu::Event v : {e.a, e.b, e.c, e.r}) if (v) gpu::event_destroy(v);
+    for (gpu::Event v : {m.tl.mix, m.tl.done}) if (v) gpu::event_destroy(v);
+    if (m.tl.s) gpu::stream_destroy(m.tl.s);
     delete m_;
 }
 
@@ -978,6 +1252,14 @@ void Engine::set_sched(int sched) {
 void Engine::set_bell_limit_us(int us) {
     if (us < 1 || us > 100000) die("engine: bell_limit_us = %d outside 1..100000", us);
     opt_.bell_limit_us = us;
+}
+
+void Engine::set_expert_tail(int bits, int limit_us, int fault) {
+    if (bits < 0 || bits > 7 || limit_us < 1 || limit_us > 100000 || fault < 0) die("engine: set_expert_tail(%d, %d, %d)", bits, limit_us, fault);
+    opt_.expert_tail = bits;
+    opt_.expert_tail_limit_us = limit_us;
+    opt_.expert_tail_fault = fault;
+    m_->tl.n = 0;
 }
 
 void Engine::set_bell_fault(int mode, double ms, int every) {
@@ -1023,7 +1305,8 @@ void Engine::set_record(PassRecord* r) {
 
 bool Engine::read_hidden(f32* out) {
     if (logits_state_ == 0) return false;
-    gpu::download(out, m_->h, (size_t)cfg_.dim * sizeof(f32));
+    mtp_cancel_();
+    gpu::download(out, m_->hcur, (size_t)cfg_.dim * sizeof(f32));
     return true;
 }
 
@@ -1069,6 +1352,7 @@ void Engine::set_lookahead_p(int p) {
 }
 
 void Engine::reset_state() {
+    if (pair_open_) { pair_open_ = false; if (prov_) prov_->pair_done(false); }      // every state is emptied below
     for (Blk& k : m_->blk) {
         if (k.gdp) gpu::gdp_reset(k.gdp);
         if (k.att) gpu::attn_reset(k.att);      // with kv_grow: releases all but the first chunk of every cache array
@@ -1077,24 +1361,30 @@ void Engine::reset_state() {
     h2_skip_ = h2_backoff_ = 0;
     dh_skip_ = dh_backoff_ = 0;
     cert_abort();
+    mtp_cancel_();
+    if (m_->mt) m_->mt->reset();
 }
 
 std::vector<gpu::GdpCore*> Engine::gdp_cores() const {
+    pair_close_("gdp_cores");
     std::vector<gpu::GdpCore*> v;
     for (const Blk& k : m_->blk) if (k.gdp) v.push_back(k.gdp);
     return v;
 }
 std::vector<gpu::AttCore*> Engine::attn_cores() const {
+    pair_close_("attn_cores");
     std::vector<gpu::AttCore*> v;
     for (const Blk& k : m_->blk) if (k.att) v.push_back(k.att);
     return v;
 }
-void Engine::restore_pos(int p) {
+void Engine::restore_pos(int p, bool mtp_rows) {
     if (p < 0 || p > opt_.max_ctx) die("engine: restore_pos(%d) outside 0..max_ctx (%d)", p, opt_.max_ctx);
     for (const Blk& k : m_->blk)
         if (k.att && gpu::attn_len(k.att) != p) die("engine: restore_pos(%d) but an attention core holds %d rows", p, gpu::attn_len(k.att));
     pos_ = p;
     logits_state_ = 0;
+    mtp_cancel_();
+    if (m_->mt) { if (mtp_rows) m_->mt->restored(p); else m_->mt->reset(); }
     h2_skip_ = h2_backoff_ = 0;
     dh_skip_ = dh_backoff_ = 0;
     cert_abort();
@@ -1114,13 +1404,16 @@ void Engine::reset() {
     if (prov_) prov_->sequence_reset();
 }
 
+void Engine::set_mix0_cache(int entries) { mtp_cancel_(); gpu::sync(); m_->mix0.resize(entries); }
+
 int Engine::regrow_slab() {
     if (!slab_ || slab_target_ <= 0 || !opt_.regrow) return 0;
     const int before = gpu::slab_slots(slab_);
     if (before >= slab_target_ || (prov_seen_ && !grow_)) return 0;
     Timer t;
     // whole chunks only while vram_reserve stays free; the caches' own headroom rule applies when they grow again
-    const int added = gpu::slab_grow(slab_, slab_target_, opt_.vram_reserve);
+    const gpu::VramPhysRule phys;                    // (also at the end of an ingestion, which runs under today's rule)
+    const int added = gpu::slab_grow(slab_, slab_target_, grow_reserve_());
     if (added <= 0) return 0;
     vram_slab_ = gpu::slab_bytes(slab_);
     const int accepted = grow_ ? grow_(gpu::slab_slots(slab_)) : added;
@@ -1166,10 +1459,10 @@ int Engine::next_reads(int b, bool want_logits, void* reads_v) {
         }
         return nr;
     }
-    if (!want_logits) return 0;
+    if (!want_logits && !m.mt) return 0;
     memcpy(rd[0].r, m.r_out, sizeof(rd[0].r));
     rd[0].gain = m.g_out;
-    rd[0].out = m.h;
+    rd[0].out = m.hout;
     return 1;
 }
 
@@ -1200,8 +1493,10 @@ const LogitCands* Engine::step_cands(int token, f32 delta) {
 }
 
 bool Engine::borrow_vram_begin(size_t bytes) {
+    mtp_cancel_();
     gpu::sync();
     if (prov_) { prov_->ingest_begin(); prov_->ingest_vram_loan(); }
+    if (!borrow_) borrow_.reset(new gpu::VramBudgetRule);
     ensure_free(bytes + opt_.vram_reserve);
     // ensure_free gives what the slab can give: without a slab, with a provider that cannot vacate, or with the slab
     // already empty, the memory is NOT there, and gpu::alloc would then take it from the reserve (the desktop's)
@@ -1210,6 +1505,7 @@ bool Engine::borrow_vram_begin(size_t bytes) {
 
 void Engine::borrow_vram_end() {
     gpu::sync();
+    borrow_.reset();
     regrow_slab();
     if (prov_) prov_->ingest_end(nullptr, 0, nullptr, 0);
 }
@@ -1238,21 +1534,105 @@ static bool read_cands(const u32* rec, int cap, std::vector<std::pair<u32, u32>>
 }
 
 const LogitCands* Engine::step_draft(int token, f32 delta, int bank, int v, bool* exact) {
-    if (!dh_on_) die("engine: step_draft without the draft head (%s)", dh_why_.c_str());
-    if (bank < 0 || bank > 1 || v < 0 || v > 3 || !(delta <= 0.0f)) die("engine: step_draft(bank %d, state %d, delta %g)", bank, v, (double)delta);
-    dh_bank_ = bank;
-    dh_v_ = v;
-    dh_drafted_ = false;
+    dh_slot_(bank, v, delta);
     step_impl(token, nullptr, true, true, delta);
     dh_bank_ = -1;
     *exact = !dh_drafted_;
     return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
 }
 
+void Engine::dh_slot_(int bank, int v, f32 delta) {
+    if (!dh_on_) die("engine: step_draft without the draft head (%s)", dh_why_.c_str());
+    if (bank < 0 || bank > 1 || v < 0 || v > 3 || !(delta <= 0.0f)) die("engine: step_draft(bank %d, state %d, delta %g)", bank, v, (double)delta);
+    dh_bank_ = bank;
+    dh_v_ = v;
+    dh_drafted_ = false;
+}
+
+// ------------------------------------------------------------------------------------------------ two tokens per step
+// docs/DESIGN.md. step_impl with two rows: every kernel of the step takes both tokens, row 0 with exactly the inputs and
+// the arithmetic of a step of its own, row 1 behind it. The mixers write their state after row 1 in place and the state after
+// row 0 into pr_st; the attention caches hold both rows (dropping row 1 is a shorter length). The head runs per row: row 0's
+// in step_pair, row 1's only in pair_keep.
+bool Engine::pair_ready(std::string* why) const {
+    const char* w = !opt_.two_rows ? "the engine was built without two_rows" : opt_.trace ? "trace mode" : opt_.sched != 1 ? "schedule \"old\"" :
+                    !opt_.rank_sum ? "rank_sum off" : opt_.time_attn ? "time_attn" : hook_ ? "a route hook is set" : rec_ ? "a recording is on" :
+                    !m_->has_moe ? "no MoE block" : !prov_ || !prov_->ranked() || prov_->max_rows() < 2 ? "the expert provider takes one token per step" :
+                    pos_ + 2 > opt_.max_ctx ? "fewer than two free positions" : nullptr;
+    if (why) *why = w ? w : "";
+    return !w;
+}
+
+const LogitCands* Engine::step_pair(int t0, int t1, f32 delta) {
+    std::string why;
+    if (!pair_ready(&why)) die("engine: step_pair: %s", why.c_str());
+    if (!(delta <= 0.0f)) die("engine: step_pair delta = %g must be <= 0", (double)delta);
+    if (t1 < 0) die("engine: step_pair: token id %d", t1);
+    step_impl(t0, nullptr, true, true, delta, t1);
+    stats_.pair.steps++;
+    return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
+}
+
+const LogitCands* Engine::pair_keep(f32 delta) {
+    if (!pair_open_) die("engine: pair_keep without step_pair");
+    if (!(delta <= 0.0f)) die("engine: pair_keep delta = %g must be <= 0", (double)delta);
+    Impl& m = *m_;
+    m.t_last = std::chrono::steady_clock::now();
+    pair_open_ = false;
+    if (m.mt) m.mt->feed(pos_, pair_tok_, m.emb_h + cfg_.dim);
+    pos_++;
+    logits_state_ = 0;
+    m.hcur = m.hout + (dptr)cfg_.dim * 4;
+    arm_pos_ = pos_;
+    {
+        gpu::GraphScope gs(opt_.graphs, 4u << 10);
+        head_(0, true, delta);
+    }
+    arm_pos_ = -1;
+    prov_->pair_done(true);
+    stats_.tokens++;
+    stats_.pair.kept++;
+    return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
+}
+
+void Engine::pair_drop() {
+    if (!pair_open_) die("engine: pair_drop without step_pair");
+    pair_open_ = false;
+    gpu::state_copy_run(m_->pr_sc, m_->pr_at, true);
+    for (Blk& b : m_->blk) if (b.att) gpu::attn_truncate(b.att, pos_);
+    if (m_->mt) m_->mt->forget(pos_);
+    prov_->pair_done(false);
+    stats_.pair.dropped++;
+}
+
+const LogitCands* Engine::step_pair_draft(int t0, int t1, f32 delta, int bank, int v, bool* exact) {
+    dh_slot_(bank, v, delta);
+    const LogitCands* r = step_pair(t0, t1, delta);
+    dh_bank_ = -1;
+    *exact = !dh_drafted_;
+    return r;
+}
+
+const LogitCands* Engine::pair_keep_draft(f32 delta, int bank, int v, bool* exact) {
+    dh_slot_(bank, v, delta);
+    const LogitCands* r = pair_keep(delta);
+    dh_bank_ = -1;
+    *exact = !dh_drafted_;
+    return r;
+}
+
+void Engine::pair_warm() {
+    if (!pair_ready()) return;
+    step_pair(0, 0, 0.0f);
+    pair_drop();
+    step_pair(0, 0, 0.0f);
+    pair_keep(0.0f);
+}
+
 bool Engine::draft_step_(f32 delta) {
     Impl& m = *m_;
     if (dh_v_ == 3) cert_flush();         // the end of the window: its predecessor must be decided now
-    gpu::draft_prepare(m.dm, m.h, m.dh_x4[dh_bank_] + (dptr)dh_v_ * (dptr)cfg_.dim * 4, m.dh_hn[dh_bank_] + 4 * (dptr)dh_v_);
+    gpu::draft_prepare(m.dm, m.hcur, m.dh_x4[dh_bank_] + (dptr)dh_v_ * (dptr)cfg_.dim * 4, m.dh_hn[dh_bank_] + 4 * (dptr)dh_v_);
     if (dh_skip_ > 0) { dh_skip_--; stats_.dh.skipped++; return false; }
     // rows within the sampler's own window plus a margin for the draft's error; when that holds too many rows, the same
     // ranking with one and two logits less, then the present head
@@ -1262,14 +1642,16 @@ bool Engine::draft_step_(f32 delta) {
     gpu::draft_rank(m.dm, m.logits, part);
     const u32* rec = m.dh_out_h + 4 * m.dh_out_n;
     for (int t = 0; t < 3; t++) {
-        gpu::head2_tail(m.h2, m.h, delta, w0 - (f32)t, m.logits, part, gpu::draft_parts(cfg_.vocab), m.h2_scr, kRows, m.dh_out_d + 16 * (dptr)m.dh_out_n, opt_.cand_cap);
+        gpu::head2_tail(m.h2, m.hcur, delta, w0 - (f32)t, m.logits, part, gpu::draft_parts(cfg_.vocab), m.h2_scr, kRows, m.dh_out_d + 16 * (dptr)m.dh_out_n, opt_.cand_cap);
         gpu::signal_host(m.dh_flag_d + 64, ++m.dh_seq);
+        if (t == 0) mtp_arm_(); else mtp_cancel_();
         gpu::flush();
         wait_flag(m.dh_flag_h + 16, m.dh_seq);
         if (rec[2] != 2) break;
         stats_.dh.retries++;
     }
     if (!read_cands(rec, opt_.cand_cap, m.h2_pairs, m.cand_id, m.cand_val, &cands_)) {
+        mtp_cancel_();
         stats_.dh.wide++;
         dh_backoff_ = dh_backoff_ ? std::min(2 * dh_backoff_, 32) : 1;
         dh_skip_ = dh_backoff_;
@@ -1295,6 +1677,7 @@ void Engine::cert_start(int bank, int n, f32 delta) {
 
 void Engine::cert_piece_() {
     Impl& m = *m_;
+    gpu::GraphPause gp;                   // few and never the same ones: they stay out of the blocks' graphs
     const int V = cfg_.vocab, np = gpu::cert_parts(V), i = kCertPass + (cert_n_ + 1) / 2 - cert_left_;
     const dptr X4 = m.dh_x4[cert_bank_];
     if (i < kCertPass) gpu::cert_piece(m.h2, m.dm, X4, m.dh_hn[cert_bank_], m.dh_u4, m.dh_part4, i, kCertPass);
@@ -1308,6 +1691,7 @@ void Engine::cert_piece_() {
 void Engine::cert_flush() { for (; cert_left_ > 0; stats_.dh.at_end++) cert_piece_(); }
 
 void Engine::cert_wait() {
+    if (cert_left_ > 0) mtp_cancel_();    // the pieces queued now come behind the gate
     cert_flush();
     if (*(volatile u32*)m_->dh_flag_h == m_->dh_cseq) { std::atomic_thread_fence(std::memory_order_acquire); return; }
     gpu::flush();
@@ -1320,6 +1704,7 @@ const LogitCands* Engine::cert_cands(int v) {
 }
 
 const f32* Engine::cert_row(int bank, int v) {
+    mtp_cancel_();
     Impl& m = *m_;
     gpu::head2_full(m.h2, m.dh_x4[bank] + (dptr)v * (dptr)cfg_.dim * 4, m.logits);
     gpu::download(m.h_logits.data(), m.logits, (size_t)cfg_.vocab * sizeof(f32));
@@ -1328,11 +1713,20 @@ const f32* Engine::cert_row(int bank, int v) {
     return m.h_logits.data();
 }
 
-void Engine::ckpt_save(int k) { gpu::state_copy_run(m_->dh_sc, m_->dh_ck[k], false); }
+void Engine::ckpt_save(int k) {
+    Impl& m = *m_;
+    if (!pair_open_) { gpu::state_copy_run(m.dh_sc, m.dh_ck[k], false); return; }
+    // the state after the first token is already in a buffer of its own, of the same layout: it becomes the checkpoint
+    if (m.pr_at != m.pr_st) die("engine: ckpt_save twice with an undecided second token");
+    std::swap(m.pr_st, m.dh_ck[k]);
+}
 
 void Engine::ckpt_load(int k, int pos) {
+    if (pair_open_) { pair_open_ = false; prov_->pair_done(false); }
+    mtp_cancel_();
     gpu::state_copy_run(m_->dh_sc, m_->dh_ck[k], true);
     for (Blk& b : m_->blk) if (b.att) gpu::attn_truncate(b.att, pos);
+    if (m_->mt) m_->mt->forget(pos);
     pos_ = pos;
     logits_state_ = 0;
 }
@@ -1348,8 +1742,119 @@ void Engine::draft_warm() {
     ckpt_load(0, p);
 }
 
+// ------------------------------------------------------------------------------------------------ MTP draft
+MtpDraft* Engine::mtp() { return m_->mt; }
+bool Engine::mtp_ready() const { return m_->mt != nullptr; }
+void Engine::set_mtp(bool on) {
+    pair_close_("set_mtp");
+    mtp_cancel_();
+    MtpDraft* const h = on ? m_->mtp.get() : nullptr;
+    if (h == m_->mt || !m_->mtp) return;
+    m_->mtp->reset();                    // what it knew of the text is out of date, or not wanted any more
+    m_->mt = h;
+}
+
+gpu::AttCore* Engine::mtp_core_for_save() {
+    pair_close_("mtp_core_for_save");
+    mtp_cancel_();
+    return m_->mt ? m_->mt->core_for_save(pos_) : nullptr;
+}
+
+// queues the candidates of the block's output x, and the flag that tells the host
+void Engine::mtp_rank_(dptr x, f32 delta) {
+    Impl& m = *m_;
+    const int V = cfg_.vocab;
+    if (m.dm.S) {
+        // rows within the sampler's window plus a margin for the ranking's error; a state with more of them is no good guess
+        const f32 kMargin = 2.0f;                       // 4 gave the same drafts, and none at one position in seven
+        const dptr part = gpu::head2_part(m.mt_scr);
+        gpu::draft_prepare(m.dm, x, m.mt_xs, m.mt_hn);
+        gpu::draft_rank(m.dm, m.mt_z, part);
+        gpu::head2_tail(m.h2, x, delta, kMargin - delta, m.mt_z, part, gpu::draft_parts(V), m.mt_scr, kMtpRows, m.mt_out_d, opt_.cand_cap);
+    } else {
+        if (h2_on_) gpu::head2_select(m.h2, x, delta, m.logits, m.h2_scr, m.h2_cap2, m.mt_out_d, opt_.cand_cap);
+        else {
+            gpu::mv(m.out, x, m.logits, 1);
+            gpu::logits_cand(m.logits, V, delta, m.cand_scr, m.mt_out_d, opt_.cand_cap);
+        }
+        if (logits_state_ == 2) h2_partial_ = true;     // the device row of the last step is gone: fetch_logits computes it again
+    }
+    gpu::signal_host(m.mt_flag_d, ++m.mt_seq);
+}
+
+// draft_step_ has queued the output head whose result is the token at arm_pos_: the MTP block for that token, behind a gate
+void Engine::mtp_arm_() {
+    Impl& m = *m_;
+    if (!mtp_ahead_ || arm_pos_ < 0 || !m.mt || !m.dm.S || !m.mt->ready(arm_pos_)) return;
+    gpu::MtpGate g;
+    g.bell_d = m.mt_bell_d;
+    g.res_d = m.mt_bell_d + 4;
+    g.seq = ++m.mt_gate;
+    g.sleep_ns = opt_.bell_sleep_ns;
+    m.mt_armed = arm_pos_;
+    m.mt_armed_delta = mtp_delta_;
+    mtp_rank_(m.mt->draft_ahead(arm_pos_, g), mtp_delta_);
+    stats_.mtp.ahead++;
+}
+// (its kernels run all the same, about 0.4 ms; without the bell they would first wait for the gate's time limit)
+void Engine::mtp_cancel_() {
+    Impl& m = *m_;
+    if (m.mt_armed < 0) return;
+    *m.mt_bell_h = m.mt_gate;
+    m.mtp->ahead_drop(m.mt_armed);
+    m.mt_armed = -1;
+    stats_.mtp.lost++;
+}
+
+const LogitCands* Engine::mtp_draft(int token, f32 delta) {
+    if (!m_->mt) die("engine: mtp_draft without the MTP head (%s)", mtp_on_ ? "switched off" : mtp_why_.c_str());
+    pair_close_("mtp_draft");
+    if (token < 0 || token >= cfg_.vocab || !(delta <= 0.0f)) die("engine: mtp_draft(%d, %g)", token, (double)delta);
+    Impl& m = *m_;
+    EngineStats::MtpStats& st = stats_.mtp;
+    if (!m.mt->ready(pos_)) { st.none++; return nullptr; }
+    Timer t;
+    if (token != m.mt_emb_tok) { m.embedding(ck_, token, opt_.emb_cache, m.mt_emb.data()); m.mt_emb_tok = token; }
+    bool ready = false;
+    if (m.mt_armed == pos_ && m.mt_armed_delta == delta) {
+        // the block has been queued behind the output head: it only waits for the token
+        m.mt->ahead_token(token, m.mt_emb.data());
+        std::atomic_thread_fence(std::memory_order_release);
+        *m.mt_bell_h = m.mt_gate;
+        m.mt_armed = -1;
+        wait_flag(m.mt_flag_h, m.mt_seq);
+        ready = m.mt_bell_h[1] == 2 * m.mt_gate;
+        if (!ready) { m.mt->ahead_drop(pos_); st.lost++; }           // it came too late: again, without the gate
+    } else mtp_cancel_();
+    if (!ready) {
+        gpu::GraphScope gs(opt_.graphs, 5u << 10);
+        mtp_rank_(m.mt->draft(pos_, token, m.mt_emb.data()), delta);
+        gpu::flush();
+        wait_flag(m.mt_flag_h, m.mt_seq);
+    }
+    const bool ok = read_cands(m.mt_out_h, opt_.cand_cap, m.h2_pairs, m.mt_id, m.mt_val, &mtp_cands_);
+    st.sec += t.sec();
+    if (!ok) { st.none++; return nullptr; }
+    st.drafts++;
+    return &mtp_cands_;
+}
+
+void Engine::mtp_warm() {
+    if (!m_->mt) return;
+    reset();
+    for (int i = 0; i < 4; i++) {
+        step(0, false);
+        if (i != 1) mtp_draft(0, 0.0f);                 // one and two pairs, then two that are only stored
+    }
+    step(0, false);
+    step(0, false);
+    m_->mt->core_for_save(pos_);
+    gpu::sync();
+}
+
 const f32* Engine::fetch_logits() {
     if (logits_state_ == 0) return nullptr;
+    if (logits_state_ == 2) mtp_cancel_();
     if (logits_state_ == 2) {
         Timer t;
         if (h2_partial_) {          // a two-pass step computed only the selected rows: the full pass first
@@ -1366,9 +1871,8 @@ const f32* Engine::fetch_logits() {
 
 void Engine::head_full_() {
     Impl& m = *m_;
-    const dptr h = m.h + (dptr)((size_t)h_row_ * (size_t)cfg_.dim * sizeof(f32));
-    if (h2_on_) gpu::head2_full(m.h2, h, m.logits);
-    else gpu::mv(m.out, h, m.logits, 1);
+    if (h2_on_) gpu::head2_full(m.h2, m.hcur, m.logits);
+    else gpu::mv(m.out, m.hcur, m.logits, 1);
 }
 
 // EngineOptions::head2_verify: the full pass on the same hidden state, then gpu::logits_cand on it (what the step
@@ -1395,6 +1899,155 @@ void Engine::h2_verify_(f32 delta) {
     stats_.h2_verified++;
 }
 
+// the queue is about to be submitted (flush, query, blocking download): the probed block that waits for it is told
+void Engine::gap_submit_() {
+    Impl& m = *m_;
+    if (!m.gap_wait_submit) return;
+    m.gap_pend.back().delay_us = 1e6 * std::chrono::duration<double>(std::chrono::steady_clock::now() - m.gap_h).count();
+    m.gap_wait_submit = false;
+}
+
+// The end of a step whose logits are wanted: the output head on the hidden state m.hcur (the step's only row, or one of the
+// two of step_pair). Returns the host logits row, or nullptr with cand_mode (then cands_).
+const f32* Engine::head_(int token, bool cand_mode, f32 cand_delta) {
+    const ModelConfig& c = cfg_;
+    Impl& m = *m_;
+    const bool trace = opt_.trace;
+    const f32* result = nullptr;
+    auto lap = [&](Phase ph) {
+        auto t = std::chrono::steady_clock::now();
+        stats_.sec[ph] += std::chrono::duration<double>(t - m.t_last).count();
+        m.t_last = t;
+    };
+    h2_partial_ = false;
+    bool h2_done = false;
+    if (dh_bank_ >= 0 && cand_mode && !trace) {
+        lap(PH_QUEUE);
+        h2_done = draft_step_(cand_delta);
+        lap(PH_LOGITS);
+    }
+    // after a step whose two-pass work was wasted (selection over capacity or void, or more candidates than cand_cap:
+    // the full pass ran as well) the coarse pass of the next steps is skipped: 1, 2, 4 .. 32 steps, until a step's
+    // candidates come from the two passes again; only which path computes the candidates changes, never the candidates
+    if (cand_mode && !trace && h2_on_ && h2_skip_ > 0 && cand_delta != h2_skip_delta_) h2_skip_ = h2_backoff_ = 0;
+    if (h2_done) {
+        // the draft's candidates
+    } else if (cand_mode && !trace && h2_on_ && h2_skip_ > 0) {
+        h2_skip_--;
+        stats_.h2_skipped++;
+    } else if (cand_mode && !trace && h2_on_) {
+        // two-pass head: coarse pass, certified selection, exact re-scoring and logits_cand's rule on the GPU (the
+        // same candidates, maximum and values as below, in another order); the header + the first pairs in one download
+        gpu::head2_select(m.h2, m.hcur, cand_delta, m.logits, m.h2_scr, m.h2_cap2, m.cand_out, opt_.cand_cap);
+        lap(PH_QUEUE);
+        gap_submit_();
+        const int first = std::min(opt_.cand_cap, 254);       // 16 + 254 * 8 = 2048 bytes
+        gpu::download(m.h_cand.data(), m.cand_out, gpu::cand_out_bytes(first));
+        const u32 total = m.h_cand[0], status = m.h_cand[2], selected = m.h_cand[3];
+        stats_.h2_steps++;
+        if (status == 0) {
+            f32 mx;
+            memcpy(&mx, &m.h_cand[1], 4);
+            stats_.cand_steps++;
+            stats_.h2_rows += selected;
+            int k = 0;
+            while (k < EngineStats::H2H - 1 && (1u << k) < selected) k++;
+            stats_.h2_hist[k]++;
+            logits_state_ = 2;
+            h2_partial_ = true;           // the device row holds the coarse bounds, not the logits
+            h2_done = true;
+            static FILE* hdump = [] { const char* e = getenv("NC_HDUMP"); return e ? fopen(e, "wb") : nullptr; }();
+            if (hdump) {              // measurement only: {position, token fed, final hidden state}
+                std::vector<f32> hv((size_t)c.dim);
+                gpu::download(hv.data(), m.hcur, hv.size() * 4);
+                const int hd[2] = {pos_, token};
+                fwrite(hd, 4, 2, hdump);
+                fwrite(hv.data(), 4, hv.size(), hdump);
+                fflush(hdump);
+            }
+            if (total <= (u32)opt_.cand_cap) {
+                if (total > (u32)first)
+                    gpu::download(m.h_cand.data() + 4 + 2 * (size_t)first, m.cand_out + 16 + 8 * (dptr)first, 8 * ((size_t)total - (size_t)first));
+                m.h2_pairs.resize(total);
+                for (u32 i = 0; i < total; i++) m.h2_pairs[i] = {m.h_cand[4 + 2 * (size_t)i], m.h_cand[5 + 2 * (size_t)i]};
+                std::sort(m.h2_pairs.begin(), m.h2_pairs.end());       // ascending ids, as gpu::logits_cand (rows are distinct)
+                for (u32 i = 0; i < total; i++) {
+                    m.cand_id[i] = (int)m.h2_pairs[i].first;
+                    memcpy(&m.cand_val[i], &m.h2_pairs[i].second, 4);
+                }
+                cands_.n = (int)total;
+                cands_.max = mx;
+                cands_.id = m.cand_id.data();
+                cands_.val = m.cand_val.data();
+                stats_.cand_total += total;
+                stats_.cand_fit++;
+                h2_backoff_ = 0;
+                if (opt_.head2_verify) h2_verify_(cand_delta);
+            } else {
+                cands_ = LogitCands();
+                cands_.n = -1;               // too many: step_cands returns nullptr, fetch_logits runs the full pass
+                h2_backoff_ = h2_backoff_ ? std::min(2 * h2_backoff_, 32) : 1;
+                h2_skip_ = h2_backoff_;
+                h2_skip_delta_ = cand_delta;
+            }
+            lap(PH_LOGITS);
+        } else {
+            if (status == 1) stats_.h2_full_flag++;
+            else stats_.h2_full_cap++;
+            h2_backoff_ = h2_backoff_ ? std::min(2 * h2_backoff_, 32) : 1;
+            h2_skip_ = h2_backoff_;
+            h2_skip_delta_ = cand_delta;
+        }
+    }
+    if (!h2_done) head_full_();
+    if (h2_done) {
+        // candidates set above
+    } else if (cand_mode && !trace) {
+        // candidate selection on the GPU; the header + the first candidates in one download
+        gpu::logits_cand(m.logits, c.vocab, cand_delta, m.cand_scr, m.cand_out, opt_.cand_cap);
+        lap(PH_QUEUE);
+        gap_submit_();
+        const int first = std::min(opt_.cand_cap, 254);       // 16 + 254 * 8 = 2048 bytes
+        gpu::download(m.h_cand.data(), m.cand_out, gpu::cand_out_bytes(first));
+        const u32 total = m.h_cand[0];
+        f32 mx;
+        memcpy(&mx, &m.h_cand[1], 4);
+        stats_.cand_steps++;
+        logits_state_ = 2;
+        if (total <= (u32)opt_.cand_cap) {
+            if (total > (u32)first)
+                gpu::download(m.h_cand.data() + 4 + 2 * (size_t)first, m.cand_out + 16 + 8 * (dptr)first, 8 * ((size_t)total - (size_t)first));
+            for (u32 i = 0; i < total; i++) {
+                m.cand_id[i] = (int)m.h_cand[4 + 2 * (size_t)i];
+                memcpy(&m.cand_val[i], &m.h_cand[5 + 2 * (size_t)i], 4);
+            }
+            cands_.n = (int)total;
+            cands_.max = mx;
+            cands_.id = m.cand_id.data();
+            cands_.val = m.cand_val.data();
+            stats_.cand_total += total;
+            stats_.cand_fit++;
+        } else {
+            cands_ = LogitCands();
+            cands_.n = -1;               // too many: step_cands returns nullptr, fetch_logits downloads the row
+        }
+        lap(PH_LOGITS);
+    } else {
+        lap(PH_QUEUE);
+        gap_submit_();
+        gpu::download(m.h_logits.data(), m.logits, (size_t)c.vocab * sizeof(f32));
+        lap(PH_LOGITS);
+        if (trace) {
+            tr("h", m.hcur, (size_t)c.dim);
+            trace_.f["logits"] = m.h_logits;
+        }
+        result = m.h_logits.data();
+        logits_state_ = 1;
+    }
+    stats_.logit_steps++;
+    return result;
+}
+
 // ------------------------------------------------------------------------------------------------ schedule
 // Two orders of the MoE block (EngineOptions::sched); both queue the same kernels on ONE stream (DESIGN.md "One stream"):
 //   old: router [+ lookahead] -> blocking download (sync A) -> route, provider.begin, experts_run -> mixer, mixer
@@ -1415,17 +2068,24 @@ void Engine::h2_verify_(f32 delta) {
 //   content (same stream, FIFO): the next MoE block's spin for the router buffer and for z_cpu (rows per ordinal, the
 //   same row is rewritten one token later), the first MoE block's spin of the step for the embedding (used only when
 //   a MoE block is run: Impl::has_moe).
-const f32* Engine::step_impl(int token, const f32* embed_override, bool want_logits, bool cand_mode, f32 cand_delta) {
+const f32* Engine::step_impl(int token, const f32* embed_override, bool want_logits, bool cand_mode, f32 cand_delta, int token1) {
     const ModelConfig& c = cfg_;
     Impl& m = *m_;
-    const int B = 1;
+    pair_close_("a step");
+    // two rows (step_pair, which has checked that this step can take them): every buffer below then holds one row per token
+    const int B = token1 >= 0 ? 2 : 1;
+    const bool two = B == 2;
+    mtp_cancel_();
+    const size_t EL = (size_t)c.n_experts + (size_t)c.latent;                    // floats of a router output row
+    const size_t la_off = two ? (2 * EL + 3) & ~(size_t)3 : m.la_off;             // predicted logits behind them: [depth][row][experts]
+    const size_t kl_all = (size_t)m.rows * (size_t)std::max(c.top_k, 1) * (size_t)c.latent;     // CPU rows of one MoE ordinal in yc
     const int H = c.dim;
     const f32 eps = c.norm_eps;
     const bool trace = opt_.trace;
     if (!embed_override && (token < 0 || token >= c.vocab)) die("engine: token id %d out of range (vocabulary %d)", token, c.vocab);
-    if (pos_ >= opt_.max_ctx) die("engine: context full (%d tokens, max_ctx = %d)", pos_, opt_.max_ctx);
+    if (token1 >= c.vocab) die("engine: token id %d out of range (vocabulary %d)", token1, c.vocab);
+    if (pos_ + B > opt_.max_ctx) die("engine: context full (%d tokens, max_ctx = %d)", pos_, opt_.max_ctx);
     if (rows_n_) die("engine: a pass of several rows is still open (Engine::rows_end)");
-    h_row_ = 0;
     if (trace) { trace_.f.clear(); trace_.i.clear(); }
     const u64 launches0 = gpu::launch_count();
     logits_state_ = 0;
@@ -1473,12 +2133,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     }
     m.gap_wait_submit = false;
     m.gap_wait_r = -1;
-    // the queue is about to be submitted (flush, query, blocking download): the probed block that waits for it is told
-    auto gap_submit = [&] {
-        if (!m.gap_wait_submit) return;
-        m.gap_pend.back().delay_us = 1e6 * std::chrono::duration<double>(now() - m.gap_h).count();
-        m.gap_wait_submit = false;
-    };
+    auto gap_submit = [&] { gap_submit_(); };
     // the kernel queued next follows the probed block's post-expert kernels: its R event goes in front of it
     auto gap_r = [&] {
         if (m.gap_wait_r < 0) return;
@@ -1488,6 +2143,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // progressive caches: commit what this token needs NOW, before any expert of the step is routed. A growth step that
     // does not fit calls the allocation hook (Engine::handover), which may vacate and release slab slots: here no
     // begin() is open and every kernel that reads a slot of an earlier step is waited for by the release.
+    if (opt_.vram_floor) keep_floor();
     if (opt_.kv_grow) kv_commit(pos_ + B);
     // the provider may pause the lookahead for a token (nothing worth predicting): then nothing extra is queued
     const bool la_on = lookahead_active() && (!prov_ || prov_->wants_prefetch());
@@ -1498,14 +2154,21 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     m.la_folded = -1;
     m.la_step = la_on;
     const bool rk = opt_.rank_sum && prov_ && prov_->ranked();      // rank-order routed sum in this step
-    u32 gmask = 0;                                                   // positions served by the GPU in the current block
+    m.hout = m.mt ? m.mt->hidden_at(pos_, B) : m.h;
+    u32 gmask[2] = {0, 0};                                           // per row: positions served by the GPU in the current block
 
+    // EngineOptions::graphs: from here to the end of the step the launches are held, and go out as graphs at every flush, copy or
+    // event (gpu/graph.h). The key only sorts them; what is compared is every kernel and every argument
+    auto gkey = [&](u32 part, int b) { return part << 10 | (two ? 512u : 0u) | (u32)b; };
+    gpu::GraphScope gscope(opt_.graphs && sD && rk && !opt_.gap_probe && !opt_.time_attn, gkey(0, 0));
     // embedding row -> the three streams -> entry reads of block 0
     const bool emb_mapped = sD && m.has_moe;
     if (embed_override) memcpy(emb_mapped ? m.emb_h : m.h_emb.data(), embed_override, (size_t)H * sizeof(f32));
     else m.embedding(ck_, token, opt_.emb_cache, emb_mapped ? m.emb_h : m.h_emb.data());
+    if (two) m.embedding(ck_, token1, opt_.emb_cache, m.emb_h + H);       // (schedule D with a MoE block: emb_mapped)
     if (!emb_mapped) gpu::upload(m.emb, m.h_emb.data(), (size_t)H * sizeof(f32));
     const dptr emb = emb_mapped ? m.emb_d : m.emb;
+    if (m.mt) m.mt->feed(pos_, embed_override ? -1 : token, emb_mapped ? m.emb_h : m.h_emb.data());
     lap(PH_EMBED);
     gpu::Read rd[4];
     int nr = next_reads(-1, want_logits, rd);
@@ -1532,16 +2195,58 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         if (k.spec.ffn == 'E') gpu::run_ahead_mat(k.gate_down);
         else ahead_mixer(b + 1, ah_mix);
     };
+    // block 0 on a plain step: its input depends on the token only. The product [qkvg | db] of row r from the table, or
+    // computed and stored; the bits are the kernel's own either way. Returns where the rows are (one row: the table itself)
+    const bool mix0 = m.mix0.n > 1 && !trace && !embed_override;
+    auto queue_mix0 = [&](const Blk& k) -> dptr {
+        int e[2] = {0, 0};
+        bool hit[2] = {true, true};
+        for (int r = 0; r < B; r++) {
+            e[r] = m.mix0.find(r ? token1 : token, &hit[r]);
+            (hit[r] ? stats_.mix0_hits : stats_.mix0_miss)++;
+        }
+        if (!two && hit[0]) return m.mix0.entry(e[0]);
+        const int R = m.mix0.R;
+        auto row = [&](int r) { return m.qkvg + (dptr)((size_t)r * (size_t)R * sizeof(f32)); };
+        if (two && !hit[0] && !hit[1]) gpu::mv(k.wqkvg, m.x, m.qkvg, 2);
+        else for (int r = 0; r < B; r++) if (!hit[r]) gpu::mv(k.wqkvg, m.x + (dptr)((size_t)r * (size_t)H * sizeof(f32)), row(r), 1);
+        for (int r = 0; r < B; r++) if (!hit[r]) gpu::copy_floats(row(r), m.mix0.entry(e[r]), R);
+        for (int r = 0; r < B; r++) if (hit[r]) gpu::copy_floats(m.mix0.entry(e[r]), row(r), R);
+        return m.qkvg;
+    };
+    // EngineOptions::expert_tail, block tail_b (-1: none): what the second stream runs may start behind the mixer's large product
+    int tail_b = -1;
+    auto tail_anchor = [&](int b) {
+        if (b != tail_b) return;
+        if (m.tl.side) { gpu::graph_fork(); return; }
+        gpu::record(m.tl.mix);
+        gpu::stream_wait(m.tl.s, m.tl.mix);
+    };
     auto queue_mixer = [&](int b) {
         Blk& k = m.blk[(size_t)b];
+        const bool tab = b == 0 && mix0;
         if (k.spec.mixer == 'M') {
-            if (k.db_fused) {
-                gpu::mv(k.wqkvg, m.x, m.qkvg, B);         // [qkvg | db]: B = 1, db is the tail of the row
+            if (two) {
+                // row b: [qkvg | db] of token b (fused), or the two matrices' own rows
+                const gpu::GdpDims& gd = gpu::gdp_dims(k.gdp);
+                if (tab) queue_mix0(k);
+                else gpu::mv(k.wqkvg, m.x, m.qkvg, B);
+                tail_anchor(b);
+                if (!k.db_fused) gpu::mv(k.wdb, m.x, m.db, B);
+                if (ahm & 8) gpu::run_ahead_mat(k.wo);
+                gpu::gdp_step_pair(k.gdp, m.qkvg, k.db_fused ? m.qkvg + (dptr)gd.qkvg_cols() * sizeof(f32) : m.db, m.y,
+                                   k.wqkvg.rows, k.db_fused ? k.wqkvg.rows : k.wdb.rows, m.pr_st + m.pr_off[(size_t)b].first, m.pr_st + m.pr_off[(size_t)b].second);
+            } else if (k.db_fused) {
+                dptr qk = m.qkvg;
+                if (tab) qk = queue_mix0(k);
+                else gpu::mv(k.wqkvg, m.x, m.qkvg, B);    // [qkvg | db]: B = 1, db is the tail of the row
+                tail_anchor(b);
                 if (k.spec.ffn == 'E' && opt_.inject_mix > 0) gpu::nop_kernels(opt_.inject_mix);
                 if (ahm & 8) gpu::run_ahead_mat(k.wo);
-                gpu::gdp_step(k.gdp, m.qkvg, m.qkvg + (dptr)gpu::gdp_dims(k.gdp).qkvg_cols() * sizeof(f32), m.y, B);
+                gpu::gdp_step(k.gdp, qk, qk + (dptr)gpu::gdp_dims(k.gdp).qkvg_cols() * sizeof(f32), m.y, B);
             } else {
                 gpu::mv(k.wqkvg, m.x, m.qkvg, B);
+                tail_anchor(b);
                 gpu::mv(k.wdb, m.x, m.db, B);
                 gpu::gdp_step(k.gdp, m.qkvg, m.db, m.y, B);
             }
@@ -1552,6 +2257,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             Timer ta;
             if (opt_.time_attn) { gpu::sync(); ta.reset(); }
             gpu::mv(k.wqkv, m.x, m.qkv, B);
+            tail_anchor(b);
             gpu::mv(k.idx_wkw, m.x, m.ikw, B);
             const bool sparse = pos_ + B > c.idx_topk;      // context length of the last row > idx_topk
             if (sparse) {
@@ -1589,9 +2295,9 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // m.flag_d = seq, the predicted logits behind them with flag m.flag2_d = seq
     auto queue_router = [&](int b, int* nla_out, bool split = false, u32 seq = 0) -> size_t {
         Blk& k = m.blk[(size_t)b];
-        const int E = c.n_experts, L = c.latent;
+        const int E = c.n_experts;
         gpu::mv(k.gate_down, m.xs, m.gd, B);
-        if (split) gpu::to_host(m.gd, m.gd_d, E + L, m.flag_d, seq);
+        if (split) gpu::to_host(m.gd, m.gd_d, B * (int)EL, m.flag_d, seq);
         int nla = 0;
         if (la_on && k.la_tgt[0] >= 0) {
             // lookahead: the streams S are those that enter this block (the pass that produced x / xs is the last
@@ -1606,31 +2312,33 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             }
             if (m.la_folded != b) gpu::residual(m.S, B, H, 0, 0, nullptr, nullptr, lr, nla, eps);
             for (int i = 0; i < nla; i++)
-                gpu::mv(m.blk[(size_t)k.la_tgt[i]].gate, m.xla[i], m.gd + (dptr)(m.la_off + (size_t)i * (size_t)E) * sizeof(f32), B);
+                gpu::mv(m.blk[(size_t)k.la_tgt[i]].gate, m.xla[i], m.gd + (dptr)(la_off + (size_t)i * (size_t)B * (size_t)E) * sizeof(f32), B);
         }
         *nla_out = nla;
         if (split && nla) {
-            const dptr o = (dptr)m.la_off * sizeof(f32);
-            gpu::to_host(m.gd + o, m.gd_d + o, nla * E, m.flag2_d, seq);
+            const dptr o = (dptr)la_off * sizeof(f32);
+            gpu::to_host(m.gd + o, m.gd_d + o, nla * B * E, m.flag2_d, seq);
             m.la_seq = seq;
         }
-        if (split) return (size_t)(E + L);
-        return nla ? m.la_off + (size_t)nla * (size_t)E : (size_t)(E + L);
+        if (split || !nla) return (size_t)B * EL;
+        return la_off + (size_t)nla * (size_t)B * (size_t)E;
     };
     // routing of MoE block b from m.h_gd, provider.begin; returns n_gpu, sets *cpu
     auto route = [&](int b, int* n_gpu_out, bool* cpu_out) {
         Blk& k = m.blk[(size_t)b];
         const int E = c.n_experts, K = c.top_k, L = c.latent;
-        route_topk(m.h_gd.data(), k.rbias.empty() ? nullptr : k.rbias.data(), E, K, c.routed_scale, c.bias_in_score_space, m.h_ids.data(),
-                   m.h_w.data(), nullptr, opt_.host_trim);
+        for (int r = 0; r < B; r++)
+            route_topk(m.h_gd.data() + (size_t)r * EL, k.rbias.empty() ? nullptr : k.rbias.data(), E, K, c.routed_scale, c.bias_in_score_space,
+                       m.h_ids.data() + r * K, m.h_w.data() + r * K, nullptr, opt_.host_trim);
         if (hook_) hook_(b, m.h_gd.data(), m.h_ids.data(), m.h_w.data());
-        gmask = 0;
+        gmask[0] = gmask[1] = 0;
         if (rk) {
-            prov_->begin_ranked(k.spec.moe_ord, m.h_ids.data(), K, m.g_slots, m.g_ranks);
+            if (two) prov_->begin_pair(k.spec.moe_ord, m.h_ids.data(), K, m.g_slots, m.g_ranks);
+            else prov_->begin_ranked(k.spec.moe_ord, m.h_ids.data(), K, m.g_slots, m.g_ranks);
             if (m.g_ranks.size() != m.g_slots.size()) die("engine: the provider returned %zu ranks for %zu GPU pairs", m.g_ranks.size(), m.g_slots.size());
             for (int q : m.g_ranks) {
-                if (q < 0 || q >= K || ((gmask >> q) & 1u)) die("engine: the provider returned an invalid or repeated GPU rank %d", q);
-                gmask |= 1u << q;
+                if (q < 0 || q >= B * K || ((gmask[q / K] >> (q % K)) & 1u)) die("engine: the provider returned an invalid or repeated GPU rank %d", q);
+                gmask[q / K] |= 1u << (q % K);
             }
             stats_.ranked_blocks++;
         } else prov_->begin(k.spec.moe_ord, m.h_ids.data(), m.h_w.data(), K, m.g_slots, m.g_weights);
@@ -1641,17 +2349,17 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             for (int i = 0; i < K; i++) {
                 rec->ids[at + (size_t)i] = (u16)m.h_ids[(size_t)i];
                 rec->weights[at + (size_t)i] = m.h_w[(size_t)i];
-                rec->tier[at + (size_t)i] = (u8)(rk && ((gmask >> i) & 1u) ? PassRecord::VRAM : !known ? PassRecord::UNKNOWN
+                rec->tier[at + (size_t)i] = (u8)(rk && ((gmask[0] >> i) & 1u) ? PassRecord::VRAM : !known ? PassRecord::UNKNOWN
                                                  : ((ssd >> i) & 1u) ? PassRecord::SSD : PassRecord::RAM);
             }
         }
         const int n_gpu = (int)m.g_slots.size();
-        if (n_gpu > K || (!rk && m.g_weights.size() != m.g_slots.size())) die("engine: the provider returned %d GPU pairs for top_k = %d", n_gpu, K);
+        if (n_gpu > B * K || (!rk && m.g_weights.size() != m.g_slots.size())) die("engine: the provider returned %d GPU pairs for top_k = %d", n_gpu, K);
         if (n_gpu > 0 && !slab_) die("engine: the provider returned GPU pairs but the engine has no slab (vram_slots = 0)");
         const bool cpu = prov_->has_cpu_work() || n_gpu == 0;       // n_gpu == 0: z comes entirely from finish() (zeros if nothing is pending)
         stats_.moe_blocks++;
         stats_.gpu_pairs += (u64)n_gpu;
-        stats_.cpu_pairs += (u64)(K - n_gpu);
+        stats_.cpu_pairs += (u64)(B * K - n_gpu);
         if (cpu) stats_.cpu_blocks++;
         if (trace) {
             trace_.f[pre(b, "logits")].assign(m.h_gd.begin(), m.h_gd.begin() + E);
@@ -1663,9 +2371,16 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         *cpu_out = cpu;
     };
     // r = the latent part of the gate_down output (E floats in: 16-byte aligned because E % 4 == 0)
+    auto run_pair = [&](dptr gd, int n, const int* slots, const int* ranks) {
+        m.g_rows.resize((size_t)n);
+        for (int i = 0; i < n; i++) m.g_rows[(size_t)i] = ranks[i] / c.top_k;
+        gpu::experts_run_y_pair(slab_, gd + (dptr)c.n_experts * sizeof(f32), (int)EL, m.yg, n, slots, m.g_rows.data(), ranks, c.act_clamp);
+    };
     auto queue_experts = [&](int n_gpu) {
         if (n_gpu <= 0) return;
-        if (rk) gpu::experts_run_y(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.yg, n_gpu, m.g_slots.data(), m.g_ranks.data(), c.act_clamp);
+        if (two) run_pair(m.gd, n_gpu, m.g_slots.data(), m.g_ranks.data());
+        else if (rk) gpu::experts_run_y(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.yg, n_gpu, m.g_slots.data(), m.g_ranks.data(), c.act_clamp);
+        else if (gpu::slab_cols(slab_)) die("engine: EngineOptions::slab_cols needs a provider with ranked() experts");
         else gpu::experts_run(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.zg, B, &n_gpu, m.g_slots.data(), m.g_weights.data(), c.act_clamp);
     };
     // the lookahead's host part for MoE block b: recall of the earlier predictions for b, predictions for b's targets
@@ -1698,7 +2413,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             int nla = 0;
             while (nla < opt_.lookahead_depth && k.la_tgt[nla] >= 0) nla++;
             wait_flag(m.flag2_h, m.la_seq);
-            memcpy(m.h_gd.data() + m.la_off, m.gd_h + m.la_off, (size_t)nla * (size_t)E * sizeof(f32));
+            memcpy(m.h_gd.data() + la_off, m.gd_h + la_off, (size_t)nla * (size_t)B * (size_t)E * sizeof(f32));
             m.la_seq = 0;
         }
         if (!opt_.host_trim) lookahead_recall(b);
@@ -1707,27 +2422,33 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         for (int d = 0; d < opt_.lookahead_depth && k.la_tgt[d] >= 0; d++) {
             const int tb = k.la_tgt[d];
             const Blk& t = m.blk[(size_t)tb];
-            const f32* lg = m.h_gd.data() + m.la_off + (size_t)d * (size_t)E;
-            f32* pk = m.la_key[d].data() + (size_t)tb * (size_t)E;
-            const f32* bias = t.rbias.empty() ? nullptr : t.rbias.data();
-            if (opt_.host_trim && c.bias_in_score_space && E % 8 == 0) {
-                const __m256 inf = _mm256_set1_ps(INFINITY);
-                for (int e = 0; e < E; e += 8) {
-                    const __m256 x = _mm256_loadu_ps(lg + e);
-                    __m256 v = sigmoid8(x);
-                    if (bias) v = _mm256_add_ps(v, _mm256_loadu_ps(bias + e));
-                    _mm256_storeu_ps(pk + e, _mm256_blendv_ps(v, inf, _mm256_or_ps(_mm256_cmp_ps(x, x, _CMP_UNORD_Q), _mm256_cmp_ps(v, v, _CMP_UNORD_Q))));
+            const int pd = d == 0 ? opt_.lookahead : opt_.lookahead2;
+            for (int row = 0; row < B; row++) {          // two rows: the second one's keys only serve its hints
+                const f32* lg = m.h_gd.data() + la_off + ((size_t)d * (size_t)B + (size_t)row) * (size_t)E;
+                f32* pk = row ? m.la_key1.data() : m.la_key[d].data() + (size_t)tb * (size_t)E;
+                const f32* bias = t.rbias.empty() ? nullptr : t.rbias.data();
+                if (opt_.host_trim && c.bias_in_score_space && E % 8 == 0) {
+                    const __m256 inf = _mm256_set1_ps(INFINITY);
+                    for (int e = 0; e < E; e += 8) {
+                        const __m256 x = _mm256_loadu_ps(lg + e);
+                        __m256 v = sigmoid8(x);
+                        if (bias) v = _mm256_add_ps(v, _mm256_loadu_ps(bias + e));
+                        _mm256_storeu_ps(pk + e, _mm256_blendv_ps(v, inf, _mm256_or_ps(_mm256_cmp_ps(x, x, _CMP_UNORD_Q), _mm256_cmp_ps(v, v, _CMP_UNORD_Q))));
+                    }
+                } else for (int e = 0; e < E; e++) {
+                    f32 v = (c.bias_in_score_space ? sigmoidf(lg[e]) : lg[e]) + (bias ? bias[e] : 0.0f);
+                    if (v != v) v = INFINITY;
+                    pk[e] = v;
                 }
-            } else for (int e = 0; e < E; e++) {
-                f32 v = (c.bias_in_score_space ? sigmoidf(lg[e]) : lg[e]) + (bias ? bias[e] : 0.0f);
-                if (v != v) v = INFINITY;
-                pk[e] = v;
+                top_p_ids(pk, E, pd, row ? m.la_ids2.data() : m.la_ids.data(), m.la_tmp);
             }
             m.la_stamp[d][(size_t)tb] = m.stamp;
-            const int pd = d == 0 ? opt_.lookahead : opt_.lookahead2;
-            top_p_ids(pk, E, pd, m.la_ids.data(), m.la_tmp);
-            prov_->prefetch(t.spec.moe_ord, m.la_ids.data(), pd);
-            stats_.la_ids += (u64)pd;
+            if (two) {                                    // both predictions, by rank, row 0 first (the provider skips repeats)
+                int* o = m.la_ids2.data() + pd;
+                for (int i = 0; i < pd; i++) { o[2 * i] = m.la_ids[(size_t)i]; o[2 * i + 1] = m.la_ids2[(size_t)i]; }
+                prov_->prefetch(t.spec.moe_ord, o, 2 * pd);
+            } else prov_->prefetch(t.spec.moe_ord, m.la_ids.data(), pd);
+            stats_.la_ids += (u64)(B * pd);
         }
         lap(PH_LOOKAHEAD);
     };
@@ -1749,6 +2470,81 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // from the gate's result word while it waits for b2's readback, and then queues the sequence again (redo).
     const bool bl = opt_.bell && sD && rk && opt_.flush && !opt_.time_attn;
     auto u2_of = [&](const Blk& k) -> dptr { return bl && opt_.bell_fault != 8 && (k.spec.moe_ord & 1) ? m.u2b : m.u2; };
+    // ---- EngineOptions::expert_tail. ORDER: the experts of block b (second stream) start behind the event tl.mix, i.e. behind
+    // everything queued before it on the default stream: the router whose latent output they read, the routed sum that read m.yg
+    // before them, every copy into a slot. With EngineOptions::graphs they are a side branch of the block's graph on the default stream
+    // instead (tl.side), behind the same large product; what follows on the stream waits for the whole graph. tail_take makes the default stream wait for tl.done before anything else of block b is
+    // queued: the routed sum, copies into the slots, the promotion stream (which waits for an event of the default stream).
+    const bool tail_on = opt_.expert_tail && bl && (!two || ((opt_.expert_tail & 4) && gpu::graph_open())) && prov_ && prov_->begin_no_wait() && slab_ && gpu::slab_cols(slab_);
+    if (m.tl.t) {                  // left by a step that ended in an exception: nothing may still wait for a list or write
+        if (!m.tl.listed) gpu::experts_early_release(slab_, m.tl.t, 0, nullptr, nullptr);
+        if (!m.tl.side) gpu::stream_wait(nullptr, m.tl.done);
+        m.tl.t = 0;
+    }
+    m.tl.side = gpu::graph_open();
+    if (tail_on && !m.tl.s) {
+        m.tl.s = gpu::stream_create();
+        m.tl.mix = gpu::event_create();
+        m.tl.done = gpu::event_create();
+    }
+    if (tail_on) gpu::experts_early_prepare(slab_, two);
+    auto tail_wants = [&](const Blk& k) { return tail_on && (opt_.expert_tail & (k.spec.mixer == 'M' ? 1 : 2)) != 0; };
+    auto tail_queue = [&](int b) {                         // behind the mixer of b
+        if (m.tl.side) {                                   // behind the anchor on the default stream; what comes next there waits for them
+            gpu::GraphSide side;
+            m.tl.t = gpu::experts_early_queue(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.yg, c.act_clamp, (u32)opt_.expert_tail_limit_us, two ? (int)EL : 0);
+            m.tl.b = b;
+            m.tl.listed = false;
+            return;
+        }
+        gpu::StreamScope sc(m.tl.s);
+        m.tl.t = gpu::experts_early_queue(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.yg, c.act_clamp, (u32)opt_.expert_tail_limit_us);
+        m.tl.b = b;
+        m.tl.listed = false;
+        gpu::record(m.tl.done);
+    };
+    auto tail_drop = [&] {                                 // the block is queued again: the experts queued with it compute nothing
+        if (!m.tl.t) return;
+        if (!m.tl.listed) gpu::experts_early_release(slab_, m.tl.t, 0, nullptr, nullptr);
+        m.tl.t = 0;
+    };
+    auto tail_take = [&](int n_gpu) {                      // after the routing: the list of the experts queued ahead; the rest today's way
+        int sl[64], rw[64], in[64], late[64], lr[64], ns = 0, nl = 0;
+        if (n_gpu > 64) die("engine: %d GPU pairs", n_gpu);
+        for (int i = 0; i < n_gpu; i++) {
+            if (gpu::slab_ready(slab_, m.g_slots[(size_t)i])) { sl[ns] = m.g_slots[(size_t)i]; rw[ns] = m.g_ranks[(size_t)i]; in[ns] = rw[ns] / c.top_k; ns++; }
+            else { late[nl] = m.g_slots[(size_t)i]; lr[nl++] = m.g_ranks[(size_t)i]; }
+        }
+        if (opt_.expert_tail_fault > 0 && ++m.tl.n % (u64)opt_.expert_tail_fault == 0) {
+            Timer w;                                       // the gate starts behind the mixer's product: wait for its answer
+            while (gpu::experts_early_outcome(slab_, m.tl.t) < 0 && w.sec() < 1.0) _mm_pause();
+        }
+        gpu::experts_early_release(slab_, m.tl.t, ns, sl, rw, two ? in : nullptr);
+        m.tl.listed = true;
+        if (!m.tl.side) gpu::stream_wait(nullptr, m.tl.done);
+        if (nl && two) run_pair(m.gd, nl, late, lr);
+        else if (nl) gpu::experts_run_y(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.yg, nl, late, lr, c.act_clamp);
+        stats_.tail.blocks++;
+        stats_.tail.pairs += (u64)ns;
+        stats_.tail.late_pairs += (u64)nl;
+        stats_.tail.late_blocks += nl > 0;
+    };
+    // false: the experts' gate gave up. Before anything that uses their rows may run
+    auto tail_settled = [&](u32 t) {
+        if (!t) return true;
+        const auto w0 = now();
+        int o;
+        for (u64 n = 1; (o = gpu::experts_early_outcome(slab_, t)) < 0; n++) {
+            if ((n & 1023) == 0) {
+                const double s = std::chrono::duration<double>(now() - w0).count();
+                if (s > kWaitBlock) { gpu::sync(); if (gpu::experts_early_outcome(slab_, t) < 0) die("engine: the gate of queued experts (ticket %u) did not answer although the GPU queue is empty", t); }
+            }
+            _mm_pause();
+        }
+        stats_.tail.wait_us += 1e6 * std::chrono::duration<double>(now() - w0).count();
+        stats_.tail.given_up += !o;
+        return o == 1;
+    };
     int last_moe = -1;             // ExpertProvider::moe_done
     for (int t = 0; t < n_run_; t++) if (m.blk[(size_t)t].spec.ffn == 'E') last_moe = t;
     int skip_to = -1;              // blocks before it (and after the gated block) were queued by a gated batch
@@ -1758,10 +2554,11 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     struct BellPend {              // the gate in flight and what queueing its batch again needs
         u32 g = 0;
         int b = -1;
-        u32 mask = 0;
-        f32 w[32] = {};
+        u32 mask[2] = {0, 0};
+        f32 w[64] = {};
         gpu::Read rd[4];
         int nr = 0;
+        bool experts = false;      // expert_tail: the GPU experts of b (m.g_slots, m.g_ranks) are to be queued again too
     } bp;
     // The MoE block that ends the gated batch of MoE block b: the next MoE block of the step, if it takes the schedule-D
     // path and no block with a dense feed-forward lies in between; else -1 (b takes the path without the doorbell).
@@ -1810,7 +2607,10 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             if (ahm & 4) ahead_mixer(b, std::min(ah_mix, (size_t)8 << 20));
             gpu::to_host(m.gd, m.gd_d, (int)n_rd, m.flag_d, seq);
         }
+        tail_b = tail_wants(k) ? b : -1;
         queue_mixer(b);
+        if (tail_b == b) tail_queue(b);
+        tail_b = -1;
         gpu::Read rf;                                         // mixer write + FFN read
         memcpy(rf.r, k.c_ffn.r, sizeof(rf.r));
         rf.gain = k.g_ffn;
@@ -1827,6 +2627,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         Blk& k = m.blk[(size_t)b];
         const bool moe = k.spec.ffn == 'E';
         gap_r();
+        gpu::graph_key(gkey(0, b));
         if (b < skip_to) continue;                            // queued by the gated batch of the MoE block before it
         if (trace) {
             tr(pre(b, "x"), m.x, (size_t)H);
@@ -1856,8 +2657,14 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     stats_.bell.hist[EngineStats::BellStats::NH - 1]++;
                     const auto r0 = now();
                     const Blk& kb = m.blk[(size_t)bp.b];
-                    const dptr ybd = m.yc_d + (dptr)((size_t)kb.spec.moe_ord * (size_t)c.top_k * (size_t)L * sizeof(f32));
-                    gpu::moe_sum_rmsnorm(m.yg, ybd, bp.mask, bp.w, c.top_k, kb.lnorm, 0, m.zn, L, eps);
+                    tail_drop();
+                    // the router of b ran behind the gate and wrote m.gd: the readback, which did not, still holds the latent input
+                    if (bp.experts && !m.g_slots.empty() && two) run_pair(m.gd_d, (int)m.g_slots.size(), m.g_slots.data(), m.g_ranks.data());
+                    else if (bp.experts && !m.g_slots.empty())
+                        gpu::experts_run_y(slab_, m.gd_d + (dptr)c.n_experts * sizeof(f32), m.yg, (int)m.g_slots.size(), m.g_slots.data(), m.g_ranks.data(), c.act_clamp);
+                    const dptr ybd = m.yc_d + (dptr)((size_t)kb.spec.moe_ord * kl_all * sizeof(f32));
+                    if (two) gpu::moe_sum_rmsnorm_pair(m.yg, ybd, bp.mask, bp.w, c.top_k, kb.lnorm, m.zn, L, eps);
+                    else gpu::moe_sum_rmsnorm(m.yg, ybd, bp.mask[0], bp.w, c.top_k, kb.lnorm, 0, m.zn, L, eps);
                     gpu::mv(kb.up, m.zn, m.routed, B);
                     write_read(m.routed, u2_of(kb), kb.c_ffn.w, kb.c_ffn.rho, bp.rd, bp.nr);
                     for (int t = bp.b + 1; t < b; t++) queue_plain(t);
@@ -1868,6 +2675,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     wait_flag(m.flag_h, seq);
                 }
                 bp.g = 0;
+                bp.experts = false;
             } else {
                 queue_front(b, &n_rd, &seq);
                 lap(PH_QUEUE);
@@ -1884,18 +2692,21 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             int n_gpu = 0;
             bool cpu = false;
             route(b, &n_gpu, &cpu);
-            const size_t kl = (size_t)c.top_k * (size_t)L;
-            f32* yrow = m.yc_h + (size_t)k.spec.moe_ord * kl;
+            f32* yrow = m.yc_h + (size_t)k.spec.moe_ord * kl_all;
             const f32* r_lat = m.h_gd.data() + c.n_experts;
+            const f32* r_lat1 = two ? r_lat + EL : nullptr;
+            auto start_cpu = [&] { if (two) prov_->start_pair(r_lat, r_lat1, yrow); else prov_->start_y(r_lat, yrow); };
+            auto finish_cpu = [&] { if (two) prov_->finish_pair(r_lat, r_lat1, yrow); else prov_->finish_y(r_lat, yrow); };
             // EngineOptions::early_cpu: the CPU pool's helpers start on the RAM residents now. yrow (mapped) was last read
             // by this ordinal's routed sum of the previous step, which the readback waited for above.
             const bool early = opt_.early_cpu && cpu && rk;
             if (early) {
-                prov_->start_y(r_lat, yrow);
+                start_cpu();
                 stats_.early_cpu++;
             }
             lap(PH_ROUTE);
-            queue_experts(n_gpu);
+            if (m.tl.t && m.tl.b == b) tail_take(n_gpu);
+            else queue_experts(n_gpu);
             const int ord = k.spec.moe_ord;
             const bool gp = opt_.gap_probe && cpu;                 // gap probe: event A behind everything queued so far
             if (gp) {
@@ -1914,18 +2725,19 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             }
             f32* zrow = m.zc_h + (size_t)k.spec.moe_ord * (size_t)L;
             const dptr zrow_d = m.zc_d + (dptr)((size_t)k.spec.moe_ord * (size_t)L * sizeof(f32));
-            const dptr yrow_d = m.yc_d + (dptr)((size_t)k.spec.moe_ord * kl * sizeof(f32));
+            const dptr yrow_d = m.yc_d + (dptr)((size_t)k.spec.moe_ord * kl_all * sizeof(f32));
             if (nb >= 0) {
                 // ---- doorbell: the CPU pool starts on the RAM residents (unless it started after the routing); the rest
                 // of the stream up to nb's shared expert is queued behind a gate and submitted; finish_y; one store
                 // releases the gate
-                if (!early) prov_->start_y(r_lat, yrow);
+                if (!early) start_cpu();
                 if (la_on) lookahead_host(b);
                 const auto q0 = now();
                 // draft head: pieces of the certified pass run while the gate below waits for an SSD read
                 if (cert_left_ > 0 && prov_->pending_misses() > 0)
                     for (int i = 0; i < kCertPerGate && cert_left_ > 0; i++, stats_.dh.at_gate++) cert_piece_();
                 const u32 g = ++m.bseq;
+                const u32 tk = m.tl.t;
                 if (g == 0x7FFFFFFFu) m.bseq = 0;               // 2 g + 1 must not wrap
                 if (gp) gpu::record(m.gap_ev[(size_t)ord].b);
                 {
@@ -1936,13 +2748,15 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     bell.res_d = m.bres_d;
                     bell.limit_us = (u32)opt_.bell_limit_us;
                     bell.sleep_ns = opt_.bell_sleep_ns;
-                    if ((ahm & 1) && (prov_->pending_misses() > 0 || c.top_k - n_gpu >= opt_.gpu_ahead_min_cpu)) {   // a wait is likely
+                    if ((ahm & 1) && (prov_->pending_misses() > 0 || B * c.top_k - n_gpu >= opt_.gpu_ahead_min_cpu)) {   // a wait is likely
                         gpu::run_ahead_mat(k.up);
                         ahead_next(b);
                         if (m.blk[(size_t)b + 1].spec.ffn == 'E') ahead_mixer(b + 1, ah_mix);
                     }
-                    gpu::moe_sum_rmsnorm_gated(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps, bell, g,
-                                               m.bspin_d + (dptr)((size_t)ord * sizeof(u32)));
+                    gpu::graph_key(gkey(1, b));
+                    const dptr spin = m.bspin_d + (dptr)((size_t)ord * sizeof(u32));
+                    if (two) gpu::moe_sum_rmsnorm_pair(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, m.zn, L, eps, &bell, g, spin);
+                    else gpu::moe_sum_rmsnorm_gated(m.yg, yrow_d, gmask[0], m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps, bell, g, spin);
                     if (opt_.inject_gate > 0) gpu::nop_kernels(opt_.inject_gate);
                     gpu::mv(k.up, m.zn, m.routed, B);
                     if ((ahm & 2) && fz) ahead_next(b);
@@ -1953,12 +2767,14 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     }
                     bp.g = g;
                     bp.b = b;
-                    bp.mask = gmask;
-                    for (int i = 0; i < c.top_k && i < 32; i++) bp.w[i] = m.h_w[(size_t)i];
+                    bp.mask[0] = gmask[0];
+                    bp.mask[1] = gmask[1];
+                    for (int i = 0; i < B * c.top_k && i < 64; i++) bp.w[i] = m.h_w[(size_t)i];
                     for (int i = 0; i < nr; i++) bp.rd[i] = rd[i];
                     bp.nr = nr;
                     gap_r();
                     for (int t = b + 1; t < nb; t++) queue_plain(t);
+                    m.tl.t = 0;                            // tk: the experts of b, their list handed over; now those of nb
                     queue_front(nb, &pre_nrd, &pre_seq);
                 }
                 pre_b = nb;
@@ -1978,9 +2794,11 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     exit(3);
                 }
                 if (fault && opt_.bell_fault == 7) *(volatile u32*)m.bell_h = g;            // negative control: too early
-                prov_->finish_y(r_lat, yrow);                   // CPU experts' rows, in place in mapped memory
+                finish_cpu();                                   // CPU experts' rows, in place in mapped memory
                 lap(PH_FINISH);
                 const auto f1 = now();
+                // expert_tail: without its experts the block must not go on; the gate is then left to its time limit
+                bp.experts = !tail_settled(tk);
                 if (fault) {
                     if (opt_.bell_fault == 1) fault_wait(opt_.bell_fault_ms);
                     if (opt_.bell_fault == 3) throw std::runtime_error("engine: doorbell fault injection (exception between queueing and release)");
@@ -1990,7 +2808,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                         exit(3);
                     }
                 }
-                if (!(fault && (opt_.bell_fault == 2 || opt_.bell_fault == 6 || opt_.bell_fault == 8))) {
+                if (!bp.experts && !(fault && (opt_.bell_fault == 2 || opt_.bell_fault == 6 || opt_.bell_fault == 8))) {
                     std::atomic_thread_fence(std::memory_order_release);   // every CPU row is written before the doorbell
                     *(volatile u32*)m.bell_h = g;
                 }
@@ -2009,10 +2827,13 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             if (la_on) lookahead_host(b);
             if (cpu) {
                 lap(PH_QUEUE);
-                if (rk) prov_->finish_y(m.h_gd.data() + c.n_experts, yrow);     // CPU experts' rows, in place in mapped memory
+                if (rk) finish_cpu();                                    // CPU experts' rows, in place in mapped memory
                 else prov_->finish(m.h_gd.data() + c.n_experts, zrow);   // CPU experts overlap with the queued GPU work
                 lap(PH_FINISH);
             }
+            const u32 tk = m.tl.t;
+            m.tl.t = 0;
+            if (!tail_settled(tk)) queue_experts(n_gpu);
             if (b == last_moe) prov_->moe_done();
             if (gp) {
                 // the queue is empty here (flushed after the experts), so this query submits nothing
@@ -2022,8 +2843,10 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 m.gap_wait_submit = true;
                 gpu::record(m.gap_ev[(size_t)ord].b);
             }
+            gpu::graph_key(gkey(2, b));
             // post-expert kernels: routed sum + latent norm, up projection, FFN write fused with the next block's reads
-            if (rk) gpu::moe_sum_rmsnorm(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps);
+            if (two) gpu::moe_sum_rmsnorm_pair(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, m.zn, L, eps);
+            else if (rk) gpu::moe_sum_rmsnorm(m.yg, yrow_d, gmask[0], m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps);
             else gpu::add_rmsnorm(n_gpu > 0 ? m.zg : 0, cpu ? zrow_d : 0, k.lnorm, 0, m.zn, B, L, eps);
             if (opt_.inject_gate > 0) gpu::nop_kernels(opt_.inject_gate);
             gpu::mv(k.up, m.zn, m.routed, B);
@@ -2094,7 +2917,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     lap(PH_SYNC_B);
                 }
                 if (rk) {
-                    gpu::moe_sum_rmsnorm(m.yg, m.ycd, gmask, m.h_w.data(), c.top_k, k.lnorm, trace ? m.z : 0, m.zn, L, eps);
+                    gpu::moe_sum_rmsnorm(m.yg, m.ycd, gmask[0], m.h_w.data(), c.top_k, k.lnorm, trace ? m.z : 0, m.zn, L, eps);
                     z = m.z;
                 } else if (fz) {
                     gpu::add_rmsnorm(n_gpu > 0 ? m.zg : 0, cpu ? m.zc : 0, k.lnorm, trace ? m.z : 0, m.zn, B, L, eps);
@@ -2125,134 +2948,12 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     if (pre_b >= 0 || bp.g) die("engine: internal error: a doorbell gate is still pending at the end of the step (block %d, gate %u)", pre_b, bp.g);
     const f32* result = nullptr;
     gap_r();
-    if (want_logits) {
-        h2_partial_ = false;
-        bool h2_done = false;
-        if (dh_bank_ >= 0 && cand_mode && !trace) {
-            lap(PH_QUEUE);
-            h2_done = draft_step_(cand_delta);
-            lap(PH_LOGITS);
-        }
-        // after a step whose two-pass work was wasted (selection over capacity or void, or more candidates than cand_cap:
-        // the full pass ran as well) the coarse pass of the next steps is skipped: 1, 2, 4 .. 32 steps, until a step's
-        // candidates come from the two passes again; only which path computes the candidates changes, never the candidates
-        if (cand_mode && !trace && h2_on_ && h2_skip_ > 0 && cand_delta != h2_skip_delta_) h2_skip_ = h2_backoff_ = 0;
-        if (h2_done) {
-            // the draft's candidates
-        } else if (cand_mode && !trace && h2_on_ && h2_skip_ > 0) {
-            h2_skip_--;
-            stats_.h2_skipped++;
-        } else if (cand_mode && !trace && h2_on_) {
-            // two-pass head: coarse pass, certified selection, exact re-scoring and logits_cand's rule on the GPU (the
-            // same candidates, maximum and values as below, in another order); the header + the first pairs in one download
-            gpu::head2_select(m.h2, m.h, cand_delta, m.logits, m.h2_scr, m.h2_cap2, m.cand_out, opt_.cand_cap);
-            lap(PH_QUEUE);
-            gap_submit();
-            const int first = std::min(opt_.cand_cap, 254);       // 16 + 254 * 8 = 2048 bytes
-            gpu::download(m.h_cand.data(), m.cand_out, gpu::cand_out_bytes(first));
-            const u32 total = m.h_cand[0], status = m.h_cand[2], selected = m.h_cand[3];
-            stats_.h2_steps++;
-            if (status == 0) {
-                f32 mx;
-                memcpy(&mx, &m.h_cand[1], 4);
-                stats_.cand_steps++;
-                stats_.h2_rows += selected;
-                int k = 0;
-                while (k < EngineStats::H2H - 1 && (1u << k) < selected) k++;
-                stats_.h2_hist[k]++;
-                logits_state_ = 2;
-                h2_partial_ = true;           // the device row holds the coarse bounds, not the logits
-                h2_done = true;
-                static FILE* hdump = [] { const char* e = getenv("NC_HDUMP"); return e ? fopen(e, "wb") : nullptr; }();
-                if (hdump) {              // measurement only: {position, token fed, final hidden state}
-                    std::vector<f32> hv((size_t)c.dim);
-                    gpu::download(hv.data(), m.h, hv.size() * 4);
-                    const int hd[2] = {pos_, token};
-                    fwrite(hd, 4, 2, hdump);
-                    fwrite(hv.data(), 4, hv.size(), hdump);
-                    fflush(hdump);
-                }
-                if (total <= (u32)opt_.cand_cap) {
-                    if (total > (u32)first)
-                        gpu::download(m.h_cand.data() + 4 + 2 * (size_t)first, m.cand_out + 16 + 8 * (dptr)first, 8 * ((size_t)total - (size_t)first));
-                    m.h2_pairs.resize(total);
-                    for (u32 i = 0; i < total; i++) m.h2_pairs[i] = {m.h_cand[4 + 2 * (size_t)i], m.h_cand[5 + 2 * (size_t)i]};
-                    std::sort(m.h2_pairs.begin(), m.h2_pairs.end());       // ascending ids, as gpu::logits_cand (rows are distinct)
-                    for (u32 i = 0; i < total; i++) {
-                        m.cand_id[i] = (int)m.h2_pairs[i].first;
-                        memcpy(&m.cand_val[i], &m.h2_pairs[i].second, 4);
-                    }
-                    cands_.n = (int)total;
-                    cands_.max = mx;
-                    cands_.id = m.cand_id.data();
-                    cands_.val = m.cand_val.data();
-                    stats_.cand_total += total;
-                    stats_.cand_fit++;
-                    h2_backoff_ = 0;
-                    if (opt_.head2_verify) h2_verify_(cand_delta);
-                } else {
-                    cands_ = LogitCands();
-                    cands_.n = -1;               // too many: step_cands returns nullptr, fetch_logits runs the full pass
-                    h2_backoff_ = h2_backoff_ ? std::min(2 * h2_backoff_, 32) : 1;
-                    h2_skip_ = h2_backoff_;
-                    h2_skip_delta_ = cand_delta;
-                }
-                lap(PH_LOGITS);
-            } else {
-                if (status == 1) stats_.h2_full_flag++;
-                else stats_.h2_full_cap++;
-                h2_backoff_ = h2_backoff_ ? std::min(2 * h2_backoff_, 32) : 1;
-                h2_skip_ = h2_backoff_;
-                h2_skip_delta_ = cand_delta;
-            }
-        }
-        if (!h2_done) head_full_();
-        if (h2_done) {
-            // candidates set above
-        } else if (cand_mode && !trace) {
-            // candidate selection on the GPU; the header + the first candidates in one download
-            gpu::logits_cand(m.logits, c.vocab, cand_delta, m.cand_scr, m.cand_out, opt_.cand_cap);
-            lap(PH_QUEUE);
-            gap_submit();
-            const int first = std::min(opt_.cand_cap, 254);       // 16 + 254 * 8 = 2048 bytes
-            gpu::download(m.h_cand.data(), m.cand_out, gpu::cand_out_bytes(first));
-            const u32 total = m.h_cand[0];
-            f32 mx;
-            memcpy(&mx, &m.h_cand[1], 4);
-            stats_.cand_steps++;
-            logits_state_ = 2;
-            if (total <= (u32)opt_.cand_cap) {
-                if (total > (u32)first)
-                    gpu::download(m.h_cand.data() + 4 + 2 * (size_t)first, m.cand_out + 16 + 8 * (dptr)first, 8 * ((size_t)total - (size_t)first));
-                for (u32 i = 0; i < total; i++) {
-                    m.cand_id[i] = (int)m.h_cand[4 + 2 * (size_t)i];
-                    memcpy(&m.cand_val[i], &m.h_cand[5 + 2 * (size_t)i], 4);
-                }
-                cands_.n = (int)total;
-                cands_.max = mx;
-                cands_.id = m.cand_id.data();
-                cands_.val = m.cand_val.data();
-                stats_.cand_total += total;
-                stats_.cand_fit++;
-            } else {
-                cands_ = LogitCands();
-                cands_.n = -1;               // too many: step_cands returns nullptr, fetch_logits downloads the row
-            }
-            lap(PH_LOGITS);
-        } else {
-            lap(PH_QUEUE);
-            gap_submit();
-            gpu::download(m.h_logits.data(), m.logits, (size_t)c.vocab * sizeof(f32));
-            lap(PH_LOGITS);
-            if (trace) {
-                tr("h", m.h, (size_t)H);
-                trace_.f["logits"] = m.h_logits;
-            }
-            result = m.h_logits.data();
-            logits_state_ = 1;
-        }
-        stats_.logit_steps++;
-    } else {
+    m.hcur = m.hout;
+    if (m.mt) m.mt->hidden_set(pos_, B);
+    gpu::graph_key(gkey(3, 0));
+    arm_pos_ = two ? -1 : pos_ + 1;
+    if (want_logits) result = head_(token, cand_mode, cand_delta);
+    else {
         gap_submit();
         if (opt_.flush) gpu_flush();          // the queued tail runs while the host prepares the next token
         lap(PH_QUEUE);
@@ -2263,7 +2964,10 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         lap(PH_END);
     }
     stats_.tokens++;
-    pos_ += B;
+    pos_++;                                  // two rows: the second token is counted by pair_keep
+    pair_open_ = two;
+    pair_tok_ = token1;
+    m.pr_at = m.pr_st;
     if (logits_state_ == 2 && cands_.n < 0) return nullptr;
     return result;
 }
@@ -2277,7 +2981,7 @@ namespace {
 // (converted to canonical bytes on the reader's threads). Asked only between ingest_begin and ingest_end, during which
 // the provider guarantees that nothing moves (and the engine that no hand-over happens: Engine::handover dies).
 struct IngestSource : prefill::ExpertSource {
-    const ExpertProvider* p = nullptr;
+    ExpertProvider* p = nullptr;
     const gpu::ExpertSlab* slab = nullptr;
     bool vram = false, ram = false;
     gpu::dptr device_record(int mo, int e) override {
@@ -2285,8 +2989,13 @@ struct IngestSource : prefill::ExpertSource {
         const int s = p->ingest_slot(mo, e);
         return s >= 0 ? gpu::slab_slot_ptr(slab, s) : 0;
     }
+    bool device_cols(int mo, int e) override { return gpu::slab_slot_cols(slab, p->ingest_slot(mo, e)); }
     bool host_record(int mo, int e) override { return ram && p->ingest_host(mo, e); }
+    float heat(int mo, int e) override { return p->ingest_heat(mo, e); }
     void host_fill(int mo, int e, u8* dst) override { p->ingest_host_fill(mo, e, dst); }
+    bool retain_wanted(int mo, int e) override { return ram && p->ingest_retain_wanted(mo, e); }
+    void retain(int mo, int e, const u8* rec) override { p->ingest_retain(mo, e, rec); }
+    void consumed(int mo) override { if (ram) p->ingest_consumed(mo); }
 };
 size_t process_commit(size_t* peak = nullptr) {
     PROCESS_MEMORY_COUNTERS pc{};
@@ -2376,6 +3085,52 @@ double commit_margin_gb() {
 }
 }
 
+// the model as the pass sees it: the engine's own device weights and cores
+prefill::ModelRef Engine::pass_model() const {
+    Impl& m = *m_;
+    prefill::ModelRef R;
+    R.cfg = &cfg_;
+    R.blk.reserve(m.blk.size());
+    for (Blk& k : m.blk) {
+        prefill::BlockRef r;
+        r.spec = k.spec;
+        r.c_mix = k.c_mix;
+        r.c_ffn = k.c_ffn;
+        memcpy(r.r_sc, k.r_sc, sizeof r.r_sc);
+        r.g_mix = k.g_mix; r.g_ffn = k.g_ffn; r.g_sc = k.g_sc;
+        r.wqkvg = k.wqkvg;
+        r.wdb = k.db_fused ? Mat{} : k.wdb;        // fuse_db layout: wdb's rows behind wqkvg's (prefill.h BlockRef)
+        r.wo = k.wo;
+        r.gdp = k.gdp;
+        r.wqkv = k.wqkv; r.idx_wq = k.idx_wq; r.idx_wkw = k.idx_wkw;
+        r.att = k.att;
+        r.w1 = k.w1; r.w2 = k.w2;
+        r.gate_down = k.gate_down; r.up = k.up; r.sw1 = k.sw1; r.sw2 = k.sw2;
+        r.lnorm = k.lnorm;
+        r.rbias = &k.rbias;
+        R.blk.push_back(r);
+    }
+    memcpy(R.r_out, m.r_out, sizeof R.r_out);
+    R.g_out = m.g_out;
+    return R;
+}
+
+void Engine::stop_kernels() {
+    if (!kernels_.joinable()) return;
+    gpu::set_side_rule(gpu::SideRule::stop);
+    kernels_.join();
+}
+void Engine::load_pass_kernels(int gemm_order) {
+    if (gemm_order != 1 || kernels_.joinable()) return;
+    gpu::set_side_rule(gpu::SideRule::cached_only);
+    kernels_ = std::thread([this, load = prefill::load_kernels(pass_model(), prefill::Options())] {
+        gpu::use_context();
+        Timer t;
+        try { load(); } catch (const gpu::SideStopped&) { return; }
+        if (opt_.verbose) fprintf(stderr, "ingest: kernels of the pass loaded in %.2f s, next to the start of the engine\n", t.sec());
+    });
+}
+
 int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* st_out, const f32* const* embed_override) {
     IngestStats local;
     IngestStats& st = st_out ? *st_out : local;
@@ -2404,33 +3159,13 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     if (o.seg_max < 1 || o.segment < 0) die("engine: ingest: segment %d / seg_max %d", o.segment, o.seg_max);
 
     // 1. nothing in flight: the last step's tail, the provider's asynchronous work
+    // (a guess of the MTP head that nobody asked for is dropped here: dropped later, it would take the prompt's pairs with it)
+    mtp_cancel_();
     gpu::sync();
+    const gpu::VramBudgetRule budget;       // the plan and the pass count what cuMemGetInfo reports
     if (prov_) prov_->ingest_begin();
-    // 2. the model as the pass sees it: the engine's own device weights and cores
-    prefill::ModelRef R;
-    R.cfg = &cfg_;
-    R.blk.reserve(m.blk.size());
-    for (Blk& k : m.blk) {
-        prefill::BlockRef r;
-        r.spec = k.spec;
-        r.c_mix = k.c_mix;
-        r.c_ffn = k.c_ffn;
-        memcpy(r.r_sc, k.r_sc, sizeof r.r_sc);
-        r.g_mix = k.g_mix; r.g_ffn = k.g_ffn; r.g_sc = k.g_sc;
-        r.wqkvg = k.wqkvg;
-        r.wdb = k.db_fused ? Mat{} : k.wdb;        // fuse_db layout: wdb's rows behind wqkvg's (prefill.h BlockRef)
-        r.wo = k.wo;
-        r.gdp = k.gdp;
-        r.wqkv = k.wqkv; r.idx_wq = k.idx_wq; r.idx_wkw = k.idx_wkw;
-        r.att = k.att;
-        r.w1 = k.w1; r.w2 = k.w2;
-        r.gate_down = k.gate_down; r.up = k.up; r.sw1 = k.sw1; r.sw2 = k.sw2;
-        r.lnorm = k.lnorm;
-        r.rbias = &k.rbias;
-        R.blk.push_back(r);
-    }
-    memcpy(R.r_out, m.r_out, sizeof R.r_out);
-    R.g_out = m.g_out;
+    stop_kernels();                                // (long done, unless they had to be compiled: what is missing is compiled as needed)
+    const prefill::ModelRef R = pass_model();
     IngestSource src;
     src.p = prov_;
     src.slab = slab_;
@@ -2446,6 +3181,14 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     po.io_inflight = o.io_inflight;
     po.io_buffers = o.io_buffers;
     po.io_run_records = o.io_run_records;
+    po.host_inflight = std::max(1, o.host_inflight);
+    po.spec_frac = o.ahead_share;
+    po.spec_tokens = o.ahead_first;
+    po.spec_ram_tokens = o.ahead_ram;
+    po.spec_hot = o.ahead_hot;
+    po.rank_below = o.ahead_router;
+    // (from 8,192 tokens on the reads are hidden behind the kernels: more buffers may wait for their encoding)
+    po.retain_share = o.retain_tokens <= 0 || n < o.retain_tokens ? 0.0 : n < 8192 ? 1.0 / 3 : 2.0 / 3;
     po.verbose = o.verbose;
     // 3. segment (never the module's automatic one)
     const int seg_max = std::max(1, o.seg_max);
@@ -2468,13 +3211,15 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     // (router logits [T][E], ids / weights [T][K]) + the routing kept for the route hook
     auto host_need = [&](const prefill::Plan& q) {
         return q.pinned + (size_t)q.segment * ((size_t)c.n_experts * 4 + (size_t)c.top_k * 8) + (hook_ ? (size_t)n * (size_t)c.n_moe * (size_t)(c.top_k + 1) * 4 : 0) +
-               ((size_t)64 << 20);
+               (size_t)std::min(n, EmbeddingRows::MAX_ROWS) * (size_t)c.dim * 2 + ((size_t)64 << 20);
     };
     // 4. caches for the whole prompt now (may hand slab chunks over through the allocation hook; before the plan, since
     //    a hand-over changes what the slab holds, and never inside the pass). When they leave no room for the wanted
     //    segment: the lower reserve of a long pass (IngestOptions::long_reserve), then parked caches.
     const int rows = pos_ + n;
     std::unique_ptr<ParkedCaches> park;
+    // (a slab past the budget: cuMemGetInfo reads 0 however far past it is; the pass needs more than this back anyway)
+    if (gpu::vram_phys_on()) ensure_free();
     // gives the parked cores their own memory back; keep = with their rows (false: the caller resets the sequence)
     auto unpark = [&](bool keep) {
         if (!park) return;
@@ -2575,7 +3320,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     std::unique_ptr<prefill::Prefill> pf;
     // SSD reader (IngestOptions::io_graded). The levels differ only in the host reader (reads in flight, pinned buffers,
     // records per buffer); the plan's VRAM and what the pass computes do not depend on them.
-    static const int kLevels[4][3] = {{8, 24, 8}, {8, 16, 8}, {8, 12, 4}, {4, 8, 2}};
+    static const int kLevels[4][3] = {{16, 48, 4}, {16, 32, 4}, {8, 12, 4}, {4, 8, 2}};
     const bool io_default = o.io_inflight == kLevels[0][0] && o.io_buffers == kLevels[0][1] && o.io_run_records == kLevels[0][2];
     const bool graded = o.io_graded && io_default;
     st.io_inflight = o.io_inflight;
@@ -2591,6 +3336,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
             po.io_inflight = kLevels[l][0];
             po.io_buffers = kLevels[l][1];
             po.io_run_records = kLevels[l][2];
+            po.host_inflight = l == 0 ? std::max(1, o.host_inflight) : std::min(4, std::max(1, o.host_inflight));
             pf.reset(new prefill::Prefill(ck_, R, &src, po));
             p = pf->plan(n, pos_);
             st.io_inflight = kLevels[l][0];
@@ -2637,6 +3383,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                 st.ram_avail_gb = av;
                 reserve_back();
                 unpark(true);
+                if (gpu::vram_phys_on()) regrow_slab();
                 end_provider();
                 st.slab_after = slab_slots();
                 return refuse(strf("host memory: the pass needs %.2f GB, %.2f GB of RAM available (keeps %.1f GB); the slab was not touched", need0, av, o.host_keep_ram_gb));
@@ -2720,6 +3467,14 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.sec_prepare = t_all.sec();
 
     // 6. the pass
+    if (m.mt) {
+        // the MTP head's cache: the pairs of the prompt, from the hidden states at the end of each segment
+        m.embedding(ck_, ids[0], opt_.emb_cache, m.mt_emb.data());
+        m.mt_emb_tok = -1;
+        const f32* e0 = embed_override && embed_override[0] ? embed_override[0] : m.mt_emb.data();
+        m.mt->feed(pos_, -1, e0);
+        m.mt->ingest_begin(pos_, n);
+    }
     const int recent = prov_ ? std::max(0, std::min(n, prov_->ingest_recent_tokens())) : 0;
     const size_t nm = (size_t)std::max(c.n_moe, 1) * (size_t)c.n_experts;
     std::vector<u32> cnt_old(nm, 0), cnt_new(nm, 0);
@@ -2748,6 +3503,16 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
             }
         }
     };
+    if (m.mt) {
+        rq.hidden_from = m.mt->ingest_from();
+        rq.on_hidden = [&](const prefill::Request::Hidden& q) {
+            m.mt->ingest_rows(q, [&](int p, f32* dst) {
+                const int i = p - pos_;
+                if (embed_override && embed_override[i]) memcpy(dst, embed_override[i], (size_t)c.dim * sizeof(f32));
+                else m.embedding(ck_, ids[i], opt_.emb_cache, dst);
+            });
+        };
+    }
     bool user_cancel = false;
     Timer t_cancel;
     prefill::Stats ps;

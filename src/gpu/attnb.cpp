@@ -22,7 +22,7 @@
 //   guess that only decides how long the list is. A list too short or too long is detected and its row searched again
 //   the plain way (thousands of equal scores, for instance).
 // ab_part / ab_comb — attn_part / attn_comb with J chosen per row by attn_step's rule for B = 1, and the rows read from
-//   the cache (attn_append has written them before). Same arithmetic, line for line. ab_part8 — the same values by tiles.
+//   the cache (attn_append has written them before). Same arithmetic, line for line. ab_part8, ab_part16 — the same values by tiles.
 // ab_hist1 — the level-1 histogram that attn_score builds on the fly in attn_step (top 11 bits of the score keys).
 // ab_q8    — FP8 indexer query (AttOpts::fp8_query), exactly as attn_score quantises its shared copy.
 #include "attnb.h"
@@ -30,6 +30,7 @@
 #include <climits>
 #include <cmath>
 #include <map>
+#include <mutex>
 
 namespace nc::gpu {
 
@@ -414,11 +415,129 @@ __device__ __forceinline__ void ab_ctile(const uint4* __restrict__ cq, const cac
         }
     }
 }
-extern "C" __global__ void __launch_bounds__(CTHR) ab_coarse(const uint4* __restrict__ cq, const cache_t* __restrict__ IK, const unsigned* __restrict__ T0,
+// The same pre-filter on the tensor cores (keys of 128 dims, sm_80 or newer): only the integer sum kI.qI changes hands. One
+// mma m16n8k32 adds the byte products of 16 rows x 8 keys x 32 dims to 32-bit integers, exactly (the sums stay below 2^21),
+// so estimate, bound and kept positions are bit for bit those of ab_ctile. A warp owns 8 MKG keys, prepared once and held in
+// registers, and walks the MSQ rows of the tile 16 at a time (their codes come through the L1 cache).
+//   Fragments: lane l holds rows l / 4 and l / 4 + 8 of the 16, keys 2 (l % 4) and 2 (l % 4) + 1 of the 8 (results), and of
+//   every row / key it feeds the 8 code words 8 (l % 4) .. + 7: the instruction only needs both sides to agree on the dims.
+#if ID == 128 && __CUDA_ARCH__ >= 800
+#define CMMA 1
+#define MKEYS (8 * MKG)
+__device__ __forceinline__ void mma8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+template <bool SAMPLE>
+__device__ __forceinline__ void ab_mtile(const uint4* __restrict__ cq, const cache_t* __restrict__ IK, const unsigned* __restrict__ T0,
+                                         unsigned* __restrict__ cnt1, unsigned* __restrict__ list1, float* __restrict__ score, int nq, int Lfirst, int ld, int stride)
+{
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, part = lane & 3, col = lane >> 2;
+    const int kt = (blockIdx.z * gridDim.x + blockIdx.x) * (int)(blockDim.x / 32) * MKEYS, k0 = kt + warp * MKEYS, q0 = blockIdx.y * MSQ;
+    const int qe = q0 + MSQ < nq ? q0 + MSQ : nq, Lmax = SAMPLE ? Lfirst : Lfirst + qe - 1;
+    if (k0 >= Lmax) return;
+    unsigned kw[MKG][8];
+    float eE[MKG][2], eN[MKG][2], sS[MKG][2];
+#pragma unroll
+    for (int G = 0; G < MKG; G++) {
+        const int j = k0 + 8 * G + col;
+        const u8* kr = IK + (size_t)(j < Lmax ? j : k0) * (SAMPLE ? stride : 1) * IK8STR;
+#pragma unroll
+        for (int x = 0; x < 8; x++) kw[G][x] = *(const unsigned*)(kr + 32 * part + 4 * x);
+        sS[G][0] = 4.0f * scale_of(kr[ID4]);
+    }
+#pragma unroll
+    for (int G = 0; G < MKG; G++) {
+        float e2 = 0.0f, n2 = 0.0f;
+#pragma unroll
+        for (int x = 0; x < 8; x++) {
+            unsigned w = 0u;
+#pragma unroll
+            for (int b = 0; b < 4; b++) {
+                const float v = dec8(kw[G][x] >> (8 * b)) * 0.25f, z = v + CMAGIC, ri = z - CMAGIC, e = v - ri;
+                e2 += e * e; n2 += ri * ri;
+                w |= (__float_as_uint(z) & 255u) << (8 * b);
+            }
+            kw[G][x] = w;
+        }
+        e2 += __shfl_xor_sync(0xffffffffu, e2, 2); n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
+        e2 += __shfl_xor_sync(0xffffffffu, e2, 1); n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
+        e2 = sqrtf(e2); n2 = sqrtf(n2);
+        const float ks = sS[G][0];
+#pragma unroll
+        for (int b = 0; b < 2; b++) {
+            const int from = 4 * (2 * part + b);
+            eE[G][b] = __shfl_sync(0xffffffffu, e2, from); eN[G][b] = __shfl_sync(0xffffffffu, n2, from); sS[G][b] = __shfl_sync(0xffffffffu, ks, from);
+        }
+    }
+    for (int r0 = q0; r0 < qe; r0 += 16) {
+        const int qi[2] = {r0 + col, r0 + col + 8};
+        const uint4* qp[2] = {cq + (size_t)(qi[0] < nq ? qi[0] : r0) * CQSTR, cq + (size_t)(qi[1] < nq ? qi[1] : r0) * CQSTR};
+        float ub[2][MKG][2], bad[2] = {0.0f, 0.0f};         // bad: NaN if a bound of the row could be infinite or NaN (then everything is kept), else 0
+#pragma unroll
+        for (int a = 0; a < 2; a++)
+#pragma unroll
+            for (int G = 0; G < MKG; G++) ub[a][G][0] = ub[a][G][1] = 0.0f;
+        for (int g = 0; g < IH; g++) {
+            const uint4 u0 = qp[0][g * CQC + 2 * part], u1 = qp[0][g * CQC + 2 * part + 1], v0 = qp[1][g * CQC + 2 * part], v1 = qp[1][g * CQC + 2 * part + 1];
+            const float4 cf[2] = {*(const float4*)&qp[0][CQB + g], *(const float4*)&qp[1][CQB + g]};
+            int s[MKG][4];
+#pragma unroll
+            for (int G = 0; G < MKG; G++) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) s[G][i] = 0x4B400000;
+                mma8(s[G], u0.x, v0.x, u1.x, v1.x, kw[G][0], kw[G][4]);
+                mma8(s[G], u0.y, v0.y, u1.y, v1.y, kw[G][1], kw[G][5]);
+                mma8(s[G], u0.z, v0.z, u1.z, v1.z, kw[G][2], kw[G][6]);
+                mma8(s[G], u0.w, v0.w, u1.w, v1.w, kw[G][3], kw[G][7]);
+            }
+#pragma unroll
+            for (int a = 0; a < 2; a++) {
+                const float4 c = cf[a];
+                const float lo = c.w > 0.0f ? 0.0f : -3.4e38f, hi = c.w > 0.0f ? 3.4e38f : 0.0f;
+                bad[a] += (fabsf(c.x) * 4194304.0f + (c.y + c.z) * 4096.0f) * 0.0f;
+#pragma unroll
+                for (int G = 0; G < MKG; G++)
+#pragma unroll
+                    for (int b = 0; b < 2; b++) {
+                        const float x = c.x * (__int_as_float(s[G][2 * a + b]) - CMAGIC) + (SAMPLE ? 0.0f : c.y * eE[G][b] + c.z * eN[G][b]);
+                        ub[a][G][b] += fminf(fmaxf(x, lo), hi);
+                    }
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < 2; a++) {
+            if (qi[a] >= nq) continue;
+            const unsigned k = SAMPLE ? 0u : T0[qi[a]];
+            const float th = __uint_as_float((k & 0x80000000u) ? k & 0x7FFFFFFFu : ~k);
+#pragma unroll
+            for (int G = 0; G < MKG; G++)
+#pragma unroll
+                for (int b = 0; b < 2; b++) {
+                    const int j = k0 + 8 * G + 2 * part + b;
+                    const float v = (ub[a][G][b] + bad[a]) * sS[G][b];
+                    if (SAMPLE) { if (j < Lmax) score[(size_t)qi[a] * ld + j] = v; continue; }
+                    if (v < th) continue;
+                    if (j >= Lfirst + qi[a]) continue;
+                    const unsigned n = atomicAdd(&cnt1[qi[a]], 1u);
+                    if (n < CAP1) list1[(size_t)qi[a] * CAP1 + n] = (unsigned)j;
+                }
+        }
+    }
+}
+#endif
+#if CMMA
+#define CTILE ab_mtile
+#define CBT   MTHR
+#else
+#define CTILE ab_ctile
+#define CBT   CTHR
+#endif
+extern "C" __global__ void __launch_bounds__(CBT) ab_coarse(const uint4* __restrict__ cq, const cache_t* __restrict__ IK, const unsigned* __restrict__ T0,
                                                             unsigned* __restrict__ cnt1, unsigned* __restrict__ list1, int nq, int Lfirst)
-{ ab_ctile<false>(cq, IK, T0, cnt1, list1, 0, nq, Lfirst, 0, 1); }
-extern "C" __global__ void __launch_bounds__(CTHR) ab_csample(const uint4* __restrict__ cq, const cache_t* __restrict__ IK, float* __restrict__ score, int nq, int ns, int ld, int stride)
-{ ab_ctile<true>(cq, IK, 0, 0, 0, score, nq, ns, ld, stride); }
+{ CTILE<false>(cq, IK, T0, cnt1, list1, 0, nq, Lfirst, 0, 1); }
+extern "C" __global__ void __launch_bounds__(CBT) ab_csample(const uint4* __restrict__ cq, const cache_t* __restrict__ IK, float* __restrict__ score, int nq, int ns, int ld, int stride)
+{ CTILE<true>(cq, IK, 0, 0, 0, score, nq, ns, ld, stride); }
 
 template <int L0, int O>
 __device__ __forceinline__ float ab_node1(const float4* __restrict__ q, const unsigned* __restrict__ kw) {
@@ -717,6 +836,9 @@ extern "C" __global__ void ab_part(const float* __restrict__ qkv, const cache_t*
 #define P8N  ((JMAX * (HD / 4) + P8T - 1) / P8T)         /* float4 chunks a thread decodes */
 #define HDC  (HD / 4)                                    /* float4 chunks of a row */
 #define P8SW(r, c) ((r) * HDC + ((c) ^ ((r) & 7)))
+#if HD == 256 && NH == 16 && JMAX == 32
+#define PART16 1                                         /* ab_part16 below takes its place */
+#else
 template <int O>
 __device__ __forceinline__ void p8_node(const float4* __restrict__ q, const float4* __restrict__ sX, int rg, int l, float (&p)[4][4]) {
     if constexpr (O == 32) {
@@ -847,6 +969,140 @@ extern "C" __global__ void __launch_bounds__(P8T) ab_part8(const float* __restri
     }
 }
 #endif
+#endif
+
+// ---- ab_part8 for the model's shape (16 heads x 256 dims, blocks of 32 rows): same values, bit for bit, 1.8 times faster.
+//   A thread block is 256 threads = 4 groups of 8 context rows x 4 groups of 4 heads x 16; two blocks fit an SM (shared memory),
+//   so at most 128 registers per thread (more = one block per SM).
+//   logits : thread `sid` keeps the 4 x 32 query values of the lanes sid and sid + 16 in registers and reads only keys. Its
+//            R(sid, 16) = P(sid) + P(sid + 16) of 16 (row, head) pairs go through the rest of attn_part's butterfly (xor 8, 4, 2, 1)
+//            by halves: each step sends the pairs the partner will own, so 15 shuffles do the work of 64. Commuted sums only.
+//   acc    : 4 heads x 4 dims per thread, one chain over the rows.
+//   prefetch: the rows that the block two batch rows further will read are requested from the L2 cache in advance.
+#if PART16
+// four E4M3 bytes -> fp32 x (sc256 / 256). The fields of the byte moved to the fields of a half give the value / 256, subnormal
+// codes included, and the conversion is exact. (sc256 = 256 x scale is finite for every row whose largest value is below 2.9e38.)
+__device__ __forceinline__ float half_of(unsigned x) { const unsigned short u = (unsigned short)x; float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(u)); return f; }
+__device__ __forceinline__ float4 dec8x4(unsigned w, float sc256) {
+    const unsigned a = ((w << 7) & 0x3F803F80u) | ((w << 8) & 0x80008000u), b = ((w >> 1) & 0x3F803F80u) | (w & 0x80008000u);
+    return make_float4(half_of(a) * sc256, half_of(b) * sc256, half_of(a >> 16) * sc256, half_of(b >> 16) * sc256);
+}
+#define P16_FILL(W, SH) \
+    _Pragma("unroll") for (int e = 0; e < 8; e++) { \
+        const int jj = 4 * e + rq; \
+        sX[jj * HDC + ch] = dec8x4(W[e], jj < cnt ? scale_of((sw[e] >> (SH)) & 255u) * 256.0f : 0.0f); \
+    }
+extern "C" __global__ void __launch_bounds__(256, 2) ab_part16(const float* __restrict__ qkv, const cache_t* __restrict__ K, const cache_t* __restrict__ V,
+                                    const int* __restrict__ sel, float* __restrict__ part,
+                                    int pos0, int row0, int sel_row0, int ntarget)
+{
+    const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rb = row0 + i;
+    const int L = pos0 + rb + 1;
+    const int n = L < TOPK ? L : TOPK;
+    const int J = ab_J(n, ntarget);
+    const int nblk = (n + J - 1) / J;
+    if (c >= nblk) return;
+    const int* srow = L > TOPK ? sel + (size_t)(rb - sel_row0) * TOPK : 0;
+    const int j0 = c * J;
+    const int cnt = (n - j0 < J) ? n - j0 : J;
+    __shared__ float4 sX[JMAX * HDC];
+    __shared__ float4 sLg4[JMAX * NH / 4];               // [jj][h] logits, then weights
+    float* sLg = (float*)sLg4;
+    const int ch = t & 63, rq = t >> 6, sid = t & 15, hg = (t >> 4) & 3;
+    unsigned kw[8], vw[8], sw[8];                        // words of K and V, their scale bytes in bits 0..7 and 16..23
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+        const int jj = 4 * e + rq, jr = j0 + (jj < cnt ? jj : 0);
+        const u8* rp = K + (size_t)(srow ? srow[jr] : jr) * KVSTR;
+        kw[e] = *(const unsigned*)(rp + 4 * ch);
+        vw[e] = *(const unsigned*)(rp + HD4 + 4 * ch);
+        sw[e] = *(const unsigned*)(rp + 2 * HD4) >> (8 * (ch >> 5));
+    }
+    if (srow && i + 2 < (int)gridDim.y && t < 160) {     // a row = 516 bytes = 5 lines
+        const u8* rp = K + (size_t)srow[2 * TOPK + j0 + lane] * KVSTR + (warp < 4 ? warp * 128 : KVSTR - 4);
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(rp));
+    }
+    float4 q[4][4];                                      // [head][chunk sid + 16 x]
+    const float4* qp = (const float4*)(qkv + (size_t)rb * QSTR) + 4 * hg * HDC + sid;
+#pragma unroll
+    for (int a = 0; a < 4; a++)
+#pragma unroll
+        for (int x = 0; x < 4; x++) q[a][x] = qp[a * HDC + 16 * x];
+    P16_FILL(kw, 0)
+    __syncthreads();
+    const float scale = 1.0f / sqrtf((float)HD);
+    float lg[2];
+#pragma unroll
+    for (int y = 0; y < 2; y++) {
+        float z[16];
+#pragma unroll
+        for (int b = 0; b < 4; b++) {
+            const float4* kp = sX + (8 * rq + 4 * y + b) * HDC + sid;
+#pragma unroll
+            for (int a = 0; a < 4; a++) z[4 * b + a] = 0.0f;
+            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#define P16_LANE(S, X) \
+    _Pragma("unroll") for (int w = 0; w < 2; w++) { \
+        const float4 k = kp[16 * (X) + 32 * w]; \
+        _Pragma("unroll") for (int a = 0; a < 4; a++) { const float4 u = q[a][(X) + 2 * w]; S += k.x * u.x; S += k.y * u.y; S += k.z * u.z; S += k.w * u.w; } \
+    }
+            P16_LANE(z[4 * b + a], 0)
+            P16_LANE(s[a], 1)
+#pragma unroll
+            for (int a = 0; a < 4; a++) z[4 * b + a] = z[4 * b + a] + s[a];
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            const bool up = (sid & o) != 0;
+#pragma unroll
+            for (int x = 0; x < o; x++) {
+                const float s = up ? z[x] : z[x + o], k = up ? z[x + o] : z[x];
+                z[x] = k + __shfl_xor_sync(0xffffffffu, s, o);
+            }
+        }
+        lg[y] = z[0] * scale;
+    }
+#pragma unroll
+    for (int y = 0; y < 2; y++) sLg[(8 * rq + 4 * y + (sid >> 2)) * NH + 4 * hg + (sid & 3)] = lg[y];
+    __syncthreads();
+    P16_FILL(vw, 16)
+    float* P = part + ((size_t)i * NBLKMAX + c) * PSTR;
+    {                                                    // softmax as attn_part, two heads per warp
+        float x[2], s[2];
+#pragma unroll
+        for (int y = 0; y < 2; y++) x[y] = s[y] = lane < cnt ? sLg[lane * NH + warp + 8 * y] : -3.0e38f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int y = 0; y < 2; y++) s[y] = fmaxf(s[y], __shfl_xor_sync(0xffffffffu, s[y], o));
+#pragma unroll
+        for (int y = 0; y < 2; y++) {
+            if (lane == 0) P[warp + 8 * y] = s[y];
+            x[y] = lane < cnt ? expf(x[y] - s[y]) : 0.0f;
+            if (lane < cnt) sLg[lane * NH + warp + 8 * y] = x[y];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int y = 0; y < 2; y++) x[y] += __shfl_xor_sync(0xffffffffu, x[y], o);
+#pragma unroll
+        for (int y = 0; y < 2; y++) if (lane == 0) P[NH + warp + 8 * y] = x[y];
+    }
+    __syncthreads();
+    float4 acc[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++) acc[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 4
+    for (int jj = 0; jj < cnt; jj++) {
+        const float4 v = sX[jj * HDC + ch], w = sLg4[jj * (NH / 4) + rq];
+#define P16_ACC(h, wt) acc[h].x += wt * v.x; acc[h].y += wt * v.y; acc[h].z += wt * v.z; acc[h].w += wt * v.w;
+        P16_ACC(0, w.x) P16_ACC(1, w.y) P16_ACC(2, w.z) P16_ACC(3, w.w)
+    }
+#pragma unroll
+    for (int h = 0; h < 4; h++) *(float4*)(P + 2 * NH + (4 * rq + h) * HD + 4 * ch) = acc[h];
+}
+#endif
 
 // Block (h, i): attn_comb for batch row row0 + i with its own J.
 extern "C" __global__ void ab_comb(const float* __restrict__ part, float* __restrict__ o, int pos0, int row0, int ntarget)
@@ -892,23 +1148,6 @@ static const int AT_THREADS = 256;      // AT of attn.cpp (every kernel but the 
 static const int HIST_BINS = 2048;      // NB of attn.cpp
 static const int SBMAX_ = 256;          // SBMAX of attn.cpp (scoring / selection blocks per row)
 
-struct AbMod {
-    Fn append = nullptr, sel_hist = nullptr, sel_count = nullptr, sel_write = nullptr;
-    Fn score = nullptr, hist1 = nullptr, q8 = nullptr, part = nullptr, comb = nullptr;
-    Fn sample = nullptr, thr = nullptr, emit = nullptr, pick = nullptr;
-    Fn cq = nullptr, csample = nullptr, coarse = nullptr, refine = nullptr;   // integer pre-filter (null: this shape has none)
-    std::map<const AttCore*, int> skip1; // calls left without the pre-filter after one where it kept too much (speed only)
-    std::map<const AttCore*, int> skip; // calls left on the plain search after one with many redone rows (speed only)
-    int cap = 0;                        // CAP of the fused search (0: this shape has none)
-    int part_thr = 256;                 // threads per block of `part` (ab_part, or ab_part8 where the shape allows it)
-    int sq = 0, sk = 0, athr = 0;
-    int jmax = 0, nblkmax = 0, ntarget = 0;
-    // scratch
-    dptr dscore = 0, dsel = 0, dhist = 0, dst = 0, dcnt = 0, dq8 = 0, dpart = 0, dflag = 0;
-    size_t score_bytes = 0;
-    int qmax = 0, prows = 0, nflag = 0;
-};
-
 static int lcap_of(int cap) { int l = 0; while ((1 << l) < cap) l++; return l; }
 static const int KEY_CHUNK_ = 131072;   // keys of one chunk of the score tiles (17 MB of FP8 keys)
 // default AttbOpts::fused_from. Measured, scores + selection, us per token and layer, plain / fused: 1.4 / 2.0 at 16,384,
@@ -916,7 +1155,28 @@ static const int KEY_CHUNK_ = 131072;   // keys of one chunk of the score tiles 
 static const int FUSED_FROM_ = 32768;
 // integer pre-filter: tile of CSQ_ rows x CSK_ keys, a thread owns CQX_ x CKX_ pairs; positions kept per row (CAP1), in CAP
 static const int CSQ_ = 64, CSK_ = 64, CQX_ = 4, CKX_ = 4, CUNR_ = 1, CAP1_X_ = 4;
+// its tile on the tensor cores (ab_mtile): MWARPS_ warps x 8 MKG_ keys by MSQ_ rows. Bench at 1,000,000 keys, us per row: 6.2, against
+// 18.9 with ab_ctile; 6.4 with 32 keys per warp, 7.6 with 8 warps, 7.1 with 64 rows, 6.5 with 256
+static const int MKG_ = 2, MWARPS_ = 4, MSQ_ = 128;
 static const int COARSE_FROM_ = 40960;  // default AttbOpts::coarse_from (measured: 4.3 against 3.0 us per token and layer at 65,536, about equal at 40,000)
+
+struct AbMod {
+    Fn append = nullptr, sel_hist = nullptr, sel_count = nullptr, sel_write = nullptr;
+    Fn score = nullptr, hist1 = nullptr, q8 = nullptr, part = nullptr, comb = nullptr;
+    Fn sample = nullptr, thr = nullptr, emit = nullptr, pick = nullptr;
+    Fn cq = nullptr, csample = nullptr, coarse = nullptr, refine = nullptr;   // integer pre-filter (null: this shape has none)
+    std::map<const AttCore*, int> skip1; // calls left without the pre-filter after one where it kept too much (speed only)
+    std::map<const AttCore*, int> skip; // calls left on the plain search after one with many redone rows (speed only)
+    int csq = CSQ_, csk = CSK_, cthr = (CSQ_ / CQX_) * (CSK_ / CKX_);         // rows, keys and threads of its tile
+    int cap = 0;                        // CAP of the fused search (0: this shape has none)
+    int part_thr = 256;                 // threads per block of `part` (ab_part, or ab_part8 / ab_part16 where the shape allows it)
+    int sq = 0, sk = 0, athr = 0;
+    int jmax = 0, nblkmax = 0, ntarget = 0;
+    // scratch
+    dptr dscore = 0, dsel = 0, dhist = 0, dst = 0, dcnt = 0, dq8 = 0, dpart = 0, dflag = 0;
+    size_t score_bytes = 0;
+    int qmax = 0, prows = 0, nflag = 0;
+};
 
 static std::map<std::string, AbMod*>& mods() { static std::map<std::string, AbMod*> m; return m; }
 static AttbProfile* g_prof = nullptr;
@@ -945,6 +1205,7 @@ static int perm_row(const AttDims& d, bool fp8) {
 }
 
 static AbMod* get_mod(AttCore* a) {
+    side_wait();
     const AttDims& d = attn_dims(a);
     std::vector<std::string> defs = attn_kernel_defines(a);
     // score tile: SQ queries x SK keys, (SQ + SK) * RL * 4 bytes of shared memory <= 48 KB
@@ -964,8 +1225,11 @@ static AbMod* get_mod(AttCore* a) {
     defs.push_back(strf("CAP1=%d", CAP1_X_ << lcap));
     defs.push_back(strf("CSQ=%d", CSQ_)); defs.push_back(strf("CSK=%d", CSK_));
     defs.push_back(strf("CQX=%d", CQX_)); defs.push_back(strf("CKX=%d", CKX_)); defs.push_back(strf("CUNR=%d", CUNR_));
+    defs.push_back(strf("MKG=%d", MKG_)); defs.push_back(strf("MSQ=%d", MSQ_)); defs.push_back(strf("MTHR=%d", 32 * MWARPS_));
     std::string key;
     for (auto& s : defs) key += s + ";";
+    static std::mutex mu;                        // attnb_load may run on another thread
+    std::lock_guard<std::mutex> lk(mu);
     auto& m = mods();
     auto it = m.find(key);
     if (it != m.end()) return it->second;
@@ -991,6 +1255,7 @@ static AbMod* get_mod(AttCore* a) {
         s->csample = function(mod, "ab_csample");
         s->coarse = function(mod, "ab_coarse");
         s->refine = function(mod, "ab_refine");
+        if (d.idx_dim == 128 && arch() >= 80) { s->csq = MSQ_; s->csk = 8 * MKG_ * MWARPS_; s->cthr = 32 * MWARPS_; }     // the condition of CMMA
     }
     s->part = function(mod, "ab_part");
     s->comb = function(mod, "ab_comb");
@@ -998,13 +1263,16 @@ static AbMod* get_mod(AttCore* a) {
     attn_part_geometry(a, &s->jmax, &s->nblkmax, &s->ntarget);
     // the condition of PART8 in the source above
     if (attn_opts(a).fp8 && d.head_dim % 128 == 0 && d.heads % 8 == 0 && s->jmax % 4 == 0 && s->jmax * d.head_dim <= 8192) {
-        s->part = function(mod, "ab_part8");
-        s->part_thr = d.heads * s->jmax / 4;
+        const bool p16 = d.head_dim == 256 && d.heads == 16 && s->jmax == 32;             // PART16
+        s->part = function(mod, p16 ? "ab_part16" : "ab_part8");
+        s->part_thr = p16 ? 256 : d.heads * s->jmax / 4;
     }
     if (def_int(defs, "AT") != AT_THREADS || def_int(defs, "SBMAX") != SBMAX_) die("attnb: attn.cpp's AT / SBMAX changed");
     m[key] = s;
     return s;
 }
+
+void attnb_load(AttCore* a) { get_mod(a); }
 
 static size_t pstr_floats(const AttDims& d) { return 2 * (size_t)d.heads + (size_t)d.heads * d.head_dim; }
 
@@ -1092,9 +1360,9 @@ static void lnch_tiles(AbMod* s, Fn f, u32 gx, u32 gy, void** args) {
 }
 
 // the tiles of the integer pre-filter: nk keys x nq rows, in the same chunks
-static void lnch_ctiles(Fn f, int nk, int nq, void** args) {
-    const u32 gx = (u32)((nk + CSK_ - 1) / CSK_), cx = std::min(gx, (u32)(KEY_CHUNK_ / CSK_));
-    launch(f, cx, (u32)((nq + CSQ_ - 1) / CSQ_), (gx + cx - 1) / cx, (u32)((CSQ_ / CQX_) * (CSK_ / CKX_)), 1, 1, 0, args);
+static void lnch_ctiles(const AbMod* s, Fn f, int nk, int nq, void** args) {
+    const u32 gx = (u32)((nk + s->csk - 1) / s->csk), cx = std::min(gx, (u32)(KEY_CHUNK_ / s->csk));
+    launch(f, cx, (u32)((nq + s->csq - 1) / s->csq), (gx + cx - 1) / cx, (u32)s->cthr, 1, 1, 0, args);
     if (g_prof) g_prof->launches++;
 }
 
@@ -1250,7 +1518,7 @@ void attn_prefill(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int po
                     void* cargs[] = {&iqp, &ikwp, &cq};
                     lnch(s->cq, (u32)nq, 1, 128, cargs);
                     void* sargs[] = {&cq, &IK, &s->dscore, &rows, &ns, &ld, &stride};
-                    lnch_ctiles(s->csample, ns, nq, sargs);
+                    lnch_ctiles(s, s->csample, ns, nq, sargs);
                 } else {
                     void* sargs[] = {&iqp, &ikwp, &IK, &s->dscore, &rows, &ns, &ld, &stride};
                     lnch_tiles(s, s->sample, (u32)((ns + s->sk - 1) / s->sk), gy, sargs);
@@ -1265,7 +1533,7 @@ void attn_prefill(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int po
                     if (g_prof) g_prof->coarse_rows += nq;
                     fill8(cnt1, 0, (size_t)nq * 4);
                     void* fargs[] = {&cq, &IK, &T0, &cnt1, &list1, &rows, (void*)&Lfirst};
-                    lnch_ctiles(s->coarse, Lmax, nq, fargs);
+                    lnch_ctiles(s, s->coarse, Lmax, nq, fargs);
                     void* rargs[] = {&iqp, &ikwp, &IK, &T0, &cnt1, &list1, &cnt, &s->dscore};
                     lnch(s->refine, (u32)((s->cap * CAP1_X_ + AT_THREADS - 1) / AT_THREADS), (u32)nq, (u32)AT_THREADS, rargs);
                 } else {

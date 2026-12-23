@@ -1,40 +1,54 @@
 # ChonkStream demo recorder
 
 `record_demo.py` records the real ChonkStream chat page (`web/chat.html`) while the engine (`nc.exe`) answers a
-prompt, and writes an animated GIF for the README: the answer being written, and the statistics strip above it
-(tokens per second, tokens, time to first token, and, when the engine sends them, the share of expert lookups served
-from VRAM or RAM, SSD reads per token, experts resident in VRAM and RAM, VRAM and RAM in use).
+question, and writes an animated GIF for the README: the question typed, the thinking, the answer being written, and the
+statistics strip above it (VRAM and RAM in use, where the experts came from, tokens per second).
 
 Requirements: Windows with Microsoft Edge (installed with Windows), Python 3 with numpy (the toolchain's Python has
 it). No other package, no download, no network: the browser runs headless with a temporary profile, its DevTools port
 is on 127.0.0.1, and every address that is not on this machine is made unreachable.
 
-## Use
+## Before you record
 
-1. Start ChonkStream as usual and wait until it is ready: `.\start.ps1 -NoBrowser` (the chat page is then at
-   `http://127.0.0.1:8080/`).
-2. In another window:
+The pictures are public. The page lists the saved chats and projects, so record with a server that has none: give it a
+new, empty data folder, for example
+
+```powershell
+.\start.ps1 -NoBrowser -EngineArgs '--data-dir C:\chonk-demo-data'
+```
+
+The recorder stops with a message when the page does not open on an empty chat. The page is then at
+`http://127.0.0.1:8080/`. Ask one question first over the [API](../../docs/API.md): the first answer after a start is not
+typical, and a question asked over the API is not saved as a chat.
+
+## Use
 
 ```
 python tools\demo\record_demo.py --url http://127.0.0.1:8080/ --prompt "In three short sentences, why is the sky blue?" --out demo.gif
 ```
 
-The tool prints what it does: browser started, page loaded, prompt sent, number of frames, the answer's end, browser
-stopped, temporary profile deleted, and the GIF's size, frame count, duration and frame rate.
+The tool prints what it does: browser started, page loaded, prompt sent, the end of the answer, the figures that the page
+shows, the errors in the page's console, browser stopped, temporary profile deleted, and the GIF's size, frame count,
+duration and frame rate.
 
-Useful options (all have defaults): `--width 1000 --height 640` (page size in pixels), `--fps 4` (frames captured
-per second), `--colors 255`, `--scale 1.0`, `--theme light|dark`, `--effort low|high|max` and `--max-tokens 512`
-(the page's own Thinking and Answer length settings), `--max-seconds 60` (after this, Esc stops the answer and the
-recording ends), `--hold 3` (seconds the last frame stays), `--edge PATH`, `--profile-dir DIR` (a new, empty folder for
-the temporary browser profile; deleted afterwards).
+Useful options (all have defaults): `--width 1180 --height 750` (page size in pixels), `--fps 12` (frames captured
+per second), `--theme light|dark`, `--effort low|high|max` and `--max-tokens N` (the page's own Effort and Max tokens
+settings), `--reasoning-pane page|open|closed` (from 1200 pixels the page opens with the pane), `--type-cps 45` (typing
+speed), `--hold 3` (seconds the last frame stays), `--max-seconds 60` (after this, Esc stops the answer and the
+recording ends), `--png FILE` (also a still picture of the finished page), `--colors 255`, `--scale 1.0`, `--edge PATH`,
+`--profile-dir DIR` (a new, empty folder for the temporary browser profile; deleted afterwards).
+
+To keep the encoding away from the running engine, record with `--frames DIR`, stop the engine, then write the GIF with
+`--encode-only DIR --out demo.gif`.
 
 Playback is real time: each frame is shown for the time that really passed between two captures, so the speed seen in
-the GIF is the engine's. To stay under about 3 MB, lower `--fps` or `--colors`, or record a shorter answer, rather
-than `--scale` (text gets less legible).
+the GIF is the engine's, while the recorder also uses some of the processor. The page at 12 frames per second makes about
+0.2 MB for 13 s. For a smaller file, lower `--fps` or record a shorter answer, rather than `--scale` (text gets less
+legible).
 
 ## Files
 
 - `record_demo.py`: the recorder (minimal WebSocket client for the DevTools protocol, PNG reader, GIF writer with one
-  global palette and LZW, frames stored as the changed rectangle with transparency).
+  global palette of the page's own colours and LZW, frames stored as the changed rectangle with transparency).
 - `test_gif.py`: checks the PNG reader and the GIF writer against an independent decoder (`python test_gif.py`), and
   decodes a given GIF (`python test_gif.py FILE.gif`).

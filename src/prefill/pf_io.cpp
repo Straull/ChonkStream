@@ -27,7 +27,8 @@ struct Run { int job; int shard; u64 off; std::vector<int> ids; int moe = -1; bo
 struct Buf {
     u8* base = nullptr;            // alloc_pinned result (freed)
     u8* p = nullptr;               // sector-aligned start inside it
-    int state = 0;                 // 0 free, 1 reading, 2 handed over (waiting for the copies), 3 complete, held (job not ready)
+    int state = 0;                 // 0 free, 1 reading, 2 handed over (waiting for the copies), 3 complete, held (job not ready),
+                                   // 4 copied, held for HostSource::keep
     Run run;
     u64 aligned = 0;               // file offset of p[0]
     OVERLAPPED ov{};
@@ -63,6 +64,8 @@ struct ExpertReader::Impl {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::pair<int, int>> tasks;     // (buffer, record index in its run)
+    std::deque<std::pair<int, int>> keeps;     // the same for HostSource::keep, served when tasks is empty
+    int n_keep = 0;                            // buffers in state 4
     bool quit = false;
     HANDLE timer = nullptr;                    // high-resolution timer of wait_any (null = not available)
     HANDLE host_ev = nullptr;                  // auto-reset: a host run completed (wakes wait_any)
@@ -70,15 +73,19 @@ struct ExpertReader::Impl {
     void worker() {
         for (;;) {
             std::pair<int, int> t;
+            bool keep;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return quit || !tasks.empty(); });
-                if (tasks.empty()) return;          // quit with nothing left
-                t = tasks.front();
-                tasks.pop_front();
+                cv.wait(lk, [&] { return quit || !tasks.empty() || !keeps.empty(); });
+                keep = tasks.empty();
+                std::deque<std::pair<int, int>>& q = keep ? keeps : tasks;
+                if (q.empty()) return;              // quit with nothing left
+                t = q.front();
+                q.pop_front();
             }
             Buf& b = bufs[(size_t)t.first];
-            hs.fill(b.run.moe, b.run.ids[(size_t)t.second], b.p + (size_t)t.second * rec);
+            if (keep) hs.keep(b.run.moe, b.run.ids[(size_t)t.second], b.p + (b.run.off - b.aligned) + (size_t)t.second * rec);
+            else hs.fill(b.run.moe, b.run.ids[(size_t)t.second], b.p + (size_t)t.second * rec);
             if (remaining[(size_t)t.first].fetch_sub(1, std::memory_order_acq_rel) == 1) SetEvent(host_ev);
         }
     }
@@ -177,7 +184,7 @@ const std::vector<ExpertLoc>& ExpertReader::locs(int moe_ord) {
     return it->second;
 }
 
-void ExpertReader::add(int job, int moe_ord, const std::vector<int>& ids) {
+void ExpertReader::add(int job, int moe_ord, const std::vector<int>& ids, const std::vector<int>& order) {
     Impl& m = *m_;
     const std::vector<ExpertLoc>& L = locs(moe_ord);
     Job& J = m.jobs[job];
@@ -185,11 +192,20 @@ void ExpertReader::add(int job, int moe_ord, const std::vector<int>& ids) {
     if (J.moe != moe_ord) die("ExpertReader::add: job %d is MoE %d, not %d", job, J.moe, moe_ord);
     std::vector<int> v = ids;
     for (int e : v) if (e < 0 || e >= (int)L.size()) die("ExpertReader::add: expert %d out of range", e);
+    std::vector<int> rk;                                      // [expert] its place in `order`
+    if (!order.empty()) {
+        if (order.size() != ids.size()) die("ExpertReader::add: %zu places for %zu experts", order.size(), ids.size());
+        rk.assign(L.size(), 0);
+        for (size_t i = 0; i < ids.size(); i++) rk[(size_t)ids[i]] = order[i];
+    }
     std::sort(v.begin(), v.end(), [&](int a, int b) {
+        if (!rk.empty() && rk[(size_t)a] != rk[(size_t)b]) return rk[(size_t)a] < rk[(size_t)b];
         return L[(size_t)a].shard != L[(size_t)b].shard ? L[(size_t)a].shard < L[(size_t)b].shard : L[(size_t)a].offset < L[(size_t)b].offset;
     });
-    for (size_t i = 1; i < v.size(); i++) if (v[i] == v[i - 1]) die("ExpertReader::add: expert %d listed twice", v[i]);
-    for (int e : v) if (J.listed[(size_t)e]) die("ExpertReader::add: expert %d already queued for job %d", e, job);
+    for (int e : v) {
+        if (J.listed[(size_t)e]) die("ExpertReader::add: expert %d listed twice, or already queued for job %d", e, job);
+        J.listed[(size_t)e] = 1;
+    }
     // insertion point: after every queued run of a job <= this one (an earlier job is always served first, so the
     // exact needed set of block b is never queued behind a read-ahead of block b+1)
     size_t at = m.todo.size();
@@ -200,7 +216,6 @@ void ExpertReader::add(int job, int moe_ord, const std::vector<int>& ids) {
         std::vector<int> ssd;
         for (int e : v) {
             if (!m.hs.is_host(moe_ord, e)) { ssd.push_back(e); continue; }
-            J.listed[(size_t)e] = 1;
             if (nr.empty() || (int)nr.back().ids.size() >= m.run_records) nr.push_back(Run{job, -1, 0, {}, moe_ord});
             nr.back().ids.push_back(e);
         }
@@ -210,7 +225,6 @@ void ExpertReader::add(int job, int moe_ord, const std::vector<int>& ids) {
     for (int e : v) {
         const ExpertLoc& l = L[(size_t)e];
         if (l.offset + m.rec > m.fsize[(size_t)l.shard]) die("ExpertReader: expert %d record leaves shard %d", e, l.shard);
-        J.listed[(size_t)e] = 1;
         Run* r = nr.size() > n_host_runs ? &nr.back() : (n_host_runs == 0 && at > 0 && m.todo[at - 1].job == job ? &m.todo[at - 1] : nullptr);
         if (r && !r->host() && r->shard == l.shard && (int)r->ids.size() < m.run_records && r->off + (u64)r->ids.size() * m.rec == l.offset) { r->ids.push_back(e); continue; }
         nr.push_back(Run{job, l.shard, l.offset, {e}, moe_ord});
@@ -298,10 +312,24 @@ bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, con
     }
     // 2. recycle buffers whose copies are done
     for (Buf& b : m.bufs) {
+        if (b.state == 4 && m.remaining[(size_t)(&b - &m.bufs[0])].load(std::memory_order_acquire) == 0) { b.state = 0; m.n_keep--; }
         if (b.state != 2) continue;
         bool all = true;
         for (int e : b.run.ids) all = all && done(b.run.job, e);
-        if (all) b.state = 0;
+        if (!all) continue;
+        b.state = 0;
+        if (!m.hs.want_keep || b.run.host()) continue;
+        const size_t bi = (size_t)(&b - &m.bufs[0]);
+        std::vector<std::pair<int, int>> k;
+        for (size_t i = 0; i < b.run.ids.size(); i++) if (m.hs.want_keep(b.run.job, b.run.moe, b.run.ids[i])) k.push_back({(int)bi, (int)i});
+        if (k.empty()) continue;
+        if (m.n_keep >= m.hs.keep_buffers) { st_.not_kept += k.size(); continue; }
+        st_.kept += k.size();
+        m.remaining[bi].store((int)k.size(), std::memory_order_release);
+        b.state = 4;
+        m.n_keep++;
+        { std::lock_guard<std::mutex> lk(m.mu); m.keeps.insert(m.keeps.end(), k.begin(), k.end()); }
+        m.cv.notify_all();
     }
     // 3. issue: SSD requests in FIFO order up to `inflight`, host runs in FIFO order up to hs.inflight (two separate
     //    budgets: a host run takes no SSD request slot; both share the buffers)
@@ -385,7 +413,7 @@ void ExpertReader::wait_any(int ms, void* extra) {
             if (SetWaitableTimer(m_->timer, &due, 0, nullptr, nullptr, FALSE)) hs[n++] = m_->timer;
         } else if (copying) ms = std::min(ms, 1);
     }
-    if (m_->n_host > 0) hs[n++] = m_->host_ev;                 // a host run completes
+    if (m_->n_host > 0 || m_->n_keep > 0) hs[n++] = m_->host_ev;      // a host run completes, or a held buffer is free
     for (Buf& b : m_->bufs) if (b.state == 1 && !b.run.host() && n < 64) hs[n++] = b.ev;
     if (n && (m_->dbg.delay_ms > 0 || m_->dbg.jitter_ms > 0)) { Sleep(1); return; }   // the events are already signalled
     if (n) WaitForMultipleObjects(n, hs, FALSE, (DWORD)ms);

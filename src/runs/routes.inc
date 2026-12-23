@@ -58,7 +58,7 @@ std::string read_params(const Value& b, Job& j) {
     return "";
 }
 // the tools offered to the model: the named ones and those that are allowed, as the server describes them now
-std::string read_tools(const Value& b, Job& j) {
+std::string read_tools(const Value& b, Job& j, unsigned closed) {
     std::set<std::string> want;
     if (const Value* t = b.get("tools"); t && !t->is_null()) {
         if (!t->is_arr()) return "\"tools\" must be a list of tool names";
@@ -66,6 +66,9 @@ std::string read_tools(const Value& b, Job& j) {
     }
     for (auto& g : j.grants) want.insert(g.tool);
     if (want.empty()) return "";
+    unsigned need = guard::F_Tools;                       // of a visitor from another computer (remote.h)
+    for (auto& n : want) need |= tools::tool_reach(n);
+    if (need & closed) return "closed to other computers: " + remote::names(need & closed);
     Value all;
     std::string err, o;
     if (!tj::parse(tools::tools_list_json(), all, err) || !all.get("tools")) return "the tool list could not be read";
@@ -90,7 +93,7 @@ std::string short_title(const std::string& s) {
     return cut < t.size() ? t.substr(0, cut) + "..." : t;
 }
 void add_job(const std::shared_ptr<Job>& j, double created) {      // g_mu held
-    j->id = tools::random_id("job_");
+    if (j->id.empty()) j->id = tools::random_id("job_");
     j->created = created;
     remember_texts(*j);
     save(*j);
@@ -101,6 +104,7 @@ void add_job(const std::shared_ptr<Job>& j, double created) {      // g_mu held
 bool remove_job(Job& j) {
     if (!DeleteFileW(widen_path(job_path(j.id)).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
     drop_state_file(j.snapshot);
+    if (j.work) j.work->remove();                      // agent mode: the copy and the backups
     recorder().pin(j.run, false);
     taint::forget(j.id);
     tools::private_context_forget(j.id);
@@ -146,11 +150,21 @@ void add_keepers() {
         for (const std::string& r : runs) if (!recorder().remove(r)) return "its recorded run is in use";
         return privacy::erase_log_lines(i.id);
     };
-    f.expire = [](long long before, bool dry) {           // jobs that ended; their recorded runs have a rule of their own
+    // Jobs that ended; their recorded runs have a rule of their own. A task of the agent mode ends with its review, not with its work:
+    // until then the 14 days of agent_sweep() count alone, and changes that can be undone keep it, with its backups, for the 30 days
+    // that the page promises.
+    f.expire = [](long long before, bool dry) {
+        const double undo_until = (now_s() - nc::agent::kBackupDays * 86400.0) * 1e3;
+        auto due = [&](Job& j) {
+            if (!finished(j) || j.busy || j.updated * 1e3 >= (double)before) return false;
+            if (!j.agent.is_obj()) return true;
+            if (j.agent.str_or("phase", "") != "closed") return false;
+            return j.updated * 1e3 < undo_until || (j.work && !j.work->can_undo());
+        };
         privacy::Expired e;
         std::lock_guard<std::mutex> g(g_mu);
         std::vector<std::shared_ptr<Job>> old;
-        for (auto& [id, j] : g_jobs) if (finished(*j) && !j->busy && j->updated * 1e3 < (double)before) old.push_back(j);
+        for (auto& [id, j] : g_jobs) if (due(*j)) old.push_back(j);
         for (auto& j : old) {
             if (e.names.size() < 20) e.names.push_back(j->title);
             if (!dry && !remove_job(*j)) { e.failed++; continue; }
@@ -192,6 +206,20 @@ bool wrong_method(HttpReply& r, const char* allow) {
     return true;
 }
 bool is_get(const HttpCall& c) { return c.method == "GET" || c.method == "HEAD"; }
+// The agent mode is for this computer only (guard.cpp: F_Never), and so are its tasks and recorded runs when jobs or runs are opened
+// to visitors from other computers: they hold the texts of a folder. A fork of such a run counts as one.
+bool visitor(const HttpCall& c) { return (c.closed & guard::F_Never) != 0; }
+std::set<std::string> agent_runs() {
+    const std::vector<RunBrief> v = recorder().briefs();
+    std::set<std::string> s;
+    for (bool more = true; more;) {
+        more = false;
+        for (const RunBrief& r : v) if ((r.source == "agent" || s.count(r.parent)) && s.insert(r.id).second) more = true;
+    }
+    return s;
+}
+bool hidden_run(const HttpCall& c, const std::string& run) { return visitor(c) && agent_runs().count(run) > 0; }
+bool hidden_job(const HttpCall& c, const Job& j) { return visitor(c) && (j.agent.is_obj() || (!j.parent.empty() && agent_runs().count(j.parent))); }
 std::vector<std::string> parts(const std::string& path, size_t prefix) {      // the segments after the prefix
     std::vector<std::string> v;
     for (size_t a = prefix; a < path.size();) {
@@ -261,6 +289,8 @@ bool fork_run(const std::string& id, const HttpCall& c, HttpReply& r) {
     const int64_t n = b.int_or("step", 0);
     if (n < 1 || n > (int64_t)run.steps.size()) return refuse(r, 400, "\"step\" must be a step of the run (1 to " + std::to_string(run.steps.size()) + ")");
     const Step& s = run.steps[(size_t)n - 1];
+    if (!s.tools_json.empty() && (c.closed & (guard::F_Tools | guard::F_Mcp | guard::F_Folders)))
+        return refuse(r, 403, "closed to other computers: this step offers tools, and a fork of it needs tools, mcp and folders to be open", "closed_to_remote");
     if (s.params.get("continue")) return refuse(r, 409, "a continued answer cannot be forked; take the step before");
     auto j = std::make_shared<Job>();
     j->messages = s.messages;
@@ -339,12 +369,18 @@ bool fork_run(const std::string& id, const HttpCall& c, HttpReply& r) {
 bool runs_route(const HttpCall& c, HttpReply& r) {
     const std::vector<std::string> p = parts(c.path, 9);
     if (p.empty()) {
-        if (is_get(c)) { reply(r, 200, recorder().list_json()); return true; }
+        if (is_get(c)) { reply(r, 200, recorder().list_json(visitor(c) ? agent_runs() : std::set<std::string>())); return true; }
         if (c.method != "DELETE") return wrong_method(r, "GET, DELETE");
-        reply(r, 200, "{\"deleted\":" + std::to_string(recorder().clear()) + "}");
+        int n = 0;
+        if (!visitor(c)) n = recorder().clear();
+        else {
+            const std::set<std::string> keep = agent_runs();
+            for (const RunBrief& b : recorder().briefs()) n += !keep.count(b.id) && recorder().remove(b.id);
+        }
+        reply(r, 200, "{\"deleted\":" + std::to_string(n) + "}");
         return true;
     }
-    if (!Recorder::valid_id(p[0])) return refuse(r, 404, "no such run", "not_found");
+    if (!Recorder::valid_id(p[0]) || hidden_run(c, p[0])) return refuse(r, 404, "no such run", "not_found");
     if (p.size() == 2 && p[1] == "fork") return c.method == "POST" ? fork_run(p[0], c, r) : wrong_method(r, "POST");
     if (p.size() == 1 && c.method == "DELETE") {
         if (!recorder().remove(p[0])) return refuse(r, 404, "no such run", "not_found");
@@ -378,7 +414,7 @@ bool replay_route(const HttpCall& c, HttpReply& r) {
         const std::string id = b.str_or("run", "");
         Run run;
         if (!g_started) return refuse(r, 503, "the model is still loading", "model_loading");
-        if (!recorder().load(id, run, false) || run.steps.empty()) return refuse(r, 404, "no such run", "not_found");
+        if (hidden_run(c, id) || !recorder().load(id, run, false) || run.steps.empty()) return refuse(r, 404, "no such run", "not_found");
         const int64_t n = (int64_t)run.steps.size(), from = b.int_or("from", 1), to = b.int_or("to", n);
         if (from < 1 || to > n || from > to) return refuse(r, 400, "\"from\" and \"to\" must be steps of the run (1 to " + std::to_string(n) + ")");
         std::lock_guard<std::mutex> g(g_mu);
@@ -397,7 +433,7 @@ bool replay_route(const HttpCall& c, HttpReply& r) {
         g_replay.cancel = true;
     } else if (!is_get(c)) return wrong_method(r, "GET, POST, DELETE");
     std::lock_guard<std::mutex> g(g_mu);
-    const Replay& p = g_replay;
+    const Replay none, &p = hidden_run(c, g_replay.run) ? none : g_replay;
     std::string o = "{\"state\":\"" + p.state + "\",\"run\":" + tj::quoted(p.run) + ",\"title\":" + tj::quoted(p.title) + ",\"from\":" + std::to_string(p.from) + ",\"to\":" +
                     std::to_string(p.to) + ",\"step\":" + std::to_string(p.step) + ",\"message\":" + tj::quoted(p.message) + ",\"same_build\":" + (p.same_build ? "true" : "false") +
                     ",\"progress\":{\"prompt\":" + std::to_string(p.p_prompt) + ",\"read\":" + std::to_string(p.p_fed) + ",\"generated\":" + std::to_string(p.p_generated) + "},\"steps\":[";
@@ -413,7 +449,8 @@ bool create_jobs(const HttpCall& c, HttpReply& r) {
     Job base;
     std::string e = read_settings(b, base);
     if (e.empty()) e = read_params(b, base);
-    if (e.empty()) e = read_tools(b, base);
+    if (e.empty()) e = read_tools(b, base, c.closed);
+    if (e.rfind("closed to other computers", 0) == 0) return refuse(r, 403, e, "closed_to_remote");
     if (!e.empty()) return refuse(r, 400, e);
     std::vector<std::vector<Value>> convs;
     const std::string sys = b.str_or("system", "");
@@ -462,7 +499,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
         for (auto& [id, j] : g_jobs) v.push_back(j.get());
         std::sort(v.begin(), v.end(), [](Job* a, Job* b) { return a->created < b->created; });
         std::string o;
-        for (Job* j : v) o += (o.empty() ? "" : ",") + job_value(*j, false, false).dump();
+        for (Job* j : v) if (!hidden_job(c, *j)) o += (o.empty() ? "" : ",") + job_value(*j, false, false).dump();
         reply(r, 200, "{\"data\":[" + o + "]}");
         return true;
     }
@@ -470,7 +507,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
     if (c.method == "POST" && !read_body(c, r, b)) return true;
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_jobs.find(p[0]);
-    if (it == g_jobs.end() || p.size() > 2) return refuse(r, 404, "no such job", "not_found");
+    if (it == g_jobs.end() || p.size() > 2 || hidden_job(c, *it->second)) return refuse(r, 404, "no such job", "not_found");
     const std::shared_ptr<Job> hold = it->second;
     Job& j = *hold;
     if (p.size() == 1) {
@@ -483,6 +520,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
     }
     if (c.method != "POST") return wrong_method(r, "POST");
     const std::string& act = p[1];
+    if (j.agent.is_obj() && act != "pause" && act != "cancel") return refuse(r, 409, "this job is a task of the agent mode: use /api/agent/tasks", "agent_task");
     if (act == "pause" || act == "cancel") {
         if (finished(j)) return refuse(r, 409, "the job has ended");
         if (act == "pause" && j.state == "waiting") return refuse(r, 409, "the job waits for your answer already");
@@ -505,6 +543,8 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
         if (j.state != "waiting" || j.calls.empty() || j.calls[0].id != b.str_or("call_id", "") || card.empty() || j.calls[0].question.str_or("card", "") != card)
             return refuse(r, 409, "this question is not open any more: read the job again", "approval_not_found");
         Call& k = j.calls[0];
+        if (const unsigned shut = (guard::F_Tools | tools::tool_reach(k.name)) & c.closed)
+            return refuse(r, 403, "closed to other computers: " + remote::names(shut), "closed_to_remote");
         if (d == "allow_job") {
             const tools::Grant gr{k.name, "", false, k.name == "web_fetch" ? k.question.str_or("host", "") : ""};
             const std::string e = k.name == "fs_write" ? "writes are allowed one by one" : tools::grant_error(gr);
@@ -529,7 +569,8 @@ std::string health_text() {
     if (!g_open) return "";
     int q = 0, run = 0, wait = 0;
     std::lock_guard<std::mutex> g(g_mu);
-    for (auto& [id, j] : g_jobs) { q += j->state == "queued"; run += j->state == "running"; wait += j->state == "waiting"; }
+    for (auto& [id, j] : g_jobs)
+        if (!j->agent.is_obj()) { q += j->state == "queued"; run += j->state == "running"; wait += j->state == "waiting"; }      // the agent mode counts its own
     return strf("\"jobs\":{\"queued\":%d,\"running\":%d,\"waiting\":%d,\"replay\":%s}", q, run, wait, g_replay.wanted ? "true" : "false");
 }
 

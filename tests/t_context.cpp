@@ -119,6 +119,10 @@ static void test_freshness(const std::string& dir) {
     CHECK(has(r.body, "\"path\":\"src/a.c\",\"state\":\"changed\"") && has(r.body, "\"path\":\"src/b.c\",\"state\":\"missing\""), "check: %s", r.body.c_str());
     r = call("POST", "/api/context/read", "{" + at + "\"paths\":[\"src/a.c\",\"../../../outside.txt\"]}");
     CHECK(has(r.body, "int a2;") && !has(r.body, "private"), "read stays in the folder: %s", r.body.c_str());
+    CHECK(!has(r.body, "\"bytes\""), "UTF-8 needs no bytes: %s", r.body.c_str());
+    put_file(inner + "\\src\\old.txt", "\xE9t\xE9\n");
+    r = call("POST", "/api/context/read", "{" + at + "\"paths\":[\"src/old.txt\"]}");
+    CHECK(has(r.body, "\"bytes\":\"\xC3\xA9t\xC3\xA9\\n\""), "an older text file comes with its bytes: %s", r.body.c_str());
     CHECK(call("POST", "/api/context/check", "{\"folder\":\"other\"," + files + "}").status == 403, "a folder that is not listed");
 }
 

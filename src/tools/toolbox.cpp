@@ -19,6 +19,7 @@
 #include "web.h"
 #include "../mcp/client.h"
 #include "../net/egress.h"
+#include "../server/guard.h"
 #include "../net/egress_text.h"
 
 namespace nc::tools {
@@ -48,7 +49,7 @@ std::string audit_path(int k) {
     return k == 0 ? base + ".jsonl" : base + "." + std::to_string(k) + ".jsonl";
 }
 void audit(const Settings& s, const CallCtx& c, const std::string& tool, const std::string& risk, const char* decision,
-           const std::string& arguments, size_t result_bytes, bool is_error, double ms) {
+           const std::string& arguments, size_t result_bytes, bool is_error, double ms, const char* mode = nullptr) {
     std::string l = "{\"ts\":";
     char b[48];
     snprintf(b, sizeof b, "%.3f", now_s());
@@ -56,6 +57,7 @@ void audit(const Settings& s, const CallCtx& c, const std::string& tool, const s
     l += ",\"call_id\":" + tj::quoted(c.call_id) + ",\"conversation_id\":" + tj::quoted(c.conversation_id) +
          ",\"tool\":" + tj::quoted(tool) + ",\"risk\":" + tj::quoted(risk) + ",\"decision\":" + tj::quoted(decision) +
          ",\"tier\":" + (c.strict ? "\"strict\"" : "\"normal\"");
+    if (mode) l += ",\"mode\":" + tj::quoted(mode);
     if (s.audit_content && arguments.size() <= 2048) l += ",\"arguments\":" + tj::quoted(tj::utf8_sanitize(arguments));
     l += ",\"args_hash\":\"" + hex64(fnv1a64(arguments.data(), arguments.size())) + "\"";
     l += ",\"result_bytes\":" + std::to_string(result_bytes) + ",\"is_error\":" + (is_error ? "true" : "false");
@@ -358,6 +360,14 @@ std::string tools_list_json() {
     return "{\"tools\":" + tools + "],\"meta\":" + meta + "}}";
 }
 
+unsigned tool_reach(const std::string& name) {
+    ensure_builtins();
+    ToolDef d;
+    if (!find_tool(name, d)) return 0;
+    if (d.risk == "mcp" || (name == "web_search" && settings_get().search_provider == "mcp")) return guard::F_Mcp;
+    return d.risk == "none" || d.risk == "network" || (d.risk == "exec" && !settings_get().exec_read_folders) ? 0u : (unsigned)guard::F_Folders;
+}
+
 std::string cut_summary(const std::string& s, size_t n, size_t& hidden) {
     hidden += tj::utf8_length(std::string_view(s).substr(tj::utf8_prefix(s, n)));
     return trunc_chars(s, n);
@@ -615,6 +625,15 @@ void audit_event(const std::string& what, const std::string& risk, const char* d
     audit(settings_get(), c, what, risk, decision, detail, 0, false, 0);
 }
 
+void audit_call(const std::string& call_id, const std::string& conversation_id, const std::string& tool, const std::string& risk, const char* decision,
+                const std::string& arguments, size_t result_bytes, bool is_error, double ms) {
+    CallCtx c;
+    c.call_id = call_id;
+    c.conversation_id = conversation_id;
+    c.strict = taint::tainted(conversation_id);
+    audit(settings_get(), c, tool, risk, decision, arguments, result_bytes, is_error, ms, "agent");
+}
+
 JsonlCount audit_remove(const LineTest& drop, bool dry) {
     std::lock_guard<std::mutex> g(g_audit_mu);
     JsonlCount n;
@@ -622,7 +641,7 @@ JsonlCount audit_remove(const LineTest& drop, bool dry) {
     return n;
 }
 
-std::string audit_json(int limit) {
+std::string audit_json(int limit, bool with_agent) {
     limit = std::clamp(limit, 1, 1000);
     std::vector<std::string> lines;
     std::lock_guard<std::mutex> g(g_audit_mu);
@@ -648,7 +667,7 @@ std::string audit_json(int limit) {
         for (size_t k = fl.size(); k-- > 0 && (int)lines.size() < limit;) {
             tj::Value v;
             std::string perr;
-            if (tj::parse(fl[k], v, perr) && v.is_obj()) lines.emplace_back(fl[k]);   // our own lines, checked
+            if (tj::parse(fl[k], v, perr) && v.is_obj() && (with_agent || v.str_or("mode", "") != "agent")) lines.emplace_back(fl[k]);   // our own lines, checked
         }
     }
     std::string o = "{\"data\":[";

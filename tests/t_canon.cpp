@@ -123,7 +123,8 @@ static void compare_set(const char* what, CpuExperts& cpu, Gpu* g, const std::ve
         }
         if (first_diff(yc.data(), ys.data(), yc.size()) >= 0) bad_sub++;
         // GPU: all at once, output rows permuted (row = n-1-k)
-        if (g) {
+        if (g) for (int cols = 0; cols < 1 + (int)gpu::slab_can_cols(L, F, 10); cols++) {        // W2 by rows, then by columns
+            gpu::slab_set_cols(g->slab, cols != 0);
             gpu::upload(g->r, x, (size_t)L * 4);
             std::vector<int> slots((size_t)n), rows((size_t)n);
             for (int k = 0; k < n; k++) { slots[(size_t)k] = k; rows[(size_t)k] = n - 1 - k; }

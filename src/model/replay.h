@@ -119,6 +119,7 @@ class ReplayProvider : public ExpertProvider {
         }
         pending_ = false;
     }
+    bool begin_no_wait() const override { return inner_->begin_no_wait(); }
     bool has_cpu_work() const override { return pending_; }
     void prefetch(int moe_ord, const int* ids, int n) override { if (!replay_) inner_->prefetch(moe_ord, ids, n); }   // a replayed pass has nothing to load
     // a replayed pass keeps the lookahead of the engine running, so that the floor it measures includes that cost

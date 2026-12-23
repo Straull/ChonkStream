@@ -32,7 +32,9 @@
 #include "../src/gpu/pexp.h"
 #include "../src/load/dense.h"
 #include <algorithm>
+#include <functional>
 #include <map>
+#include <random>
 #include <process.h>
 #include <windows.h>
 
@@ -268,7 +270,7 @@ struct Dev {
 
 // all experts staged in slots e, one call
 static std::vector<float> run_pexp(const Case& c, const gpu::PexpTune* tune, int max_pairs, bool ranks = true, bool reverse = false,
-                                   gpu::dptr foreign = 0, size_t foreign_stride = 0) {
+                                   gpu::dptr foreign = 0, size_t foreign_stride = 0, bool foreign_cols = false) {
     gpu::PexpBank* b = gpu::pexp_create_dims(c.d.L, c.d.H, foreign ? 0 : c.d.E, max_pairs, tune);
     NC_CHECK(gpu::pexp_device_bytes(b) == gpu::pexp_device_bytes_for(c.d.L, c.d.H, foreign ? 0 : c.d.E, max_pairs, tune), "device bytes");
     if (!foreign) for (int e = 0; e < c.d.E; e++) gpu::pexp_stage(b, e, c.rec(e));
@@ -277,6 +279,7 @@ static std::vector<float> run_pexp(const Case& c, const gpu::PexpTune* tune, int
     for (int e = 0; e < c.d.E; e++) {
         gpu::PexpGroup g = foreign ? rt.group(e, -1, foreign + (size_t)e * foreign_stride) : rt.group(e, e);
         if (!ranks) g.rank = nullptr;
+        g.rec_cols = foreign_cols;
         gs.push_back(g);
     }
     if (reverse) std::reverse(gs.begin(), gs.end());
@@ -369,9 +372,25 @@ static void battery(const char* name, const Case& c, int nsample, bool full) {
     gpu::PexpTune tt; tt.t64 = 64; tt.t32 = 0;          // only full 64-tiles, then 32, never 16 ... different tiling
     std::vector<float> Z2 = run_pexp(c, &tt, maxr, true, true, contiguous ? gpu::slab_slot_ptr(slab, 0) : 0, stride);
     CHECK(bitwise(Z0, Z2), "%s: other tiling / reversed groups / slab records differ bitwise", name);
+    if (contiguous && gpu::slab_can_cols(c.d.L, c.d.H, c.d.k)) {              // the slab's records with W2 by columns, and back
+        gpu::slab_set_cols(slab, true);
+        CHECK(gpu::slab_turn(slab) == c.d.E && gpu::slab_slot_cols(slab, 0), "%s: slab_turn", name);
+        CHECK(bitwise(Z0, run_pexp(c, nullptr, maxr, true, false, gpu::slab_slot_ptr(slab, 0), stride, true)), "%s: slab records by columns differ bitwise", name);
+        std::vector<u8> back((size_t)gpu::slab_record_bytes(slab));
+        gpu::slab_download(slab, c.d.E - 1, back.data());
+        CHECK(!memcmp(back.data(), c.rec(c.d.E - 1), back.size()), "%s: a record does not come back from the columns", name);
+        gpu::slab_set_cols(slab, false);
+        gpu::download(back.data(), gpu::slab_slot_ptr(slab, 0), back.size());
+        CHECK(!memcmp(back.data(), c.rec(0), back.size()) && !gpu::slab_slot_cols(slab, 0), "%s: slab_set_cols(false) does not restore a record", name);
+    }
     gpu::PexpTune t16; t16.t64 = 64; t16.t32 = 32;      // 16-row tiles everywhere below 64
     std::vector<float> Z3 = run_pexp(c, &t16, maxr, true, false);
     CHECK(bitwise(Z0, Z3), "%s: 16-row tiling differs bitwise", name);
+    // phase 2 on W2 by columns, zero activations skipped, for every expert / from 20 tokens on / for none: same bits
+    for (int from : {1, 20, -1}) {
+        gpu::PexpTune tf; tf.flip_rows = from;
+        CHECK(bitwise(Z0, run_pexp(c, &tf, maxr)), "%s: flip_rows = %d differs bitwise", name, from);
+    }
     // rows in flight (chunks of the H buffer, tiles cut at chunk boundaries): same bits
     for (int rows : {1, 37, 100}) {
         gpu::PexpTune tr; tr.rows_inflight = rows;
@@ -532,7 +551,7 @@ static void bench() {
     for (const Cfg& cf : cfgs) {
         const int T = cf.T, mode = cf.mode, skew = cf.skew;
         const int maxp = T * K;
-        gpu::PexpTune tune; tune.mode = mode; tune.rows_inflight = cf.rows;
+        gpu::PexpTune tune; tune.mode = mode; tune.rows_inflight = cf.rows; tune.flip_rows = -1;   // random data: half of the units are active, not one in eight
         // all 512 experts in slots when it fits, else 128 slots (expert e read from slot e % 128: same work)
         int nslots = E;
         size_t need = gpu::pexp_device_bytes_for(L, H, nslots, maxp, &tune) + (size_t)T * L * 8;
@@ -592,10 +611,11 @@ static void bench() {
         gpu::Stream rs = gpu::stream_create(true);
         for (int S : {32, 64}) {
             const int NB = 2;
+            gpu::PexpTune dense; dense.flip_rows = -1;
             for (int variant = 0; variant < 4; variant++) {
                 const bool stage = variant != 1, run = variant != 0, own = variant == 3;
                 if (own) gpu::set_stream(rs);
-                gpu::PexpBank* b = gpu::pexp_create_dims(L, H, NB * S, maxr);
+                gpu::PexpBank* b = gpu::pexp_create_dims(L, H, NB * S, maxr, &dense);
                 for (int i = 0; i < NB * S; i++) gpu::pexp_stage(b, i, pin + (size_t)(i % NDIST) * rb);
                 double best = 1e30;
                 for (int pass = 0; pass < 3; pass++) {
@@ -937,6 +957,12 @@ static void variants(const char* name, const Prob& p, const std::vector<int>& to
     { Opt o; o.tune.t64 = 1; o.own_stream = true; ok &= same_all("64-row tiles only, own stream", p, Z0, run(p, o)); }
     { Opt o; o.tune.t64 = 64; o.tune.t32 = 0; o.tune.rows_inflight = 100; o.tune.launch_fma = (long long)3 * 32 * p.L * p.H;
       ok &= same_all("32-row tiles, rows 100, 3 tiles per launch", p, Z0, run(p, o)); }
+    // zero activations skipped, by tile height, and across waves on slots turned by the first of them
+    { Opt o; o.tune.flip_rows = 1; ok &= same_all("W2 by columns", p, Z0, run(p, o)); }
+    { Opt o; o.tune.flip_rows = 1; o.tune.t64 = 1; ok &= same_all("W2 by columns, 64-row tiles only", p, Z0, run(p, o)); }
+    { Opt o; o.tune.flip_rows = 1; o.tune.t64 = 64; o.tune.t32 = 32; o.tune.rows_inflight = 13; ok &= same_all("W2 by columns, 16-row tiles", p, Z0, run(p, o)); }
+    { Opt o; o.tune.flip_rows = 1; o.tune.t64 = 64; o.tune.t32 = 0; ok &= same_all("W2 by columns, 32-row tiles", p, Z0, run(p, o)); }
+    { Opt o; o.tune.flip_rows = 4; ok &= same_all("W2 by columns from 4 tokens on", p, Z0, run(p, o)); }
     // the benchmark-only variant (fp32 decode first) computes the same chains: same bits when it runs as one wave
     { Opt o; o.tune.mode = 1; o.tune.dec_max = (int)p.gs.size(); ok &= same_all("mode 1 (fp32 decode first)", p, Z0, run(p, o)); }
     // semantics
@@ -1226,6 +1252,39 @@ static void run_all() {
 } // namespace adv
 
 // ------------------------------------------------------------------------------------------------ main
+// pexp_margins against the same formula on the host, in logit space (exact), and its sign in score space
+static void margins_test() {
+    gpu::PexpBank* b = gpu::pexp_create_dims(32, 64, 1, 64);
+    std::mt19937 g(77);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    for (int k = 0; k < 5; k++) {
+        const int E = k == 1 ? 40 : k == 2 ? 1000 : 512, K = k == 1 ? 40 : k == 3 ? 1 : 10, M = k == 4 ? 1 : 700, M1 = std::max(1, M / 3);
+        std::vector<float> lg((size_t)M * E), bias((size_t)E);
+        for (float& x : lg) x = k == 3 ? std::round(nd(g)) : nd(g);              // (3: many equal keys)
+        for (float& x : bias) x = 0.1f * nd(g);
+        gpu::dptr dl = gpu::upload_new(lg), db = gpu::upload_new(bias), dout = gpu::alloc((size_t)E * 4);
+        for (int score = 0; score < 2; score++) {
+            std::vector<int> want((size_t)E, (int)0x80808080);
+            std::vector<float> key((size_t)E), so;
+            for (int t = 0; t < M; t++) {
+                for (int e = 0; e < E; e++) { const float l = lg[(size_t)t * E + e]; key[(size_t)e] = (score ? 1.0f / (1.0f + std::exp(-l)) : l) + bias[(size_t)e]; }
+                so = key;
+                std::nth_element(so.begin(), so.begin() + (K - 1), so.end(), std::greater<float>());
+                for (int e = 0; e < E; e++) want[(size_t)e] = std::max(want[(size_t)e], (int)((key[(size_t)e] - so[(size_t)(K - 1)]) * 1048576.0f));
+            }
+            gpu::pexp_margins(b, dl, db, M1, E, K, score != 0, dout, true);
+            if (M > M1) gpu::pexp_margins(b, dl + (gpu::dptr)((size_t)M1 * E * 4), db, M - M1, E, K, score != 0, dout, false);
+            const std::vector<int> got = gpu::download_vec<int>(dout, (size_t)E);
+            int bad = 0;
+            for (int e = 0; e < E; e++) bad += score ? std::abs(got[(size_t)e] - want[(size_t)e]) > 2 : got[(size_t)e] != want[(size_t)e];
+            CHECK(bad == 0, "pexp_margins: %d of %d experts differ (M %d, K %d, %s)", bad, E, M, K, score ? "score space" : "logit space");
+        }
+        for (gpu::dptr p : {dl, db, dout}) gpu::release(p);
+    }
+    gpu::pexp_free(b);
+    printf("[margins] early router's margins against the host: done\n");
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false, bench_only = false, no_real = false, adv_only = false, do_big = false;
     for (int i = 1; i < argc; i++) {
@@ -1262,6 +1321,7 @@ int main(int argc, char** argv) {
         battery("odd dims extreme T=64", make_case(odd, 64, 5, REC_EXTREME), 64, true);
         for (int T : {1, 7, 512, 4096}) battery(strf("nano T=%d", T).c_str(), make_case(nano, T, 20 + T, REC_NORMAL), T <= 7 ? T : 16, true);
         battery("nano extreme scales T=64", make_case(nano, 64, 6, REC_EXTREME), 6, true);
+        margins_test();
         self_test();
         if (!no_real) real_test();
         adv::run_all();

@@ -224,6 +224,7 @@ bool path_is_file(const std::string& p) { struct stat st{}; return ::stat(p.c_st
 } // namespace
 
 // ================================================================================================ WorkspaceStore
+std::string WorkspaceStore::json_text(const Json& j) { return json_stringify(j); }
 WorkspaceStore::WorkspaceStore(const std::string& root_dir) : root_(root_dir) {
     while (!root_.empty() && (root_.back() == '/' || root_.back() == '\\')) root_.pop_back();
 }
@@ -335,7 +336,6 @@ std::vector<std::string> WorkspaceStore::list_json_ids(const std::string& subdir
 }
 
 // ================================================================================================ Projects
-static void file_refs_of(const Json& j, std::vector<std::string>& out);
 static std::string serialize_project(const std::string& id, const std::string& name, const std::string& desc,
                                      const std::string& sys, const std::string& color,
                                      const std::vector<std::string>& file_ids, i64 created_at, i64 updated_at) {
@@ -400,6 +400,11 @@ static std::string project_limits(const std::string& desc, const std::string& sy
 }
 
 StoreResult WorkspaceStore::create_project(const Json& body) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const i64 ts = now_ms();
+    return new_project(new_id("proj"), body, ts, ts);
+}
+StoreResult WorkspaceStore::new_project(const std::string& id, const Json& body, i64 created, i64 updated) {
     if (!body.is_object()) return err_res(400, "project body must be a JSON object");
     std::string name = body.string_or("name", "");
     if (name.empty()) return err_res(400, "project 'name' is required");
@@ -412,10 +417,7 @@ StoreResult WorkspaceStore::create_project(const Json& body) {
         if (!extract_string_array(f, fids)) return err_res(400, "'file_ids' must be an array of file ids");
     }
     if (std::string e = project_limits(desc, sys, color, fids); !e.empty()) return err_res(400, e);
-    std::lock_guard<std::mutex> lk(mu_);
-    const std::string id = new_id("proj");
-    const i64 ts = now_ms();
-    std::string raw = serialize_project(id, name, desc, sys, color, fids, ts, ts);
+    std::string raw = serialize_project(id, name, desc, sys, color, fids, created, updated);
     if (!atomic_write(proj_path(id), raw.data(), raw.size()))
         return err_res(500, "failed to write project to disk");
     return {201, "application/json", std::move(raw), ""};
@@ -495,8 +497,8 @@ StoreResult WorkspaceStore::delete_project(std::string_view id) {
 static std::string serialize_conversation(const std::string& id, const std::string& title, const std::string& project_id,
                                           const std::string& system_prompt, const std::string& messages_json,
                                           const std::vector<std::string>& file_ids, const std::string& settings_json,
-                                          const std::string& extra, i64 created_at, i64 updated_at) {
-    std::string s = "{\"id\":" + jq(id) + ",\"title\":" + jq(title) + ",\"project_id\":" + jq(project_id) +
+                                          const std::string& extra, i64 rev, i64 created_at, i64 updated_at) {
+    std::string s = "{\"id\":" + jq(id) + ",\"rev\":" + std::to_string(rev) + ",\"title\":" + jq(title) + ",\"project_id\":" + jq(project_id) +
                     ",\"system_prompt\":" + jq(system_prompt) + ",\"messages\":" + messages_json + ",\"file_ids\":[";
     for (size_t i = 0; i < file_ids.size(); i++) {
         if (i) s.push_back(',');
@@ -505,6 +507,20 @@ static std::string serialize_conversation(const std::string& id, const std::stri
     s += "],\"settings\":" + settings_json + extra +
          strf(",\"created_at\":%lld,\"updated_at\":%lld}", (long long)created_at, (long long)updated_at);
     return s;
+}
+
+// The revision number of a conversation: 1 when it is made, one more at every save that changes more than its name, star or
+// project (0: a file of 1.2 or before, which has none). A save that says which revision it was made from ("rev") is refused
+// when the file has moved on, so two open pages cannot overwrite each other. Name, star and project never conflict: a
+// request with only these needs no number and leaves it as it is.
+static i64 conv_rev(const Json& j) {
+    const Json* r = j.find("rev");
+    return r && r->is_int() && r->as_i64() > 0 ? r->as_i64() : 0;
+}
+static bool only_labels(const Json& body) {
+    for (size_t i = 0; i < body.size(); i++)
+        if (body.key(i) != "title" && body.key(i) != "pinned" && body.key(i) != "project_id") return false;
+    return true;
 }
 
 // Pass-through fields of a conversation (branch tree and flags): nodes (array), active_leaf and session (string or
@@ -677,8 +693,7 @@ void WorkspaceStore::mark_conversation(const std::string& conv, const std::strin
     if (!all.empty()) extra += ",\"untrusted\":" + sources_text(all);
 }
 
-// file ids that a conversation or project object refers to (attachments of messages and nodes, file_ids)
-static void file_refs_of(const Json& j, std::vector<std::string>& out) {
+void WorkspaceStore::file_refs_of(const Json& j, std::vector<std::string>& out) {
     if (const Json* f = j.find("file_ids"); f && f->is_array())
         for (size_t i = 0; i < f->size(); i++)
             if (f->at(i).is_string()) out.push_back(f->at(i).as_string());
@@ -773,6 +788,11 @@ StoreResult WorkspaceStore::get_conversation(std::string_view id) {
 }
 
 StoreResult WorkspaceStore::create_conversation(const Json& body) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const i64 ts = now_ms();
+    return new_conversation(new_id("conv"), body, ts, ts);
+}
+StoreResult WorkspaceStore::new_conversation(const std::string& id, const Json& body, i64 created, i64 updated) {
     if (!body.is_object()) return err_res(400, "conversation body must be a JSON object");
     std::string title = body.string_or("title", "New chat");
     if (title.empty()) title = "New chat";
@@ -796,11 +816,8 @@ StoreResult WorkspaceStore::create_conversation(const Json& body) {
     }
     std::string extra;
     if (std::string e = conv_extras(body, nullptr, extra); !e.empty()) return err_res(400, e);
-    std::lock_guard<std::mutex> lk(mu_);
-    const std::string id = new_id("conv");
-    const i64 ts = now_ms();
     mark_conversation(id, pid, sys, body, nullptr, msgs_json, extra);
-    std::string raw = serialize_conversation(id, title, pid, sys, msgs_json, fids, set_json, extra, ts, ts);
+    std::string raw = serialize_conversation(id, title, pid, sys, msgs_json, fids, set_json, extra, 1, created, updated);
     if (raw.size() > kConvLimit) return err_res(413, "conversation exceeds 64 MB limit");
     if (!atomic_write(conv_path(id), raw.data(), raw.size()))
         return err_res(500, "failed to write conversation to disk");
@@ -815,6 +832,13 @@ StoreResult WorkspaceStore::update_conversation(std::string_view id, const Json&
     if (!read_all(conv_path(id), cur_raw)) return err_res(404, "conversation not found", "not_found");
     Json cur;
     if (!safe_parse_json(cur_raw, cur) || !cur.is_object()) return err_res(500, "corrupted conversation file");
+    const i64 rev = conv_rev(cur);
+    if (const Json* r = body.find("rev"); r && !r->is_null()) {
+        if (!r->is_int() || r->as_i64() < 0) return err_res(400, "'rev' must be a whole number from 0");
+        if (r->as_i64() != rev)
+            return err_res(409, strf("this conversation was changed elsewhere: the save was made from revision %lld, the file is at %lld", (long long)r->as_i64(), (long long)rev),
+                           "revision_conflict");
+    }
 
     std::string title = body.has("title") ? body.string_or("title", "") : cur.string_or("title", "New chat");
     if (title.empty()) title = "New chat";
@@ -851,7 +875,7 @@ StoreResult WorkspaceStore::update_conversation(std::string_view id, const Json&
     const i64 created_at = cur.i64_or("created_at", now_ms());
     const i64 updated_at = now_ms();
     mark_conversation(std::string(id), pid, sys, body, &cur, msgs_json, extra);
-    std::string raw = serialize_conversation(std::string(id), title, pid, sys, msgs_json, fids, set_json, extra, created_at, updated_at);
+    std::string raw = serialize_conversation(std::string(id), title, pid, sys, msgs_json, fids, set_json, extra, only_labels(body) ? rev : rev + 1, created_at, updated_at);
     if (raw.size() > kConvLimit) return err_res(413, "conversation exceeds 64 MB limit");
     if (!atomic_write(conv_path(id), raw.data(), raw.size()))
         return err_res(500, "failed to save conversation");
@@ -1031,7 +1055,11 @@ StoreResult WorkspaceStore::upload_file(const Json& body) {
     } else {
         return err_res(400, "file upload requires 'text' or 'data_base64'");
     }
-    if (bytes.size() > ((size_t)32 << 20))
+    std::lock_guard<std::mutex> lk(mu_);
+    return new_file(new_id("file"), name, mime, bytes);
+}
+StoreResult WorkspaceStore::new_file(const std::string& id, const std::string& name, const std::string& mime, const std::vector<u8>& bytes) {
+    if (bytes.size() > kFileLimit)
         return err_res(413, "file exceeds 32 MB upload limit");
 
     const bool is_img = is_safe_inline_image_mime(mime);
@@ -1041,8 +1069,6 @@ StoreResult WorkspaceStore::upload_file(const Json& body) {
                                      memchr(bytes.data(), 0, bytes.size()) == nullptr));
     const u64 h = vision::content_hash64(bytes.data(), bytes.size());
 
-    std::lock_guard<std::mutex> lk(mu_);
-    const std::string id = new_id("file");
     const i64 ts = now_ms();
     if (!atomic_write(file_bin_path(id), bytes.data(), bytes.size()))
         return err_res(500, "failed to store file contents");
@@ -1059,6 +1085,28 @@ StoreResult WorkspaceStore::upload_file(const Json& body) {
         return err_res(500, "failed to store file metadata");
     }
     return {201, "application/json", std::move(meta), ""};
+}
+
+// ---- objects of a backup, already checked (backup.cpp)
+static i64 past(i64 t) { const i64 now = now_ms(); return t > 0 && t < now ? t : now; }
+StoreResult WorkspaceStore::restore_project(const std::string& id, const Json& body, i64 created, i64 updated) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return new_project(id, body, past(created), past(updated));
+}
+StoreResult WorkspaceStore::restore_conversation(const std::string& id, const Json& body, i64 created, i64 updated) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return new_conversation(id, body, past(created), past(updated));
+}
+StoreResult WorkspaceStore::restore_file(const std::string& id, const Json& meta, const std::string& b64) {
+    std::vector<u8> bytes;
+    if (!vision::base64_decode(b64, bytes)) return err_res(400, "the contents of an attachment are damaged");
+    std::string mime = meta.string_or("mime_type", "");
+    if (mime.empty() || mime.size() > 200) mime = "application/octet-stream";
+    std::lock_guard<std::mutex> lk(mu_);
+    return new_file(id, sanitize_filename(meta.string_or("name", "attachment")), mime, bytes);
+}
+bool WorkspaceStore::id_in_use(const std::string& id) const {
+    return path_is_file(proj_path(id)) || path_is_file(conv_path(id)) || path_is_file(file_meta_path(id)) || path_is_file(file_bin_path(id));
 }
 
 StoreResult WorkspaceStore::delete_file(std::string_view id) {
@@ -1209,11 +1257,36 @@ StoreResult WorkspaceStore::delete_item(const std::string& kind, std::string_vie
 // ================================================================================================ Search
 namespace {
 
-std::string lower_ascii(std::string_view s) {
-    std::string r(s);
-    for (char& c : r)
-        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-    return r;
+// Text as the search compares it: lower case, Latin letters without their accents, "oe" for the ligature, plain
+// apostrophes and spaces. at: for each byte of the result, where its character starts in s; then s.size().
+// Ends when the result is longer than stop; returns the offset in s of the character that did it, or s.size().
+size_t fold(std::string_view s, std::string& o, std::vector<size_t>* at = nullptr, size_t stop = (size_t)-1) {
+    static const char k[] = "aaaaaa1ceeeeiiiidnooooo.ouuuuy.3aaaaaa1ceeeeiiiidnooooo.ouuuuy.y"      // U+00C0 to U+017F; . = kept as it is
+                            "aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii44jjkkkllllllllllnnnnnnnnnoooooo22rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs";
+    static_assert(sizeof k == 193, "one letter per code point");
+    const auto u = [&](size_t i) { return i < s.size() ? (unsigned char)s[i] : 0u; };
+    o.clear();
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned c = u(i), d = u(i + 1), e = u(i + 2);
+        size_t n = 1;
+        std::string_view r = s.substr(i, 1);
+        char low;
+        if (c >= 'A' && c <= 'Z') { low = (char)(c + 32); r = {&low, 1}; }
+        else if (c >= 0xC3 && c <= 0xC5 && (d & 0xC0) == 0x80) {
+            const char* q = &k[(c - 0xC3) * 64 + (d & 63)];
+            n = 2;
+            r = *q == '.' ? s.substr(i, 2) : *q == '1' ? "ae" : *q == '2' ? "oe" : *q == '3' ? "ss" : *q == '4' ? "ij" : std::string_view(q, 1);
+        } else if ((c == 0xCC && (d & 0xC0) == 0x80) || (c == 0xCD && d >= 0x80 && d < 0xB0)) { n = 2; r = ""; }      // combining accents
+        else if (c == 0xC2 && d == 0xA0) { n = 2; r = " "; }
+        else if (c == 0xE2 && d == 0x80 && (e == 0x98 || e == 0x99 || e == 0xAF)) { n = 3; r = e == 0xAF ? " " : "'"; }
+        o += r;
+        if (at) at->insert(at->end(), r.size(), i);
+        if (o.size() > stop) return i;
+        i += n;
+    }
+    if (at) at->push_back(s.size());
+    return s.size();
 }
 
 void html_escape_into(std::string& o, std::string_view s) {
@@ -1226,21 +1299,61 @@ void html_escape_into(std::string& o, std::string_view s) {
     }
 }
 
-// snippet around the match at byte offset pos (len bytes), HTML-escaped, the match in <mark>; cut on UTF-8 boundaries
-std::string make_snippet(std::string_view text, size_t pos, size_t len) {
-    size_t a = pos > 60 ? pos - 60 : 0, b = std::min(text.size(), pos + len + 80);
-    while (a > 0 && ((unsigned char)text[a] & 0xC0) == 0x80) a--;
-    while (b < text.size() && ((unsigned char)text[b] & 0xC0) == 0x80) b++;
-    std::string o;
-    if (a > 0) o += "...";
-    html_escape_into(o, text.substr(a, pos - a));
-    o += "<mark>";
-    html_escape_into(o, text.substr(pos, len));
-    o += "</mark>";
-    html_escape_into(o, text.substr(pos + len, b - pos - len));
-    if (b < text.size()) o += "...";
-    return api_utf8_sanitize(o);
-}
+// The words of a search. A text matches when it has them all, in any order.
+struct Words {
+    std::string all;                  // folded, one space between two words
+    std::vector<std::string> w;
+    explicit Words(const std::string& query) {
+        std::string f, x;
+        fold(query, f);
+        for (char c : f + " ") {
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { x += c; continue; }
+            if (!x.empty()) { all += (w.empty() ? "" : " ") + x; w.push_back(x); }
+            x.clear();
+        }
+    }
+    bool in(const std::string& folded) const {
+        return std::all_of(w.begin(), w.end(), [&](const std::string& x) { return folded.find(x) != std::string::npos; });
+    }
+    // "" = no match; else the text around the words as they were typed, or else around the longest one: HTML-escaped,
+    // the words in <mark>, cut on UTF-8 boundaries
+    std::string snippet(std::string_view text) const {
+        std::string f;
+        fold(text, f);
+        if (!in(f)) return "";
+        std::vector<std::string> mark{all};
+        size_t p = f.find(all);
+        if (p == std::string::npos) {
+            mark = w;
+            p = f.find(*std::max_element(w.begin(), w.end(), [](const std::string& a, const std::string& b) { return a.size() < b.size(); }));
+        }
+        const size_t pos = fold(text, f, nullptr, p);
+        size_t a = pos > 60 ? pos - 60 : 0, b = std::min(text.size(), pos + all.size() + 80);
+        while (a > 0 && ((unsigned char)text[a] & 0xC0) == 0x80) a--;
+        while (b < text.size() && ((unsigned char)text[b] & 0xC0) == 0x80) b++;
+        const std::string_view win = text.substr(a, b - a);
+        std::vector<size_t> at;
+        fold(win, f, &at);
+        std::vector<char> on(win.size() + 1, 0);
+        for (const std::string& x : mark)
+            for (size_t q = f.find(x); q != std::string::npos; q = f.find(x, q + x.size())) {
+                size_t e = q + x.size();
+                while (e < f.size() && at[e] == at[e - 1]) e++;       // the first half of a ligature: all of it
+                std::fill(on.begin() + (long long)at[q], on.begin() + (long long)at[e], 1);
+            }
+        std::string o = a > 0 ? "..." : "";
+        for (size_t i = 0; i < win.size();) {
+            size_t e = i;
+            while (e < win.size() && on[e] == on[i]) e++;
+            if (on[i]) o += "<mark>";
+            html_escape_into(o, win.substr(i, e - i));
+            if (on[i]) o += "</mark>";
+            i = e;
+        }
+        if (b < text.size()) o += "...";
+        return api_utf8_sanitize(o);
+    }
+};
 
 } // namespace
 
@@ -1249,20 +1362,23 @@ StoreResult WorkspaceStore::search(const std::string& query, int limit) {
     if (query.size() > 200) return err_res(400, "'q' is limited to 200 bytes");
     if (limit < 1) limit = 50;
     if (limit > 200) limit = 200;
-    const std::string q = lower_ascii(query);
+    const Words q(query);
+    if (q.w.empty()) return err_res(400, "'q' is required");
+    Words raw_q = q;                      // the words as they are written in a JSON file
+    for (std::string& x : raw_q.w) { x = jq(x); x = x.substr(1, x.size() - 2); }
     struct Hit { i64 updated; std::string json; };
     std::vector<Hit> hits;
     std::lock_guard<std::mutex> lk(mu_);
     for (const std::string& id : list_json_ids("conversations")) {
-        std::string raw;
+        std::string raw, low;
         if (!read_all(conv_path(id), raw)) continue;
-        if (lower_ascii(raw).find(q) == std::string::npos && raw.find(query) == std::string::npos) continue;   // cheap filter
+        fold(raw, low);
+        if (!raw_q.in(low)) continue;     // cheap filter
         Json j;
         if (!safe_parse_json(raw, j) || !j.is_object()) continue;
         const std::string title = j.string_or("title", "New chat");
         const i64 upd = j.i64_or("updated_at", 0);
-        std::string node, snippet;
-        if (size_t p = lower_ascii(title).find(q); p != std::string::npos) snippet = make_snippet(title, p, q.size());
+        std::string node, snippet = q.snippet(title);
         for (const char* list : {"messages", "nodes"}) {
             if (!snippet.empty() && !node.empty()) break;
             const Json* ms = j.find(list);
@@ -1271,10 +1387,9 @@ StoreResult WorkspaceStore::search(const std::string& query, int limit) {
                 const Json& m = ms->at(i);
                 if (!m.is_object()) continue;
                 for (const char* f : {"content", "reasoning"}) {
-                    const std::string t = m.string_or(f, "");
-                    size_t p = lower_ascii(t).find(q);
-                    if (p == std::string::npos) continue;
-                    if (snippet.empty()) snippet = make_snippet(t, p, q.size());
+                    const std::string sn = q.snippet(m.string_or(f, ""));
+                    if (sn.empty()) continue;
+                    if (snippet.empty()) snippet = sn;
                     if (node.empty()) node = m.string_or("id", "");
                     break;
                 }
@@ -1291,11 +1406,8 @@ StoreResult WorkspaceStore::search(const std::string& query, int limit) {
         if (!read_all(file_meta_path(id), meta_raw) || !safe_parse_json(meta_raw, meta) || !meta.is_object()) continue;
         if (!meta.bool_or("is_text", false)) continue;
         const std::string name = meta.string_or("name", id);
-        std::string text, snippet;
-        if (size_t p = lower_ascii(name).find(q); p != std::string::npos) snippet = make_snippet(name, p, q.size());
-        if (snippet.empty() && read_all(file_bin_path(id), text)) {
-            if (size_t p = lower_ascii(text).find(q); p != std::string::npos) snippet = make_snippet(text, p, q.size());
-        }
+        std::string text, snippet = q.snippet(name);
+        if (snippet.empty() && read_all(file_bin_path(id), text)) snippet = q.snippet(text);
         if (snippet.empty()) continue;
         const i64 upd = meta.i64_or("created_at", 0);
         hits.push_back({upd, "{\"kind\":\"file\",\"id\":" + jq(id) + ",\"node\":null,\"title\":" + jq(name) + ",\"snippet\":" + jq(snippet) +

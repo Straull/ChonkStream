@@ -105,11 +105,17 @@ size_t encoded_size(const u8* raw, Info* info = nullptr);
 // scale byte equal to 255 (nothing usable is written then). `drop_override` (tests only): units to treat as dead
 // instead of the measured mask (a negative control uses it to drop a live unit).
 // `min_width` (measurements only): store every scale unit at least this wide (8 = every unit raw).
+// With AVX-512 a vector form writes the same bytes; either of the last two arguments selects the scalar one.
 size_t encode(const u8* raw, u8* out, Info* info = nullptr, const u8* drop_override = nullptr, int min_width = 0);
 // compact -> RAW record. Live rows and columns and every scale byte of a live unit are restored exactly; a dead unit's
 // W1 row is restored as zero codes with scale byte 127 and its W2 column as +0 codes (the original signs of its zero
 // codes and its W1 row are not stored). dead (optional, [4096]) receives the dead mask.
 void expand(const u8* cx, u8* raw, u8* dead = nullptr);
+// compact -> CANONICAL (checkpoint) bytes [RAW_BYTES] in one pass: exactly the bytes that expand() followed by the raw
+// record's inverse conversion (ek::unconvert_expert) gives. `canonical` should be 64-byte aligned: the AVX-512 form then
+// writes it past the caches (streaming stores), so that a record made for a copy to the GPU leaves nothing in them. Without
+// AVX-512: the two steps, through a buffer of the thread. Thread-safe.
+void to_canonical(const u8* cx, u8* canonical);
 // Compares a compact record with the RAW record it claims to represent, byte for byte on everything the compact form
 // stores (the codes and scale bytes of every live W1 row, every live W2 column, the W2 scale bytes of every block that
 // has a live column), and checks on every unit it does NOT store the condition that makes dropping it exact: its raw

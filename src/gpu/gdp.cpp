@@ -26,6 +26,7 @@
 // source serves Nano and the tiny synthetic configuration; nothing is specialised to Nano.
 #include "gdp.h"
 #include <map>
+#include <mutex>
 #include <algorithm>
 
 namespace nc::gpu {
@@ -36,6 +37,14 @@ static const char* GDP_SRC = R"CUDA(
 #define CTOT (GH * NCH)                      /* all conv channels */
 #define QSTR (CTOT + GH * GDV)               /* row width of qkvg */
 #define DSTR (GH + GH * GR)                  /* row width of db */
+/* GPAIR (gdp_step_pair): rows of any stride, and a copy of the state as it is after the first token */
+#if GPAIR
+#define QROW ((size_t)qstr)
+#define DROW ((size_t)dstr)
+#else
+#define QROW ((size_t)QSTR)
+#define DROW ((size_t)DSTR)
+#endif
 #define NWARP (GT / 32)
 #define RPP  (GT / GTPR)                     /* rows of S handled per pass */
 #define NPASS ((GDV + RPP - 1) / RPP)
@@ -68,7 +77,11 @@ __device__ __forceinline__ float silu(float a) { return a / (1.0f + expf(-a)); }
 extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float* __restrict__ db, float* __restrict__ y,
                                     float* __restrict__ S, float* __restrict__ hist, const float* __restrict__ conv,
                                     const float* __restrict__ negA, const float* __restrict__ dtb,
-                                    const float* __restrict__ onorm, int B, float eps, const unsigned* run_if, AheadArg ah)
+                                    const float* __restrict__ onorm, int B, float eps, const unsigned* run_if, AheadArg ah
+#if GPAIR
+                                    , const int qstr, const int dstr, float* __restrict__ S0, float* __restrict__ hist0
+#endif
+                                    )
 {
     if (ahead_block(ah)) return;                                        // cuda.h "WEIGHT RUN-AHEAD"
     if (run_if && *(const volatile unsigned*)run_if != 1u) return;      // cuda.h "CONDITIONAL LAUNCHES"
@@ -97,8 +110,8 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
     for (int k = 0; k < NZ; k++) on[k] = (warp == 0 && lane + 32 * k < GDV) ? onorm[h * GDV + lane + 32 * k] : 0.0f;
 
     for (int b = 0; b < B; b++) {
-        const float* xin = qkvg + (size_t)b * QSTR;
-        const float* din = db + (size_t)b * DSTR;
+        const float* xin = qkvg + b * QROW;
+        const float* din = db + b * DROW;
 
         // ---- 1. conv + SiLU (taps 0..W-2 = history, oldest first; tap W-1 = current token), fp32 in tap order
         for (int lc = t; lc < NCH; lc += GT) {
@@ -110,7 +123,7 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
             float a = 0.0f;
             for (int tap = 0; tap < GW; tap++) {
                 const int fb = b - (GW - 1) + tap;            // frame index relative to the first token of this call
-                const float f = fb >= 0 ? qkvg[(size_t)fb * QSTR + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
+                const float f = fb >= 0 ? qkvg[fb * QROW + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
                 a = tap == 0 ? f * w[0] : a + f * w[tap];
             }
             sM[si] = silu(a);
@@ -220,6 +233,9 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
                         s[jj] = v;
 #else
                         Sh[(size_t)i * GDK + j] = v;
+#if GPAIR
+                        if (b == 0) S0[(size_t)h * GDV * GDK + (size_t)i * GDK + j] = v;
+#endif
 #endif
                     }
                 }
@@ -237,6 +253,25 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
             for (int k = 0; k < NZ; k++)
                 if (lane + 32 * k < GDV) yo[lane + 32 * k] = sZ[lane + 32 * k] * r * on[k];
         }
+#if GPAIR
+        if (b == 0) {                      // the state after the first token: columns of S, and the history it leaves
+#if SREG
+            for (int pass = 0; pass < NPASS; pass++)
+                for (int jj = 0; jj < GCPT; jj++) {
+                    const int i = pass * RPP + r0, j = c0 + GTPR * jj;
+                    if (i < GDV && INB(j)) S0[(size_t)h * GDV * GDK + (size_t)i * GDK + j] = sr[pass * GCPT + jj];
+                }
+#endif
+            for (int lc = t; lc < NCH; lc += GT) {
+                int c;
+                if (lc < GDK)                 c = h * GDK + lc;
+                else if (lc < GDK + GR * GDK) c = GH * GDK + h * GR * GDK + (lc - GDK);
+                else                          c = GH * GDK + GH * GR * GDK + h * GR * GDV + (lc - GDK - GR * GDK);
+                for (int j = 0; j < GW - 1; j++)
+                    hist0[(size_t)c * (GW - 1) + j] = j == GW - 2 ? qkvg[c] : hist[(size_t)c * (GW - 1) + j + 1];
+            }
+        }
+#endif
         // no barrier needed here: phase 1 of the next token writes sM/sGate only, sZ is rewritten after two barriers
     }
 
@@ -255,7 +290,7 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
         else                          c = GH * GDK + GH * GR * GDK + h * GR * GDV + (lc - GDK - GR * GDK);
         for (int j = 0; j < GW - 1; j++) {
             const int fb = B - (GW - 1) + j;
-            const float f = fb >= 0 ? qkvg[(size_t)fb * QSTR + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
+            const float f = fb >= 0 ? qkvg[fb * QROW + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
             hist[(size_t)c * (GW - 1) + j] = f;
         }
     }
@@ -264,7 +299,7 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
 
 struct GdpCore {
     GdpDims d;
-    Fn fn = nullptr;
+    Fn fn = nullptr, fn_pair = nullptr;      // fn_pair: compiled by the first gdp_step_pair
     int threads = 0;
     int tpr = 0, cpt = 0;                    // row split of gdp_step (prefill reuses it: same summation order)
     Fn pf_prep = nullptr, pf_scan = nullptr, pf_norm = nullptr, pf_hist = nullptr;   // compiled on first prefill
@@ -277,11 +312,12 @@ struct GdpCore {
 
 static int pow2ceil(int x) { int p = 1; while (p < x) p <<= 1; return p; }
 
-static Module* gdp_module(const GdpDims& d, int T, int tpr, int cpt) {
+static Module* gdp_module(const GdpDims& d, int T, int tpr, int cpt, bool pair = false) {
     static std::map<std::string, Module*> cache;
     std::vector<std::string> defs = {
         strf("GH=%d", d.heads), strf("GDK=%d", d.dk), strf("GDV=%d", d.dv), strf("GR=%d", d.r), strf("GW=%d", d.conv),
         strf("GT=%d", T), strf("GTPR=%d", tpr), strf("GCPT=%d", cpt)};
+    if (pair) defs.push_back("GPAIR=1");
     std::string key;
     for (auto& s : defs) key += s + ";";
     auto it = cache.find(key);
@@ -369,6 +405,20 @@ void gdp_step(GdpCore* g, dptr qkvg, dptr db, dptr y, int B) {
     const int extra = ahead_take(&ah, g->d.heads, g->threads);
     if (!extra) ah.first = g->d.heads;
     launch1(g->fn, (u32)(g->d.heads + extra), (u32)g->threads, qkvg, db, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps, ri, ah);
+}
+
+void gdp_step_pair(GdpCore* g, dptr qkvg, dptr db, dptr y, int qkvg_stride, int db_stride, dptr S0, dptr hist0) {
+    if (!qkvg || !db || !y || !S0 || !hist0) die("gdp_step_pair: null device pointer");
+    if (qkvg_stride < g->d.qkvg_cols() || db_stride < g->d.db_cols()) die("gdp_step_pair: strides %d / %d", qkvg_stride, db_stride);
+    if (!g->fn_pair) g->fn_pair = function(gdp_module(g->d, g->threads, g->tpr, g->cpt, true), "gdp_step");
+    f32 eps = g->d.norm_eps;
+    int B = 2;
+    dptr ri = run_if();
+    AheadArg ah;
+    const int extra = ahead_take(&ah, g->d.heads, g->threads);
+    if (!extra) ah.first = g->d.heads;
+    launch1(g->fn_pair, (u32)(g->d.heads + extra), (u32)g->threads, qkvg, db, y, g->S, g->hist, g->conv, g->negA, g->dtb, g->onorm, B, eps, ri, ah, qkvg_stride,
+            db_stride, S0, hist0);
 }
 
 void gdp_reset(GdpCore* g) {
@@ -860,6 +910,9 @@ void gdp_prefill_tune(int variant, int threads, int tokens_per_batch) {
 static const size_t PF_SMEM_MAX = 48 * 1024;   // dynamic shared memory without an opt-in attribute
 
 static void pf_compile(GdpCore* g) {
+    side_wait();
+    static std::mutex mu;                        // gdp_prefill_variant may run on another thread
+    std::lock_guard<std::mutex> lk(mu);
     if (g->pf_scan) return;
     const GdpDims& d = g->d;
     auto threads_for = [&](int cap) {

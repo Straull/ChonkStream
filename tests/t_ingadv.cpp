@@ -385,7 +385,7 @@ int main() {
             const int n = variant ? 60 : 100;
             std::vector<int> ids = rand_ids(n + K_CONT, V, 8800);
             const double GiB = 1073741824.0, keep = 1.5;
-            const int lv[4][3] = {{8, 24, 8}, {8, 16, 8}, {8, 12, 4}, {4, 8, 2}};
+            const int lv[4][3] = {{16, 48, 4}, {16, 32, 4}, {8, 12, 4}, {4, 8, 2}};
             // reference: a fresh engine, the default reader
             std::vector<u8> s_ref;
             std::vector<std::vector<f32>> c_ref, c_steps;
@@ -408,7 +408,7 @@ int main() {
                 t.eng->ingest(ids.data(), n, io, &st);
                 planned[l] = st.host_planned;
             }
-            {   // G1: graded asked for, but the reader is the caller's (8 x 16 x 8): refused like the fixed budget, never stepped down
+            {   // G1: graded asked for, but the reader is the caller's (16 x 32 x 4): refused like the fixed budget, never stepped down
                 Rig t(dir, nv, nr);
                 IngestOptions io;
                 io.io_graded = true;
@@ -465,7 +465,7 @@ int main() {
             }
             {   // G4: the reader reported, and SSD reads with every reader
                 std::string detail;
-                bool all = st_ref.io_level == 0 && st_ref.io_inflight == 8 && st_ref.io_buffers == 24 && st_ref.io_records == 8 && st_ref.rec_ssd > 0;
+                bool all = st_ref.io_level == 0 && st_ref.io_inflight == 16 && st_ref.io_buffers == 48 && st_ref.io_records == 4 && st_ref.rec_ssd > 0;
                 for (int l = 0; l < 4; l++) {
                     Rig t(dir, nv, nr);
                     IngestOptions io;
@@ -487,7 +487,7 @@ int main() {
                     io.host_keep_ram_gb = keep;
                     io.debug_ram_avail_gb = keep + ((double)planned[3] + 512.0) / GiB;
                     IngestStats st;
-                    const bool ok = t.eng->ingest(ids.data(), n, io, &st) == 0 && st.io_level == 0 && st.io_buffers == 24;
+                    const bool ok = t.eng->ingest(ids.data(), n, io, &st) == 0 && st.io_level == 0 && st.io_buffers == 48;
                     all = all && ok;
                     detail += strf(" control, fixed budget with the room of level 3: %s", ok ? "refused" : "RAN [FAILED]");
                 }

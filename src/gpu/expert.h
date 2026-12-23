@@ -74,8 +74,8 @@ void slab_free(ExpertSlab*);                               // waits for the queu
 // stays. The caller must make sure that nothing still refers to the released slots (src/tier: Tiers::shrink_vram).
 size_t slab_shrink(ExpertSlab*, int keep);
 // the slab grows back: appends chunks of slab_chunk_slots slots (the last one shorter if needed) until
-// the slab has n_slots slots, as long as at least min_free bytes of VRAM stay free after each allocation (mem_free() is
-// checked before every chunk). Existing slots keep their number, address and content; new slots are empty (never
+// the slab has n_slots slots, as long as at least min_free bytes of VRAM stay free after each allocation (vram_free(),
+// vram.h, is checked before every chunk). Existing slots keep their number, address and content; new slots are empty (never
 // uploaded). Chunks may have different sizes (a short chunk can sit in the middle after a grow): "chunk boundary" means
 // the first slot of an allocated chunk. No synchronisation (nothing queued can refer to the new slots). Returns the
 // slots added (0 when not even one chunk fits).
@@ -99,9 +99,33 @@ void slab_upload(ExpertSlab*, int slot, const u8* canonical_record);
 // unread (download) until an event recorded after the copy has completed. slab_upload_async marks the slot filled.
 void slab_upload_async(ExpertSlab*, int slot, const u8* pinned_canonical_record);
 void slab_download_async(ExpertSlab*, int slot, u8* pinned_dst);
+// The canonical record of a slot, synchronously (the slot itself may hold another order: slab_set_cols).
+void slab_download(ExpertSlab*, int slot, u8* dst);
+
+// W2 BY COLUMNS. A slab can be told to keep the second matrix of its records by columns, codes
+// [hidden][latent/2] | scales [hidden/32][latent] (the order gpu/pexp.h gives the slots of its bank), so that experts_run_y and
+// experts_run_y_pair read only the columns whose hidden activation is not zero. Same bits. Records still enter and leave in the
+// canonical order: an upload writes it into the slot, and two small kernels turn W2 in place, at the first use of the slot
+// (experts_run_y*) or before, in slab_turn: the slots written on the default stream and not turned yet, if there are at least
+// `least` (about 10 us each; returns their number).
+// slab_slot_cols: what the slot holds now, for whoever reads slab_slot_ptr. slab_download* turn it back on the way out.
+// Uses, slab_turn, downloads and slab_set_cols belong to the default stream; off turns every slot back. experts_run and
+// experts_run_listed die on such a slab. Takes four W2 of VRAM (6.4 MB for Nano). slab_can_cols: the dimensions allow it.
+void slab_set_cols(ExpertSlab*, bool on);
+bool slab_cols(const ExpertSlab*);
+bool slab_slot_cols(const ExpertSlab*, int slot);
+int  slab_turn(ExpertSlab*, int least = 1);
+bool slab_can_cols(int latent, int hidden, int top_k);
 
 // z[b][latent] = sum_{k < n[b]} weights[b*top_k + k] * W2 act(W1 r[b]) of slot slots[b*top_k + k]
 void experts_run(ExpertSlab*, dptr r, dptr z, int B, const int* n, const int* slots, const f32* weights, f32 clamp);
+
+// experts_run for one row whose pair list a KERNEL has written (a slab created with ExpertTune::pairs_by_value = 0): the
+// host does not know how many of the at most top_k pairs there are. slab_pairs gives where the list goes: device address and
+// layout {u64 record address[maxp]; f32 weight[maxp]; i32 start[EXPERT_MAX_B + 1] = {0, n, n, ..}; i32 total = n}.
+struct SlabPairs { dptr list = 0; int maxp = 0; };
+SlabPairs slab_pairs(const ExpertSlab*);
+void experts_run_listed(ExpertSlab*, dptr r, dptr z, f32 clamp);
 
 // Canonical per-expert outputs, B = 1: Y[rows[p]][latent] = W2_p act(W1_p r) for the record in slot
 // slots[p], UNWEIGHTED, p < n, in the canonical arithmetic of src/cpu/canon.h — bit-identical to the CPU's
@@ -117,12 +141,35 @@ struct ExpertYTune {
     int w2pre = 0;             // phase 1 prefetches the pairs' W2 into the L2
 };
 extern ExpertYTune experty_tune;
+// The same for two inputs at once (two consecutive tokens): pair p applies the record in slots[p] to input inputs[p] (0 or 1,
+// at r + inputs[p] * r_stride floats) and writes Y[rows[p]]. A record named for both inputs is read and decoded once. The
+// bits of experts_run_y. 0 <= n <= 2 * top_k. Two launches.
+void experts_run_y_pair(ExpertSlab*, dptr r, int r_stride, dptr Y, int n, const int* slots, const int* inputs, const int* rows, f32 clamp);
+
+// EXPERTS QUEUED BEFORE THEIR LIST IS KNOWN (one input; a slab with W2 by columns). experts_early_queue queues, on the current
+// stream, a gate and the two kernels of experts_run_y, which take their list from memory: the caller can then submit them
+// together with kernels of another stream that run at the same time. The gate polls a host-mapped word until the host has
+// released its ticket, at most limit_us of GPU time (1 .. 100000); then it hands the list over, or an empty one.
+//   experts_early_release: once per ticket, in ticket order, with the list of experts_run_y (n = 0: nothing is computed; at
+//     most top_k). Every slot must be slab_ready (a caller computes the others with experts_run_y).
+//   experts_early_outcome: 1 the kernels got the released list, 0 the gate gave up before (nothing is computed: queue the
+//     experts again), -1 not known yet. Of the last 7 tickets.
+// r_stride > 0: two inputs, as experts_run_y_pair (r_stride floats apart); the list then comes with inputs and holds at most 2 top_k.
+// Same bits as experts_run_y. ORDER IS THE CALLER'S BUSINESS (events): the kernels read r and the slots, write Y and use the
+// slab's scratch, like experts_run_y; whatever writes a slot must be ordered against them both ways.
+u32  experts_early_queue(ExpertSlab*, dptr r, dptr Y, f32 clamp, u32 limit_us, int r_stride = 0);
+void experts_early_release(ExpertSlab*, u32 ticket, int n, const int* slots, const int* rows, const int* inputs = nullptr);
+int  experts_early_outcome(const ExpertSlab*, u32 ticket);
+void experts_early_prepare(ExpertSlab*, bool pair = false);                   // compiles the kernels now rather than at the first use
+bool slab_ready(const ExpertSlab*, int slot);              // the slot holds a record with W2 by columns
+struct EarlyTune { int rows = 128; };                      // output rows per thread block of the second kernel: 64 or 128 (time only)
+extern EarlyTune early_tune;
 
 int    slab_slots(const ExpertSlab*);                      // current number of slots (reduced by slab_shrink)
 int    slab_top_k(const ExpertSlab*);
 size_t slab_record_bytes(const ExpertSlab*);
 bool   slab_filled(const ExpertSlab*, int slot);
-dptr   slab_slot_ptr(const ExpertSlab*, int slot);         // device address of the record (16-byte aligned)
+dptr   slab_slot_ptr(const ExpertSlab*, int slot);         // device address of the record (16-byte aligned; W2 by columns if slab_slot_cols)
 const ExpertTune& slab_tune(const ExpertSlab*);            // the geometry actually used (auto values resolved)
 
 } // namespace nc::gpu

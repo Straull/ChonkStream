@@ -145,7 +145,15 @@ bool route(const HttpCall& c, HttpReply& r) {
         total += b.size();
         const std::string h = sha(b);
         if (b.compare(0, 3, "\xEF\xBB\xBF") == 0) b.erase(0, 3);
-        o += ",\"sha256\":\"" + h + "\",\"size\":" + std::to_string(size) + ",\"text\":" + tj::quoted(tj::utf8_sanitize(b)) + "}";
+        o += ",\"sha256\":\"" + h + "\",\"size\":" + std::to_string(size) + ",\"text\":";
+        const std::string clean = tj::utf8_sanitize(b);
+        o += tj::quoted(clean);
+        if (clean != b) {              // an older text file: the page finds out which table its letters use
+            std::string l;
+            for (unsigned char c : b) if (c < 0x80) l += (char)c; else { l += (char)(0xC0 | c >> 6); l += (char)(0x80 | (c & 0x3F)); }
+            o += ",\"bytes\":" + tj::quoted(l);
+        }
+        o += "}";
     }
     r.body = "{\"files\":[" + o + "]}";
     return true;

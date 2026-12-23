@@ -19,12 +19,14 @@ What it does:
                                When the browser goes away (Stop button, tab closed) the connection to the engine
                                is closed at once, which cancels the generation. Bodies are passed on byte for byte:
                                extra fields of the engine (e.g. the "engine" statistics) reach the page as sent.
-It listens on 127.0.0.1 only, refuses requests whose Host header is not local or that come from a page of another origin
-(as the engine does), adds no CORS header, and never writes a file. --quit-on-stdin: stops on "quit" or the end of standard input (used by start.ps1).
+It listens on 127.0.0.1 only, refuses requests whose Host header is not local, that come from a page of another origin, or that a
+proxy or a tunnel passed on for another computer (as the engine does), adds no CORS header, and never writes a file. It is not a way
+to open the engine to other computers: that is --allow-remote of the engine itself, with a key (docs/SECURITY-MODEL.md). --quit-on-stdin: stops on "quit" or the end of standard input (used by start.ps1).
 """
 import argparse
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 import queue
@@ -113,11 +115,31 @@ def foreign_origin(headers):
     return any(s.lower() not in ("same-origin", "none") for s in headers.get_all("Sec-Fetch-Site") or [])
 
 
-def engine_token(port):
-    """The token of the /api/ routes, new at each start of the engine: it is in the page the engine itself serves."""
+def passed_on(headers):
+    """True when a header says that a proxy passed the request on for an address that is not of this computer (as remote.cpp of the
+    engine, which would only see this relay)."""
+    names = ("X-Forwarded-For", "X-Real-IP", "X-Client-IP", "X-Original-Forwarded-For", "True-Client-IP", "CF-Connecting-IP", "CF-Connecting-IPv6", "Fly-Client-IP", "X-Cluster-Client-IP")
+    said = [a for n in names for v in headers.get_all(n) or [] for a in v.split(",")]
+    said += [p.strip()[4:] for v in headers.get_all("Forwarded") or [] for p in re.split("[,;]", v) if p.strip().lower().startswith("for=")]
+    for a in said:
+        a = a.strip(' \t"')
+        a = a[1:].split("]")[0] if a.startswith("[") else a.split(":")[0] if a.count(":") == 1 else a
+        try:
+            ip = ipaddress.ip_address(a)
+            here = (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+        except ValueError:
+            here = a.lower() in ("", "localhost")
+        if not here:
+            return True
+    return False
+
+
+def engine_token(port, key):
+    """The token of the /api/ routes, new at each start of the engine: it is in the page the engine itself serves. key: the
+    Authorization header of the browser; an engine that was started with --allow-remote gives no token without it."""
     try:
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-        c.request("GET", "/")
+        c.request("GET", "/", headers={"Authorization": key} if key else {})
         m = re.search(rb'<meta name="nc-token" content="([0-9a-f]+)">', c.getresponse().read(8 << 20))
         c.close()
         return m.group(1) if m else b""
@@ -170,6 +192,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _handle(self):
         if not host_is_local(self.headers.get("Host")):
             return self._error(403, "the Host header must name this machine (localhost)", None, "permission_error")
+        if passed_on(self.headers):
+            return self._error(403, "a proxy or a tunnel passed this request on for another computer, and this relay is for this computer only "
+                                    "(docs/SECURITY-MODEL.md)", "not_open", "permission_error")
         path = self.path.split("?", 1)[0]
         is_page = path in ("/", "/index.html") and self.command in ("GET", "HEAD")
         if foreign_origin(self.headers) and not (is_page and not self.headers.get("Origin") and
@@ -182,7 +207,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except OSError as e:
                 return self._error(500, "cannot read the chat page %s: %s" % (self.opts.page, e.strerror), "no_page")
             nonce = os.urandom(16).hex()
-            page = page.replace(b"__NC_NONCE__", nonce.encode()).replace(b"__NC_TOKEN__", engine_token(self.opts.engine_port))
+            page = page.replace(b"__NC_NONCE__", nonce.encode()).replace(b"__NC_TOKEN__", engine_token(self.opts.engine_port, self.headers.get("Authorization")))
             return self._send(200, "text/html; charset=utf-8", page,
                               [("Content-Security-Policy", CSP % (nonce, nonce)), ("X-Content-Type-Options", "nosniff"),
                                ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")])

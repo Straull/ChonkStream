@@ -16,6 +16,7 @@
 #include <set>
 #include <thread>
 
+#include "../agent/workcopy.h"
 #include "../load/json.h"
 #include "../server/hooks.h"
 #include "../server/privacy.h"
@@ -113,11 +114,19 @@ struct Job {
     std::vector<Call> calls;
     std::vector<Served> serve;
     std::vector<std::string> notes;
+    Value agent;                                        // agent mode (../agent/flow.inc): its own state; null for other jobs
     // not stored
-    std::string want, blocked;                          // want: "pause" | "cancel", from a route
+    std::shared_ptr<nc::agent::Work> work;              // agent mode: the copy
+    std::string want, blocked;                          // want: "pause" | "cancel" | "stop" (agent mode), from a route
     bool busy = false;                                  // the thread works on it
     int p_prompt = 0, p_fed = 0, p_generated = 0;
 };
+
+// agent mode, in ../agent/flow.inc
+Value agent_brief(const Job& j);
+void agent_before_step(Job& j), agent_tool(Job& j), agent_open(Job& j), agent_orphans(), agent_sweep();
+void agent_answer(Job& j, const LocalAnswer& a);
+bool agent_error(Job& j, const LocalAnswer& a);
 
 std::mutex g_mu;                                        // jobs, replay state
 std::condition_variable g_cv;
@@ -196,6 +205,7 @@ Value job_value(const Job& j, bool full, bool file) {
         o.set("progress", std::move(p));
         o.set("question", j.state == "waiting" && !j.calls.empty() ? j.calls[0].question : Value::null());
     }
+    if (j.agent.is_obj()) o.set("agent", file ? j.agent : agent_brief(j));
     if (!full) return o;
     o.set("params", j.params);
     o.set("seed", Value::integer(j.seed));
@@ -274,6 +284,7 @@ bool job_read(const Value& v, Job& j) {
     if (const Value* a = v.get("allow"))
         for (auto& g : a->a) j.grants.push_back({g.str_or("tool", ""), g.str_or("path", ""), g.bool_or("overwrite", false), g.str_or("host", "")});
     j.notes = to_strings(v.get("notes"));
+    if (const Value* a = v.get("agent"); a && a->is_obj()) j.agent = *a;
     if (const Value* m = v.get("messages")) j.messages = m->a;
     if (const Value* s = v.get("seeds")) for (auto& x : s->a) j.seeds.push_back(x.i);
     j.tools_json = v.str_or("tools_json", "");
@@ -346,6 +357,7 @@ void pause_ms(int ms) {
 
 // ---- one tool call of a job. The lock is free while the tool runs.
 void step_tool(Job& j) {
+    if (j.agent.is_obj()) return agent_tool(j);
     tools::JobCall jc;
     std::string id, name, args, body;
     {
@@ -419,10 +431,11 @@ bool step_model(Job& j) {
     {
         std::lock_guard<std::mutex> g(g_mu);
         if (j.run.empty()) {
-            j.run = recorder().new_run(j.parent.empty() ? "job" : "fork", j.title, j.id, j.parent, j.parent_step);
+            j.run = recorder().new_run(j.agent.is_obj() ? "agent" : j.parent.empty() ? "job" : "fork", j.title, j.id, j.parent, j.parent_step);
             recorder().pin(j.run, true);
             save(j);
         }
+        if (j.agent.is_obj()) agent_before_step(j);
         const long long seed = j.steps < (int)j.seeds.size() ? j.seeds[(size_t)j.steps] : j.seed + j.steps;
         q.body = body_of(j.messages, j.params, j.tools_json, ",\"seed\":" + std::to_string(seed));
         q.run = j.run;
@@ -487,7 +500,9 @@ bool step_model(Job& j) {
         const bool saved = a.usage.trace && a.usage.trace->saved;
         if (!saved && a.finish == "tool_calls" && a.usage.trace) note(j, "the state after step " + std::to_string(j.steps) + " was not saved: " + a.usage.trace->note);
         j.snapshot = saved ? next : "";
-        if (a.finish == "tool_calls" && !a.calls.empty()) {
+        const bool calls = a.finish == "tool_calls" && !a.calls.empty();
+        if (j.agent.is_obj() && !calls) agent_answer(j, a);
+        else if (calls) {
             for (const StepCall& c : a.calls) { Call x; x.id = c.id; x.name = c.name; x.arguments = c.arguments; j.calls.push_back(std::move(x)); }
             save(j);
         } else set_state(j, "done", a.finish == "length" ? "the answer reached max_tokens" : "");
@@ -500,7 +515,8 @@ bool step_model(Job& j) {
             drop_state_file(j.snapshot);
             j.snapshot.clear();
             save(j);
-        } else if (a.code != "device_lost") set_state(j, "failed", a.message);
+        } else if (j.agent.is_obj() && agent_error(j, a)) return true;
+        else if (a.code != "device_lost") set_state(j, "failed", a.message);
         return true;
     }
     if (hooks::device_lost().load()) return false;      // counted as an attempt: three in a row pause the job
@@ -586,6 +602,7 @@ void do_replay() {
 void work() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     while (!g_stop) {
+        agent_sweep();
         bool replay, any = false;
         {
             std::lock_guard<std::mutex> g(g_mu);
@@ -603,6 +620,7 @@ void work() {
                 const std::string want = std::move(x->want);
                 x->want.clear();
                 if (want == "cancel" && !finished(*x)) set_state(*x, "cancelled");
+                if (want == "stop" && !finished(*x)) set_state(*x, "stopped", "by you");
                 if (want == "pause" && (x->state == "queued" || x->state == "running")) set_state(*x, "paused", "by you");
                 if (x->state == "queued" || x->state == "running") v.push_back(x);
             }
@@ -646,6 +664,7 @@ void work() {
 } // namespace nc::runs
 
 #include "routes.inc"
+#include "../agent/flow.inc"
 
 namespace nc::runs {
 
@@ -685,6 +704,7 @@ void open(const std::string& data_dir, bool record, double record_gb) {
             continue;
         }
         if (!finished(*j)) { remember_texts(*j); recorder().pin(j->run, true); }
+        if (j->agent.is_obj()) agent_open(*j);
         if (!j->snapshot.empty()) keep.insert(j->snapshot);
         g_jobs[j->id] = std::move(j);
     }
@@ -692,6 +712,7 @@ void open(const std::string& data_dir, bool record, double record_gb) {
         const size_t e = n.find(".ncsess");
         if (e != std::string::npos && !keep.count(n.substr(0, e + 7))) DeleteFileW(widen_path(g_dir + "\\state\\" + n).c_str());
     }
+    agent_orphans();
     add_keepers();
     g_open = true;
 }

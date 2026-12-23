@@ -33,9 +33,9 @@ code 0. [docs/CORRECTNESS.md](docs/CORRECTNESS.md#test-programs) has the full ta
 
 | Needs | Tests | Run by CI |
 |---|---|---|
-| Nothing but the toolchain (CPU only) | `t_tok`, `t_npzw` (+ `tests\t_npzw.py`), `t_server`, `t_vision`, `t_workspace`, `t_load --no-real`, `t_placement`, `t_avx2`, `t_compact --no-real`, `t_cpucheck`, `xf_expfile2 selftest`, `python ref\ncref.py --selftest`, `tests\test_relay.py` against `tests\mock_engine.py` | yes |
-| Nothing but the toolchain, on your own PC | `t_context`, `t_ops_config`, `t_ops_power`, `t_ops_game`, `t_caps_tools`, `t_caps_mcp`, `t_caps_retrieval`, `t_sec`, `t_egress`, `t_runs` (all in `build.ps1 check`), `t_sandbox <scratch folder>`, `python tests\test_page_untrusted.py`, the tests of `python\` | only those of `python\` |
-| An NVIDIA GPU, no model | `t_base`, `t_stream`, `t_attnb`, `t_attn`, `t_gdp`, `t_gemm`, `t_ffn1`, `t_head2`, `t_engine` (tiny synthetic checkpoints against the numpy reference), `t_session`, `t_belladv`, `t_earlyadv` | no: run them yourself |
+| Nothing but the toolchain (CPU only) | `t_tok`, `t_npzw` (+ `tests\t_npzw.py`), `t_server`, `t_remote`, `t_vision`, `t_workspace`, `t_load --no-real`, `t_placement`, `t_avx2`, `t_compact --no-real`, `t_cpucheck`, `xf_expfile2 selftest`, `python ref\ncref.py --selftest`, `tests\test_relay.py` against `tests\mock_engine.py`, `python tests\test_page_untrusted.py` (needs Edge or Chrome), `python tests\test_install.py`, the tests of `python\` | yes |
+| Nothing but the toolchain, on your own PC | `t_context`, `t_ops_config`, `t_ops_power`, `t_ops_game`, `t_caps_tools`, `t_caps_mcp`, `t_caps_retrieval`, `t_sec`, `t_egress`, `t_runs`, `t_topics`, `t_agent` (all in `build.ps1 check`), `t_sandbox <scratch folder>`, `python tests\test_page_chats.py`, `python tests\test_page_office.py`, `python tests\test_page_maths.py`, `python tests\test_page_lock.py`, `python tests\test_page_details.py`, `python tests\test_page_agent.py` | no |
+| An NVIDIA GPU, no model | `t_base`, `t_stream`, `t_attnb`, `t_attn`, `t_gdp`, `t_gemm`, `t_ffn1`, `t_head2`, `t_mix11`, `t_graph`, `t_vram`, `t_pair`, `t_mtpd`, `t_engine` (tiny synthetic checkpoints against the numpy reference), `t_session`, `t_belladv`, `t_earlyadv` | no: run them yourself |
 | The real model and / or the expert files | `t_load` (all parts), `t_canon`, `t_tier`, `t_expfile`, `t_cxadv`, ... | no: run them yourself |
 | Generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest`, `t_mtp`, `t_kvadv`, ... | no |
 
@@ -82,7 +82,7 @@ reference `ref\ncref.py`. Use the **Divergence report** issue form and include:
 - the exact command line (all options, the seed) and the prompt file, or the token ids;
 - the version: the name of the release zip, or the commit of your own build (`git rev-parse HEAD`) and its `NC_MARCH`;
 - the first position where the token ids differ, and the two id sequences;
-- the output of `doctor.ps1 -Quick` (processor, GPU, driver, RAM).
+- the report of `tools\bugreport.ps1 -Zip` (build, processor, GPU, driver, RAM, last status lines; it sends nothing).
 
 ## Pull requests
 

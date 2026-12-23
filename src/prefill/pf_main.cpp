@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
     po.bank_sets = a.integer("bank-sets", 0);
     po.io_buffers = a.integer("io-buffers", 0);
     po.io_run_records = a.integer("io-run-records", 0);
-    po.spec_frac = a.num("spec-frac", 0.85);
+    po.spec_frac = a.num("spec-frac", 0.6);
     po.spec_tokens = a.integer("spec-tokens", 8192);
     po.spec_min_tokens = a.integer("spec-min-tokens", 1024);
     po.balance_segments = a.on("balance", true);

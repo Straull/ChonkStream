@@ -43,7 +43,7 @@
 
 #include "common/winpath.h"
 
-#define NC_SANDBOX_VERSION "1.2.1-sandbox.1"
+#define NC_SANDBOX_VERSION "1.3.0-sandbox.1"
 
 // ------------------------------------------------------------------------------------------------ small helpers
 static std::string w2u(const std::wstring& w) {
@@ -354,6 +354,38 @@ static void walk_tree(const std::wstring& dir, size_t& entries, std::vector<std:
         FindClose(f);
     }
 }
+// The size of a tree in bytes; no reparse point is followed.
+static uint64_t tree_bytes(const std::wstring& dir, bool exact) {
+    uint64_t n = 0;
+    if (dir.empty()) return 0;
+    std::vector<std::wstring> stack{dir};
+    while (!stack.empty()) {
+        std::wstring d = stack.back(); stack.pop_back();
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileExW((d + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (f == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..") || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) stack.push_back(d + L"\\" + fd.cFileName);
+            else {
+                uint64_t z = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                if (exact) {                             // the directory entry of a file that is open for writing lags behind
+                    HANDLE h = CreateFileW((d + L"\\" + fd.cFileName).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                    LARGE_INTEGER a;
+                    if (h != INVALID_HANDLE_VALUE) { if (GetFileSizeEx(h, &a)) z = std::max(z, (uint64_t)a.QuadPart); CloseHandle(h); }
+                }
+                n += z;
+            }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    return n;
+}
+static uint64_t free_bytes(const std::wstring& dir) {
+    ULARGE_INTEGER f{};
+    return GetDiskFreeSpaceExW(dir.c_str(), &f, nullptr, nullptr) ? f.QuadPart : 0;
+}
 // Deletes a tree without ever following a reparse point (a link is removed, never its target).
 static void delete_tree(const std::wstring& dir) {
     WIN32_FIND_DATAW fd;
@@ -620,6 +652,9 @@ struct Opts {
     bool stdin_fwd = false, keep_scratch = false, log_args = false;
     bool stream = false;                                     // the command uses this program's own standard handles
                                                              // (a long-lived server); the result goes to stderr
+    bool scratch_ready = false;                              // the scratch folder exists already (the engine filled it)
+    std::wstring cwd;                                        // a folder of the scratch folder: current directory of the command
+    uint64_t disk_mb = 0;                                    // limit on what the call may add to the disk (0 = none)
     int test_hold_ms = 0;                                    // tests only: sleep after the grants (crash simulation)
 };
 static void usage() {
@@ -649,6 +684,10 @@ static void usage() {
         "                         before the command starts; the command itself reads end of file\n"
         "    --empty-dir NAME     an empty folder NAME ([A-Za-z0-9_-]{1,40}) in the scratch folder (repeat), made before the\n"
         "                         command starts, with the same access as the scratch folder and deleted with it\n"
+        "    --scratch-ready      the folder DIR\\<call id> of --scratch-base exists already, with files for the command: it is\n"
+        "                         used as the scratch folder (a plain folder, not a link) and deleted or kept like a new one\n"
+        "    --cwd NAME           the current directory of the command is the folder NAME ([A-Za-z0-9_-]{1,40}) of the scratch folder\n"
+        "    --disk-mb N          the call is ended when its scratch folder and its profile folder have grown by more than N MB\n"
         "    --stdin              forward this program's standard input to the command (else it reads end of file)\n"
         "    --stream             the command gets this program's own stdin, stdout and stderr (a long-lived server\n"
         "                         speaking on its pipes, such as an MCP server); no output cap; the JSON result is\n"
@@ -872,18 +911,19 @@ static bool create_child(const Opts& o, bool lowbox, PSID call_sid, HANDLE job, 
     std::wstring cmd = quote_arg(o.exe);
     for (auto& a : o.args) cmd += L" " + quote_arg(a);
     std::wstring envb = build_env(o, scratch, lowbox);
+    const std::wstring cwd = o.cwd.empty() ? scratch : scratch + L"\\" + o.cwd;
     PROCESS_INFORMATION pi{};
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
     BOOL r;
     if (lowbox) {
-        r = CreateProcessW(o.exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, (LPVOID)envb.data(), scratch.c_str(),
+        r = CreateProcessW(o.exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, (LPVOID)envb.data(), cwd.c_str(),
                            &si.StartupInfo, &pi);
     } else {
         std::string tw;
         HANDLE tok = make_fallback_token(call_sid, tw);
         if (!tok) { why = "fallback_token:" + tw; DeleteProcThreadAttributeList(attrs); if (inet) LocalFree(inet); return false; }
         r = CreateProcessAsUserW(tok, o.exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, (LPVOID)envb.data(),
-                                 scratch.c_str(), &si.StartupInfo, &pi);
+                                 cwd.c_str(), &si.StartupInfo, &pi);
         CloseHandle(tok);
     }
     DWORD e = GetLastError();
@@ -998,7 +1038,9 @@ static int run_call(Opts& o, Result& R) {
             R.refused_reason = "profile_lockdown_failed"; delete_profile(ac_name); DeleteFileW(J.file.c_str()); free_sid(); R.scratch.clear(); return 2;
         }
     }
-    if (!CreateDirectoryW(R.scratch.c_str(), nullptr)) {
+    const DWORD sat = o.scratch_ready ? GetFileAttributesW(R.scratch.c_str()) : INVALID_FILE_ATTRIBUTES;
+    const bool there = sat != INVALID_FILE_ATTRIBUTES && (sat & FILE_ATTRIBUTE_DIRECTORY) && !(sat & FILE_ATTRIBUTE_REPARSE_POINT);
+    if (o.scratch_ready ? !there : !CreateDirectoryW(R.scratch.c_str(), nullptr)) {
         R.refused_reason = "scratch_exists_or_failed"; if (profile_made) delete_profile(ac_name);
         DeleteFileW(J.file.c_str()); free_sid(); R.scratch.clear(); return 2;
     }
@@ -1156,10 +1198,25 @@ static int run_call(Opts& o, Result& R) {
     // 6. wait: main process exit, job limits, wall time
     ULONGLONG deadline = GetTickCount64() + o.wall_s * 1000ull;
     bool main_done = false;
+    // --disk-mb: the sizes are read once per second; exactly (each file is opened) every 5 s, and at once when the free space of
+    // the drive falls
+    const std::wstring pfdir = o.disk_mb && lowbox ? profile_folder(ac_name) : L"";
+    const uint64_t disk_max = o.disk_mb << 20, size0 = disk_max ? tree_bytes(R.scratch, false) + tree_bytes(pfdir, false) : 0;
+    uint64_t free0 = disk_max ? free_bytes(R.scratch) : 0;
+    ULONGLONG disk_next = GetTickCount64() + 1000, exact_next = disk_next + 4000;
     auto hit = [&](const char* s) { for (auto& x : R.limits_hit) if (x == s) return; R.limits_hit.push_back(s); };
     while (!main_done) {
         ULONGLONG now = GetTickCount64();
         if (now >= deadline) { hit("wall_time"); R.exit_reason = "wall_time"; TerminateJobObject(job, 0xC0000102); break; }
+        if (disk_max) {
+            const uint64_t fr = free_bytes(R.scratch);
+            const bool exact = now >= exact_next || fr + disk_max / 4 < free0;
+            if (exact || now >= disk_next) {
+                if (exact) { free0 = fr; exact_next = now + 5000; }
+                if (tree_bytes(R.scratch, exact) + tree_bytes(pfdir, exact) > size0 + disk_max) { hit("disk"); R.exit_reason = "disk"; TerminateJobObject(job, 0xC000007F); break; }
+                disk_next = GetTickCount64() + 1000;
+            }
+        }
         DWORD msg = 0; ULONG_PTR key = 0; LPOVERLAPPED ov = nullptr;
         DWORD wait = (DWORD)std::min<ULONGLONG>(deadline - now, 100);
         if (GetQueuedCompletionStatus(port, &msg, &key, &ov, wait)) {
@@ -1265,7 +1322,7 @@ static std::string result_json(const Opts& o, const Result& R, bool for_log) {
     s += "],\"reparse_points_in_grants\":[";
     for (size_t i = 0; i < R.reparse.size(); i++) s += (i ? "," : "") + jw(R.reparse[i]);
     s += "],\"limits\":{\"mem_mb\":" + std::to_string(o.mem_mb) + ",\"cpu_s\":" + std::to_string(o.cpu_s) +
-         ",\"wall_s\":" + std::to_string(o.wall_s) + ",\"procs\":" + std::to_string(o.procs) + ",\"out_max\":" + std::to_string(o.out_max) + "}";
+         ",\"wall_s\":" + std::to_string(o.wall_s) + ",\"procs\":" + std::to_string(o.procs) + ",\"out_max\":" + std::to_string(o.out_max) + ",\"disk_mb\":" + std::to_string(o.disk_mb) + "}";
     s += ",\"limits_hit\":[";
     for (size_t i = 0; i < R.limits_hit.size(); i++) s += (i ? "," : "") + json_str(R.limits_hit[i]);
     s += "]";
@@ -1404,6 +1461,9 @@ static int wmain_impl(int argc, wchar_t** argv) {
         else if (a == L"--stream") o.stream = true;
         else if (a == L"--keep-scratch") o.keep_scratch = true;
         else if (a == L"--log-args") o.log_args = true;
+        else if (a == L"--scratch-ready") o.scratch_ready = true;
+        else if (a == L"--cwd") { o.cwd = need(L"--cwd"); if (!valid_id(o.cwd)) { fputs("nc-sandbox: bad --cwd\n", stderr); return 1; } }
+        else if (a == L"--disk-mb") { if (!parse_u64(need(L"--disk-mb"), o.disk_mb, 1, 1 << 20)) { fputs("nc-sandbox: bad --disk-mb\n", stderr); return 1; } }
         else if (a == L"--test-hold-ms") { uint64_t v; if (!parse_u64(need(L"--test-hold-ms"), v, 0, 600000)) return 1; o.test_hold_ms = (int)v; }
         else { fprintf(stderr, "nc-sandbox: unknown option %ls (nc-sandbox help)\n", a.c_str()); return 1; }
     }

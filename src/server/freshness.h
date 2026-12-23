@@ -10,6 +10,7 @@
 //   POST /api/context/check   {"folder","sub","files":[{"path","sha256","size"}]} -> {"checked":n,"files":[{"path",
 //                             "state":"changed"|"missing"|"unreadable","sha256","size"}]}: only those that differ
 //   POST /api/context/read    {"folder","sub","paths":[..]} -> {"files":[{"path","text","sha256","size"} | {"path","error"}]}
+//                             and "bytes" (one character per byte) when the file is not valid UTF-8: the page decodes it
 //
 // Only folders the user listed in the tool settings, with the confinement of the folder tools (fstools.h), and only while the
 // tools are on. These routes serve the page (they need its token); the model cannot call them. Nothing is remembered.

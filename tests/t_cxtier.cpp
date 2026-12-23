@@ -202,7 +202,7 @@ static void check_bytes(Tiers& T, gpu::ExpertSlab* slab, SeqOut& o, int max_each
             nr++;
         } else if (t == Tiers::VRAM && slab && (max_each == 0 || nv < max_each)) {
             G->read_canonical(g, can.data());
-            gpu::download(dev.data(), gpu::slab_slot_ptr(slab, T.slot_of(g)), G->rec);
+            gpu::slab_download(slab, T.slot_of(g), dev.data());
             if (memcmp(dev.data(), can.data(), G->rec) != 0) {
                 bool expanded = false;
                 if (T.compact_arena()) {
@@ -226,6 +226,7 @@ static SeqOut run_seq(TierOptions o, const SeqCfg& sc) {
     gpu::ExpertSlab* slab = nullptr;
     const int CH = std::max(1, sc.nslots / 4);
     if (sc.nslots > 0) slab = gpu::slab_create_dims(c.latent, c.exp_hidden, c.top_k, sc.nslots, nullptr, CH);
+    if (slab) gpu::slab_set_cols(slab, gpu::slab_can_cols(c.latent, c.exp_hidden, c.top_k));
     o.ram_bytes = sc.arena_bytes;
     o.vram_slots = slab ? sc.nslots : 0;
     o.n_moe = n_ord;
@@ -385,6 +386,7 @@ static void part_seq() {
     for (int split : {4, 16}) {
         TierOptions o = opts(true, true);
         o.miss_split = split;
+        o.miss_split_all = split > 1;
         const SeqOut S = run_seq(o, sc);
         report(strf("CX-2: compact arena, lone misses read in %d pieces: rows bit-identical", split).c_str(),
                same_rows(S, g_base) && bytes_ok(S) && S.st.split_reads > 0, brief(S));
@@ -494,6 +496,7 @@ static void part_fail() {
         o.debug_xf2_fail_mode = f.mode;
         o.expfile2_verify = f.verify;
         o.miss_split = f.split;
+        o.miss_split_all = f.split > 1;
         const SeqOut F = run_seq(o, sc);
         report(strf("CX-9: %s: rows bit-identical, compact file dropped, records encoded", f.what).c_str(),
                same_rows(F, g_base) && F.bad_ref == 0 && F.ram_bad == 0 && F.vram_bad == 0 && F.tables && F.compact && F.st.xf2_fallbacks == 1 &&
@@ -671,6 +674,7 @@ static void part_perf() {
         o.verbose = false;
         o.ram_bytes = (size_t)64 * 3342336ull;
         o.miss_split = v.split;
+        o.miss_split_all = v.split > 1;
         T.emplace_back(new Tiers(G->ck, nullptr, *G->cpu, o));
     }
     std::vector<int> gs, gr;

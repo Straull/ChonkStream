@@ -595,6 +595,64 @@ void read_embedding(const Checkpoint& ck, int token, f32* dst) {
     for (int k = 0; k < c.dim; k++) dst[k] = bf16_to_f32(row[(size_t)k]);
 }
 
+void EmbeddingRows::need(const Checkpoint& ck, const int* ids, int n) {
+    const ModelConfig& c = ck.cfg;
+    if (n > MAX_ROWS) die("EmbeddingRows: %d ids at once (at most %d)", n, MAX_ROWS);
+    if (at_.empty()) { dim_ = c.dim; at_.assign((size_t)c.vocab, -1); }
+    std::vector<int> add;
+    auto missing = [&] {
+        add.clear();
+        for (int i = 0; i < n; i++) {
+            if (ids[i] < 0 || ids[i] >= c.vocab) die("EmbeddingRows: token id %d out of range (vocabulary %d)", ids[i], c.vocab);
+            if (at_[(size_t)ids[i]] < 0) { at_[(size_t)ids[i]] = 0; add.push_back(ids[i]); }      // (0: listed; the index follows)
+        }
+        std::sort(add.begin(), add.end());
+    };
+    missing();
+    if (add.empty()) return;
+    if (held_.size() + add.size() > (size_t)MAX_ROWS) {
+        std::fill(at_.begin(), at_.end(), -1);
+        held_.clear();
+        missing();
+    }
+    const int i0 = (int)held_.size();
+    for (int e : add) { at_[(size_t)e] = (int)held_.size(); held_.push_back(e); }
+    while (mem_.size() * BLOCK < held_.size()) mem_.emplace_back((size_t)BLOCK * (size_t)dim_);
+    // requests: ids at most GAP apart are read together (a request costs more than the few rows between them)
+    constexpr int GAP = 6, SPAN = 64;
+    struct Run { int first, last, i; };               // add[i ..] : the ids of the run
+    std::vector<Run> runs;
+    for (size_t i = 0; i < add.size(); i++) {
+        if (!runs.empty() && add[i] - runs.back().last <= GAP && add[i] - runs.back().first < SPAN) runs.back().last = add[i];
+        else runs.push_back({add[i], add[i], (int)i});
+    }
+    reads_ += runs.size();
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        std::vector<u16> tmp;
+        for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < runs.size();) {
+            const Run& r = runs[k];
+            const int rows = r.last - r.first + 1;
+            if (rows == 1) { read_embedding_rows(ck, r.first, 1, mem(i0 + r.i)); continue; }
+            tmp.resize((size_t)rows * (size_t)dim_);
+            read_embedding_rows(ck, r.first, rows, tmp.data());
+            for (size_t i = (size_t)r.i; i < add.size() && add[i] <= r.last; i++)
+                memcpy(mem(i0 + (int)i), tmp.data() + (size_t)(add[i] - r.first) * (size_t)dim_, (size_t)dim_ * 2);
+        }
+    };
+    const int nt = (int)std::min<size_t>(12, (runs.size() + 7) / 8);       // the threads only wait for the disk
+    std::vector<std::thread> th;
+    for (int t = 1; t < nt; t++) th.emplace_back(work);
+    work();
+    for (auto& t : th) t.join();
+}
+
+const u16* EmbeddingRows::row(int id) const {
+    const int i = id >= 0 && id < (int)at_.size() ? at_[(size_t)id] : -1;
+    if (i < 0) die("EmbeddingRows: the row of token %d is not held", id);
+    return mem_[(size_t)(i / BLOCK)].data() + (size_t)(i % BLOCK) * (size_t)dim_;
+}
+
 // ------------------------------------------------------------------------------------------------ name audit
 namespace {
 

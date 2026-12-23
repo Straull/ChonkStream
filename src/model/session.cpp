@@ -621,7 +621,8 @@ static bool stream_pieces(HANDLE f, bool unbuf, const Hdr& h, const Plan& plan, 
             case 0: memcpy((u8*)m->tokens.data() + q.off, b, (size_t)q.bytes); break;
             case 1: memcpy(m->extra.data() + q.off, b, (size_t)q.bytes); break;
             case 2: gdp_range(gdp[(size_t)q.core], q.off, q.bytes, (u8*)b, true); break;
-            case 3: { void* p[3]; att_ptrs(h, q.rows, (u8*)b, p); gpu::attn_import(att[(size_t)q.core], q.row0, q.rows, p); break; }
+            case 3: if (q.core >= (int)att.size()) break;             // SessionLoadOpts::skip_att
+                    { void* p[3]; att_ptrs(h, q.rows, (u8*)b, p); gpu::attn_import(att[(size_t)q.core], q.row0, q.rows, p); break; }
             }
         }
         pipe.release();
@@ -650,14 +651,16 @@ bool session_load(const std::string& path, u64 identity, const std::vector<gpu::
     if (!fill_shape(mine, gdp, att, h.piece_bytes, &why)) return bad("the model has " + why);
     const bool same_gdp = mine.n_gdp == h.n_gdp && (h.n_gdp == 0 || (mine.g_heads == h.g_heads && mine.g_dk == h.g_dk &&
                           mine.g_dv == h.g_dv && mine.g_r == h.g_r && mine.g_conv == h.g_conv && mine.g_floats == h.g_floats));
-    const bool same_att = mine.n_att == h.n_att && (h.n_att == 0 || (mine.a_dim == h.a_dim && mine.a_heads == h.a_heads &&
+    if (opts.skip_att < 0 || opts.skip_att > h.n_att) return bad(strf("skip_att = %d with %d attention caches in the file", opts.skip_att, h.n_att));
+    const i32 n_att = h.n_att - opts.skip_att;
+    const bool same_att = mine.n_att == n_att && (n_att == 0 || (mine.a_dim == h.a_dim && mine.a_heads == h.a_heads &&
                           mine.a_hd == h.a_hd && mine.a_ih == h.a_ih && mine.a_id == h.a_id && mine.a_topk == h.a_topk &&
                           mine.a_narr == h.a_narr && mine.a_stride[0] == h.a_stride[0] && mine.a_stride[1] == h.a_stride[1] &&
                           mine.a_stride[2] == h.a_stride[2]));
-    if (h.n_att > 0 && mine.n_att == h.n_att && mine.a_fp8 != h.a_fp8)          // the common mistake: its own message
+    if (n_att > 0 && mine.n_att == n_att && mine.a_fp8 != h.a_fp8)          // the common mistake: its own message
         return bad(strf("the session has %s attention caches, the model %s (start it with the same KV cache mode)",
                         h.a_fp8 ? "FP8" : "fp32", mine.a_fp8 ? "FP8" : "fp32"));
-    if (h.n_att > 0 && mine.n_att == h.n_att && mine.a_fp8q != h.a_fp8q)
+    if (n_att > 0 && mine.n_att == n_att && mine.a_fp8q != h.a_fp8q)
         return bad(strf("the session was computed %s the FP8 indexer query, the model runs %s it", h.a_fp8q ? "with" : "without",
                         mine.a_fp8q ? "with" : "without"));
     if (!same_gdp || !same_att) return bad("the session holds " + describe(h) + "; the model has " + describe(mine));

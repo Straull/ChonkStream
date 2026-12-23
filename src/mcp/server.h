@@ -13,6 +13,7 @@
 // link is resolved (GetFinalPathNameByHandle), so a link inside an allowed folder cannot lead outside it. When
 // nc serve is not running or still loading, the tool result is an error that says so (with the /health state).
 #pragma once
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -23,13 +24,16 @@ struct NcMcpOptions {
     std::string url = "http://127.0.0.1:8080";
     std::string api_key;
     std::vector<std::string> allow_dirs;     // as given; resolved when a file is opened
+    int progress_ms = 10000;                 // between two notifications/progress of a tool call
 };
 
 // Options from the command line (kv as hooks::CommandFn receives them) and NC_API_KEY.
 NcMcpOptions ncmcp_options(const std::map<std::string, std::string>& kv);
 // Handles one incoming line (a JSON-RPC message or a batch). Returns the reply line, or "" when no reply is due
-// (notifications). Thread-safe.
-std::string ncmcp_handle(const NcMcpOptions& o, const std::string& line);
+// (notifications). Thread-safe. notify (optional) gets the lines to send while a tool runs: when the client gave a
+// progressToken, a notifications/progress every progress_ms with the seconds elapsed (the total is not known). It is
+// called on another thread, never after ncmcp_handle returned.
+std::string ncmcp_handle(const NcMcpOptions& o, const std::string& line, const std::function<void(const std::string&)>& notify = {});
 // The command: reads stdin until EOF. Returns the exit code.
 int ncmcp_main(const std::map<std::string, std::string>& kv);
 

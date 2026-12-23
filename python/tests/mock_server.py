@@ -126,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             delta({}, fin, recipe={"seed": 1}, **summary)
             ev.append(dict(base, choices=[], usage=usage))
-        out = b': progress {"phase":"ingest","done":3,"total":3,"elapsed_ms":1}\n\n' + b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in ev)
+        out = b': keep-alive\n\n: progress {"phase":"ingest","done":3,"total":3,"elapsed_ms":1}\n\n' + b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in ev)
         out += b"data: [DONE]\n\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")

@@ -429,7 +429,7 @@ int command(const std::map<std::string, std::string>& kv) {
     size_t w = 0;
     for (const auto& [k, e] : eff) w = std::max(w, k.size());
     for (const auto& [k, e] : eff) {
-        const std::string v = st.opts.flags.count(k) ? std::string("true") : e.value;
+        const std::string v = st.opts.flags.count(k) ? std::string("true") : k == "api-key" ? std::string("(set; not shown)") : e.value;
         printf("  %-*s = %s   (%s)\n", (int)w, k.c_str(), v.c_str(), e.source.c_str());
     }
     if (eff.empty()) printf("  (none: every option has its built-in default)\n");

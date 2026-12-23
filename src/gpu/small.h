@@ -62,6 +62,12 @@ struct Bell {
 void moe_sum_rmsnorm_gated(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps, const Bell& bell,
                            u32 want, dptr spin);
 
+// Two rows (two consecutive tokens) in one launch: row b is moe_sum_rmsnorm of yg / yc rows [b * k, b * k + k), gpu_mask[b] and
+// w[b * k ..], written to y + b * n, bit for bit. bell != nullptr: behind ONE gate for both rows, as
+// moe_sum_rmsnorm_gated (which describes want, spin and the outcome words); nullptr: no gate. 1 <= k <= 32.
+void moe_sum_rmsnorm_pair(dptr yg, dptr yc, const u32* gpu_mask, const f32* w, int k, dptr gain, dptr y, int n, f32 eps, const Bell* bell = nullptr,
+                          u32 want = 0, dptr spin = 0);
+
 // Start of a token. Replaces   streams_init(S, e, B, H) ; residual(S, B, H, 0, 0, 0, 0, reads, n_reads, eps)
 // by one launch: S[b][s][c] = e[b][c] for s = 0..2, then the n_reads (0..4) reads of linear.h's residual() taken from
 // those streams. e must not overlap S; outputs must not overlap S, e, gains or each other.
@@ -87,6 +93,10 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq);
 // Writes seq to the host-mapped flag after everything queued before it on the stream (a 1-thread kernel with
 // __threadfence_system()): a host-pollable completion marker that needs no driver call to observe.
 void signal_host(dptr flag_dev, u32 seq);
+
+// dst[0, n) = src[0, n) (floats), by a kernel: also from or to host-mapped memory (cuda.h alloc_mapped), in stream order and
+// without the hand-over to the copy engine of an upload_async.
+void copy_floats(dptr src, dptr dst, int n);
 
 // n empty kernels (measurement only: what one more launch costs at a given place of the stream)
 void nop_kernels(int n);

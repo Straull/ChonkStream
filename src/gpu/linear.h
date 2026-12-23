@@ -223,7 +223,7 @@ void run_ahead_mat(const Mat& W, size_t max_bytes = ~(size_t)0);
 void linear_set_pack12(bool on);         // process-wide switch read by mat_upload; default OFF (initial value ON when
 bool linear_pack12();                    // the environment variable NC_PACK12 is "1": validation of unchanged binaries)
 const long long kP12MinWeights = 1 << 20;   // default packing threshold in weights (rows * cols)
-bool   mat_is_p12(const Mat&);           // packed (or a row-prefix view of a packed matrix)
+bool   mat_is_p12(const Mat&);           // packed (or a row-prefix view of a packed matrix); also true for the 11-bit rows of mix11.h
 size_t mat_vram_bytes(const Mat&);       // device bytes owned by a matrix returned by mat_upload (whole matrix, also for a view)
 size_t p12_row_bytes(int cols);
 struct P12Stats { long long mats = 0, fallbacks = 0, weights = 0, exceptions = 0; double pack_s = 0, verify_s = 0, wall_s = 0; };

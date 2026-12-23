@@ -7,6 +7,7 @@
 #   .\start.ps1 -Port 8090               another port (default 8080)
 #   .\start.ps1 -RamGB 12                RAM given to the experts (default: the engine's own: free RAM minus 3 GB)
 #   .\start.ps1 -EngineArgs '--vram-reserve-mb 256'   other engine options, added as given (split at spaces)
+#   .\start.ps1 -EngineArgs '--allow-remote --host 0.0.0.0'   open to other computers, with a key (docs\SECURITY-MODEL.md first)
 #   .\start.ps1 -Profile daily           the engine reads its options from the profile [profile.daily] of nc.toml
 #   .\start.ps1 -PrintOnly               print the commands it would run, run nothing
 #   .\start.ps1 -SelfTest                start, send one short request and a cancelled one, stop: checks the install
@@ -318,7 +319,13 @@ if ($Profile) {
 }
 # -EngineArgs: further engine options in one string, split at spaces (a value with a space cannot be passed this way)
 if ($EngineArgs.Trim()) { $common += @($EngineArgs.Trim() -split '\s+') }
-$serveArgs = @('serve') + $common + @('--host', '127.0.0.1', '--port', [string]$enginePort, '--quit-on-stdin')
+# Open to other computers only when -EngineArgs says so (--allow-remote --host 0.0.0.0). The engine then refuses to start without a
+# good key. This window and the browser of this PC keep using 127.0.0.1, so no other address than 0.0.0.0 can be given here.
+$openHost = '127.0.0.1'
+if ($EngineArgs -match '(^|\s)--host\s+(\S+)') { $openHost = $Matches[2] }
+if ($openHost -notin @('127.0.0.1', '0.0.0.0')) { Stop-WithHint "--host $openHost cannot be used with start.ps1: it needs the engine on 127.0.0.1 too." 'Give --host 0.0.0.0, or start nc.exe serve yourself.' }
+if ($EngineArgs -match '(^|\s)--allow-remote(\s|$)' -and $mode -eq 'relay') { Stop-WithHint 'The chat page relay is for this computer only.' 'To open the engine to other computers, use an engine that serves the page itself (.\start.ps1 -Rebuild).' }
+$serveArgs = @('serve') + $common + @('--host', $openHost, '--port', [string]$enginePort, '--quit-on-stdin')
 if ($mode -eq 'engine-page') { $serveArgs += @('--page', $PageFile) }
 $runArgs = @('run') + $common
 
@@ -443,6 +450,7 @@ function Get-FailureHint([string[]]$lines, [int]$code) {
     if ($t -match 'nvcuda\.dll not found') { return 'No NVIDIA driver found: install the current driver from nvidia.com.' }
     if ($t -match 'CUDA error|NVRTC compile failed|nvrtc') { return 'The GPU driver refused the engine''s kernels: update the NVIDIA driver, then restart the PC if it persists.' }
     if ($t -match 'checkpoint:|safetensors|params\.json|tekken') { return "The model files are incomplete or not the expected ones: run .\doctor.ps1 ($Install, step 2)." }
+    if ($t -match 'It does not start like that|That needs --allow-remote and a key') { return "The engine does not open to other computers without a good key. In this window:  `$env:NC_API_KEY = & '$engine' newkey ; `$env:NC_API_KEY   (it shows the key), then the same command again. See docs\SECURITY-MODEL.md." }
     if ($t -match 'cannot listen|bind|address already in use|10048') { return 'The port is taken: start with another one, for example  .\start.ps1 -Port 8090' }
     if ($t -match 'scale byte|Tiers:|tier:') { return "The engine stopped in its expert manager: see logs\engine.log and the troubleshooting table of $Install." }
     return "See logs\engine.log and the troubleshooting table of $Install."

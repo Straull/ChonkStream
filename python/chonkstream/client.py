@@ -21,11 +21,13 @@ _PART = 8 << 20                          # recordings are downloaded in parts of
 
 class ChonkStreamError(Exception):
     """An error answer of the server. ``status`` is the HTTP status (0: no usable answer), ``code`` and ``param`` are those
-    of the server's error object (or None)."""
+    of the server's error object (or None). ``messages`` is the conversation so far when :meth:`Client.run_tools` failed,
+    otherwise None."""
 
     def __init__(self, message: str, status: int = 0, code: Optional[str] = None, param: Optional[str] = None):
         super().__init__(message)
         self.status, self.code, self.param = status, code, param
+        self.messages: Optional[list] = None
 
     def __str__(self) -> str:
         s = super().__str__()
@@ -389,11 +391,30 @@ class Client:
         Returns ``(answer, messages)``; append to ``messages`` to go on. The arguments are checked against the function's
         signature. ``approve(call)`` is asked before each call; when it returns False the model is told that the user refused.
 
+        When it fails (the server's error, no final answer after ``max_rounds``, an exception of a tool), the exception has the
+        conversation so far in ``messages``: every call in it has a result, so it can be given to ``run_tools`` again. The
+        results of tools that already ran are not lost. The list given as ``messages`` is never changed.
+
         **The functions run in this process with your rights, and the model decides when.** Text that a tool brings in (a web
         page, a file from someone else) can influence the later calls. Give only functions whose worst use you accept, or ask
         the user in ``approve``."""
         table = {f.__name__: (f, tool_schema(f)) for f in tools}
         msgs = [{"role": "user", "content": messages}] if isinstance(messages, str) else list(messages)
+        start = len(msgs)
+        try:
+            return self._tool_rounds(msgs, table, approve, max_rounds, max_result_chars, options)
+        except BaseException as e:                       # also Ctrl+C
+            new = msgs[start:]
+            answered = {m["tool_call_id"] for m in new if m["role"] == "tool"}
+            msgs += [{"role": "tool", "tool_call_id": c["id"], "content": "Error: the call was interrupted"}
+                     for m in new for c in m.get("tool_calls", ()) if c["id"] not in answered]
+            try:
+                e.messages = msgs
+            except AttributeError:                       # an exception class with __slots__
+                pass
+            raise
+
+    def _tool_rounds(self, msgs: list, table: dict, approve: Optional[Callable], max_rounds: int, max_result_chars: int, options: dict) -> tuple:
         for _ in range(max_rounds):
             a = self.chat(msgs, tools=[s for _f, s in table.values()], **options)
             msgs.append(a.message)

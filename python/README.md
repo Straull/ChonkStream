@@ -47,6 +47,17 @@ The functions run in your program with your rights, and the model decides when. 
 somebody else) can influence the calls after it. Give only functions whose worst use you accept, or ask in `approve`.
 `client.chat(..., tools=[add])` returns the calls in `answer.tool_calls` and runs nothing.
 
+When `run_tools` fails (an error of the server, too many rounds, an exception of your function), the conversation so far is
+in the exception, so that nothing has to be run twice:
+
+```python
+try:
+    answer, messages = client.run_tools(question, [add])
+except Exception as e:
+    messages = e.messages            # give it to run_tools again to go on
+    print(e)
+```
+
 ## Snapshots
 
 Snapshots and recording files need the token that the server writes to its data folder:

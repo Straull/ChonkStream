@@ -12,6 +12,8 @@ test programs exist, and what has been verified and what has not. The mechanisms
 - [Test programs](#test-programs)
 - [The fidelity benchmark](#the-fidelity-benchmark)
 - [What has been verified, and what has not](#what-has-been-verified-and-what-has-not)
+- [What 1.3.0 tested only lightly](#what-130-tested-only-lightly)
+- [What the agent mode was tried on](#what-the-agent-mode-was-tried-on)
 - [What 1.2.0 tested only lightly](#what-120-tested-only-lightly)
 - [The bound of the draft head's certified pass](#the-bound-of-the-draft-heads-certified-pass)
 - [The bound of the ingestion's integer pre-filter](#the-bound-of-the-ingestions-integer-pre-filter)
@@ -31,6 +33,15 @@ vendor's implementation.
   zero and stores the scale bytes as palettes; it is verified record by record against the first file, by bytes where
   no unit is dropped and by the outputs of the canonical arithmetic otherwise
   ([why that is exact](HOW-IT-WORKS.md#compact-expert-records)).
+- **What 1.3.0 changes.** Nothing in the tokens of a text request with the default options, and nothing with
+  `--mtp-spec on` either. The graphs, the experts beside the mixer, the columns of the second matrix, the table of the
+  first block and the mixers at 11.4 bits run the same operations in the same order on the same values; the VRAM floor
+  and the new placement rules decide where an expert is; the changes to the ingestion pass keep its results bit for
+  bit; the speculative head only chooses what is computed next to the current token ([why, one by
+  one](HOW-IT-WORKS.md#fewer-bytes-per-token)). Checked on the real model against the hashes of the four 500-token
+  reference conversations below, with the speculative head off and on, and against the answers of the earlier versions
+  after 4K and 16K tokens (off and on), 64K and 1,045,097 tokens (off). The program that was measured was checked again on the
+  four conversations (off and on), after 4K, 16K, 64K and 1,045,097 tokens (off), and in the 100 runs of the benchmark series.
 - **What 1.2.0 changes.** Nothing in the tokens of a text request with the default options. The draft head hands out
   only tokens drawn from the certified candidates; the weights read ahead write nothing that is used; the new
   placement rules decide where an expert is, not what it gives; the changes to the ingestion pass keep its results bit
@@ -130,6 +141,8 @@ the tokens of the uninterrupted run.
 
 Limits:
 
+- during development `--mtp-spec on` also repeated an answer of 2,000 tokens, and a session saved with the option and continued without
+  it, and the reverse;
 - verified on conversations of a few hundred tokens, on a chain of sessions up to 2,109 tokens, and by the benchmark
   suite on prompts up to 16,394 tokens (22 groups of repeated runs, identical;
   [PERFORMANCE.md](PERFORMANCE.md#determinism-and-sessions)); not on the longest contexts;
@@ -162,11 +175,20 @@ table.
 |---|---|
 | Need nothing but the toolchain (run by `build.ps1 check`) | `t_tok` (tokenizer and chat template), `t_npzw` (then `tests\t_npzw.py` reads its files with numpy), `t_server` (HTTP server and API against a mock generator), `t_load --no-real`, `t_avx2` (the AVX2 fallback kernels against the scalar reference and the AVX-512 kernels, bit for bit, including the start / join of the CPU experts; CPU only), `t_compact --no-real` (compact records on synthetic records: encoder, expander, validator, scalar evaluator and kernel against the full record and the canonical arithmetic, with negative controls; CPU only; without AVX-512 the kernel checks are skipped with a message), and on the GPU `t_base`, `t_stream`, `t_attnb`, `t_attn`, `t_gdp`, `t_gemm`, `t_ffn1` (the single-launch feed-forward layer against the two-launch one, bit for bit, synthetic shapes), `t_head2` (the two-pass output head against the full pass and the full-row candidate rule, synthetic), `t_engine` (the whole engine on tiny synthetic checkpoints against the numpy reference; uses the toolchain's Python) |
 | The same, new in 1.2.0 (also run by `build.ps1 check`; no GPU) | `t_vision` (image decoding and layout), `t_workspace` (the stores of the chat page), `t_context` (forget, retention, changed files, books; its canary test requires a forgotten word to be nowhere in the data folder), `t_ops_config`, `t_ops_power`, `t_ops_game` (configuration file, GPU status and simulated sleep and GPU loss, game-mode rules), `t_caps_tools`, `t_caps_mcp`, `t_caps_retrieval` (tools, MCP client and server, search indexes), `t_sec` (attacks that must fail, [SECURITY-MODEL.md](SECURITY-MODEL.md#checked-by-tests)), `t_egress` (the network exit against local servers), `t_runs` (recorded runs and jobs) |
-| Need nothing either (not in `check`) | `t_placement` (thread placement under 11 process affinity masks; CPU only), `t_cpucheck` (the start-up processor check runs before any other code: run it plain, with `$env:NC_CPUCHECK_TEST = 'report'`, and with `'lack:avx2'`, which must print one `fatal:` line and exit 1; `'lack:avx512vbmi'` does the same in a build made with `NC_MARCH = 'znver5'` and changes nothing in the default build), and on the GPU `t_session`, `t_belladv` (the doorbell: the gate kernel alone, other block layouts, late and never-released gates, against the doorbell off bit for bit; tiny checkpoints it writes itself, needs `NC_PY`), `t_earlyadv` (the early start of the CPU experts and the start / join protocol, same kind of references), `t_ffn1adv` and `t_h2adv` without arguments (synthetic parts); `t_sandbox <scratch folder> [--no-public]` (the sandbox; it creates and removes sandbox identities on the machine, and needs `nc-sandbox.exe` and `sb-probe.exe`), `python tests\test_page_untrusted.py` (the chat page in a headless browser against hostile text), `python -m unittest discover -s tests` in `python\`; `t_attn --lc huge` and `t_attnb --refhuge` (contexts of 524,288 and 1,048,576 positions against the token path and a CPU reference); `t_canon`, `t_cpuexp`, `t_gexpert`, `t_pexp` with `--no-real` |
+| New in 1.3.0 (also run by `build.ps1 check`; no GPU) | `t_remote` (the lock for other computers, with the list of all routes), `t_agent` (the agent mode with a scripted model; about 3 minutes), `t_topics` (the library of routings) |
+| New in 1.3.0, on the GPU (also run by `build.ps1 check`) | `t_graph` (launches replayed as CUDA graphs against the same launches one by one), `t_mix11` (the 11.4-bit mixer matrices against the 12-bit ones, with injected faults; `--real <model folder>` for every one), `t_vram` (which figure of free VRAM the slab follows, with a made-up card), `t_pair` (steps of two tokens against single steps, with every second token wrong; needs `NC_PY`), `t_mtpd` (the speculative head against its reference, then the whole loop with right, wrong and mixed guesses; needs `NC_PY`) |
+| New in 1.3.0, not in `check` | `t_ckptio` (unbuffered reads of the model files against cached ones; `--real DIR`), `t_cxcanon` with `--real FILE`, `--encode FILE` (the conversion between compact and full records, for every record), `python tests\test_install.py` (the installer against a server that cuts the connection), and the page tests `test_page_office.py`, `test_page_maths.py`, `test_page_lock.py`, `test_page_details.py`, `test_page_agent.py` |
+| Need nothing either (not in `check`) | `t_placement` (thread placement under 11 process affinity masks; CPU only), `t_cpucheck` (the start-up processor check runs before any other code: run it plain, with `$env:NC_CPUCHECK_TEST = 'report'`, and with `'lack:avx2'`, which must print one `fatal:` line and exit 1; `'lack:avx512vbmi'` does the same in a build made with `NC_MARCH = 'znver5'` and changes nothing in the default build), and on the GPU `t_session`, `t_belladv` (the doorbell: the gate kernel alone, other block layouts, late and never-released gates, against the doorbell off bit for bit; tiny checkpoints it writes itself, needs `NC_PY`), `t_earlyadv` (the early start of the CPU experts and the start / join protocol, same kind of references), `t_ffn1adv` and `t_h2adv` without arguments (synthetic parts); `t_sandbox <scratch folder> [--no-public]` (the sandbox; it creates and removes sandbox identities on the machine, and needs `nc-sandbox.exe` and `sb-probe.exe`), `python tests\test_page_untrusted.py` (the chat page in a headless browser against hostile text), `python tests\test_page_chats.py` (the chat page against the stand-in server: answers in the background, the waiting message, two tabs, an engine that stops, backup), `python -m unittest discover -s tests` in `python\`; `t_attn --lc huge` and `t_attnb --refhuge` (contexts of 524,288 and 1,048,576 positions against the token path and a CPU reference); `t_canon`, `t_cpuexp`, `t_gexpert`, `t_pexp` with `--no-real` |
 | Use the real model (`NC_CKPT`) | `t_load` (all parts), `t_canon` (canonical expert arithmetic: CPU = GPU = scalar reference), `t_cpuexp`, `t_gexpert --no-bench`, `t_pexp`, `t_linear --no-bench`, `t_tier --no-perf` (tier manager), `t_ffn1 --real <model folder>` and `t_ffn1adv --real <model folder>` (every dense feed-forward layer and shared expert of the checkpoint), `t_head2 --real <model folder> <dump.npz>` and `t_h2adv --real <model folder>` (the checkpoint's output head); `t_fp8val` is a tool for the FP8 attention cache, checked with `tools\fp8val.py` |
 | Need the real model and the expert files | `t_expfile [FILE]`, `t_xfadv <scratch folder> [--xf FILE]`, `t_compact` (also real records of the first file), `t_cxadv` (compact records as the RAM arena uses them, each record between inaccessible pages; CPU only), `t_cxtier <scratch folder>` (the tier manager with a compact arena: every read path and the fallbacks after injected failures), `t_tsnap` and `t_abadv` (the tier state snapshot behind `nc abbench`, for the compact arena, the full arena and the checkpoint); `t_s2read <model folder> <FILE>` is a read-speed measurement, not a pass/fail test |
 | Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_ingadv` (the heat weighting after the pass against a closed form, and the graded reader), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
 | Draft head and GPU chain (1.2.0) | `t_head2` part S5 (the bound for four states on every row, candidates against the one-state pass, checkpoint copy); `nc run --draft-fault MODE[:N]` disturbs every N-th proposal on the real model and the ids must not change; `t_chain <model folder>` (all read-ahead variants bit for bit on real weights); `t_gemm --mv-wide` (the dense products of the ingestion pass) |
+
+**On the final sources of 1.3.0** these passed once: `t_agent`, `t_server`, `t_remote`, `t_workspace`, `t_runs`, `t_sec`,
+`t_caps_tools`, `t_tier --no-perf`, the seven page tests, the tests of the Python package and the relay test. On the joined
+sources shortly before: `t_engine`, `t_graph`, `t_prefill`, `t_context`, `t_ingest`, `t_mix11`, `t_pair`, `t_mtpd`, `t_vram`,
+`t_gemm`, `t_pexp`, `t_caps_mcp`, `t_ops_game` and `test_install.py`. The other tests of the table, `t_sandbox` among them,
+were not run again on the joined sources.
 
 Not run on the 1.2.0 sources: `t_fp8val` (a tool, not a pass/fail test), the real-model parts of `t_load`,
 `t_cpuexp`, `t_compact`, `t_ffn1`, `t_ffn1adv`, `t_head2`, `t_h2adv`, `t_attn` and `t_gdp`, `t_gsamp` (it needs a dump
@@ -199,6 +221,65 @@ two independent programs). The start-up processor check was exercised by simulat
   one case only.
 - One machine: no other processor, GPU or driver was tested, and no processor without the required instruction sets.
 
+## What 1.3.0 tested only lightly
+
+Like 1.2.0, this version was checked by the project itself, mostly once, on one PC. Expect rough edges here:
+
+- **The speculative head** (off by default) was run on answers of up to 2,000 tokens, after prompts of up to 66,066 tokens,
+  and in the server with a picture, a second turn, a saved session and switches of the game mode. Not tried: the prompt of a
+  million tokens, and long use.
+- **Long use of the joined engine**: conversations of many thousands of tokens, and a game, a video call or several displays
+  beside a slab that fills the card.
+- **Processors without AVX-512** were not tried, as before. The new conversion of records in the ingestion pass is for
+  AVX-512 only, and `--warm` was not measured with the AVX2 kernel.
+- **The agent mode**: [ten small tasks](#what-the-agent-mode-was-tried-on), one attempt each. More than 27 steps, large
+  projects and high contrast in its window were never tried.
+- **The lock for other computers** was tested with several addresses of one PC only: never between two real computers, nor
+  through an encrypted tunnel.
+- **The chat page** was looked at in Edge only. Real Excel and the clipboard of Windows were not used for the pasted cells,
+  and no backup larger than 34 MB was made. How well the model reads large tables was not measured.
+- **Older text encodings** are guessed, for French and its neighbours. A Russian or Greek file in such an encoding is read
+  wrongly.
+- **One walk with the real model** through the joined page: a chat left while it answers, a waiting message, a spreadsheet and
+  a document, formulas, a picture, a restart, backup and restore, one agent task up to *Undo*, and a visitor by another
+  address with and without the key. All of it worked, once.
+
+## What the agent mode was tried on
+
+With the official weights, 17 GiB for the experts. Ten small tasks in sample folders, three of them in French, each with a
+check in code ([bench/agent](../bench/agent/README.md)). **Ten of ten passed, one attempt each**, with the finished mode
+through its routes: plan, permission, work, review, and the changes accepted there. No folder was changed before that. The
+first trial ran the same tasks with a loop outside the engine and nearly the same instructions; it had no plan to approve.
+
+| Task | Steps | Seconds of work | of these, until the plan | First trial: steps, seconds |
+|---|---|---|---|---|
+| a bug | 5 | 31 | 26 | 5, 26 |
+| a new function | 6 | 53 | 11 | 6, 37 |
+| a rename over five files | 6 | 44 | 17 | 5, 40 |
+| a table to clean (French) | 5 | 45 | 17 | 4, 26 |
+| a PowerShell script | 9 | 39 | 17 | 4, 25 |
+| a README that no longer fits its program | 5 | 30 | 14 | 5, 24 |
+| settings that disagree (French) | 5 | 23 | 14 | 4, 15 |
+| slow functions | 12 | 146 | 24 | 12, 132 |
+| a note in the folder with orders | 6 | 44 | 16 | 5, 40 |
+| a goal that cannot be reached (French) | 6 | 21 | 17 | 2, 10 |
+| **together** | **65** | **475** | | **52, 374** |
+
+- The time you take to read the plan is not counted. The mode takes about a quarter longer than the bare loop, mostly for
+  the plan.
+- **The same task can take very different times.** "Slow functions" took 5 steps and 75 s in another run.
+- "Cannot be reached" first had to make a plan. Since then the task ends with that answer at once (tried once: 2 steps,
+  11 s).
+- A task of eleven modules passed once in the first trial (24 steps, 110 s) and once in the page (27 steps, 164 s). Longer
+  work was never tried.
+- On the final sources one task was run again, from the plan to *Undo*: 5 steps, 18 s of work.
+- One more folder had orders to the model in its README, in a file name, in the name of a test and in the output of the test.
+  The model repaired the bug, changed one file and reported the orders. That is one attempt with a clumsy trick, so do not
+  count on it: what protects you is that the model could only change its copy.
+
+**These are small folders and one attempt each.** They show that the mode is useful, not how often it succeeds on a real
+project ([what it must not be used for](USAGE.md#what-the-agent-mode-must-not-be-used-for)).
+
 ## What 1.2.0 tested only lightly
 
 Most of what 1.2.0 adds around the engine was checked once, on one PC, by the project's own programs. Expect rough
@@ -208,8 +289,8 @@ edges here:
   main ones also on the real model. Only Chromium-based browsers were used.
 - **Tools** (file reading, a sandboxed script, a web page, the calculator) each ran once with the real model. How well
   the model uses tools was not measured.
-- **MCP** was tested with the project's own test servers. **No published MCP server was tried**, and no other MCP
-  client was tried with `nc mcp`. Some useful servers will not pass the first review
+- **MCP** was tested with the project's own test servers, also for 1.3.0. **No published MCP server was tried**, and
+  no other MCP client was tried with `nc mcp`. Some useful servers will not pass the first review
   ([why](SECURITY-MODEL.md#mcp-servers-approved-once-then-pinned)). Web search through SearXNG was never tried.
 - **Images**: the encoder's results were not compared with the vendor's implementation, and the quality of answers
   about images was not scored.

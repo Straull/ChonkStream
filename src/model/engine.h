@@ -20,19 +20,25 @@
 #pragma once
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../gpu/expert.h"
 #include "../load/dense.h"
 #include "provider.h"
 
+namespace nc::prefill { struct ModelRef; }
 namespace nc {
 
 namespace gpu {
 struct GdpCore;       // src/gpu/gdp.h
 struct AttCore;       // src/gpu/attn.h
+struct VramBudgetRule;   // src/gpu/vram.h
 }
+
+class MtpDraft;          // src/model/mtpdraft.h
 
 struct EngineOptions {
     int max_ctx = 4096;        // capacity of the attention caches in tokens (the context window)
@@ -61,6 +67,13 @@ struct EngineOptions {
     size_t vram_reserve = (size_t)1024 << 20;    // vram_slots = -1: VRAM left free (desktop, driver); also ensure_free()'s
                                                  // default. Was 512 MB until the 18 Dec display-driver timeout.
     int vram_slots_max = 1 << 30;
+    // The slab and the growing caches follow the memory that is physically free on the card (gpu/vram.h) and leave this many
+    // bytes of it to everybody else; chunks go back between two tokens when less is free. 0 = off: vram_reserve by
+    // cuMemGetInfo (also without NVML, during Engine::ingest and while VRAM is borrowed). At most kPhysExtra beyond what
+    // vram_reserve alone would give.
+    size_t vram_floor = 0;
+    static constexpr size_t kPhysExtra = (size_t)768 << 20, kPhysSlack = (size_t)32 << 20;    // (slack: kept above the floor when the slab grows)
+    static constexpr size_t kPhysLater = (size_t)112 << 20;    // left free when the slab is first sized: kernels, graphs (GraphTune::max_graphs) and the first growth of the caches come later
     bool time_attn = false;    // measurement: synchronise around every attention mixer and accumulate its GPU time in
                                // EngineStats::attn_* (adds 4 syncs per attention block: slower, never in production)
     bool trace = false;        // record the intermediates of every block (validation; adds syncs)
@@ -84,6 +97,10 @@ struct EngineOptions {
     // first emb_cache token ids (byte tokens and the earliest, most frequent merges) are read at the first step, and up to
     // as many others as they are used. Same bytes, same conversion. 0: every row is read from the checkpoint file
     int emb_cache = 0;
+    // block 0's mixer reads the embedding of the token and nothing else: its large product is kept per token id, for the last
+    // mix0_cache distinct tokens, in page-locked host memory (74 kB each for Nano), and a token met again takes it from there.
+    // The stored values are the kernel's own output: same bits. Steps of one and two tokens. 0: computed every time
+    int mix0_cache = 0;
     // engine thread: the router's top k from approximate keys and the exact keys of the few candidates (same ids, same
     // weights: route_topk), the predicted keys approximate too, and the lookahead's recall statistics counted when the
     // block's CPU experts are done. Time only.
@@ -161,12 +178,28 @@ struct EngineOptions {
     // checkpoints of the mixer states, bounds). Nothing changes for step / step_cands. Without the two-pass head, or for
     // a matrix of another shape: not available (draft_status()).
     bool draft_head = false;
+    // ---- two tokens per step (Engine::step_pair, docs/DESIGN.md): every step buffer gets a second row, and one copy of the
+    // mixer states (as they are after the first of the two tokens) is allocated (Nano: 34 MB of VRAM in all). step() and the
+    // others are unchanged.
+    bool two_rows = false;
+    // ---- draft of the token after the next one (src/model/mtpdraft.h, docs/DESIGN.md): the checkpoint's MTP block on the
+    // GPU with the first mtp_experts of its routed experts (1.8 MB each in 2 bits, 3.3 MB in 4) and a cache of the last mtp_window pairs. The engine
+    // keeps it up to date at every step; mtp_draft gives a proposal. Every step then computes the final hidden state (one more
+    // read of the streams on steps without logits); no result of a step changes. Not available without an MTP block (mtp_status()).
+    bool mtp = false;
+    int mtp_experts = 256;
+    int mtp_bits = 2;          // bits per weight of these experts: 4 as in the checkpoint, or 2 (half the VRAM, guesses nearly as good)
+    int mtp_window = 32768;
     // ---- single-launch FFN (src/gpu/linear.h "SINGLE-LAUNCH FFN"): the second matrix of every FP8 dense FFN and
     // shared expert is uploaded by columns (same VRAM, no second copy) and each such FFN runs as ONE launch that does
     // not read the columns whose hidden unit is +0. Bit-identical outputs (every token, every batch size); the
     // layer-major ingestion pass reads a row-major copy of the current block's matrix, made in its decode buffer.
     // Fixed at construction. false: the two-launch kernels on row-major matrices, as before.
     bool ffn1 = false;
+    // ---- GPU experts (src/gpu/expert.h "W2 BY COLUMNS"): the VRAM slab keeps the second matrix of its records by columns, and
+    // their second product reads only the columns whose hidden activation is not zero. Bit-identical. Needs rank_sum and a
+    // provider with ranked() experts; ignored for dimensions it does not support.
+    bool slab_cols = false;
     // ---- doorbell with queue-ahead (engine.cpp "doorbell", docs/DESIGN.md "Doorbell"). Schedule D, rank-order sum,
     // flush on, outside trace mode and time_attn: in a MoE block with CPU work that is followed by another MoE block in
     // the step, with only blocks without feed-forward in between (Nano: every such pair; a dense feed-forward block in
@@ -196,12 +229,30 @@ struct EngineOptions {
     int bell_fault = 0;
     double bell_fault_ms = 0;
     int bell_fault_every = 1;
+    // ---- the GPU experts beside the end of the mixer (docs/DESIGN.md "Experts beside the mixer"). Needs the doorbell, slab_cols and a provider whose begin_no_wait() is true.
+    // The experts of a MoE block are queued with its mixer, before its routing
+    // is known, on a second stream behind the mixer's large product (gpu::experts_early_queue); the host hands their list over
+    // after the routing. Events order the two streams: no kernel waits for another one that runs. Same kernels' bits. A gate that
+    // did not get its list within expert_tail_limit_us computes nothing, and the experts are queued again in today's order.
+    // Bits: 1 blocks with a GDP mixer, 2 blocks with an attention mixer, 4 also in steps of two tokens (only with graphs). 0 = off. Changeable between steps (set_expert_tail).
+    int expert_tail = 0;
+    int expert_tail_limit_us = 6000;   // 1 .. 100000 (starting the reads of a block with many misses took 4 ms twice in 500 tokens)
+    int expert_tail_fault = 0;         // tests: every n-th list is handed over after the limit
+    // ---- the launches of a step go out as CUDA graphs, one per batch between two submissions (gpu/graph.h; docs/HOW-IT-WORKS.md
+    // "One graph per block"): the same kernels, arguments and order with shorter pauses in between. The experts of expert_tail are
+    // then a branch of the block's graph and not on a second stream. Schedule D with a ranked provider; without the graph API
+    // of the driver, or after it refused a graph, everything is launched one by one. Changeable between steps (set_graphs).
+    bool graphs = false;
     // Weight run-ahead (gpu/cuda.h): which small kernels prefetch the weights that the next matrix products read into the
     // GPU's L2 while they run (hints: no value depends on them). Bits: 1 the doorbell gate while it waits (up projection,
     // next router, head of the next mixer matrix), 2 the residual pass behind up (next router), 4 the router readback (the head of the mixer matrix),
     // 8 the GDP step (its output projection), 16 the residual pass behind the mixer (first matrix of the shared expert).
     int gpu_ahead = 0;
     int gpu_ahead_mix_mb = 8;  // how much of the mixer matrix (bits 1 and 4)
+    // The matrix of every GDP mixer at about 11.35 bits per weight instead of 12.25 (gpu/mix11.h): fewer bytes per token,
+    // bit-identical outputs. Only with 12-bit packing; a matrix that does not fit the format keeps its 12-bit form,
+    // and so does an engine built for more than 2 rows per pass (max_rows), where the 12-bit product is faster.
+    bool mix11 = false;
     int gpu_ahead_min_cpu = 0; // bit 1 only for blocks with a demand read or at least this many experts on the CPU
     // Measurement: empty kernels queued per MoE block behind the routed sum / in front of the GDP step
     int inject_gate = 0, inject_mix = 0;
@@ -216,6 +267,7 @@ struct EngineOptions {
     // together, the first one known and the others proposed (drafts). 1 = off: no memory, no code path. Fixed at construction:
     // the scratch buffers hold max_rows rows, and max_rows - 1 copies of the GDP states are kept for the rejected drafts.
     int max_rows = 1;
+    int step_rows() const { return two_rows && max_rows < 2 ? 2 : max_rows; }     // most tokens of one step: what the expert provider is built for
 };
 
 // Candidates of the last step_cands (gpu::logits_cand): every id whose logit is >= max + delta - slack, ascending.
@@ -293,10 +345,27 @@ struct EngineStats {
         u64 slot[4] = {};        // the wrong ones by place in their window
     } dh;
     u64 row_passes = 0, row_rows = 0, row_kept = 0;      // step_rows: passes, rows computed, rows kept (`tokens` counts a pass once)
+    // two tokens per step: steps, second tokens kept / taken back
+    struct PairStats { u64 steps = 0, kept = 0, dropped = 0; } pair;
+    // MTP drafts: proposals computed, asked for but not available, time of the calls (host clock, waiting included)
+    // (sec: from the call to the candidates.) ahead: queued behind the output head of the step before; lost: of these, not used or
+    // given up by the gate
+    struct MtpStats { u64 drafts = 0, none = 0, ahead = 0, lost = 0; double sec = 0; } mtp;
+    // speculation with them (DraftGen): guesses compared with the token that came / right; steps with one token / with two whose
+    // second was kept / taken back, by the place of the first token in its window (4: no window), and their host time; pauses
+    // (text on which the guesses do not pay) and the tokens generated in them
+    struct SpecStats {
+        u64 seen = 0, right = 0, single = 0, kept[5] = {}, dropped[5] = {}, pauses = 0, paused = 0;
+        double ms_single = 0, ms_kept = 0, ms_dropped = 0;
+        struct Kind { double sec[PH_COUNT] = {}; u64 loads = 0, loads1 = 0; } by[3];      // one token / two, kept / taken back: phase times, SSD loads (loads1: for the second token alone)
+        u64 n_kept() const { u64 n = 0; for (u64 x : kept) n += x; return n; }
+        u64 n_dropped() const { u64 n = 0; for (u64 x : dropped) n += x; return n; }
+    } spec;
     int sched = 1;
     bool fuse = true, fuse_db = false;
     bool ffn1 = false;                       // some FFN runs as one launch on a column-stored W2 (EngineOptions::ffn1)
     u64 ranked_blocks = 0;                   // MoE block evaluations done with the rank-order sum
+    u64 mix0_hits = 0, mix0_miss = 0;        // tokens whose block 0 product came from the table / was computed (EngineOptions::mix0_cache)
     u64 early_cpu = 0;                       // MoE blocks whose CPU experts were started right after the routing (EngineOptions::early_cpu)
     // EngineOptions::gap_probe: per MoE block with CPU work (schedule D), GPU clock from timing events, host clock from
     // QueryPerformanceCounter. "late": the GPU had finished everything queued before the routed sum (event A done) when
@@ -330,6 +399,13 @@ struct EngineStats {
         double release_us = 0;               // host: provider.finish_y returned -> doorbell written
         double redo_us = 0;                  // host time queueing the batches again after a gate gave up
     } bell;
+    // EngineOptions::expert_tail
+    struct TailStats {
+        u64 blocks = 0, pairs = 0;           // MoE blocks whose experts were queued with the mixer, and those experts
+        u64 late_blocks = 0, late_pairs = 0; // of them: experts whose record was not by columns yet, queued after the routing
+        u64 given_up = 0;                    // lists that came too late: the experts were queued again
+        double wait_us = 0;                  // host: waiting for the word that a list was taken
+    } tail;
     double total() const { double s = 0; for (double v : sec) s += v; return s; }
 };
 // Per-token breakdown (ms per token for every phase, total, total without provider.finish, pair counters).
@@ -338,6 +414,8 @@ struct EngineStats {
 // than what the engine costs once finish is fast (the same GPU time then shows up as the wait at sync B). The floor
 // of the engine is measured by replaying recorded expert results (replay.h, `nc bench --replay`).
 void print_breakdown(FILE* f, const EngineStats& s, const char* title);
+std::string spec_line(const EngineStats::MtpStats& m, const EngineStats::SpecStats& s);      // MTP speculation in one line
+std::string spec_phases(const EngineStats::SpecStats& s);      // the phases of the three kinds of steps
 void print_lookahead(FILE* f, const EngineStats& s);     // the lookahead recall lines of print_breakdown alone (nothing when off)
 
 // Intermediates of the LAST step, by the key names of ncref.py's dump without the token axis ("b3.x", "b3.S", "h", ...).
@@ -379,6 +457,7 @@ struct KvStats {
     int refused = 0;            // hook calls that could not free anything (the attention module then dies)
     int regrows = 0;            // reset() calls that grew the slab back
     int regrow_slots = 0;       // slots added by them
+    int floor_gives = 0;        // hand-overs because less than vram_floor was physically free
 };
 
 // Layer-major ingestion of a prompt (Engine::ingest; docs/DESIGN.md section 2, docs/PREFILL-DESIGN.md section 15).
@@ -394,14 +473,24 @@ struct IngestOptions {
     int bank_sets = 1;         // sets of n_experts bank slots (1, or 2: next block's records staged during the current one)
     bool src_vram = true;      // provider with an ingestion source: slab residents read in place
     bool src_ram = true;       // ... RAM residents converted on the host instead of read from the SSD
-    int host_threads = 4;      // threads converting RAM residents
-    // SSD reader geometry (prefill::Options io_*; 0 = the module's default 4 / 12 / 16): 8 requests of at most 8 records in
-    // flight, 24 buffers (642 MB pinned, as the module's default). Measured (docs/DESIGN.md section 2): 4K 5.37-5.40 s against
-    // 5.57 s (scattered needed sets: more small requests in flight), 16K 9.26-9.66 against 9.44-9.77 s
-    int io_inflight = 8, io_buffers = 24, io_run_records = 8;
+    int host_threads = 3;      // threads converting RAM residents (more of them slow the SSD reads down: docs/DESIGN.md)
+    // SSD reader geometry (prefill::Options io_*; 0 = the module's default 4 / 12 / 16): 16 requests of at most 4 records in
+    // flight, 48 buffers (642 MB pinned, as the module's default): the needed experts are scattered in the file, a request
+    // holds 1.6 of them on average. Measured with host_threads and host_inflight (docs/DESIGN.md)
+    int io_inflight = 16, io_buffers = 48, io_run_records = 4;
+    int host_inflight = 6;     // buffers being filled from RAM residents at a time (prefill::Options::host_inflight)
+    // reads ahead of the routing (prefill::Options spec_*): needed share of a block from which the whole bank of the next one
+    // is read, tokens from which the first block's bank is, tokens from which RAM residents are converted ahead where no
+    // bank is read ahead, and SSD records added to them. Time only.
+    double ahead_share = 0.6;
+    int ahead_first = 8192, ahead_ram = 150, ahead_hot = 24;
+    int ahead_router = 8192;   // segments of fewer tokens: those reads in the order of an early run of the router (prefill::Options::rank_below)
+    // prompts of at least this many tokens: experts that lost their VRAM slot to the pass are kept in RAM when the pass reads
+    // them from the SSD (ExpertProvider::ingest_retain); 0 = never. Placement only.
+    int retain_tokens = 1;
     // Graded reader (`nc --ingest-budget graded`, the nc default; false = the fixed reader above, exactly the earlier
-    // engine). Only when the reader above is the default 8 / 24 / 8: if the RAM available does not leave host_keep_ram_gb
-    // next to what the pass plans (both host checks below), the smaller readers 8 / 16 / 8, 8 / 12 / 4 and 4 / 8 / 2
+    // engine). Only when the reader above is the default 16 / 48 / 4: if the RAM available does not leave host_keep_ram_gb
+    // next to what the pass plans (both host checks below), the smaller readers 16 / 32 / 4, 8 / 12 / 4 and 4 / 8 / 2
     // (reads in flight / buffers / records per buffer: 0.60, 0.40, 0.15 and 0.05 GiB of pinned ring for canonical
     // records of 3.34 MB) are planned in that order and the first that fits runs; the pass is refused only when none
     // does. The reader changes where and when records are read, never what the pass computes: identical results.
@@ -529,7 +618,8 @@ class Engine {
     void cert_abort() { cert_left_ = 0; }
     const LogitCands* cert_cands(int v);
     const f32* cert_row(int bank, int v);
-    // two checkpoints of the sequence state (mixer states; the attention caches only need their length)
+    // two checkpoints of the sequence state (mixer states; the attention caches only need their length). ckpt_save with an
+    // undecided second token: the state before that token, without a copy
     void ckpt_save(int k);
     void ckpt_load(int k, int pos);          // pos: what pos() was at the ckpt_save
     void draft_warm();                       // compiles the kernels (between steps)
@@ -537,7 +627,8 @@ class Engine {
     // step_rows(toks, B, delta) computes tokens toks[0 .. B) at positions pos() .. pos() + B - 1 and returns row 0's
     // candidates as step_cands(toks[0], delta) would (nullptr: fetch_logits()); pos() advances by one. While the token
     // sampled from the last returned row equals the next proposed one, row_next(delta) returns the next row's candidates
-    // (pos() + 1 again). rows_end() ends the pass: the rows after the last returned one leave no trace in the sequence
+    // (pos() + 1 again). Not while the MTP head is in use (it keeps the hidden states of single steps and pairs only: dies).
+    // rows_end() ends the pass: the rows after the last returned one leave no trace in the sequence
     // state (GDP states restored, attention rows dropped). Required before any other step. EXACT: a returned row and
     // the state behind it are the bits of single steps: every row's GDP step and attention step is a launch of its own
     // with the arguments a single step has (so the partition of the attention sum is that of its own context length), the
@@ -545,6 +636,44 @@ class Engine {
     const LogitCands* step_rows(const int* toks, int B, f32 delta);
     const LogitCands* row_next(f32 delta);
     void rows_end();
+    // ---- two consecutive tokens in one step (EngineOptions::two_rows), the second one on trial. step_pair(t0, t1, delta) is
+    // step_cands(t0, delta) - same candidates, same bits, pos() + 1 - and also runs t1 at the next position. Then exactly one of
+    //   pair_keep(delta)   t1 was right: the state, pos() and the return value are those of step_cands(t1, delta)
+    //   pair_drop()        t1 was wrong: the engine is as if t1 had never been fed (one 30 MB copy on the GPU)
+    // must come before any other step or use of the state (which dies otherwise; reset() and ckpt_load() imply the drop).
+    // The *_draft forms propose the candidates with the draft head, as step_draft: state v of bank for that token.
+    // Schedule D with the rank-order sum, no trace, no route hook, no recording, no time_attn, and a provider with max_rows() >= 2; two
+    // free positions. pair_ready says whether that holds, *why what is missing.
+    bool pair_ready(std::string* why = nullptr) const;
+    const LogitCands* step_pair(int t0, int t1, f32 delta);
+    const LogitCands* pair_keep(f32 delta);
+    void pair_drop();
+    const LogitCands* step_pair_draft(int t0, int t1, f32 delta, int bank, int v, bool* exact);
+    const LogitCands* pair_keep_draft(f32 delta, int bank, int v, bool* exact);
+    bool pair_open() const { return pair_open_; }
+    void pair_warm();                        // compiles the kernels (between steps, on an empty sequence)
+    // ---- MTP draft (EngineOptions::mtp). `token` is the one that will be fed next, at pos(): the candidates (as step_cands)
+    // of the draft head for the token after it. nullptr: no proposal (no hidden state or too little text before it: see
+    // MtpDraft::ready; or too many candidates). Waits for the GPU. Feeding another token afterwards is allowed. The logits of
+    // the last step stay available (fetch_logits computes them again).
+    bool mtp_ready() const;                  // built in and in use
+    // switches the head off or on again between steps (measurement): off, the steps cost what they cost without it; on, it
+    // starts with nothing known of the text so far. Best right after reset()
+    void set_mtp(bool on);
+    bool mtp_built() const { return mtp_on_; }
+    u64 expert_loads(bool second_row = false) const { return prov_ ? prov_->loads(second_row) : 0; }        // ExpertProvider::loads
+    const std::string& mtp_status() const { return mtp_why_; }
+    const LogitCands* mtp_draft(int token, f32 delta);
+    // The caller expects to ask for a guess after each of the next steps: a step whose output head is the draft of it (step_draft,
+    // pair_keep_draft) then also queues the MTP block for the token that head will give, behind a gate that mtp_draft releases. The guess
+    // is the same; its kernels are launched while the GPU works on the output head. A guess that is not asked for is dropped.
+    // delta: that of the mtp_draft to come.
+    void mtp_ahead(bool on, f32 delta = 0) { mtp_ahead_ = on; mtp_delta_ = delta; }
+    void mtp_warm();                         // compiles the kernels (between steps, on an empty sequence)
+    MtpDraft* mtp();                         // nullptr when not available or switched off
+    // the draft head's cache as the auxiliary attention core of a session file: the core with the rows a file may hold now.
+    // restore_pos(p, true) when session_load has filled it
+    gpu::AttCore* mtp_core_for_save();
     // The whole logits row of the last step (downloaded now if step_cands kept it on the GPU), or nullptr if that step
     // computed no logits.
     const f32* fetch_logits();
@@ -561,7 +690,7 @@ class Engine {
     // made a hand-over (kv_stats().handovers grew). Never reset() afterwards.
     std::vector<gpu::GdpCore*> gdp_cores() const;
     std::vector<gpu::AttCore*> attn_cores() const;
-    void restore_pos(int p);
+    void restore_pos(int p, bool mtp_rows = false);
     // ---- layer-major ingestion: feeds ids[0..n) at positions pos()..pos()+n-1 through src/prefill (the whole
     // prompt block by block, each block's weights and experts read once per segment) and leaves the cores as n step()
     // calls would, up to the fp32 summation order (docs/DESIGN.md section 2: ~1e-4 on the logits until the first routing
@@ -575,6 +704,11 @@ class Engine {
     // after the pass in token-major order with the pass's routing (logits and weights null; it cannot change it).
     int ingest(const int* ids, int n, const IngestOptions& o, IngestStats* st = nullptr,
                const f32* const* embed_override = nullptr);
+    // Loads the kernels of the pass on a side thread, so that the first long prompt of the process does not wait for them;
+    // returns at once. With an empty kernel cache it waits for finish_pass_kernels() (the engine has started) to go on; ingest()
+    // ends it, and compiles what it needs itself.
+    void load_pass_kernels(int gemm_order);
+    void finish_pass_kernels() { gpu::set_side_rule(gpu::SideRule::all); }
     bool ingesting() const { return in_ingest_; }
     // Temporarily borrows VRAM from the expert slab (pauses background tier prefetch and shrinks the slab so at least
     // `bytes + vram_reserve` is free) and returns it afterwards. Used by the vision encoder between prefill passes.
@@ -582,6 +716,8 @@ class Engine {
     // slab already empty): the caller must then allocate nothing and call borrow_vram_end().
     bool borrow_vram_begin(size_t bytes);
     void borrow_vram_end();
+    // Between two tokens: gives slab chunks back until vram_floor is physically free again. Returns the slots given up.
+    int  keep_floor();
 
     const ModelConfig& cfg() const { return cfg_; }
     const EngineOptions& options() const { return opt_; }
@@ -604,6 +740,7 @@ class Engine {
     const KvStats& kv_stats() const { return kv_; }
     std::string kv_line() const;                             // one line: mode, context, committed VRAM, hand-overs
     bool handover(size_t bytes_needed);                      // the allocation hook (public for the static trampoline)
+                                                             // when the slab has nothing left to give, the MTP head goes
     bool handover(size_t bytes_needed, size_t min_release);  // the same, releasing at least min_release (whole chunks)
     // Between steps (never inside a begin/finish): if less than `bytes` of VRAM is free (0 = EngineOptions::vram_reserve),
     // hands slab chunks over (exactly like a cache growth step) until at least that much is free or the slab is empty.
@@ -618,6 +755,8 @@ class Engine {
     void set_flush(bool on) { opt_.flush = on; }
     void set_early_flush(bool on) { opt_.early_flush = on; }
     void set_bell(bool on) { opt_.bell = on; }           // EngineOptions::bell
+    void set_expert_tail(int bits, int limit_us, int fault = 0);   // EngineOptions::expert_tail, _limit_us, _fault
+    void set_graphs(bool on) { opt_.graphs = on; }       // EngineOptions::graphs
     void set_early_cpu(bool on) { opt_.early_cpu = on; } // EngineOptions::early_cpu
     void set_bell_limit_us(int us);                      // EngineOptions::bell_limit_us (1 .. 100000)
     void set_bell_fault(int mode, double ms, int every);   // EngineOptions::bell_fault* (tests)
@@ -625,6 +764,9 @@ class Engine {
     void set_bell_blocks(int which) { if (which < 0 || which > 2) die("engine: bell_blocks = %d (0, 1, 2)", which); opt_.bell_blocks = which; }
     void set_gap_probe(bool on);
     void set_gpu_ahead(int mask, int mix_mb, int min_cpu) { opt_.gpu_ahead = mask; opt_.gpu_ahead_mix_mb = mix_mb; opt_.gpu_ahead_min_cpu = min_cpu; }    // EngineOptions::gpu_ahead
+    // EngineOptions::mix11 on a loaded engine (comparisons in one process; between two generations). Converts every mixer
+    // matrix in VRAM; needs about 180 MB free
+    void set_mix11(bool on);
     void set_inject(int gate, int mix) { opt_.inject_gate = gate; opt_.inject_mix = mix; }
     // P of the routing lookahead (depth 1), 1 .. the P the engine was built with (its buffers); 0 is not allowed here:
     // set_lookahead(false) pauses it. The second prediction's P (lookahead_depth 2) stays the lookahead2 given at
@@ -635,6 +777,7 @@ class Engine {
     void set_lookahead_wrap(bool on);
     void set_lookahead_skip(int skip);
     void set_emb_cache(int rows) { opt_.emb_cache = rows < 0 ? 0 : rows; }      // EngineOptions::emb_cache
+    void set_mix0_cache(int entries);                                            // EngineOptions::mix0_cache, at most the size at construction; empties it
     void set_lookahead_split(bool on) { opt_.lookahead_split = on; }
     void set_host_trim(bool on) { opt_.host_trim = on; }
     void set_lookahead_depth(int depth);
@@ -664,12 +807,17 @@ class Engine {
     struct Blk;
     struct Impl;
     int next_reads(int b, bool want_logits, void* reads);    // up to 4 reads (2 + folded lookahead reads)
-    const f32* step_impl(int token, const f32* embed_override, bool want_logits, bool cands, f32 delta);
+    // token1 >= 0: two rows (step_pair)
+    const f32* step_impl(int token, const f32* embed_override, bool want_logits, bool cands, f32 delta, int token1 = -1);
+    const f32* head_(int token, bool cand_mode, f32 cand_delta);   // the logits / candidates of the hidden state Impl::hcur
+    void gap_submit_();
+    void pair_close_(const char* what) const { if (pair_open_) die("engine: %s with an undecided second token (pair_keep / pair_drop)", what); }
     void head_full_();                  // the logits row of the current hidden state into the device logits buffer
     void h2_verify_(f32 delta);         // EngineOptions::head2_verify
+    void dh_slot_(int bank, int v, f32 delta);
     bool draft_step_(f32 delta);        // the end of a step_draft: true = cands_ holds the draft's candidates
     void cert_piece_();                 // queues the next piece of the certified pass
-    const LogitCands* row_head_(f32 delta);     // the candidates of row h_row_ of the open pass
+    const LogitCands* row_head_(f32 delta);     // the candidates of the open pass's hidden state Impl::hcur
     void tr(const std::string& key, unsigned long long src, size_t n);
     void reset_state();
     void kv_commit(int tokens);                        // commit the caches for `tokens` rows (may hand VRAM over)
@@ -693,6 +841,8 @@ class Engine {
     VacateFn vacate_;
     GrowFn grow_;
     int slab_target_ = 0;
+    size_t grow_reserve_() const;                      // what slab_grow leaves free: vram_reserve, and a slack under vram_floor
+    std::unique_ptr<gpu::VramBudgetRule> borrow_;      // borrow_vram_begin .. borrow_vram_end
     bool prov_seen_ = false, hook_owner_ = false, trace_scores_ = true;
     KvStats kv_;
     LogitCands cands_;
@@ -702,6 +852,18 @@ class Engine {
     bool h2_partial_ = false;  // logits_state_ 2 after a two-pass step: the device logits row is NOT computed (fetch_logits runs the full pass)
     int h2_skip_ = 0, h2_backoff_ = 0;   // candidate steps left that skip the coarse pass / the length of the last skip (0, 1, 2 .. 32)
     f32 h2_skip_delta_ = 0.0f;           // the delta those steps were counted for (another delta starts afresh)
+    bool mtp_ahead_ = false;
+    f32 mtp_delta_ = 0;
+    int arm_pos_ = -1;         // the position of the token the output head in progress gives, -1: no guess wanted for it
+    void mtp_rank_(unsigned long long x, f32 delta);
+    void mtp_arm_();
+    void mtp_cancel_();        // a queued guess is not wanted
+    void mtp_give_up_(size_t bytes_needed);     // frees the MTP head for good: its VRAM is needed by the context
+    bool pair_open_ = false;   // step_pair ran, its second token is undecided
+    int pair_tok_ = -1;        // that token
+    bool mtp_on_ = false;
+    std::string mtp_why_ = "off";
+    LogitCands mtp_cands_;
     bool dh_on_ = false;       // draft head available
     std::string dh_why_ = "off";
     int dh_bank_ = -1, dh_v_ = 0;        // the state slot of the step in progress (-1: not a draft step)
@@ -711,8 +873,10 @@ class Engine {
     f32 cert_delta_ = 0;
     LogitCands cert_cands_;
     int rows_n_ = 0, rows_kept_ = 0;   // step_rows: rows of the open pass (0 = none open), rows returned so far
-    int h_row_ = 0;            // the row of the hidden states whose logits are asked for (0 outside a pass of several rows)
     bool in_ingest_ = false;   // inside the pass: a slab hand-over must not happen (dies)
+    std::thread kernels_;      // load_pass_kernels
+    void stop_kernels();
+    prefill::ModelRef pass_model() const;
 };
 
 } // namespace nc

@@ -6,6 +6,8 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -22,7 +24,7 @@
 #include "../common/version.h"
 #endif
 #ifndef NC_VERSION
-#define NC_VERSION "1.2.1"
+#define NC_VERSION "1.3.0"
 #endif
 
 namespace nc::mcp {
@@ -254,8 +256,45 @@ tj::Value rpc_result(const tj::Value& id, tj::Value r) {
     return m;
 }
 
+using Notify = std::function<void(const std::string&)>;
+
+// Sends notifications/progress while it exists: many clients give up on a call after 60 s without a sign of life.
+class Progress {
+  public:
+    Progress(const NcMcpOptions& o, const tj::Value* token, const Notify& notify) {
+        if (!notify || !token || !(token->is_str() || token->is_num())) return;
+        th_ = std::thread([this, ms = o.progress_ms, t = *token, notify] {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::unique_lock<std::mutex> lk(m_);
+            while (!cv_.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done_; })) {
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                tj::Value p = tj::Value::object();
+                p.set("progressToken", t);
+                p.set("progress", tj::Value::number(s));            // it grows with every notification, as the protocol asks
+                p.set("message", tj::Value::string("the local model is still working (" + std::to_string((long long)s) + " s)"));
+                tj::Value n = tj::Value::object();
+                n.set("jsonrpc", tj::Value::string("2.0"));
+                n.set("method", tj::Value::string("notifications/progress"));
+                n.set("params", std::move(p));
+                notify(n.dump());
+            }
+        });
+    }
+    ~Progress() {
+        if (!th_.joinable()) return;
+        { std::lock_guard<std::mutex> g(m_); done_ = true; }
+        cv_.notify_all();
+        th_.join();
+    }
+  private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    std::thread th_;
+};
+
 // returns false when no reply is due
-bool handle_one(const NcMcpOptions& o, const tj::Value& m, tj::Value& reply) {
+bool handle_one(const NcMcpOptions& o, const tj::Value& m, tj::Value& reply, const Notify& notify) {
     if (!m.is_obj()) { reply = rpc_error(tj::Value(), -32600, "invalid request"); return true; }
     const tj::Value* idp = m.get("id");
     const tj::Value* mp = m.get("method");
@@ -302,7 +341,12 @@ bool handle_one(const NcMcpOptions& o, const tj::Value& m, tj::Value& reply) {
             reply = rpc_error(id, -32602, "unknown tool: " + name.substr(0, 80));
             return true;
         }
-        Result res = run_tool(o, name, args);
+        const tj::Value* meta = params.get("_meta");
+        Result res;
+        {
+            Progress progress(o, meta && meta->is_obj() ? meta->get("progressToken") : nullptr, notify);
+            res = run_tool(o, name, args);
+        }
         tj::Value r = tj::Value::object();
         tj::Value content = tj::Value::array();
         tj::Value part = tj::Value::object();
@@ -346,18 +390,18 @@ NcMcpOptions ncmcp_options(const std::map<std::string, std::string>& kv) {
     return o;
 }
 
-std::string ncmcp_handle(const NcMcpOptions& o, const std::string& line) {
+std::string ncmcp_handle(const NcMcpOptions& o, const std::string& line, const std::function<void(const std::string&)>& notify) {
     tj::Value m;
     std::string err;
     if (!tj::parse(line, m, err)) return rpc_error(tj::Value(), -32700, "parse error: " + err).dump();
     if (m.is_arr()) {
         if (m.a.empty()) return rpc_error(tj::Value(), -32600, "empty batch").dump();
         tj::Value out = tj::Value::array();
-        for (auto& x : m.a) { tj::Value r; if (handle_one(o, x, r)) out.push(r); }
+        for (auto& x : m.a) { tj::Value r; if (handle_one(o, x, r, notify)) out.push(r); }
         return out.a.empty() ? "" : out.dump();
     }
     tj::Value r;
-    return handle_one(o, m, r) ? r.dump() : "";
+    return handle_one(o, m, r, notify) ? r.dump() : "";
 }
 
 int ncmcp_main(const std::map<std::string, std::string>& kv) {
@@ -388,7 +432,7 @@ int ncmcp_main(const std::map<std::string, std::string>& kv) {
             if (line.find_first_not_of(" \t") == std::string::npos) continue;
             // a tool call can take minutes: it runs on its own thread so that pings and other calls are answered
             if (line.find("\"tools/call\"") != std::string::npos)
-                std::thread([&o, &send, line] { send(ncmcp_handle(o, line)); }).detach();
+                std::thread([&o, &send, line] { send(ncmcp_handle(o, line, send)); }).detach();
             else send(ncmcp_handle(o, line));
         }
         if (buf.size() > (256u << 20)) { logf("a message larger than 256 MB: stopping"); ExitProcess(1); }

@@ -84,6 +84,9 @@ struct TierProviderOptions {
     // an I/O thread) starts when the last MoE block of the token is done (ExpertProvider::moe_done), so that the
     // conversions run while the CPU experts are idle. Placement and timing only.
     bool promote_tail = false;
+    // after the promotions of a token: up to this many experts that promotions threw out of the VRAM are read back into the RAM
+    // (Tiers::read_back); with promote_tail in the quiet window between the last MoE block and the next token. 0 = never
+    int read_back = 0;
     // the usage file is written every save_every tokens (atomically) besides the clean exit; 0 = never
     // here. A failed periodic save is reported once and does not stop the generation (Tiers::save_usage(false)).
     int save_every = 512;
@@ -92,6 +95,10 @@ struct TierProviderOptions {
     // for at most this many milliseconds; 0 = only the per-token refill above (refill_per_token per token).
     int ingest_refill_ms = 3000;
     IngestRefill ingest_refill = IngestRefill::after;
+    // that refill reads at most this many experts from the SSD; the next hottest RAM residents take the other slots. < 0: a
+    // third of the free slots. Beyond that the pause waits for the SSD (0.6 ms per expert, against 0.2 ms per slot for the
+    // RAM residents), more than the load saved later is worth
+    int ingest_refill_ssd = -1;
     // true: the experts of the slots that an ingestion pass takes become SSD experts at once instead of moving into the RAM
     // arena (Tiers::shrink_vram drop)
     bool ingest_vacate_drop = true;
@@ -123,6 +130,7 @@ class TierProvider : public ExpertProvider {
     void finish(const f32* r, f32* z_cpu) override { t_.finish(r, z_cpu); }
     // rank-order interface (provider.h)
     bool ranked() const override { return true; }
+    bool begin_no_wait() const override { return true; }
     void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) override {
         t_.begin_ranked(moe_ord, ids, k, gpu_slots, gpu_ranks);
     }
@@ -134,6 +142,23 @@ class TierProvider : public ExpertProvider {
     }
     void start_rows(const f32* const* r, int B, f32* y) override { t_.start_rows(r, B, y); }
     void finish_rows(const f32* const* r, int B, f32* y) override { t_.finish_rows(r, B, y); }
+    void begin_pair(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) override {
+        pair_ = true;
+        t_.begin_pair(moe_ord, ids, k, gpu_slots, gpu_ranks);
+    }
+    void start_pair(const f32* r0, const f32* r1, f32* y) override { t_.start_pair(r0, r1, y); }
+    void finish_pair(const f32* r0, const f32* r1, f32* y) override { t_.finish_pair(r0, r1, y); }
+    void pair_done(bool keep) override {
+        if (!pair_) return;
+        pair_ = false;
+        t_.pair_done(keep);
+        t_.topic_step();
+        if (keep) { tokens_++; tokens_on_ += want_; }
+        // the loads of the pair: of two tokens when both stay, else of the one that does
+        if (keep) { gate(0.5 * pair_loads_); gate(0.5 * pair_loads_); }
+        else gate(pair_loads_);
+        save_step();
+    }
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     int pending_misses() const override { return t_.pending_misses(); }
@@ -161,6 +186,8 @@ class TierProvider : public ExpertProvider {
         if (o_.rebalance_async) {
             // every token: completes / issues what earlier tokens prepared; prepares new moves on the due tokens
             if (moves > 0 || t_.promote_outstanding() > 0) t_.promote_async(due ? moves : 0);
+            t_.topic_step();
+            if (o_.read_back > 0) t_.read_back(o_.read_back);
         } else if (due) t_.rebalance(moves);
     }
     void end_token_rest() {
@@ -173,20 +200,31 @@ class TierProvider : public ExpertProvider {
         if (o_.refill_per_token > 0 && refill_due_ && o_.rebalance_async) {
             if (t_.refill_vram(o_.refill_per_token) == 0 && t_.promote_outstanding() == 0) refill_due_ = false;
         }
-        // not fatal: a statistics file that cannot be written must not stop a generation
-        if (o_.save_every > 0 && tokens_ % (u64)o_.save_every == 0) t_.save_usage(false);
+        if (!pair_) save_step();
         // lookahead gate: demand of the token that just ended (see TierProviderOptions)
         tokens_on_ += want_;                      // the answer the token that just ended was computed with
         const Tiers::Stats s = t_.stats();
         const u64 loads = s.misses + s.pf_used_inflight + s.pf_used_ready;
         const double x = loads >= last_loads_ ? (double)(loads - last_loads_) : (double)loads;      // the counters were reset in between
         last_loads_ = loads;
+        last_loads1_ = s.row1_loads;
+        if (pair_) { pair_loads_ = x; return; }   // pair_done() knows how many tokens they were for
+        gate(x);
+    }
+    // not fatal: a statistics file that cannot be written must not stop a generation
+    void save_step() {
+        if (o_.save_every <= 0 || tokens_ / (u64)o_.save_every == saved_) return;
+        saved_ = tokens_ / (u64)o_.save_every;
+        t_.save_usage(false);
+    }
+    void gate(double x) {
         ema_ += (x - ema_) / 16.0;                // (cmd_abbench in src/main.cpp shifts a restored average by this rule)
         if (want_ && ema_ < o_.lookahead_off_loads) { want_ = false; switches_++; }
         else if (!want_ && ema_ > o_.lookahead_on_loads) { want_ = true; switches_++; }
     }
 
   public:
+    u64 loads(bool second_row) const override { return second_row ? last_loads1_ : last_loads_; }
     double load_average() const { return ema_; }      // loads per token, moving average
     std::string stats_line() const override {
         const Tiers::Stats s = t_.stats();
@@ -201,7 +239,7 @@ class TierProvider : public ExpertProvider {
                  (unsigned long long)s.evictions, (unsigned long long)s.promotions, s.ms_eval, s.ms_wait, s.ms_rebalance);
         // the source of the reads, and the misses that were alone on the SSD
         line += strf("\nSSD reads: expert file %s; %llu reads from the file (misses, prefetches, fills), %llu re-read from the shards after a "
-                     "failed file read; %llu records verified (%.1f ms); %llu steps with misses, %llu misses alone in flight (%.2f ms read each), "
+                     "failed file read; %llu records verified (%.1f ms); %llu steps with misses, %llu misses alone in flight (%.3f ms read each), "
                      "%llu read in pieces",
                      t_.expfile_active() ? "in use" : "not in use", (unsigned long long)s.xf_reads, (unsigned long long)s.xf_fallbacks,
                      (unsigned long long)s.xf_verified, s.ms_xf_verify, (unsigned long long)s.miss_steps, (unsigned long long)s.misses_alone,
@@ -220,6 +258,9 @@ class TierProvider : public ExpertProvider {
                          (unsigned long long)s.promotions, (unsigned long long)s.promo_free, (unsigned long long)s.promo_cancelled,
                          (unsigned long long)s.promo_late, (unsigned long long)s.demote_ram, (unsigned long long)s.demote_ssd,
                          (unsigned long long)s.promo_settled, s.ms_promo_settle, s.ms_promo);
+        if (s.back_reads)
+            line += strf("\nread back into RAM after a promotion: %llu experts, %llu of them routed before their read was complete", (unsigned long long)s.back_reads,
+                         (unsigned long long)s.back_inflight);
         if (s.grow_calls || s.fills || s.fill_reads || s.fill_cancelled)
             line += strf("\nslab grown back (Tiers::grow_vram): %llu calls, %llu slots (%d managed now); refill from the SSD: %llu reads, %llu uploaded, "
                          "%llu dropped", (unsigned long long)s.grow_calls, (unsigned long long)s.grow_slots, t_.n_vram_slots(),
@@ -241,6 +282,7 @@ class TierProvider : public ExpertProvider {
                          s.pf_used_inflight ? s.ms_pf_rest / (double)s.pf_used_inflight : 0.0, (unsigned long long)s.pf_used_later,
                          (unsigned long long)s.pf_wasted, (unsigned long long)(s.pf_reads > used + s.pf_wasted ? s.pf_reads - used - s.pf_wasted : 0),
                          (double)s.pf_used_inflight * d, s.ms_prefetch);
+            if (s.warm_ids) line += strf("\nread ahead into the processor caches: %llu predicted RAM residents, %llu of them routed", (unsigned long long)s.warm_ids, (unsigned long long)s.warm_used);
             line += "\nprefetch by predicted rank, used/reads:";
             for (int r = 0; r < Tiers::Stats::PF_RANKS; r++)
                 if (s.pf_rank_reads[r])
@@ -269,6 +311,7 @@ class TierProvider : public ExpertProvider {
         in_pass_ = true;
         t_.promote_drain();
         t_.prefetch_wait();
+        t_.retain_open();
         if (!t_.quiescent()) die("TierProvider::ingest_begin: the tier manager is not quiescent after promote_drain / prefetch_wait");
     }
     void ingest_vram_loan() override { in_pass_ = false; }           // vacate_vram moves the experts into the RAM arena
@@ -280,6 +323,10 @@ class TierProvider : public ExpertProvider {
     }
     bool ingest_host(int moe_ord, int e) const override { return t_.ram_resident(moe_ord * t_.experts_per_ordinal() + e); }
     void ingest_host_fill(int moe_ord, int e, u8* dst) const override { t_.ram_canonical(moe_ord * t_.experts_per_ordinal() + e, dst); }
+    bool ingest_retain_wanted(int moe_ord, int e) const override { return t_.retain_wanted(moe_ord * t_.experts_per_ordinal() + e); }
+    void ingest_retain(int moe_ord, int e, const u8* record) override { t_.retain(moe_ord * t_.experts_per_ordinal() + e, record); }
+    void ingest_consumed(int moe_ord) override { t_.retain_free(moe_ord); }
+    float ingest_heat(int moe_ord, int e) const override { return t_.heat_of(moe_ord * t_.experts_per_ordinal() + e); }
     int ingest_recent_tokens() const override { return (int)std::ceil(4.0 * t_.half_life_tokens()); }
     u8* ingest_borrow_ram(size_t bytes) override { return t_.borrow_ram(bytes); }
     void ingest_return_ram() override { t_.return_ram(); }
@@ -319,6 +366,8 @@ class TierProvider : public ExpertProvider {
     }
     void ingest_end(const u32* counts_old, int n_old, const u32* counts_recent, int n_recent) override {
         in_pass_ = false;
+        const int kept = t_.retain_commit();
+        if (kept > 0 && o_.verbose) fprintf(stderr, "tiers: %d of the experts dropped for the ingestion kept in RAM\n", kept);
         const int n = (counts_old ? n_old : 0) + (counts_recent ? n_recent : 0), M = t_.n_managed();
         if (n > 0 && !o_.heat_snapshot.empty()) write_heat_snapshot(n);
         // exact / mix: the new heat from the earlier heat (read before add_counts moves the decay clock) and the weights
@@ -346,6 +395,7 @@ class TierProvider : public ExpertProvider {
         if (counts_old && n_old > 0) t_.add_counts(counts_old, n_old, true);
         if (counts_recent && n_recent > 0) t_.add_counts(counts_recent, n_recent, true);
         if (!next.empty()) t_.set_heat(next.data(), next_use.data());
+        if (n > 0) t_.topic_step(true);
         refill_due_ = true;
         last_ingest_fills_ = 0;
         last_ingest_refill_ms_ = 0;
@@ -355,15 +405,23 @@ class TierProvider : public ExpertProvider {
     }
 
   private:
+    int free_vram() const {
+        int n = t_.n_vram_slots();
+        for (int g = 0; g < t_.n_managed(); g++) n -= t_.tier_of(g) == Tiers::VRAM;
+        return n;
+    }
     // fills the free VRAM slots with the hottest experts, for at most ingest_refill_ms, on the engine thread; between steps
     void refill_now() {
         Timer t;
         int iters = 0, started_all = 0;
+        Tiers::RefillPlan plan = t_.refill_plan(o_.ingest_refill_ssd >= 0 ? o_.ingest_refill_ssd : free_vram() / 3);
+        const u64 fills0 = t_.stats().fills;
         for (;;) {
             // issue / complete what is ready first, then start new fills: a round that found every promotion job busy
             // must not end the loop when those jobs complete in the same round
+
             const int issued = t_.promote_async(0);
-            const int started = t_.refill_vram(64);
+            const int started = t_.refill_step(plan);
             last_ingest_fills_ += issued;
             started_all += started;
             iters++;
@@ -371,12 +429,13 @@ class TierProvider : public ExpertProvider {
             if (t.ms() > o_.ingest_refill_ms) break;
             if (started == 0 && issued == 0) std::this_thread::yield();      // (a 1 ms sleep is 1-16 ms on Windows)
         }
+        t_.refill_done();
         last_ingest_refill_ms_ = t.ms();
         if (o_.verbose) {
             int in_vram = 0;
             for (int g = 0; g < t_.n_managed(); g++) in_vram += t_.tier_of(g) == Tiers::VRAM;
-            fprintf(stderr, "tiers: after the ingestion: %d VRAM slots refilled with the prompt's hottest experts in %.1f ms (%d jobs started, %d rounds); "
-                            "%d of %d VRAM slots hold an expert\n", last_ingest_fills_, last_ingest_refill_ms_, started_all, iters, in_vram, t_.n_vram_slots());
+            fprintf(stderr, "tiers: after the ingestion: %d VRAM slots refilled with the prompt's hottest experts in %.1f ms (%d jobs started, %llu experts from the SSD, %d rounds); "
+                            "%d of %d VRAM slots hold an expert\n", last_ingest_fills_, last_ingest_refill_ms_, started_all, (unsigned long long)(t_.stats().fills - fills0), iters, in_vram, t_.n_vram_slots());
         }
     }
 
@@ -398,6 +457,7 @@ class TierProvider : public ExpertProvider {
     };
     State state() const { return State{tokens_, tokens_starved_, last_loads_, tokens_on_, switches_, want_, used_, refill_due_, ema_}; }
     void set_state(const State& s) {
+        saved_ = o_.save_every > 0 ? s.tokens / (u64)o_.save_every : 0;
         tokens_ = s.tokens; tokens_starved_ = s.tokens_starved; last_loads_ = s.last_loads; tokens_on_ = s.tokens_on; switches_ = s.switches;
         want_ = s.want; used_ = s.used; refill_due_ = s.refill_due; ema_ = s.ema;
         burst_in_ = 0;
@@ -434,9 +494,13 @@ class TierProvider : public ExpertProvider {
     u64 tokens_ = 0, tokens_starved_ = 0;
     // lookahead gate
     bool want_ = true, used_ = false;
+    bool pair_ = false;                // a two-row step whose second row is undecided (pair_done)
+    double pair_loads_ = 0;
+    u64 saved_ = 0;                    // periodic saves of the usage file so far (tokens / save_every)
     bool promoted_ = false;            // moe_done() did this token's promotion work
     bool refill_due_ = true;           // free VRAM slots may exist: try refill_vram at the end of the tokens
     double ema_ = 0;
+    u64 last_loads1_ = 0;              // of last_loads_, those only the second row of a step needed
     u64 last_loads_ = 0, tokens_on_ = 0, switches_ = 0;
     bool in_pass_ = false;             // between ingest_begin() and ingest_end(), a pass (not a loan of VRAM only)
     int burst_in_ = 0;                 // IngestRefill::after: token steps until refill_now() (0 = none due)

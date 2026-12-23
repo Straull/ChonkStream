@@ -52,8 +52,10 @@ body:
     validations:
       required: true
   - type: textarea
-    id: doctor
+    id: report
     attributes:
-      label: doctor.ps1 -Quick
-      description: Output of "powershell -ExecutionPolicy Bypass -File doctor.ps1 -Quick".
-      render: text
+      label: Report of tools\bugreport.ps1
+      description: >-
+        In the ChonkStream folder, run "powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1 -Zip". It shows
+        every line, asks, then writes one zip on your PC and sends nothing. Read it, then drag the zip here
+        (or paste versions.txt and logs.txt). versions.txt names the exact build, the processor, the GPU and its driver.

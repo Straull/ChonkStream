@@ -26,6 +26,7 @@
 #include "../mcp/server.h"
 #include "../retrieval/index.h"
 #include "../server/hooks.h"
+#include "../server/remote.h"
 #include "exec.h"
 #include "settings.h"
 #include "taint.h"
@@ -83,7 +84,20 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
     const std::string& p = c.path;
     if (p == "/api/tools") {
         if (!is_get(c)) return method_not_allowed(r, "GET");
-        json_reply(r, 200, tools::tools_list_json());
+        std::string list = tools::tools_list_json(), err;
+        if (tj::Value all; c.closed && tj::parse(list, all, err)) {      // another computer: without the tools that are closed to it
+            tj::Value open = tj::Value::array(), meta = tj::Value::object();
+            for (const tj::Value& t : all.get("tools")->a) {
+                const std::string n = t.get("function")->str_or("name", "");
+                if (tools::tool_reach(n) & c.closed) continue;
+                open.push(t);
+                if (const tj::Value* m = all.get("meta")->get(n)) meta.set(n, *m);
+            }
+            all.set("tools", open);
+            all.set("meta", meta);
+            list = all.dump();
+        }
+        json_reply(r, 200, list);
         return true;
     }
     if (p == "/api/tools/settings") {
@@ -110,6 +124,9 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         const tj::Value* name = j.get("name");
         if (!name || !name->is_str() || name->s.empty() || name->s.size() > 128) {
             r = hooks::error_reply(400, "\"name\" must be a tool name"); return true;
+        }
+        if (const unsigned shut = tools::tool_reach(name->s) & c.closed) {
+            r = hooks::error_reply(403, "closed to other computers: " + remote::names(shut), "closed_to_remote"); return true;
         }
         std::string args;
         if (const tj::Value* a = j.get("arguments"); a && !a->is_null()) {
@@ -146,7 +163,16 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         std::string err;
         if (!tj::parse(c.body, j, err) || !j.is_obj()) { r = hooks::error_reply(400, "the body must be a JSON object", "invalid_json"); return true; }
         int status = 200;
-        std::string body = tools::approval_decide(id, j.str_or("decision", ""), status);
+        const std::string decision = j.str_or("decision", "");
+        if (c.closed) {
+            // "always allow" is a setting; and the question may be about a tool that is closed to this visitor
+            unsigned need = decision == "allow_always" ? (unsigned)guard::F_Settings : 0u;
+            tj::Value open;
+            if (tj::parse(tools::approvals_json(), open, err))
+                for (const tj::Value& q : open.get("data")->a) if (q.str_or("approval_id", "") == id && decision != "deny") need |= tools::tool_reach(q.str_or("tool", ""));
+            if (need & c.closed) { r = hooks::error_reply(403, "closed to other computers: " + remote::names(need & c.closed), "closed_to_remote"); return true; }
+        }
+        std::string body = tools::approval_decide(id, decision, status);
         json_reply(r, status, body);
         return true;
     }
@@ -154,7 +180,7 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         if (!is_get(c)) return method_not_allowed(r, "GET");
         std::string l = query_param(c.query, "limit");
         int limit = l.empty() ? 100 : atoi(l.c_str());
-        json_reply(r, 200, tools::audit_json(limit <= 0 ? 100 : limit));
+        json_reply(r, 200, tools::audit_json(limit <= 0 ? 100 : limit, !(c.closed & guard::F_Never)));
         return true;
     }
     return false;
@@ -267,6 +293,7 @@ const bool registered_pdf = hooks::add_route("/api/pdf", pdf_route);
 const bool registered_retrieval_tool = register_retrieval_tool();
 const bool registered_retrieval_feature = hooks::add_feature("retrieval", [] { return tools::tools_switch() && tools::settings_get().enabled; });
 const bool registered_pdf_feature = hooks::add_feature("pdf", [] { return false; });
+const bool registered_switch = hooks::add_feature("tools_switch", [] { return tools::tools_switch(); });      // --tools; "tools" also needs tools.json
 const bool registered_feature = hooks::add_feature("tools", [] { return tools::tools_switch() && tools::settings_get().enabled; });
 
 } // namespace

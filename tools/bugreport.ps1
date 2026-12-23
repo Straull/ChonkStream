@@ -13,7 +13,7 @@
 #   versions.txt  engine identity line (nc help) and its CPU kernel, nc.exe size / date / SHA-256, source commit if this
 #                 is a git checkout, Windows edition and build, GPU, driver, VRAM, CPU and its AVX2 / AVX-512 flags, RAM
 #   doctor.txt    the full output of doctor.ps1
-#   logs.txt      the last lines of logs\engine.log, logs\relay.log and their .prev.log copies, keeping ONLY the
+#   logs.txt      the last lines of logs\engine.log, relay.log and install.log and their .prev.log copies, keeping ONLY the
 #                 engine's own status lines (engine:, tiers:, serve:, fatal:, warning:, ...); every other line is
 #                 dropped and counted, so prompts, answers and conversation text never reach the report
 #   settings.txt  the five keys of start.settings.json, and the revision of install.state.json
@@ -213,10 +213,10 @@ if (-not $NoDoctor) {
 # ---------------------------------------------------------------------------------------------- logs.txt
 # Allow-list of the engine's and the relay's own status lines. A line is kept only if it starts with one of these
 # words followed by a colon; every other line (anything a prompt or an answer could be in) is dropped and counted.
-$allowRx = '^\s{0,4}(engine|tiers|serve|prefill|pf_prefill|pf_load|ingest|session|warning|note|fatal|error|kernel cache|dense weights|checkpoint|tekken|resume|mtp|lookahead|route-follow|relay|score|bench|gpu|cuda|nvrtc|cpu|cpu kernel|expfile|expfile2|usage|vram|ram|host memory|handles|selection|route|expert reads|plan fits|per segment)\s?:\s'
+$allowRx = '^\s{0,4}(engine|install|tiers|serve|prefill|pf_prefill|pf_load|ingest|session|warning|note|fatal|error|kernel cache|dense weights|checkpoint|tekken|resume|mtp|lookahead|route-follow|relay|score|bench|gpu|cuda|nvrtc|cpu|cpu kernel|expfile|expfile2|usage|vram|ram|host memory|handles|selection|route|expert reads|plan fits|per segment)\s?:\s'
 $lg = New-Object System.Collections.Generic.List[string]
 $lg.Add('ChonkStream bug report: last engine log lines (allow-listed status lines only)')
-foreach ($name in @('engine.log', 'engine.prev.log', 'relay.log', 'relay.prev.log')) {
+foreach ($name in @('engine.log', 'engine.prev.log', 'relay.log', 'relay.prev.log', 'install.log', 'install.prev.log')) {
     $p = Join-Path $LogDir $name
     $lg.Add(''); $lg.Add("[logs\$name]")
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $lg.Add('(not present)'); continue }

@@ -924,6 +924,7 @@ struct Lag : ExpertProvider {
     // the rank-order interface is forwarded too (with the same fillers): the CPU experts' rows then live in the
     // host-mapped Y block of the ordinal, rewritten one token later while earlier kernels may still be queued
     bool ranked() const override { return in->ranked(); }
+    bool begin_no_wait() const override { return in->begin_no_wait(); }
     void begin_ranked(int ord, const int* ids, int k, std::vector<int>& gs, std::vector<int>& gr) override {
         in->begin_ranked(ord, ids, k, gs, gr);
         if (tok == long_tok && nb_tok == 0) for (int i = 0; i < long_n; i++) filler(long_it);
@@ -1642,6 +1643,8 @@ struct RankChurn : ExpertProvider {
         dst.resize(expert_bytes(ck.cfg));
         ck.read_bytes(l.shard, l.offset, dst.size(), dst.data());
     }
+    // not true (it uploads in begin_ranked): most lists of EngineOptions::expert_tail then come too late, which is what test_bell wants
+    bool begin_no_wait() const override { return true; }
     void begin(int, const int*, const f32*, int, std::vector<int>&, std::vector<f32>&) override { die("RankChurn: ranked only"); }
     void finish(const f32*, f32*) override { die("RankChurn: ranked only"); }
     bool ranked() const override { return true; }
@@ -1704,6 +1707,7 @@ static void test_rank_order(const std::string& root) {
                         eo.fuse_db = fz;
                         eo.lookahead = la;
                         eo.lookahead_depth = la ? 2 : 1;
+                        eo.graphs = pv & 1;
                         Engine eng(ck, eo);
                         std::unique_ptr<DirectProvider> p;
                         std::unique_ptr<RankChurn> ch;
@@ -2093,7 +2097,8 @@ static void test_ffn1(const std::string& root) {
 //   (b) with a lagging GPU (filler kernels in begin_ranked / end_token, most steps without logits);
 //   (c) faults: the doorbell written 1 ms, 10 ms, 100 ms late; never written; 50 ms of host delay before finish_y; a
 //       2 ms time limit with the doorbell 10 ms late; every one bit-identical, and every gate that could not be released
-//       in time counted as given up (the batch queued again without the gate);
+//       in time counted as given up (the batch queued again without the gate); more than those only on a busy machine,
+//       and then not any more with a longer limit;
 //   (d) an exception between the queueing and the release: caught; the queued work completes within the time limit; the
 //       same engine after reset() gives the reference rows again; an engine destroyed right after such an exception
 //       returns within the time limit;
@@ -2139,7 +2144,8 @@ extern "C" __global__ void lagb(float* p, int iters) {
                     eo.max_ctx = 64;
                     eo.lookahead = la;
                     eo.lookahead_depth = la ? 2 : 1;
-                    eo.bell = bell;
+                    eo.bell = eo.graphs = bell;
+                    if (bell && (pv == 2 || pv == 3)) { eo.slab_cols = true; eo.expert_tail = 3; }      // the experts queued ahead beside the mixer
                     return eo;
                 };
                 auto make = [&](Engine& eng, std::unique_ptr<DirectProvider>& p, std::unique_ptr<RankChurn>& ch) -> ExpertProvider* {
@@ -2160,7 +2166,7 @@ extern "C" __global__ void lagb(float* p, int iters) {
                     eng.set_provider(nullptr);
                 }
                 // one run of the sequence; fault = {mode, ms, every}, limit_us; lag = filler kernels; cands = step_cands rows
-                struct Run { bool same = false; u64 gates = 0, given_up = 0, faults = 0; double sec = 0; };
+                struct Run { bool same = false; u64 gates = 0, given_up = 0, faults = 0, tail = 0; double sec = 0; };
                 auto run = [&](int mode, double ms, int every, int limit_us, bool lag, bool cands, bool probe) {
                     Run r;
                     EngineOptions eo = options(true);
@@ -2192,30 +2198,51 @@ extern "C" __global__ void lagb(float* p, int iters) {
                     r.gates = eng.stats().bell.gates;
                     r.given_up = eng.stats().bell.given_up;
                     r.faults = eng.stats().bell.faults;
+                    r.tail = eng.stats().tail.blocks;
                     eng.set_provider(nullptr);
                     return r;
                 };
                 std::string detail;
                 int bad = 0;
+                const bool more = pv == 3;       // gates also give up because an expert list came too late (RankChurn::begin_no_wait)
                 auto note = [&](const char* what, const Run& r, bool cond) {
                     detail += strf(" %s: %s gates %llu gave up %llu faults %llu;", what, r.same ? "same" : "DIFF", (unsigned long long)r.gates,
                                    (unsigned long long)r.given_up, (unsigned long long)r.faults);
                     if (!cond) { bad++; detail += " [FAILED]"; }
                 };
+                // A count of timed-out gates depends on the machine: with every core busy the host's store comes later than a few
+                // milliseconds by itself. A run whose count is too high is therefore repeated with 5 and with 25 times the time
+                // limit, and delays that stay above it. What does not depend on time must hold in every one of these runs:
+                // identical logits, and no gate released that a fault kept shut.
+                auto timed = [&](const char* what, int mode, double ms, int every, int limit_us, bool lag, bool cands, auto holds) {
+                    const bool over = mode == 2 || mode == 5 || ms * 1000 > limit_us;       // the fault outlasts the limit
+                    for (int k : {1, 5, 25}) {
+                        const int limit = limit_us * k;
+                        const Run r = run(mode, over ? std::max(ms, limit * 2.5e-3) : ms, every, limit, lag, cands, false);
+                        const u64 want = over ? r.faults : 0;
+                        const bool held = r.same && r.gates > 0 && (mode == 0 || r.faults > 0) && r.given_up >= want && holds(r), count = more || r.given_up == want;
+                        note(k == 1 ? what : strf("%s, limit x %d", what, k).c_str(), r, held && (count || k < 25));
+                        if (!held || count) return;
+                        detail += " (the machine is busy)";
+                    }
+                };
+                auto any = [](const Run&) { return true; };
                 // (a) plain, with step_cands rows
-                { Run r = run(0, 0, 1, 4000, false, true, false); note("on", r, r.same && r.gates > 0 && r.given_up == 0); }
+                timed("on", 0, 0, 1, 4000, false, true, [&](const Run& r) {
+                    if (detail.empty()) detail = strf(" %llu blocks with their experts beside the mixer;", (unsigned long long)r.tail);
+                    return (r.tail > 0) == more; });
                 // (b) lagging GPU, steps without logits
                 { Run r = run(0, 0, 1, 4000, true, true, false); note("lagging", r, r.same && r.gates > 0); }
                 // (e) gap probe
                 { Run r = run(0, 0, 1, 4000, false, false, true); note("probe", r, r.same && r.gates > 0); }
                 // (c) faults
-                { Run r = run(1, 1, 1, 4000, false, false, false); note("late 1 ms", r, r.same && r.faults > 0 && r.given_up == 0); }
-                { Run r = run(1, 10, 2, 4000, false, false, false); note("late 10 ms", r, r.same && r.faults > 0 && r.given_up == r.faults); }
-                { Run r = run(1, 100, 7, 4000, false, false, false); note("late 100 ms", r, r.same && r.faults > 0 && r.given_up == r.faults); }
-                { Run r = run(2, 0, 3, 4000, false, false, false); note("never", r, r.same && r.faults > 0 && r.given_up == r.faults); }
-                { Run r = run(2, 0, 1, 1000, true, false, false); note("never, lagging", r, r.same && r.faults > 0 && r.given_up == r.faults); }
-                { Run r = run(5, 50, 5, 4000, false, false, false); note("50 ms before finish", r, r.same && r.faults > 0 && r.given_up == r.faults); }
-                { Run r = run(1, 10, 1, 2000, false, false, false); note("limit 2 ms, late 10 ms", r, r.same && r.given_up == r.faults && r.faults == r.gates); }
+                timed("late 1 ms", 1, 1, 1, 4000, false, false, any);
+                timed("late 10 ms", 1, 10, 2, 4000, false, false, any);
+                timed("late 100 ms", 1, 100, 7, 4000, false, false, any);
+                timed("never", 2, 0, 3, 4000, false, false, any);
+                timed("never, lagging", 2, 0, 1, 1000, true, false, any);
+                timed("50 ms before finish", 5, 50, 5, 4000, false, false, any);
+                timed("limit 2 ms, late 10 ms", 1, 10, 1, 2000, false, false, [](const Run& r) { return r.faults == r.gates; });
                 // (f) negative controls: these must differ (on a model / provider where a gate has CPU rows behind it)
                 if (pv == 0 || pv == 3) {
                     Run n6 = run(6, 0, 1, 1000, false, false, false);

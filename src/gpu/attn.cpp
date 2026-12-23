@@ -36,6 +36,7 @@
 //
 // All sizes are compile-time defines of the NVRTC module (cached per shape); nothing is specialised to Nano.
 #include "attn.h"
+#include "vram.h"
 #include <algorithm>
 #include <climits>
 #include <map>
@@ -802,7 +803,7 @@ static void* g_free_user = nullptr;
 void attn_set_alloc_hook(bool (*hook)(size_t bytes_needed, void* user), void* user) { g_hook = hook; g_hook_user = user; }
 void attn_set_alloc_headroom(size_t bytes) { g_headroom = bytes; }
 void attn_dbg_set_mem_free(size_t (*fn)(void* user), void* user) { g_free_fn = fn; g_free_user = user; }
-static size_t free_now() { return g_free_fn ? g_free_fn(g_free_user) : mem_free(); }
+static size_t free_now() { return g_free_fn ? g_free_fn(g_free_user) : vram_free(); }
 
 // Commits `bytes` at address p of a reservation. The allocation hook is called (repeatedly while it returns true)
 // as long as the growth does not fit in the free VRAM.
@@ -1007,12 +1008,14 @@ void attn_destroy(AttCore* a) {
     delete a;
 }
 
+static Fn ln_fn() {
+    side_wait();
+    static Fn fn = function(compile("layernorm", (std::string(COMMON_SRC) + LN_SRC).c_str()), "layernorm");
+    return fn;
+}
+void layernorm_load() { ln_fn(); }
 void layernorm(dptr x, dptr w, dptr b, dptr y, int B, int n, f32 eps) {
-    static Fn fn = nullptr;
-    if (!fn) {
-        std::string src = std::string(COMMON_SRC) + LN_SRC;
-        fn = function(compile("layernorm", src.c_str()), "layernorm");
-    }
+    const Fn fn = ln_fn();
     if (B < 1 || n < 1) die("layernorm: B=%d n=%d", B, n);
     if (!x || !w || !b || !y) die("layernorm: null device pointer");
     if (!(eps > 0.0f)) die("layernorm: eps must be > 0 (got %g)", (double)eps);
@@ -1034,6 +1037,13 @@ void attn_dbg_set_len(AttCore* a, int len) {
     a->len = len;
 }
 
+// The split of a context of L rows into partial blocks (J rows each): what a step of one row at that length uses.
+static int att_split(const AttCore* a, int L) {
+    const int nmax = std::min(L, a->d.idx_topk);
+    const int J = ((nmax + NBLK_TARGET - 1) / NBLK_TARGET + 7) / 8 * 8;
+    return std::min(std::max(J, 8), a->sh->jmax);
+}
+
 void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0) {
     if (a->lent) die("attn_step: the core uses lent cache memory (attn_lend)");
     const AttDims& d = a->d;
@@ -1042,13 +1052,21 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
     if (!qkv || !ikw || !o) die("attn_step: null device pointer");
     if (pos0 < 0 || pos0 > a->len) die("attn_step: pos0=%d but the cache holds %d rows (rows must be appended without a gap)", pos0, a->len);
     if (pos0 + B > a->max_ctx) die("attn_step: context %d exceeds max_ctx=%d", pos0 + B, a->max_ctx);
+    // the split decides the order of the sums, so every row must get the one of its own length: a batch whose rows differ in
+    // it (at most a few positions of a conversation) runs row by row. A batch that crosses into the sparse regime does not
+    // need that: a row of at most idx_topk tokens takes the sparse path with the list of all its rows, in order, and the same
+    // split, which are the operations of the dense path
+    if (B > 1 && att_split(a, pos0 + 1) != att_split(a, pos0 + B)) {
+        for (int i = 0; i < B; i++)
+            attn_step(a, qkv + (dptr)i * (dptr)d.qkv_cols() * 4, ikw + (dptr)i * (dptr)d.ikw_cols() * 4, iq ? iq + (dptr)i * (dptr)d.iq_cols() * 4 : 0,
+                      o + (dptr)i * (dptr)d.out_cols() * 4, 1, pos0 + i);
+        return;
+    }
     const int Llast = pos0 + B;                         // context length of the last row of the batch
     if (a->progressive) for (int x = 0; x < a->narr; x++) arr_grow(a, a->arr[x], Llast);   // before anything is queued
     const bool sparse = Llast > d.idx_topk;
     const int nmax = sparse ? d.idx_topk : Llast;       // most rows attended by a row of this batch
-    int J = ((nmax + NBLK_TARGET - 1) / NBLK_TARGET + 7) / 8 * 8;
-    if (J < 8) J = 8;
-    if (J > s->jmax) J = s->jmax;
+    int J = att_split(a, Llast);
     const int nblk = (nmax + J - 1) / J;
     NC_ASSERT(nblk <= s->nblkmax);
     f32 eps = d.idx_eps;
@@ -1099,6 +1117,14 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
         launch(s->comb, (u32)d.heads, (u32)B, 1, ATT_THREADS, 1, 1, 0, cargs);
     }
     a->len = pos0 + B;
+}
+
+void attn_append_rows(AttCore* a, dptr qkv, dptr ikw, int M, int pos0) {
+    if (!qkv || !ikw) die("attn_append_rows: null device pointer");
+    attn_begin_append(a, pos0, M);
+    f32 eps = a->d.idx_eps;
+    dptr nohist = 0;
+    launch1(a->sh->append, (u32)M, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, nohist, pos0, eps);
 }
 
 void attn_reset(AttCore* a) {

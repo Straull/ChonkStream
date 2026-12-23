@@ -74,6 +74,35 @@ class Tests(unittest.TestCase):
         a, _ = self.c.run_tools("go", [add], approve=lambda call: False)
         self.assertIn("refused", a.text)
 
+    def test_tools_failure_keeps_the_conversation(self):
+        def roles(e):
+            return [m["role"] for m in e.exception.messages]
+        given = [{"role": "user", "content": "go"}]
+        with self.assertRaises(ChonkStreamError) as e:              # no final answer after the last round
+            self.c.run_tools(given, [add], max_rounds=1)
+        self.assertEqual((roles(e), len(given)), (["user", "assistant", "tool", "tool", "tool"], 1))
+        self.assertEqual(e.exception.messages[2], {"role": "tool", "tool_call_id": "call_1", "content": "5"})
+        a, _ = self.c.run_tools(e.exception.messages, [add])        # and it goes on from there
+        self.assertTrue(a.text.startswith("5|"))
+
+        def broken(a: int, b: int) -> int:
+            raise OSError("disk")
+        broken.__name__ = "add"
+        with self.assertRaises(OSError) as e:                       # an exception of a tool: every call has a result
+            self.c.run_tools("go", [broken])
+        self.assertEqual([m.get("tool_call_id") for m in e.exception.messages[2:]], ["call_1", "call_2", "call_3"])
+
+        def stop():
+            self.srv.shutdown()
+            self.srv.server_close()
+            return True
+        with self.assertRaises(ChonkStreamError) as e:              # the server goes away during the loop
+            self.c.run_tools("go", [add], approve=lambda call: call.id != "call_1" or stop())
+        self.assertEqual(roles(e), ["user", "assistant", "tool", "tool", "tool"])
+        with self.assertRaises(ChonkStreamError) as e:
+            self.c.chat("x")
+        self.assertIsNone(e.exception.messages)
+
     def test_tokens_and_sessions(self):
         self.assertEqual(self.c.detokenize(self.c.tokenize("ab")), "ab")
         self.assertEqual(self.c.count_tokens("x")["count"], 5)

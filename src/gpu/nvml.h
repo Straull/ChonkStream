@@ -28,6 +28,12 @@ bool open();
 // Reads every value once (opens NVML if needed). Thread-safe (one lock).
 Sample read();
 
+// ---- memory of the CUDA device's board, found by its PCI bus id (gpu::pci_bus_id): the order of the devices differs
+// between NVML and CUDA. memory_open: false = NVML or the board is not available. memory: bytes in all and physically free
+// (about 50 us). Thread-safe.
+bool memory_open(const char* pci_bus_id);
+bool memory(u64* total, u64* free);
+
 // The throttle reasons that slow the clock, in a fixed order: "power", "thermal", "hw_slowdown", "power_brake".
 // (Idle and the application / sync-boost / display clock reasons are not slowdowns and are left out.)
 std::vector<const char*> throttle_reasons(u64 bits);

@@ -87,6 +87,25 @@ std::vector<ExpertLoc> expert_locs(const Checkpoint&, int moe_ord);
 size_t expert_bytes(const ModelConfig&);                            // 3,342,336 for Nano
 void read_embedding(const Checkpoint&, int token, f32* dst);        // one row of tok_embeddings, BF16 -> fp32
 void read_embedding_rows(const Checkpoint&, int first, int n, u16* dst);      // n rows of tok_embeddings from `first` on, as stored (BF16)
+// Rows of tok_embeddings kept in host memory for a caller that needs the same few thousand tokens again and again (the
+// ingestion pass: 65,536 tokens of text hold 3,000 to 5,000 distinct ids): each row is read from the disk once, several
+// requests at a time, neighbouring rows together. Holds at most MAX_ROWS rows: when more would be needed, it starts again
+// from an empty set. Not thread-safe.
+class EmbeddingRows {
+  public:
+    static constexpr int MAX_ROWS = 16384;
+    void need(const Checkpoint& ck, const int* ids, int n);      // makes row() valid for these ids (n <= MAX_ROWS) until the next need()
+    const u16* row(int id) const;                                // [dim] as stored (BF16); dies if not held
+    size_t reads() const { return reads_; }                      // requests made so far
+  private:
+    int dim_ = 0;
+    std::vector<int> at_;                                        // [vocab] index of the row, -1 = not held
+    std::vector<int> held_;                                      // ids held, in index order
+    std::vector<std::vector<u16>> mem_;                          // blocks of BLOCK rows
+    static constexpr int BLOCK = 256;
+    size_t reads_ = 0;
+    u16* mem(int i) { return mem_[(size_t)(i / BLOCK)].data() + (size_t)(i % BLOCK) * (size_t)dim_; }
+};
 
 // MTP head (spec 06 §2-3). blk is the single '*E' block of mtp_layers.0 with spec = {'*', 'E', -1, -1, -1, n_att, n_moe}.
 // The head has ONE residual stream and no connection tensors; blk.c_mix, blk.c_ffn and blk.r_sc are set to

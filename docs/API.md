@@ -34,6 +34,7 @@ third-party chat client was tried.
 - [MCP routes](#mcp-routes)
 - [Search indexes](#search-indexes)
 - [Recorded runs and jobs](#recorded-runs-and-jobs)
+- [Agent mode](#agent-mode)
 - [Privacy, books and changed files](#privacy-books-and-changed-files)
 - [Internals](#internals)
 
@@ -46,6 +47,18 @@ third-party chat client was tried.
 - A request that a browser marks as coming from another web site gets 403 `foreign_origin`, on every route. A `Host`
   header that does not name this machine gets 403 `host_not_allowed` (`--allow-host NAME` adds a name).
 - The body of a POST or PUT must be `application/json`, in UTF-8.
+- **A server for this computer only** answers 403 `not_open` to a request that a proxy passed on for another computer.
+
+**From another computer** ([`--allow-remote`](SECURITY-MODEL.md#a-server-open-to-other-computers), a first lock over plain HTTP, not
+for the public internet):
+
+- `/v1/*` and `/metrics` need the key. A wrong key gives 401 `invalid_api_key` on every route, also on `/` and `/health`. After more
+  than five of them: 429 `too_many_wrong_keys` with `Retry-After`.
+- `/api/` routes give 403 `closed_to_remote` unless the options of their part were given; no option opens `/api/agent`. They also need a token: that of the page,
+  read with the key (`GET /`, the `nc-token` element).
+- In a chat request, `session` and `save_prompt_state` need `--remote-snapshots`, and `internals` is always refused.
+- `/health` without the key gives only `status` and `access` (`{"remote":true,"key_needed":true}`). With it, `features` shows what is
+  open to you.
 
 `<data>` is the data folder: `data` next to `nc.exe`, so `dist\data` in an installed copy, or the folder given with
 `--data-dir`.
@@ -70,13 +83,15 @@ Invoke-RestMethod "$($s.url)/api/tools" -Headers @{ $s.header = $s.token }
 | `GET`, `DELETE /api/prompt-cache` | lists or wipes the prompt cache |
 | `POST /api/admin/vram`, `POST /api/admin/shutdown` | game mode; stops the server |
 | `/api/projects`, `/api/conversations`, `/api/files`, `/api/files/<id>/meta` | the workspace of the chat page |
-| `/api/prompts`, `/api/presets`, `GET /api/search?q=&limit=` | prompt library, sampler presets, text search |
+| `GET /api/backup`, `/api/backup/restore`, `/api/backup/restore/<id>` | [the workspace as one file, and back](#backup) |
+| `/api/prompts`, `/api/presets`, `GET /api/search?q=&limit=` | prompt library, sampler presets, text search (every word, in any order, without letter case and accents) |
 | `GET /api/tools`, `GET`, `PUT /api/tools/settings`, `POST /api/tools/call` | [the server's tools](#the-tools-of-the-server) |
 | `GET /api/tools/approvals`, `POST /api/tools/approvals/<id>` | questions that wait for the user |
 | `GET /api/tools/untrusted/<conversation>`, `GET /api/tools/audit?limit=N` | outside text of a conversation; the audit log |
 | `GET /api/mcp/servers`, `POST /api/mcp/approvals/<id>` | [MCP servers](#mcp-routes) |
 | `/api/retrieval/indexes`, `/api/retrieval/indexes/<name>`, `.../query` | [search indexes](#search-indexes) |
 | `/api/runs`, `/api/replay`, `/api/jobs` | [recorded runs and jobs](#recorded-runs-and-jobs) |
+| `/api/agent`, `/api/agent/preview`, `/api/agent/tasks/*` | [agent mode](#agent-mode) |
 | `/api/privacy/*`, `/api/books`, `/api/context/*` | [forget, retention, books, changed files](#privacy-books-and-changed-files) |
 | `GET /api/internals`, `GET`, `DELETE /api/internals/<id>` | [recordings](#internals) |
 | `POST /api/pdf/render` | 501 `not_implemented`: this build cannot render PDF pages |
@@ -133,7 +148,7 @@ Since 1.2.0 every answer also has:
 - `usage.engine`: [the statistics of the answer](#health-and-live-statistics).
 
 With the [draft head](HOW-IT-WORKS.md#the-draft-head) (on by default) the text of a stream arrives in groups of up to
-four tokens.
+four tokens. Count the tokens with `usage`, not by the pieces of the stream.
 
 Windows PowerShell 5.1 misreads accents with `Invoke-RestMethod`; decode the bytes as in
 [this example](USAGE.md#a-request-from-powershell).
@@ -291,6 +306,16 @@ it again. **The files hold your conversations in clear text.**
 
 ## Progress of a long prompt
 
+Reading a long prompt takes a while (about 9 minutes for a million tokens), and waiting behind another request adds to
+it. Many programs give up when they hear nothing for that long.
+
+- **With `"stream": true`** the headers are sent after at most one second, then a comment line `: keep-alive` after
+  every 10 seconds without output. The event-stream format says that clients ignore such lines. An error found within
+  the first second has its HTTP status; a later one is a `data:` line with an `error` object, on a stream whose status
+  is 200.
+- **Without streaming** HTTP allows one answer and nothing before it, so there is no sign of life. Raise the time limit
+  of the client, or let it stream.
+
 With `"stream": true` and `"stream_options": {"include_progress": true}` the stream holds comment lines, at most two
 per second, which standard clients ignore: `: progress
 {"phase":"ingest","done":61440,"total":140213,"elapsed_ms":41000}`. `total` counts the prompt tokens that were not
@@ -333,11 +358,13 @@ next token or the next block of an ingestion. A cancelled ingestion resets the c
   answers for 5 seconds, then ends with exit code 1.
 - `model`, `busy`, `queued`, `vision`, `workspace`, `context_length`, `version`, and `features`: which parts this
   server has (`tokenize`, `sessions`, `prompt_cache`, `tools`, `mcp`, `retrieval`, `pdf`, `runs`, `recorder`, `books`,
-  `privacy`, `context_check`, `internals`, `gpu_status`, `keep_awake`, `game_mode`).
+  `tools_switch` (false with `--tools off`; `tools` is also false while tools.json turns them off), `privacy`,
+  `context_check`, `internals`, `gpu_status`, `keep_awake`, `game_mode`).
 - `gpu`: temperature, power, fan, clock, use, and what limits the clock (`throttle`). Read through NVML, which only
   reads. A value that the board does not report is left out.
 - `vram`: the memory mode ([game mode](USAGE.md#game-mode)). `power`: whether a request keeps the PC awake, and the
   times of the last sleep and wake-up. `mcp`, `jobs`, `config`: the state of these parts.
+- `access`: only when the server is open to other computers: `remote` (you are one) and `opened`, the parts that are open to them.
 - `engine`: counters since the start, in this order: `uptime_ms`, `tokens_generated`, `expert_lookups`, `vram_hits`,
   `ram_hits`, `ssd_loads`, `ssd_bytes_read`, `experts_in_vram`, `experts_in_ram`, `experts_total`, `vram_used_bytes`,
   `vram_total_bytes`, `ram_experts_bytes`. They are published after every token, so `uptime_ms` does not advance while
@@ -346,7 +373,9 @@ next token or the next block of an ingestion. A cancelled ingestion resets the c
 `usage.engine` of an answer has `prompt_ms`, `generation_ms`, `tokens_per_second` (completion tokens minus one,
 divided by the generation time), `ingest` (`pass`, `token_steps` or `not_run`, the last with `ingest_note`), the
 expert counters of this generation and the sizes of the tiers. Depending on the request it also has `session`,
-`prompt_cache`, `prompt_state`, `continue`, `vision_ms` and `vision_images`.
+`prompt_cache`, `prompt_state`, `continue`, `vision_ms` and `vision_images`. With
+[`--mtp-spec on`](USAGE.md#the-speculative-head) it has `mtp`: `guesses`, `right`, `steps_two` (steps of two tokens), `kept`
+(those that gave both) and `tokens_in_pauses`.
 
 The share of experts served from memory is `(vram_hits + ram_hits) / expert_lookups`. Reading the counters costs nothing
 measurable ([PERFORMANCE.md](PERFORMANCE.md#thread-placement-and-live-statistics)).
@@ -440,17 +469,69 @@ changed since the build are left out and counted in `stale`.
 `queued`, `running`, `waiting`, `paused`, `stopped` (a limit), `done`, `failed` and `cancelled`; `reason` and
 `blocked` say why.
 
+## Agent mode
+
+A task works on a private copy of a folder ([USAGE.md](USAGE.md#agent-mode)). Its `id` is that of a job: it also stands in `/api/jobs`,
+with a member `agent`, and its recorded run has the `source` `agent`. These routes are for this computer only.
+
+| Request | What it does |
+|---|---|
+| `GET /api/agent` | `available`, the default and largest limits, after how many days copies and backups are deleted |
+| `POST /api/agent/preview` `{"folder","limits"?,"include"?}` | what would be copied (`files`, `bytes`) and what is `left_out`, with the reasons; writes nothing |
+| `GET`, `POST /api/agent/tasks`; `GET`, `DELETE /api/agent/tasks/<id>` | the tasks; a new one; one with its messages; deletes it with its copy and backups |
+| `POST .../<id>/approve` | `{"plan":"<plan_id>","text"?,"note"?,"test"?,"programs"?,"limits"?}`: the permission; `text` is the plan as the person changed it, only that version then counts; 409 `plan_changed` for another plan |
+| `POST .../<id>/message` `{"text"}` | a word to the model: corrects the plan, or is read after the step in progress |
+| `POST .../<id>/pause`, `/stop`, `/resume` | `resume` takes new limits `{"steps"?,"minutes"?}` |
+| `GET .../<id>/changes` | the changes, each with `id`, `path`, `kind`, `state`, `after` and its `hunks` |
+| `POST .../<id>/accept` | `{"changes":[{"id","after","hunks"?:[1,3]}]}`: writes them into the real folder; one result per change |
+| `POST .../<id>/refuse`, `/undo` | `{"changes":[{"id"}]}`; `undo` puts the backup back |
+| `POST .../<id>/finish` | ends the review: open changes are refused, the copy is deleted |
+
+```json
+{"goal":"The test of the parser fails. Repair it.","folder":"D:/work/calc","test":"python -m unittest","programs":"all",
+ "include":[],"limits":{"steps":60,"minutes":60,"files":5000,"mb":200,"run_seconds":120}}
+```
+
+Only `goal` and `folder` are needed; the sampling fields and `window` of a job are accepted too. `programs` is `all`, `test`
+(only the test command) or `none`. `stage` says where a task is: `planning`, `approve` (the plan waits), `working`, `paused`,
+`stopped` (a limit, a repetition, an error: `reason`), `review`, `closed`. `/health` counts them in `agent`: `tasks` (not closed),
+`working`, `waiting` (a plan), `review`. A result of `accept` has `ok`, or a `code` such as
+`changed_outside`, `exists`, `missing`, `link`, `in_use`, and a `message`.
+
 ## Privacy, books and changed files
 
 | Request | What it does |
 |---|---|
 | `POST /api/privacy/forget` `{"conversation":ID}` | lists everything made from the conversation; with `"delete":true` deletes it. `skip` and `also` are lists of item keys |
 | `POST /api/privacy/release` `{}` | the engine drops an incognito conversation now |
-| `GET`, `PUT /api/privacy/retention`, `POST /api/privacy/retention/run` | the retention rules; `{"dry_run":true}` deletes nothing |
+| `GET`, `PUT /api/privacy/retention`, `POST /api/privacy/retention/run` | the retention rules; `{"dry_run":true}` deletes nothing. `job` leaves tasks of the agent mode alone until their review has ended, and 30 days longer while an accepted change can be undone |
 | `/api/books`, `/api/books/<id>`, `/api/books/<id>/text?from=&to=` | books, the reader's position, the text up to it (403 `after_position` beyond) |
 | `POST /api/context/locate`, `check`, `read` | loaded files compared with the folders of the tool settings |
 
-`DELETE /api/conversations/<id>` deletes only the conversation and its attachments.
+`DELETE /api/conversations/<id>` deletes only the conversation and its attachments. A `POST` or `PUT` to `/api/projects`,
+`/api/conversations` or `/api/files` with a known field of the wrong type is refused with 400, and nothing is written (new in
+1.3.0; before, it could end the server).
+
+### The revision of a conversation
+
+`/api/conversations/<id>` has a number `rev`: 1 when the conversation is made, one more at every save. A chat written by
+version 1.2 or before has none, which counts as 0. A `PUT` that sends the `rev` it was made from is refused with 409
+(`revision_conflict`) when the conversation has changed since; the file stays as it was. A `PUT` without `rev` is
+accepted, so a script that wants to be safe sends it. A request with only `title`, `pinned` or `project_id` needs no number
+and does not change it.
+
+### Backup
+
+`GET /api/backup` sends one file with every conversation, project and attachment of the workspace. It is text, one JSON object
+per line: a first line with `format` (`chonkstream-backup`) and `version` (1), then `project`, `conversation` and `file`
+entries (attachments in base64), then an `end` line with the counts, the objects that were `left_out` because their files are
+damaged, and the SHA-256 of everything before it. A file without that last line is incomplete.
+
+To restore: `POST /api/backup/restore` `{"bytes":N}` answers `{"id","part_bytes"}`; send the file in order with
+`PUT /api/backup/restore/<id>?offset=K` (`application/octet-stream`, at most `part_bytes` each); then
+`POST /api/backup/restore/<id>` `{}` checks the whole file and adds its contents under new ids. Nothing that exists is
+changed. An incomplete, changed, foreign or malformed file is refused with 400 (`bad_backup`) and nothing of it is kept.
+`DELETE` gives up. One restore runs at a time, of at most 16 GB; it needs about twice the size of the file on the disk.
 
 ## Internals
 

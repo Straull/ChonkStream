@@ -126,6 +126,13 @@ def main():
     r = c.getresponse(); r.read()
     check("foreign Host header refused", r.status == 403)
 
+    # a request that a proxy or a tunnel passed on for another computer
+    for name, value, want in (("X-Forwarded-For", "203.0.113.9", 403), ("X-Forwarded-For", "127.0.0.1, 192.168.1.7", 403), ("Forwarded", 'proto=http;for="[2001:db8::1]:80"', 403),
+                              ("X-Real-IP", "unknown", 403), ("X-Forwarded-For", "127.0.0.1, ::1", 200), ("Forwarded", "for=127.0.0.1:80", 200)):
+        for path in ("/", "/health"):
+            c = conn(); c.request("GET", path, headers={name: value}); r = c.getresponse(); r.read()
+            check("%s with %s: %s -> %d" % (path, name, value, want), r.status == want, "status %d" % r.status)
+
     # OPTIONS: no CORS
     c = conn(); c.request("OPTIONS", "/v1/chat/completions", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"})
     r = c.getresponse(); r.read()

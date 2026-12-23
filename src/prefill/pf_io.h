@@ -37,6 +37,7 @@ struct IoStats {
     // host-sourced records (HostSource): converted into the buffers instead of read; not in bytes / records above
     u64 host_records = 0, host_runs = 0;
     double sec_host = 0;        // sum over host runs of (issue -> completion observed)
+    u64 kept = 0, not_kept = 0; // HostSource::keep: records given to it, records wanted while every keep buffer was taken
 };
 
 // validation only (stress tests of the read / stage / run ordering and of the error paths); all defaults =
@@ -60,6 +61,12 @@ struct HostSource {
     std::function<void(int moe_ord, int e, u8* dst)> fill;
     int threads = 4;               // worker threads converting host records
     int inflight = 4;              // host runs (buffers) being filled at a time, on top of the SSD requests in flight
+    // SSD records the caller wants to see once more after their copies to the device: keep(moe, e, record) runs on the worker
+    // threads when no host record waits for one; the buffer is held until then, at most keep_buffers of them (a record that
+    // comes when that many are held is not kept). want_keep(job, moe, e) is asked at the hand-over.
+    std::function<bool(int job, int moe_ord, int e)> want_keep;
+    std::function<void(int moe_ord, int e, const u8* rec)> keep;
+    int keep_buffers = 0;
 };
 
 class ExpertReader {
@@ -85,7 +92,8 @@ class ExpertReader {
     // ---- jobs (schedule 1)
     // Appends the records `ids` (expert ids of MoE ordinal moe_ord, any order, distinct within the call, never already
     // queued for this job: checked) to job `job` (created if new); queued after everything queued so far.
-    void add(int job, int moe_ord, const std::vector<int>& ids);
+    // order (empty, or one value per id): lower values are issued first; equal ones in file order.
+    void add(int job, int moe_ord, const std::vector<int>& ids, const std::vector<int>& order = {});
     // Withdraws the records of `job` that are not issued yet and for which keep(e) is false. Returns how many.
     int cancel(int job, const std::function<bool(int e)>& keep);
     // Records of `job` not handed over yet (queued or in flight).

@@ -80,11 +80,21 @@ struct ExpertSource {
     virtual ~ExpertSource() = default;
     // a device address holding expert e of MoE block moe_ord (canonical record, 16-byte aligned), read in place; 0 = no
     virtual gpu::dptr device_record(int moe_ord, int e) { (void)moe_ord; (void)e; return 0; }
+    // the W2 of that record is by columns (gpu/expert.h slab_slot_cols)
+    virtual bool device_cols(int moe_ord, int e) { (void)moe_ord; (void)e; return false; }
+    // how much the expert was used so far (any unit; 0 = unknown): the order of the reads ahead of Options::spec_hot
+    virtual float heat(int moe_ord, int e) { (void)moe_ord; (void)e; return 0; }
     // the expert (not in device_record) can be produced from host memory by host_fill instead of an SSD read
     virtual bool host_record(int moe_ord, int e) { (void)moe_ord; (void)e; return false; }
     // writes the CANONICAL record of the expert into dst (expert_bytes, pinned); called on worker threads, several
     // at a time: thread-safe, read-only
     virtual void host_fill(int moe_ord, int e, u8* dst) { (void)moe_ord; (void)e; (void)dst; die("ExpertSource::host_fill not implemented"); }
+    // Options::retain_share, last segment only. retain_wanted: the source would keep this SSD record; retain: its canonical
+    // bytes, valid during the call (both on any thread; retain on the worker threads, several at a time, when no record waits
+    // for its conversion). consumed: on the thread of run(), host_fill is not called any more for this MoE block.
+    virtual bool retain_wanted(int moe_ord, int e) { (void)moe_ord; (void)e; return false; }
+    virtual void retain(int moe_ord, int e, const u8* rec) { (void)moe_ord; (void)e; (void)rec; }
+    virtual void consumed(int moe_ord) { (void)moe_ord; }
 };
 
 // Attention caches kept in host memory during the pass, all of them using ONE device cache memory in turn (Engine::ingest
@@ -98,11 +108,13 @@ struct CachePark {
     virtual void store(gpu::AttCore* a, int row0, int n) = 0;
 };
 
+constexpr int PEXP_CHUNK = 21846;  // 65,536 / 3, see Options::pexp_chunk
+
 struct Options {
     CachePark* park = nullptr;     // parked attention caches (not owned); their memory is the caller's business
     int segment = 0;               // tokens per segment; 0 = automatic (largest that fits, <= 65536)
     int micro = 2048;              // rows per micro-batch
-    int pexp_chunk = 0;            // tokens per pexp_run; 0 = min(segment, 8192)
+    int pexp_chunk = 0;            // tokens per pexp_run; 0 = the segment in equal parts of at most PEXP_CHUNK tokens
     bool decode_packed = true;     // packed-12 matrices: decode once per block and segment (gemm_f32); false = gemm on
                                    // the packed matrix (correct, slower, NOT bit-identical to the plain product)
     size_t vram_reserve = (size_t)1 << 30;   // device memory that must stay free (checked before every allocation)
@@ -121,14 +133,22 @@ struct Options {
                                    //     reserve + bank_margin at the planned segment, else 1). With 2 sets the next
                                    //     MoE block's records are copied to the device while the current one computes.
     size_t bank_margin = (size_t)512 << 20;  // auto bank_sets: VRAM that must stay free beyond the reserve
-    double spec_frac = 0.85;       // read ahead the WHOLE bank of a later block when the last known needed share >= this
+    double spec_frac = 0.6;        // read ahead the WHOLE bank of a later block when the last known needed share >= this
     int spec_tokens = 8192;        // ... and, before any needed share is known, when the segment has >= this many tokens
     int spec_min_tokens = 1024;    // never read ahead whole banks for segments shorter than this
+    // short segments, from spec_ram_tokens tokens on (0 = never): where the rules above read nothing ahead, the host-sourced
+    // records of the later block are converted ahead, and its spec_hot SSD records of highest ExpertSource::heat read
+    int spec_ram_tokens = 0, spec_hot = 0;
+    // segments of fewer tokens than this (0 = none): the router of the next MoE block also runs on the streams of the current
+    // one, and orders the reads ahead (with spec_ram_tokens: also says which SSD records are read). The real routing, when it is
+    // known, decides as before what is used. About 90 % of what it puts first is needed. bank_sets 1 only.
+    int rank_below = 0;
     bool balance_segments = true;  // schedule 1, automatic segment: equal segments with the same number of passes
     bool io_thread = true;         // schedule 1: a thread of the pass hands the reads over (copies them to the device, reuses the
                                    //     buffers, issues the next ones) instead of the pass's thread between two micro-batches
     bool skip_tail = true;         // the last block computes nothing past its mixer's state when no row of the segment is wanted
-                                   //     (dense FFN or none; not with Request::capture): nothing reads those streams again
+                                   //     (dense FFN or none; not with Request::capture, nor for rows that Request::on_hidden is given): nothing reads those streams again
+    bool fold_ids = true;          // block 0 with a GDP mixer: its input products once per distinct token id (same bits)
     int inflight_mb = 2;           // pacing: micro-batches queued ahead of the GPU (>= 1)
     // accumulation order of EVERY dense product of the pass (gemm.h "ACCUMULATION ORDER"):
     //   0 = seq: one fma chain per output (the default of the module);
@@ -136,6 +156,10 @@ struct Options {
     //            bit-identical to the token engine's mat-vec on the same matrix. Packed-12 matrices are then read
     //            packed (gemm_range), never through the decode-once copy (whose exceptions sit inside the chains).
     int gemm_order = 0;
+    // gemm_order 1, requests of this many tokens or more (0 = never): the weights of the dense products are decoded once per
+    // block and segment (gpu::gemm_mv_weights, 125 MB on the Nano model). Same bits, faster products; below, the SSD decides
+    // the time and the memory serves the experts better.
+    int mv_decode_min = 8192;
     // column-stored FFN matrices (gpu::mat_upload_cols; the engine's single-launch FFN): bytes of the row-major copy the
     // pass makes at a time. A matrix that fits is copied once per block visit; a larger one by row ranges, for every
     // product. Results do not depend on it (tests lower it to reach the row-range path on small models).
@@ -143,6 +167,7 @@ struct Options {
     // host-sourced records (ExpertSource::host_record): worker threads that convert them and host runs (buffers of
     // io_run_records records) being filled at a time, on top of the SSD requests in flight
     int host_threads = 4, host_inflight = 4;
+    double retain_share = 0;       // share of the reader's buffers that may be held at a time for ExpertSource::retain; 0 = not used
     bool profile = false;         // synchronise around every kind of work and accumulate Stats::sec_kind (timing only)
     bool verbose = false;          // one line per segment and block on stderr
     // ---- negative controls (validation only, docs/PREFILL-DESIGN.md 7.4); 0 = production
@@ -188,6 +213,13 @@ struct Request {
     // "shared", "u2" (dense FFN only), "S", "h"), rows t0..t0+nt-1 relative to pos0, `cols` floats per row, ld floats
     // between rows. block = -1 for "h".
     std::function<void(const char* key, int block, int t0, int nt, gpu::dptr src, int cols, int ld)> capture;
+    // optional: the final hidden states of every row from hidden_from on (relative to pos0), micro-batch by micro-batch at the
+    // end of each segment: h[n][dim] of rows t0 .. t0+n-1, on the device. The callee queues its own kernels on the default
+    // stream (it may synchronise) and may use the pass's buffers meanwhile: a[i] = [rows][dim] floats, big = big_floats floats,
+    // pin = [rows][dim] floats of page-locked host memory.
+    struct Hidden { int t0 = 0, n = 0; gpu::dptr h = 0, a[4] = {}, big = 0; size_t big_floats = 0; int rows = 0; f32* pin = nullptr; };
+    std::function<void(const Hidden&)> on_hidden;
+    int hidden_from = 0;
     u32* expert_counts = nullptr;  // [n_moe][n_experts] += routed pairs of the request (tier feeding), may be null
     // optional : called after every segment, the GPU idle (synchronised), with the absolute position reached:
     // every core then holds exactly the state after pos_end tokens (a checkpoint: session_save may be called here).
@@ -226,6 +258,7 @@ struct Stats {
     double sec_wait_reads = 0;             // main thread blocked waiting for SSD reads after P2 (always measured)
     double sec_route_host = 0;             // host routing (always measured)
     double sec_decode = 0;
+    long long folded = 0;                  // rows of block 0 whose input products were copied from a row with the same token id
     u64 col_copies = 0;                    // row-major copies (whole or row ranges) of column-stored FFN matrices queued
     u64 bytes_read = 0, records_read = 0, records_resident = 0, read_requests = 0;
     double sec_io_busy = 0;                // sum over requests of (completion seen - issue): >= SSD time
@@ -252,6 +285,12 @@ struct Stats {
     struct Seg { int pos0 = 0, n = 0; double sec = 0, sec_wait = 0; u64 bytes = 0; size_t vram_peak = 0; };
     std::vector<Seg> seg;                  // per segment
 };
+
+// Compiles and loads every GPU kernel a pass over these blocks uses with gemm_order 1 (about 20 modules, 10 to 15 ms each
+// from the kernel cache), so that the first request does not. This call only reads and checks the layouts of the matrices, on
+// the thread that uses the engine (which may upload others later: that table has no lock). What it returns does the work: on any
+// thread that called gpu::use_context(), while other threads use the engine, but not during a pass.
+std::function<void()> load_kernels(const ModelRef& m, const Options& o);
 
 class Prefill {
   public:

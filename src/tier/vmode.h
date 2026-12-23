@@ -29,10 +29,12 @@ namespace vmode {
 // Switches to `mode` ("normal" | "reduced" | "freed"; vram_gb for reduced). Returns "" or an error message (unknown
 // mode, bad size, no expert slab). The slab may end smaller than asked when VRAM is short (growth), never larger.
 std::string set_vram_mode(Engine& eng, Tiers* tiers, const std::string& mode, double vram_gb);
+// ("floor", asked for by the poll below only: gives slots back until EngineOptions::vram_floor is physically free; the mode stays)
 
 // Once the session is open (open_session, nc serve): records the engine for refresh(), makes /health carry "vram" and
 // the feature game_mode, and with auto_mode starts the 2 s poll that asks for reduced at auto_gb while a full-screen
-// application runs and for normal 30 s after the last one.
+// application runs and for normal 30 s after the last one. With EngineOptions::vram_floor the same poll looks after an IDLE
+// engine: when another program has taken memory it asks for "floor" (a running generation looks by itself, Engine::keep_floor).
 void attach(Engine& eng, Tiers* tiers, bool auto_mode, double auto_gb);
 void refresh();                       // engine thread: re-reads the slab size (also hooked to the end of every job)
 std::string health_json();            // "vram":{...} once attached, else ""

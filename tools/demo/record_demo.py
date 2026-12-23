@@ -7,14 +7,17 @@ What it does, in order:
   1. starts headless Microsoft Edge (no window) with a fresh, temporary profile and its DevTools port on 127.0.0.1;
      every address that is not on this machine is made unreachable (dead proxy + host resolver rules), so the browser
      talks only to the page's server;
-  2. opens the page, sets the page's own settings (thinking effort, answer length, theme) in its local storage, reloads
-     it and waits until the page says the engine is ready;
+  2. opens the page, sets the page's own settings (effort, answer length, theme, language, reasoning pane) in its local
+     storage, reloads it and waits until its state dot says the engine is ready;
   3. types the prompt into the message box, presses Enter, and captures the page (Page.captureScreenshot) at a steady
-     rate while the answer streams; it stops when the page says the answer has ended (or at --max-seconds, after
-     pressing Esc so that the engine stops generating);
+     rate while the answer streams; it stops when the page has written its statistics of the finished answer (or at
+     --max-seconds, after pressing Esc so that the engine stops generating);
   4. closes the browser, deletes the temporary profile, and writes an animated GIF: one global palette, frames stored
      as the rectangle that changed (unchanged pixels transparent), each frame shown for the time that really passed
      (playback is real time: nothing is sped up).
+
+With --frames DIR the captured pictures are kept there, and --encode-only DIR writes the GIF from them later, so that
+the encoding does not run beside the engine.
 
 Only the Python standard library and numpy. The WebSocket client (RFC 6455, client side, no extensions), the PNG
 decoder and the GIF encoder (LZW) are written here. Nothing in the GIF but pixels: no comment, no metadata.
@@ -174,7 +177,8 @@ def start_edge(exe, profile, width, height):
             "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check", "--disable-extensions",
             "--disable-sync", "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
             "--disable-domain-reliability", "--disable-client-side-phishing-detection", "--no-pings",
-            "--metrics-recording-only", "--disable-breakpad", "--mute-audio", "--hide-scrollbars",
+            "--metrics-recording-only", "--disable-breakpad", "--mute-audio", "--hide-scrollbars", "--lang=en-US",
+            "--disable-lcd-text",                 # grey edges on the letters, not coloured ones: fewer colours in the GIF
             # nothing outside this machine: a dead proxy for every remote address, and no name resolution
             "--proxy-server=http://127.0.0.1:9", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost",
             "--force-device-scale-factor=1", "--window-size=%d,%d" % (width, height), "about:blank"]
@@ -274,29 +278,55 @@ def _paeth_row(r, prev, bpp):
 TRANSPARENT = 255
 
 
+def pack24(img):
+    a = img.astype(np.uint32)
+    return (a[..., 0] << 16) | (a[..., 1] << 8) | a[..., 2]
+
+
+def unpack24(k):
+    return np.stack([(k >> 16) & 255, (k >> 8) & 255, k & 255], axis=-1).astype(np.int32)
+
+
 def build_palette(frames, ncolors):
-    """Popularity palette on 5-bit-per-channel colours of a sample of the frames (flat UI colours and the shades of
-    anti-aliased text dominate), then a lookup table: every 15-bit colour -> nearest palette entry."""
-    hist = np.zeros(32768, dtype=np.int64)
+    """The colours of the pages themselves, most frequent first (flat surfaces keep their exact colour), leaving out
+    one that is almost the same as a colour already taken; the tolerance grows until the rest fits."""
+    keys, counts = [], []
     step = max(1, len(frames) // 24)
     for f in frames[::step] + [frames[-1]]:
-        k = key15(f[::2, ::2])
-        hist += np.bincount(k.ravel(), minlength=32768)
-    order = np.argsort(-hist)
-    used = order[hist[order] > 0][:ncolors]
-    pal = np.stack([(used >> 10) & 31, (used >> 5) & 31, used & 31], axis=1).astype(np.int32) * 8 + 4
-    allk = np.arange(32768)
-    allc = np.stack([(allk >> 10) & 31, (allk >> 5) & 31, allk & 31], axis=1).astype(np.int32) * 8 + 4
-    lut = np.empty(32768, dtype=np.uint8)
-    for s in range(0, 32768, 4096):
-        d = ((allc[s:s + 4096, None, :] - pal[None, :, :]) ** 2).sum(axis=2)
-        lut[s:s + 4096] = d.argmin(axis=1)
-    return np.clip(pal, 0, 255).astype(np.uint8), lut
+        k, c = np.unique(pack24(f), return_counts=True)
+        keys.append(k)
+        counts.append(c)
+    k, inv = np.unique(np.concatenate(keys), return_inverse=True)
+    n = np.bincount(inv, weights=np.concatenate(counts))
+    order = np.argsort(-n, kind="stable")
+    col = unpack24(k[order])
+    if len(col) <= ncolors:
+        return col.astype(np.uint8)
+    exact = min(48, ncolors)                                  # the surfaces, lines and text colours: never merged
+    for tol in range(2, 256):
+        taken = np.zeros((ncolors, 3), dtype=np.int32)
+        taken[:exact] = col[:exact]
+        m = exact
+        for c in col[exact:]:
+            if ((taken[:m] - c) ** 2).sum(axis=1).min() <= tol * tol:
+                continue
+            if m == ncolors:
+                break
+            taken[m] = c
+            m += 1
+        else:
+            return taken[:m].astype(np.uint8)
+    return taken[:m].astype(np.uint8)
 
 
-def key15(img):
-    a = img.astype(np.int32) >> 3
-    return (a[..., 0] << 10) | (a[..., 1] << 5) | a[..., 2]
+def to_indices(img, pal):
+    """every pixel -> the nearest palette entry (no dithering: flat surfaces stay flat)"""
+    k, inv = np.unique(pack24(img), return_inverse=True)
+    col, p = unpack24(k), pal.astype(np.int32)
+    near = np.empty(len(k), dtype=np.uint8)
+    for s in range(0, len(k), 4096):
+        near[s:s + 4096] = ((col[s:s + 4096, None, :] - p[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
+    return near[inv].reshape(img.shape[:2])
 
 
 def lzw_encode(idx, min_size=8):
@@ -365,7 +395,7 @@ def sub_blocks(data):
 def write_gif(path, frames, delays_cs, ncolors=255):
     """frames: list of HxWx3 uint8 (same size); delays_cs: display time of each frame in 1/100 s."""
     h, w = frames[0].shape[:2]
-    pal, lut = build_palette(frames, min(ncolors, 255))
+    pal = build_palette(frames, min(ncolors, 255))
     gpal = np.zeros((256, 3), dtype=np.uint8)
     gpal[:len(pal)] = pal
     out = bytearray(b"GIF89a")
@@ -375,7 +405,7 @@ def write_gif(path, frames, delays_cs, ncolors=255):
     prev = None
     written = 0
     for f, d in zip(frames, delays_cs):
-        ind = lut[key15(f)]
+        ind = to_indices(f, pal)
         if prev is None:
             x0, y0, x1, y1 = 0, 0, w, h
             sub = ind
@@ -410,6 +440,30 @@ def _add_delay(out, d):
 
 
 # ============================================================================================ recording
+# What the recorder reads in the page (web/chat.html of 1.3.0): the state dot, the Stop button of a running answer, the
+# strip with the statistics and the line under the answer.
+READY = "document.getElementById('h-dot').classList.contains('ok') && !!document.querySelector('.empty-state')"
+RUNNING = "getComputedStyle(document.getElementById('btn-stop')).display !== 'none'"
+SETTLED = "document.getElementById('t-tps').textContent.includes('last answer')"
+FIGURES = """(() => { const t = id => document.getElementById(id).textContent.trim();
+  const last = s => { const l = document.querySelectorAll(s); return l.length ? l[l.length - 1].textContent.trim() : ''; };
+  return { speed: t('t-tps'), vram: t('t-vram'), ram: t('t-ram'), tiers: t('t-tiers'),
+           thinking: last('.msg-wrap.assistant details.reason summary'),
+           under_the_answer: last('.msg-wrap.assistant .msg-foot > span:first-child'), status: t('comp-status'),
+           drawn_formulas: document.querySelectorAll('.msg-wrap.assistant math').length, note: last('.msg-note'),
+           wider_than_the_window: document.documentElement.scrollWidth > window.innerWidth }; })()"""
+
+
+def page_settings(a):
+    """the page's own settings, as its Settings panel would save them; the rest keeps its default"""
+    s = {"cs_effort": a.effort, "cs_theme": a.theme, "nc.lang": "en"}
+    if a.max_tokens:
+        s["cs_maxt"] = str(a.max_tokens)
+    if a.reasoning_pane != "page":
+        s["nc.rpane"] = "1" if a.reasoning_pane == "open" else "0"
+    return s
+
+
 def record(a):
     edge = find_edge(a.edge)
     if not edge:
@@ -435,18 +489,19 @@ def record(a):
         target = http_json(port, "/json/new?about:blank", "PUT")
         cdp = Cdp(target["webSocketDebuggerUrl"])
         cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
         cdp.call("Emulation.setDeviceMetricsOverride", width=a.width, height=a.height, deviceScaleFactor=1, mobile=False)
         cdp.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": a.theme},
                                                          {"name": "prefers-reduced-motion", "value": "no-preference"}])
         cdp.call("Page.navigate", url=a.url)
         wait_js(cdp, "document.readyState === 'complete' && !!document.getElementById('input')", 20, "the page did not load")
-        settings = {"effort": a.effort, "maxt": str(a.max_tokens), "theme": a.theme, "strip": True, "openThink": False}
-        cdp.js("localStorage.clear(); localStorage.setItem('nc.settings.v1', %s); true" % json.dumps(json.dumps(settings)))
+        cdp.js("localStorage.clear(); for (const [k, v] of Object.entries(%s)) localStorage.setItem(k, v); true"
+               % json.dumps(page_settings(a)))
         cdp.call("Page.reload", ignoreCache=True)
         wait_js(cdp, "document.readyState === 'complete' && !!document.getElementById('input')", 20, "the page did not reload")
         say("page loaded: %s; waiting for the engine to be ready" % a.url)
-        wait_js(cdp, "document.body.getAttribute('data-health') === 'ready'", a.ready_timeout,
-                "the page does not report a ready engine (status: %s)" % "{status}")
+        wait_js(cdp, READY, a.ready_timeout, "the page does not report a ready engine with an empty chat (status: {status})")
+        time.sleep(1.0)                                       # the lists and buttons of the start are drawn
         cdp.js("document.getElementById('input').focus(); true")
         period = 1.0 / a.fps
         t_start = time.time()
@@ -455,19 +510,23 @@ def record(a):
             r = cdp.call("Page.captureScreenshot", format="png", optimizeForSpeed=True, captureBeyondViewport=False)
             shots.append((time.time(), base64.b64decode(r["data"])))
 
+        def pace():
+            # the next frame at its own time on one clock: a slow capture does not shift the ones after it
+            nonlocal due
+            due = max(due + period, time.time() - period)
+            time.sleep(max(0, due - time.time()))
+
+        due = time.time()
         # a still moment on the empty page, then the prompt typed at a human pace
         shot()
-        time.sleep(0.6)
+        time.sleep(0.7)
+        due = time.time()
         per_frame = max(1, int(round(a.type_cps * period)))
         text = a.prompt
-        i = 0
-        while i < len(text):
-            t_next = time.time() + period
-            chunk = text[i:i + per_frame]
-            cdp.call("Input.insertText", text=chunk)
-            i += len(chunk)
+        for i in range(0, len(text), per_frame):
+            cdp.call("Input.insertText", text=text[i:i + per_frame])
             shot()
-            time.sleep(max(0, t_next - time.time()))
+            pace()
         cdp.js("document.getElementById('input').dispatchEvent(new Event('input')); true")
         shot()
         time.sleep(0.4)
@@ -477,28 +536,38 @@ def record(a):
         t_send = time.time()
         say("prompt sent (%d characters); capturing at %.1f frames/s" % (len(text), a.fps))
         started = False
+        ended = 0.0
+        due = time.time()
         while True:
-            t_next = time.time() + period
             shot()
-            gen = cdp.js("document.body.hasAttribute('data-gen')")
-            if gen:
-                started = True
-            elif started or time.time() - t_send > 10:
+            now = time.time()
+            if cdp.js(RUNNING):
+                started, ended = True, 0.0
+            elif started or now - t_send > 10:
+                ended = ended or now
                 outcome = "answer complete" if started else "the page never started an answer"
-                break
-            if time.time() - t_send > a.max_seconds:
+                # the strip shows the speed of the whole answer at the page's next look at the engine
+                if not started or (now - ended > 0.5 and cdp.js(SETTLED)) or now - ended > 5:
+                    break
+            if not ended and now - t_send > a.max_seconds:
                 cdp.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape", windowsVirtualKeyCode=27)
                 cdp.call("Input.dispatchKeyEvent", type="keyUp", key="Escape", code="Escape", windowsVirtualKeyCode=27)
                 outcome = "stopped after --max-seconds %g (Esc pressed: the engine stopped generating)" % a.max_seconds
                 time.sleep(0.8)
                 shot()
                 break
-            time.sleep(max(0, t_next - time.time()))
-        # let the final statistics settle, then one last frame held for --hold seconds
-        time.sleep(0.8)
+            pace()
+        time.sleep(0.2)
         shot()
-        status = cdp.js("document.getElementById('stext').textContent")
-        say("%s; page status: %s; %d frames in %.1f s" % (outcome, status, len(shots), shots[-1][0] - t_start))
+        say("%s; %d frames in %.1f s" % (outcome, len(shots), shots[-1][0] - t_start))
+        say("figures on the page: " + json.dumps(cdp.js(FIGURES), ensure_ascii=True))
+        bad = [e for e in cdp.events if e["method"] == "Runtime.exceptionThrown" or
+               (e["method"] == "Runtime.consoleAPICalled" and e["params"].get("type") == "error")]
+        say("errors in the page's console: %d" % len(bad))
+        if a.png:
+            with open(a.png, "wb") as fh:
+                fh.write(base64.b64decode(cdp.call("Page.captureScreenshot", format="png", captureBeyondViewport=False)["data"]))
+            say("wrote %s (the finished page)" % a.png)
         try:
             cdp.call("Browser.close", timeout=5)
         except Exception:
@@ -533,10 +602,30 @@ def wait_js(cdp, expr, timeout, msg):
         time.sleep(0.25)
     status = ""
     try:
-        status = cdp.js("(document.getElementById('stext')||{}).textContent || ''")
+        status = cdp.js("(document.getElementById('comp-status')||{}).textContent || ''")
     except Exception:
         pass
     raise RuntimeError(msg.replace("{status}", status or "?"))
+
+
+def save_frames(shots, folder):
+    os.makedirs(folder, exist_ok=True)
+    for i, (_, png) in enumerate(shots):
+        with open(os.path.join(folder, "%04d.png" % i), "wb") as fh:
+            fh.write(png)
+    with open(os.path.join(folder, "times.json"), "w", encoding="ascii") as fh:
+        json.dump([round(t - shots[0][0], 4) for t, _ in shots], fh)
+    say("kept %d frames in %s" % (len(shots), folder))
+
+
+def load_frames(folder):
+    with open(os.path.join(folder, "times.json"), encoding="ascii") as fh:
+        times = json.load(fh)
+    shots = []
+    for i, t in enumerate(times):
+        with open(os.path.join(folder, "%04d.png" % i), "rb") as fh:
+            shots.append((t, fh.read()))
+    return shots
 
 
 def encode(shots, a):
@@ -545,12 +634,14 @@ def encode(shots, a):
     if a.scale != 1.0:
         frames = [downscale(f, a.scale) for f in frames]
     times = [t for t, _ in shots]
-    delays = [max(2, int(round((times[i + 1] - times[i]) * 100))) for i in range(len(times) - 1)] + [int(a.hold * 100)]
+    ends = [int(round((t - times[0]) * 100)) for t in times]                   # rounded on one clock: no drift
+    delays = [max(2, ends[i + 1] - ends[i]) for i in range(len(ends) - 1)] + [int(a.hold * 100)]
     size, written = write_gif(a.out, frames, delays, a.colors)
     h, w = frames[0].shape[:2]
     dur = sum(delays) / 100.0
-    say("wrote %s: %d x %d, %d frames (%d stored), %.1f s, %.2f frames/s on average, %.2f MB (encoded in %.1f s)"
-        % (a.out, w, h, len(frames), written, dur, len(frames) / dur, size / 1e6, time.time() - t0))
+    say("wrote %s: %d x %d, %d frames (%d stored), %.1f s with the last one held %.1f s, %.1f frames/s before it, "
+        "%.2f MB (encoded in %.1f s)" % (a.out, w, h, len(frames), written, dur, a.hold,
+                                         (len(frames) - 1) / max(0.01, dur - a.hold), size / 1e6, time.time() - t0))
     if size > 3e6:
         say("note: above 3 MB; lower --fps, --colors or --scale, or use a shorter answer")
     return size, dur, written
@@ -566,33 +657,46 @@ def downscale(f, s):
 
 def main():
     ap = argparse.ArgumentParser(description="Record the ChonkStream chat page answering a prompt, as an animated GIF.")
-    ap.add_argument("--url", required=True, help="address of the chat page, e.g. http://127.0.0.1:8080/ (127.0.0.1 only)")
-    ap.add_argument("--prompt", required=True, help="the message typed into the page")
+    ap.add_argument("--url", default="", help="address of the chat page, e.g. http://127.0.0.1:8080/ (127.0.0.1 only)")
+    ap.add_argument("--prompt", default="", help="the message typed into the page")
     ap.add_argument("--out", required=True, help="the GIF file to write")
-    ap.add_argument("--width", type=int, default=1000, help="page width in pixels (default 1000)")
-    ap.add_argument("--height", type=int, default=640, help="page height in pixels (default 640)")
-    ap.add_argument("--fps", type=float, default=4.0, help="frames captured per second (default 4)")
+    ap.add_argument("--width", type=int, default=1180, help="page width in pixels (default 1180)")
+    ap.add_argument("--height", type=int, default=750, help="page height in pixels (default 750)")
+    ap.add_argument("--fps", type=float, default=12.0, help="frames captured per second (default 12)")
     ap.add_argument("--colors", type=int, default=255, help="palette size, at most 255 (default 255)")
     ap.add_argument("--scale", type=float, default=1.0, help="shrink the frames (e.g. 0.8); text gets less legible")
     ap.add_argument("--theme", choices=("light", "dark"), default="light")
-    ap.add_argument("--effort", choices=("low", "high", "max"), default="low", help="the page's Thinking setting (default low)")
-    ap.add_argument("--max-tokens", type=int, default=512, choices=(512, 2048, 8192, 32768), help="the page's answer length limit")
+    ap.add_argument("--effort", choices=("low", "high", "max"), default="low", help="the page's Effort setting (default low)")
+    ap.add_argument("--reasoning-pane", choices=("page", "open", "closed"), default="page",
+                    help="the pane with the reasoning beside the chat (default: as the page opens, shown from 1200 pixels)")
+    ap.add_argument("--max-tokens", type=int, default=0, help="the page's Max tokens setting (default: the page's own)")
     ap.add_argument("--max-seconds", type=float, default=60, help="stop the answer (Esc) and the recording after this (default 60)")
-    ap.add_argument("--type-cps", type=float, default=18, help="typing speed in characters per second (default 18)")
+    ap.add_argument("--type-cps", type=float, default=45, help="typing speed in characters per second (default 45)")
     ap.add_argument("--hold", type=float, default=3.0, help="how long the last frame stays (default 3 s)")
     ap.add_argument("--ready-timeout", type=float, default=120, help="seconds to wait for a ready engine (default 120)")
     ap.add_argument("--edge", default="", help="path of msedge.exe (default: the standard install)")
     ap.add_argument("--profile-dir", default="", help="new or empty folder for the temporary browser profile (default: a temp folder)")
+    ap.add_argument("--png", default="", help="also write the finished page as this PNG file")
+    ap.add_argument("--frames", default="", metavar="DIR", help="keep the captured frames in DIR and write no GIF yet")
+    ap.add_argument("--encode-only", default="", metavar="DIR", help="record nothing: write the GIF from the frames in DIR")
     a = ap.parse_args()
+    if not 0 < a.colors <= 255 or not 0.5 <= a.fps <= 15 or not 0.25 <= a.scale <= 1:
+        sys.exit("record: --colors 1..255, --fps 0.5..15, --scale 0.25..1")
+    if a.encode_only:
+        encode(load_frames(a.encode_only), a)
+        return
+    if not a.url or not a.prompt:
+        sys.exit("record: --url and --prompt are needed")
     host = urllib.parse.urlsplit(a.url).hostname
     if host not in ("127.0.0.1", "localhost"):
         sys.exit("record: the page must be on this machine (127.0.0.1)")
-    if not 0 < a.colors <= 255 or not 0.5 <= a.fps <= 15 or not 0.25 <= a.scale <= 1:
-        sys.exit("record: --colors 1..255, --fps 0.5..15, --scale 0.25..1")
     shots, outcome = record(a)
     if len(shots) < 2:
         sys.exit("record: no frames captured")
-    encode(shots, a)
+    if a.frames:
+        save_frames(shots, a.frames)
+    else:
+        encode(shots, a)
     say("done (%s)" % outcome)
 
 

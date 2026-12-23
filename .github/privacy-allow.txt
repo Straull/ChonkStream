@@ -14,6 +14,10 @@ uninstall.ps1 | local-folder | \$env:(LOCAL)?APP[D]ATA | refuses to delete these
 tools/sandbox/nc_sandbox.cpp | local-folder | (?i)(LOCAL)?APP[D]ATA(\b|=) | the sandbox denies these folders and sets the variable of its child
 tests/t_sandbox.cpp | local-folder | (?i)(LOCAL)?APP[D]ATA(\b|%) | the test tries to read and write there and must be refused
 tests/test_page_untrusted.py | local-folder | "LOCALAPP[D]ATA" | finds the installed browser
+tests/test_page_chats.py | local-folder | "LOCALAPP[D]ATA" | the same
+tests/page_browser.py | local-folder | "LOCALAPP[D]ATA" | the same
+src/agent/workcopy.cpp | local-folder | (?i)app[d]ata\b | the agent mode refuses to copy these folders
+tests/t_agent.cpp | local-folder | App[D]ata\b | the test asks for a copy of them and must be refused
 update.ps1 | local-folder | data[\\]down[l]oads[\\] | the program's own folder for downloaded archives
 
 # folders that every Windows installation has
@@ -22,6 +26,7 @@ tests/t_sandbox.cpp | machine-path | C:[\\]{2}[U]sers[\\]{2}Public\b | a sandbox
 tests/t_sandbox.cpp | user-path | C:[\\]{2}[U]sers[\\]{2}Public\b | the shared folder of Windows, not an account
 tests/t_sec.cpp | machine-path | "C:[\\]{2}[U]sers" | fallback when the profile variable is not set
 src/common/winpath.h | machine-path | C:[\\]\.\.\. | the form of a path in a comment
+src/agent/leftout.h | machine-path | C:[\\]\.\.\. | the same
 
 # reserved or invented addresses, in tests of URL checks and in a mock page
 tests/t_caps_tools.cpp | email | user:pw@x[.]org | a URL with a user name, which must be refused
@@ -29,3 +34,5 @@ tests/t_egress.cpp | email | user@example[.]com | the same
 tests/t_egress.cpp | email | 80@x[.]com | the same
 tests/t_egress.cpp | email | user@a[.]example[.]org | the same, in a redirect
 web/dev/mock_server.py | email | someone@example[.]org | a mail link in the text of the mock server
+bench/agent/tasks.py | email | (?i)[a-z.]+@exemple[.]fr | invented people in the table of a trial task
+tests/t_agent.cpp | email | Tr0ub4dor9x@db[.]example | an invented password in an address, which must be found

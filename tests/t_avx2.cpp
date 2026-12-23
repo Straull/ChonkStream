@@ -13,7 +13,7 @@
 //   9. The pool's start / join split (ek::Pool::evaluate_each_start / _join, used by the doorbell and the early start of
 //      the CPU experts): AVX2 and AVX-512, 1 / 3 / 7 threads, other work between start and join, against
 //      canon::eval_canonical, against the one-call evaluate_each and across the two kernels, bit for bit; the same
-//      through CpuExperts::evaluate_each_start / _join
+//      through CpuExperts::evaluate_each_start / _join. Around such calls the read-ahead of idle helpers (Pool::warm)
 //
 // No GPU and no checkpoint files needed. Prints "ALL: PASS" and exits 0 on success.
 //   build: & .\build.ps1 t_avx2   ->  build\t_avx2.exe
@@ -598,6 +598,33 @@ static void test_start_join() {
         report("start/join AVX2 == AVX-512 (bit-for-bit)", by_kernel[0].size() == by_kernel[1].size() &&
                first_diff(by_kernel[0].data(), by_kernel[1].data(), by_kernel[0].size()) < 0);
     else printf("%-64s SKIP (no AVX-512 on this CPU)\n", "start/join AVX2 == AVX-512 (bit-for-bit)");
+    // the read-ahead of idle helpers (Pool::warm) between and inside calls: same rows, and its memory can go after quiesce
+    {
+        int bad = 0;
+        std::vector<int> spin = {0, 200, 3000, 20000};
+        ek::Pool::Options po; po.threads = 7; po.pin = false; po.kernel = kernels.back();
+        ek::Pool p(po);
+        for (int it = 0; it < 200; it++) {
+            const size_t xi = (size_t)it % xs.size(), bytes = (size_t)4 << 20;
+            u8* mem = (u8*)VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            ek::WarmRange wr[3] = {{mem + bytes - 100001, 100001}, {recs[0], ek::RECORD_BYTES}, {mem, bytes}};      // the first one ends with the pages
+            p.warm(wr, 1 + it % 3);
+            volatile double sink = 0;
+            for (int i = 0; i < spin[(size_t)it % 4]; i++) sink = sink + 1.0;
+            std::vector<f32> ys((size_t)N * L, -7.0f);
+            std::vector<f32*> os((size_t)N);
+            for (int k = 0; k < N; k++) os[(size_t)k] = ys.data() + (size_t)k * L;
+            p.evaluate_each_start(xs[xi].data(), rp.data(), nullptr, nullptr, N, os.data());
+            p.evaluate_each_join();
+            p.warm_resume();
+            for (int i = 0; i < spin[(size_t)(it / 4) % 4]; i++) sink = sink + 1.0;
+            p.warm_quiesce();
+            VirtualFree(mem, 0, MEM_RELEASE);
+            p.warm_resume();                                          // nothing is left to resume
+            bad += first_diff(ref[xi].data(), ys.data(), ys.size()) >= 0;
+        }
+        report("read-ahead of idle helpers around calls: rows unchanged, memory freed after quiesce", bad == 0);
+    }
     // CpuExperts::evaluate_each_start / _join on the dispatched kernel (this process's NC_CPU_KERNEL)
     {
         CpuExperts ce(nano_cfg(), 3);

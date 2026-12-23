@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>
 
+#include "../gpu/mix11.h"
 #include "../model/engine.h"     // nc::route_topk: the engine's own routing function
 #include "pf_io.h"
 
@@ -80,6 +81,12 @@ inline size_t cols_row_bytes(const ModelRef& M, size_t cap) {
             if (W->w && gpu::mat_is_cols(*W)) b = std::max(b, al256(gpu::mat_cols_rows_bytes(*W, cols_chunk_rows(*W, cap))));
     return b;
 }
+// bytes of the largest mixer matrix opened to its 12-bit rows (0 when no matrix is in the 11-bit form: gpu/mix11.h)
+inline size_t mix11_bytes(const ModelRef& M) {
+    size_t b = 0;
+    for (const BlockRef& k : M.blk) if (k.wqkvg.w) b = std::max(b, gpu::mix11_open_bytes(k.wqkvg));
+    return b;
+}
 // memory lent to the wide form of the dense products (gpu::gemm_mv_scratch): one micro-batch of the widest input up to 4096
 // columns (wider ones, the dense FFN's, go through it a part of the micro-batch at a time); 0 when no product can use it
 inline size_t mv_scratch_bytes(const ModelRef& M, int m) {
@@ -88,6 +95,18 @@ inline size_t mv_scratch_bytes(const ModelRef& M, int m) {
         for (const Mat* W : {&k.wqkvg, &k.wo, &k.wqkv, &k.idx_wq, &k.w1, &k.w2, &k.gate_down, &k.up, &k.sw1, &k.sw2})
             if (W->w && W->cols % 256 == 0 && W->rows >= 256) cols = std::max(cols, std::min(4096, (W->cols + 1023) / 1024 * 1024));
     return m >= 256 ? al256((size_t)((m + 255) / 256 * 256) * (size_t)cols * 4) : 0;
+}
+// memory lent for the weights decoded once per block and segment (gpu::gemm_mv_weights): what the mixer of a block uses again
+// for every micro-batch. The products of its FFN take the same memory afterwards.
+inline size_t mv_weights_bytes(const ModelRef& M, const Options& o, int n) {
+    if (o.gemm_order != 1 || o.mv_decode_min <= 0 || n < o.mv_decode_min) return 0;
+    size_t b = 0;
+    for (const BlockRef& k : M.blk) {
+        size_t s = 0;
+        for (const Mat* W : {&k.wqkvg, &k.wo, &k.wqkv, &k.idx_wq}) if (W->w) s += gpu::gemm_mv_weights_bytes(*W);
+        b = std::max(b, s);
+    }
+    return al256(b);
 }
 // SSD reader geometry: 0 = the schedule's default (schedule 0: 8 records per request, 2 in flight, 8 buffers = 214 MB
 // pinned; schedule 1: 16 records, 4 in flight, 12 buffers = 642 MB pinned, measured best at 16K: docs/PREFILL-DESIGN.md 13)
@@ -112,6 +131,15 @@ struct Prefill::Impl {
     size_t owned_bytes = 0;
     dptr S = 0, R = 0, Z = 0, FIN = 0, SEL = 0;
     dptr aX = 0, aXS = 0, aU = 0, aF = 0, aU2 = 0, aRT = 0, aHH = 0, aXN = 0, aLG = 0, aZN = 0, aBIG = 0;
+    // Block 0 with a GDP mixer: its input depends on the token id only (the streams hold nothing but the embedding), so
+    // the product qkvg | db is computed once per distinct id and copied to the rows that share it. The results are kept in the
+    // memory of R and Z, which no block has used yet, until it is full. Rows with an embedding of their own: plain product.
+    struct Fold { int fresh = -1, gat = 0, at = 0; };      // micro-batch: ids to compute (-1: plain product), their place in FI, their first slot
+    std::vector<Fold> fold;
+    std::vector<int> fold_slot, fold_ids, fold_idx;        // [vocab] slot of an id; ids that have one; host copy of FI
+    dptr FI = 0;                                           // [T] rows to compute, [T] slot of every row
+    int fold_w = 0, fold_cap = 0;                          // floats per slot, slots
+    size_t big_floats = 0;                                 // of aBIG
     dptr dec = 0;
     size_t dec_bytes = 0;
     std::vector<std::pair<dptr, gpu::MatF32>> decoded;     // key: Mat::w
@@ -130,6 +158,7 @@ struct Prefill::Impl {
     std::vector<int> ids_host;                             // [T][K]
     std::vector<f32> w_host;                               // [T][K]
     f32* emb_pin = nullptr;                                // [m][H] pinned
+    EmbeddingRows emb;                                     // rows of the token embedding read so far in this pass
     std::vector<f32> hh_host;
     // pacing
     std::vector<gpu::Event> ev;
@@ -181,8 +210,22 @@ struct Prefill::Impl {
     }
 
     // ---- products: plain / FP8 row views, decoded packed matrices
+    // the mixer matrix of the block as the GEMMs read it: in the 11-bit form (gpu/mix11.h) it is opened to its 12-bit rows
+    // once per block and segment, into one buffer for all blocks
+    dptr mixbuf = 0, mix_src = 0;
+    Mat mix12{};
+    const Mat& gmat(const Mat& W) const { return mix_src && W.w == mix_src ? mix12 : W; }
     void decode_block(const BlockRef& k) {
         decoded.clear();
+        gpu::gemm_mv_forget();                            // colbuf and mixbuf hold other matrices from here on
+        mix_src = 0;
+        if (k.wqkvg.w && gpu::mat_is_mix11(k.wqkvg)) {
+            if (!mixbuf) die("prefill: no buffer for the 12-bit rows of a mixer matrix");
+            Timer t;
+            mix12 = gpu::mix11_open(k.wqkvg, mixbuf);
+            mix_src = k.wqkvg.w;
+            st->sec_decode += t.sec();
+        }
         col_src = 0;
         col_whole = false;
         for (const Mat* W : {&k.w2, &k.sw2})
@@ -207,14 +250,14 @@ struct Prefill::Impl {
             if (dup) continue;
             const size_t b = al256(gpu::mat_f32_bytes(*W));
             if (off + b > dec_bytes) die("prefill: decode buffer too small (%zu + %zu > %zu)", off, b, dec_bytes);
-            decoded.push_back({W->w, gpu::mat_decode_f32(*W, dec + off)});
+            decoded.push_back({W->w, gpu::mat_decode_f32(gmat(*W), dec + off)});
             off += b;
         }
         st->sec_decode += t.sec();
     }
     void prod(const Mat& W, int r0, int nr, dptr X, int ldx, dptr Y, int ldy, int Mr, unsigned fl = 0, f32 clamp = 0.0f) {
         if (o.gemm_order == 1) {        // [gemm order] gpu::mv's order; packed-12 read packed (exceptions after the chains)
-            gpu::gemm_range(W, r0, nr, X, ldx, Y, ldy, Mr, fl | gpu::GEMM_MV, clamp);
+            gpu::gemm_range(gmat(W), r0, nr, X, ldx, Y, ldy, Mr, fl | gpu::GEMM_MV, clamp);
             return;
         }
         if (o.gemm_order != 0) die("prefill: gemm_order = %d (0 = seq, 1 = mv)", o.gemm_order);
@@ -226,7 +269,7 @@ struct Prefill::Impl {
                     return;
                 }
             if (r0 != 0 || nr != W.rows) die("prefill: a row range of a packed-12 matrix needs decode_packed");
-            gpu::gemm_ex(W, X, ldx, Y, ldy, Mr, fl, clamp);
+            gpu::gemm_ex(gmat(W), X, ldx, Y, ldy, Mr, fl, clamp);
             return;
         }
         Mat v = W;
@@ -252,6 +295,7 @@ struct Prefill::Impl {
         for (int r0 = 0; r0 < W2.rows; r0 += cr) {
             const int nr = std::min(cr, W2.rows - r0);
             const Mat v = gpu::mat_cols_to_rows(W2, colbuf, r0, nr);
+            gpu::gemm_mv_forget_at(colbuf);               // these rows take the place of the ones before
             st->col_copies++;
             prod(v, 0, nr, tmp, W2.cols, Y + (dptr)((size_t)r0 * 4), W2.rows, Mr);
         }
@@ -341,6 +385,48 @@ struct Prefill::Impl {
         reader->service_jobs([this](int j, int e, const u8* r) { stage_b(j, e, r); }, [this](int j, int e) { return gpu::pexp_stage_done(bank, slot_of(j, e)); },
                              [this](int j) { return job_ready(j); });
     }
+    // ---- the early router (Options::rank_below)
+    bool ranking = false;
+    int rank_job = -1;                 // job whose margins are, or will be, in rank_h (-1 none)
+    dptr rank_bias = 0, rank_d = 0;    // [n_moe_run][E], [E]
+    int* rank_h = nullptr;             // [E] pinned
+    gpu::Event rank_ev = {};
+    // the router of job g's block on the current streams of the segment's Ts rows; uses aXS and aLG
+    void rank_queue(int g, int Ts) {
+        if (!ranking) return;
+        const BlockRef& k = M.blk[(size_t)job_block(g)];
+        for (int r0 = 0; r0 < Ts; r0 += m) {
+            const int mr = std::min(m, Ts - r0);
+            gpu::Read rd;
+            memcpy(rd.r, k.r_sc, sizeof rd.r);
+            rd.gain = k.g_sc;
+            rd.out = aXS;
+            gpu::residual_batch(rowp(S, (size_t)r0, 3 * (size_t)H), mr, H, 0, 0, nullptr, nullptr, &rd, 1, c.norm_eps);
+            prod(k.gate_down, 0, E, aXS, H, aLG, E, mr);
+            gpu::pexp_margins(bank, aLG, rowp(rank_bias, (size_t)(g % n_moe_run), (size_t)E), mr, E, K, c.bias_in_score_space, rank_d, r0 == 0);
+        }
+        gpu::download_async(rank_h, rank_d, (size_t)E * 4);
+        gpu::record(rank_ev);
+        gpu::flush();
+        rank_job = g;
+    }
+    // the first MoE block of a segment, whose reads started before the streams existed: the SSD records that its router asks for
+    void rank_first(int g, int Ts) {
+        if (!ranking) return;
+        rank_queue(g, Ts);
+        gpu::event_wait(rank_ev);
+        const int mo = M.blk[(size_t)job_block(g)].spec.moe_ord;
+        {
+            const auto lk = rlock();
+            std::vector<int> v;
+            for (int e = 0; e < E; e++)
+                if (rank_h[e] >= 0 && !(P.src_ && P.src_->device_record(mo, e)) && !reader->queued(g, e)) v.push_back(e);
+            if (!v.empty()) reader->add(g, mo, v);
+        }
+        job_queued[(size_t)g] = 1;
+        io_kick();
+        service_b();
+    }
     int job_block(int g) const { return moe_blocks[(size_t)(g % n_moe_run)]; }
     // read-ahead of job g as a whole bank, if the rule says so (docs/PREFILL-DESIGN.md 13.2)
     void maybe_read_ahead(int g) {
@@ -349,10 +435,41 @@ struct Prefill::Impl {
         const int b = job_block(g);
         if ((o.fault == 12 || o.fault == 20) && b == o.fault_block) return;    // the negative control needs exact reads
         const bool spec = last_frac < 0 ? Tg >= o.spec_tokens : (last_frac >= o.spec_frac && Tg >= o.spec_min_tokens);
-        if (!spec) return;
+        const bool part = !spec && P.src_ && o.spec_ram_tokens > 0 && Tg >= o.spec_ram_tokens;
+        if (!spec && !part) return;
         const int mo = M.blk[(size_t)b].spec.moe_ord;
         std::vector<int> all;
-        for (int e = 0; e < E; e++) if (!(P.src_ && P.src_->device_record(mo, e))) all.push_back(e);
+        if (rank_job == g) {
+            gpu::event_wait(rank_ev);
+            std::vector<std::pair<int, int>> v;                    // (- margin, expert)
+            for (int e = 0; e < E; e++)
+                if (!(P.src_ && P.src_->device_record(mo, e)) && (rank_h[e] >= 0 || spec || P.src_->host_record(mo, e))) v.push_back({-rank_h[e], e});
+            if (v.empty()) return;
+            std::sort(v.begin(), v.end());
+            std::vector<int> ord;
+            for (size_t i = 0; i < v.size(); i++) { all.push_back(v[i].second); ord.push_back(v[i].first <= 0 ? 0 : 1 + (int)i / 8); }
+            {
+                const auto lk = rlock();
+                reader->add(g, mo, all, ord);
+            }
+            io_kick();
+            job_queued[(size_t)g] = 1;
+            st->spec_jobs++;
+            service_b();
+            return;
+        }
+        std::vector<std::pair<float, int>> cold;
+        for (int e = 0; e < E; e++) {
+            if (P.src_ && P.src_->device_record(mo, e)) continue;
+            if (spec || P.src_->host_record(mo, e)) all.push_back(e);
+            else cold.push_back({-P.src_->heat(mo, e), e});
+        }
+        if (part) {
+            const size_t n = std::min(cold.size(), (size_t)std::max(0, o.spec_hot));
+            std::partial_sort(cold.begin(), cold.begin() + (long long)n, cold.end());
+            for (size_t i = 0; i < n; i++) if (cold[i].first < 0) all.push_back(cold[i].second);
+        }
+        if (all.empty()) return;
         {
             const auto lk = rlock();
             reader->add(g, mo, all);
@@ -380,8 +497,62 @@ struct Prefill::Impl {
         service();
     }
 
+    // fills fold for the segment ids[0, n) and uploads its lists
+    void fold_plan(const i32* ids, int n) {
+        auto clear = [&] { for (int id : fold_ids) fold_slot[(size_t)id] = -1; fold_ids.clear(); };
+        clear();
+        fold_idx.assign((size_t)T * 2, 0);
+        int nf = 0;
+        std::vector<int> one;
+        for (int k = 0; k * m < n; k++) {
+            const int r0 = k * m, mr = std::min(m, n - r0);
+            one.assign(ids + r0, ids + r0 + mr);
+            std::sort(one.begin(), one.end());
+            one.erase(std::unique(one.begin(), one.end()), one.end());
+            if ((int)one.size() > fold_cap) continue;
+            size_t fresh = 0;
+            for (int id : one) fresh += fold_slot[(size_t)id] < 0;
+            if (fold_ids.size() + fresh > (size_t)fold_cap) clear();       // full: the slots start again (the micro-batches run in order)
+            Fold& f = fold[(size_t)k];
+            f = {0, nf, (int)fold_ids.size()};
+            for (int i = r0; i < r0 + mr; i++) {
+                int& s = fold_slot[(size_t)ids[i]];
+                if (s < 0) { s = (int)fold_ids.size(); fold_ids.push_back(ids[i]); fold_idx[(size_t)nf++] = i - r0; f.fresh++; }
+                fold_idx[(size_t)(T + i)] = s;
+            }
+            st->folded += mr - f.fresh;
+        }
+        gpu::upload(FI, fold_idx.data(), (size_t)T * 8);
+    }
+
     void run(const Request& rq);
 };
+
+std::function<void()> load_kernels(const ModelRef& M, const Options& o) {
+    const ModelConfig& c = *M.cfg;
+    const bool decoded = o.mv_decode_min > 0;
+    std::vector<std::function<void()>> v;
+    auto mv = [&](const Mat& W, int rows) { v.push_back([f = gpu::gemm_mv_form(W), rows, decoded] { gpu::gemm_mv_load(f, rows, decoded); }); };
+    v.push_back([H = c.dim, L = c.latent] { gpu::batch_load(H, L); });
+    for (const BlockRef& k : M.blk) {
+        if (k.gdp) {
+            const int q = gpu::gdp_dims(k.gdp).qkvg_cols();
+            v.push_back([g = k.gdp] { gpu::gdp_prefill_variant(g); });
+            mv(k.wqkvg, q);
+            if (k.wdb.w) mv(k.wdb, k.wdb.rows);
+            else mv(k.wqkvg, k.wqkvg.rows - q);
+        }
+        if (k.att) v.push_back([a = k.att] { gpu::attnb_load(a); gpu::layernorm_load(); });
+        if (k.spec.ffn == 'E') {
+            mv(k.gate_down, c.n_experts);
+            mv(k.gate_down, c.latent);
+            v.push_back([L = c.latent, h = c.exp_hidden] { gpu::pexp_load(L, h); });
+        }
+        for (const Mat* W : {&k.wo, &k.wqkv, &k.idx_wq, &k.idx_wkw, &k.w1, &k.w2, &k.up, &k.sw1, &k.sw2})
+            if (W->w) mv(*W, W->rows);
+    }
+    return [v = std::move(v)] { for (const auto& f : v) f(); };
+}
 
 Prefill::Prefill(const Checkpoint& ck, const ModelRef& m, ExpertSource* src, const Options& o) : ck_(ck), m_(m), src_(src), o_(o) {
     if (!m_.cfg) die("prefill: ModelRef without config");
@@ -407,7 +578,7 @@ Plan Prefill::plan(int n, int pos0) const {
     if (has_moe) big = std::max(big, (size_t)c.shared_hidden);
     const size_t row_floats = 8 * (size_t)H + (has_moe ? (size_t)c.n_experts + (size_t)c.latent : 0) + big;
     auto arena = [&](int mm) { return (size_t)mm * row_floats * 4 + 12 * 256; };
-    const size_t seg_row = ((size_t)3 * H + (has_moe ? 2 * (size_t)c.latent : 0)) * 4;
+    const size_t seg_row = ((size_t)3 * H + (has_moe ? 2 * (size_t)c.latent + 2 : 0)) * 4;
     // decode buffer
     size_t dec = 0;
     if (o_.decode_packed && o_.gemm_order == 0)      // (mv order reads packed matrices packed: no decode buffer)
@@ -418,7 +589,8 @@ Plan Prefill::plan(int n, int pos0) const {
             dec = std::max(dec, s);
         }
     dec += cols_row_bytes(m_, o_.col_cap);                       // row-major copy of a column-stored FFN matrix (gpu::mat_upload_cols)
-    const size_t mv_scr = o_.gemm_order == 1 ? mv_scratch_bytes(m_, m) : 0;
+    dec += al256(mix11_bytes(m_));                               // 12-bit rows of one mixer matrix (gpu/mix11.h)
+    const size_t mv_scr = (o_.gemm_order == 1 ? mv_scratch_bytes(m_, m) : 0) + mv_weights_bytes(m_, o_, n);
     size_t gdp_scr = 0;
     for (const BlockRef& k : m_.blk) if (k.gdp) { gdp_scr = 1024 * gpu::gdp_prefill_bytes_per_token(k.gdp); break; }
     size_t att_scr = 0;
@@ -426,7 +598,13 @@ Plan Prefill::plan(int n, int pos0) const {
     auto pexp_bytes = [&](int CC, int sets) { return has_moe ? gpu::pexp_device_bytes_for(c.latent, c.exp_hidden, sets * c.n_experts, c.top_k * CC) : (size_t)0; };
     int T = o_.segment > 0 ? std::min(o_.segment, n) : 0;
     auto total = [&](int TT, int CC, int sets) { return arena(std::min(m, TT)) + (size_t)TT * seg_row + dec + mv_scr + gdp_scr + att_scr + pexp_bytes(CC, sets) + 64 * 256; };
-    auto chunk = [&](int TT) { return o_.pexp_chunk > 0 ? std::min(o_.pexp_chunk, TT) : std::min(TT, 8192); };
+    // tokens of one pexp_run: equal parts of the segment, as few as PEXP_CHUNK allows (three for 65,536 tokens). Larger parts
+    // fill the 64-row tiles of the experts better; each token more costs top_k output slots (30,720 bytes).
+    auto chunk = [&](int TT) {
+        if (o_.pexp_chunk > 0) return std::min(o_.pexp_chunk, TT);
+        const int parts = (TT + PEXP_CHUNK - 1) / PEXP_CHUNK;
+        return (TT + parts - 1) / parts;
+    };
     // attention cache rows that run() will still reserve (progressive caches): the plan must count them, else
     // a plan made before run() (by a caller, or pf_main's printout) overestimates what is left for the module
     size_t att_grow = 0;
@@ -457,7 +635,7 @@ Plan Prefill::plan(int n, int pos0) const {
     }
     p.segment = T; p.micro = m; p.pexp_chunk = C; p.n_segments = (n + T - 1) / T; p.bank_sets = sets;
     p.terms = {{"micro-batch arena", arena(m)}, {"segment buffers S + R + Z", (size_t)T * seg_row}, {"decode-once buffer + row copy of a column-stored FFN matrix", dec},
-               {"rearranged input of the dense products", mv_scr},
+               {"rearranged input and decoded weights of the dense products", mv_scr},
                {"gdp_prefill scratch", gdp_scr}, {"attn_prefill scratch + selection capture", att_scr},
                {strf("pexp bank (%d x %d slots + rows + outputs + ring)", sets, c.n_experts), pexp_bytes(C, sets)},
                {"(attention cache rows still to reserve; not in vram_total)", att_grow}};
@@ -466,7 +644,7 @@ Plan Prefill::plan(int n, int pos0) const {
     p.vram_needed = att_grow + p.vram_total + o_.vram_reserve;
     p.fits = fr0 >= p.vram_needed;
     const IoCfg io = io_cfg(o_);
-    p.pinned = has_moe ? (size_t)io.buffers * ((size_t)io.run_records * expert_bytes(c) + 3 * 4096) + (size_t)c.top_k * C * 36 : 0;
+    p.pinned = has_moe ? (size_t)io.buffers * ((size_t)io.run_records * expert_bytes(c) + 3 * 4096) + (size_t)c.top_k * C * 52 : 0;
     p.pinned += (size_t)m * H * 4;
     if (o_.schedule >= 1 && has_moe) p.pinned += (size_t)2 * m * c.n_experts * 4;
     return p;
@@ -514,7 +692,18 @@ void Prefill::Impl::run(const Request& rq) {
 
     // ---- allocations (all checked against the reserve)
     S = alloc((size_t)T * 3 * H * 4, "streams S");
-    if (has_moe) { R = alloc((size_t)T * L * 4, "router latent R"); Z = alloc((size_t)T * L * 4, "routed output Z"); }
+    if (has_moe) {
+        const size_t rz = al256((size_t)T * L * 4);
+        R = alloc(2 * rz, "router latent R + routed output Z");
+        Z = R + (dptr)rz;
+        if (M.blk[0].spec.mixer == 'M' && M.blk[0].spec.ffn != 'E' && o.fold_ids && !o.fault) {
+            const gpu::GdpDims& d = gpu::gdp_dims(M.blk[0].gdp);
+            fold_w = d.qkvg_cols() + d.db_cols();
+            fold_cap = (int)(2 * rz / 4 / (size_t)fold_w);
+            FI = alloc((size_t)T * 8, "rows of the distinct token ids");
+            fold_slot.assign((size_t)c.vocab, -1);
+        }
+    }
     if (o.fault == 11) FIN = alloc((size_t)T * H * 4, "fault 11 buffer");
     {
         size_t big = 0;
@@ -528,6 +717,7 @@ void Prefill::Impl::run(const Request& rq) {
         aX = a(H, "x"); aXS = a(H, "xs"); aU = a(H, "u"); aF = a(H, "f"); aU2 = a(H, "u2"); aRT = a(H, "routed"); aHH = a(H, "h"); aXN = a(H, "xn");
         if (has_moe) { aLG = a(E, "router logits"); aZN = a(L, "latent norm"); }
         aBIG = alloc((size_t)m * big * 4 + 4 * 256 * (size_t)m, "mixer / FFN scratch");
+        big_floats = (size_t)m * big;
     }
     if (has_att && rq.on_select) SEL = alloc((size_t)m * c.idx_topk * 4, "selection capture");
     dec_bytes = 0;
@@ -541,21 +731,29 @@ void Prefill::Impl::run(const Request& rq) {
     if (dec_bytes) dec = alloc(dec_bytes, "decode-once buffer");
     col_bytes = cols_row_bytes(M, o.col_cap);
     if (col_bytes) colbuf = alloc(col_bytes, "row-major copy of a column-stored FFN matrix");
+    if (const size_t b = mix11_bytes(M)) mixbuf = alloc(b, "12-bit rows of a mixer matrix");
     if (o.gemm_order == 1) {
         const size_t b = mv_scratch_bytes(M, m);
         gpu::gemm_mv_scratch(b ? alloc(b, "rearranged input of the dense products") : 0, b);
+        const size_t d = b ? mv_weights_bytes(M, o, rq.n) : 0;
+        gpu::gemm_mv_weights(d ? alloc(d, "decoded weights of the dense products") : 0, d);
     }
     sets = pl.bank_sets;
     st->bank_sets = sets;
     if (has_moe) {
         const size_t need = gpu::pexp_device_bytes_for(L, F, sets * E, K * C);
         if (gpu::mem_free() < need + o.vram_reserve) die("prefill: the expert bank needs %.1f MB, %.1f MB free, reserve %.0f MB", need / 1048576.0, gpu::mem_free() / 1048576.0, o.vram_reserve / 1048576.0);
-        bank = gpu::pexp_create_dims(L, F, sets * E, K * C);
+        gpu::PexpTune tune;
+        // an expert keeps its slot for the T / C chunks of the segment: from three on, turning its W2 always pays
+        tune.flip_rows = T > 2 * C ? 1 : std::max(8, (int)(128LL * C / T));
+        bank = gpu::pexp_create_dims(L, F, sets * E, K * C, &tune);
         st->vram_module = std::max(st->vram_module, owned_bytes + gpu::pexp_device_bytes(bank));
         note_mem();
         slot_block.assign((size_t)E, -1);
         const IoCfg io = io_cfg(o);
+        Timer tr;
         reader = new ExpertReader(P.ck_, expert_bytes(c), io.buffers, io.run_records, io.inflight);
+        if (o.verbose) fprintf(stderr, "prefill: %d reader buffers page-locked in %.1f ms\n", io.buffers, 1e3 * tr.sec());
         if (o.io_dbg_delay_ms > 0 || o.io_dbg_jitter_ms > 0 || o.io_dbg_fail_request >= 0 || o.io_dbg_short_request >= 0) {
             IoDebug dbg;
             dbg.delay_ms = o.io_dbg_delay_ms; dbg.jitter_ms = o.io_dbg_jitter_ms;
@@ -569,6 +767,11 @@ void Prefill::Impl::run(const Request& rq) {
             hs.fill = [src](int mo, int e, u8* dst) { src->host_fill(mo, e, dst); };
             hs.threads = std::max(1, o.host_threads);
             hs.inflight = std::max(1, o.host_inflight);
+            if (o.retain_share > 0 && o.schedule >= 1) {
+                hs.keep_buffers = std::max(1, (int)std::lround(io.buffers * o.retain_share));
+                hs.want_keep = [this, src](int job, int mo, int e) { return job >= total_jobs - n_moe_run && src->retain_wanted(mo, e); };
+                hs.keep = [src](int mo, int e, const u8* rec) { src->retain(mo, e, rec); };
+            }
             reader->set_host_source(hs);
         }
     }
@@ -586,6 +789,20 @@ void Prefill::Impl::run(const Request& rq) {
             lgp[1] = (f32*)gpu::alloc_pinned((size_t)m * E * 4);
             evp[0] = gpu::event_create();
             evp[1] = gpu::event_create();
+            const bool ahead = T >= o.spec_min_tokens || (P.src_ && o.spec_ram_tokens > 0 && T >= o.spec_ram_tokens);
+            ranking = ahead && T < o.rank_below && sets == 1 && E <= 1024 && !o.fault;
+            if (ranking) {
+                std::vector<f32> bias((size_t)n_moe_run * E, 0.0f);
+                for (int i = 0; i < n_moe_run; i++) {
+                    const std::vector<f32>* rb = M.blk[(size_t)moe_blocks[(size_t)i]].rbias;
+                    if (rb && !rb->empty()) memcpy(bias.data() + (size_t)i * E, rb->data(), (size_t)E * 4);
+                }
+                rank_bias = alloc(bias.size() * 4, "router biases");
+                gpu::upload(rank_bias, bias.data(), bias.size() * 4);
+                rank_d = alloc((size_t)E * 4, "margins of the early router");
+                rank_h = (int*)gpu::alloc_pinned((size_t)E * 4);
+                rank_ev = gpu::event_create();
+            }
         }
     }
     {   // the bricks allocate their own scratch at their first call, outside alloc(): gdp_prefill's module
@@ -642,39 +859,37 @@ void Prefill::Impl::run(const Request& rq) {
         note_mem();
         if (o.fault == 7 && seg > 0)
             for (const BlockRef& k : M.blk) if (k.gdp) gpu::gdp_reset(k.gdp);
+        fold.assign((size_t)n_mb, Fold());
+        if (FI && !rq.embed_override) fold_plan(rq.ids + s0, Ts);
         // ---------------- E0: embeddings -> streams
         for (int k = 0; k < n_mb; k++) {
             service();
             const int r0 = k * m, mr = mb_rows(k);
-            std::vector<int> uniq;
-            uniq.reserve((size_t)mr);
-            for (int i = 0; i < mr; i++) {
-                const int gi = s0 + r0 + i;
-                if (!rq.embed_override || !rq.embed_override[gi]) uniq.push_back(rq.ids[gi]);
-            }
-            std::sort(uniq.begin(), uniq.end());
-            uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-            std::vector<std::vector<f32>> rows(uniq.size(), std::vector<f32>((size_t)H));
-            if (!uniq.empty()) {
-                const int nt = std::max(1, std::min(8, (int)uniq.size() / 16));
-                std::vector<std::thread> th;
-                for (int t = 0; t < nt; t++)
-                    th.emplace_back([&, t] { for (size_t i = (size_t)t; i < uniq.size(); i += (size_t)nt) read_embedding(P.ck_, uniq[i], rows[i].data()); });
-                for (auto& x : th) x.join();
+            const int group = std::max(1, EmbeddingRows::MAX_ROWS / m);      // micro-batches whose rows are read together
+            if (k % group == 0) {
+                std::vector<int> want;
+                for (int gi = s0 + r0; gi < s0 + std::min(Ts, r0 + group * m); gi++)
+                    if (!rq.embed_override || !rq.embed_override[gi]) want.push_back(rq.ids[gi]);
+                std::sort(want.begin(), want.end());
+                want.erase(std::unique(want.begin(), want.end()), want.end());
+                emb.need(P.ck_, want.data(), (int)want.size());
             }
             for (int i = 0; i < mr; i++) {
                 const int gi = s0 + r0 + i;
                 if (rq.embed_override && rq.embed_override[gi]) {
                     memcpy(emb_pin + (size_t)i * H, rq.embed_override[gi], (size_t)H * 4);
                 } else {
-                    const size_t u = (size_t)(std::lower_bound(uniq.begin(), uniq.end(), rq.ids[gi]) - uniq.begin());
-                    memcpy(emb_pin + (size_t)i * H, rows[u].data(), (size_t)H * 4);
+                    const u16* r = emb.row(rq.ids[gi]);
+                    f32* d = emb_pin + (size_t)i * H;
+                    for (int j = 0; j < H; j++) d[j] = bf16_to_f32(r[j]);
                 }
             }
             gpu::upload(aX, emb_pin, (size_t)mr * H * 4);          // synchronous: emb_pin may be reused at once
             gpu::streams_init_batch(rowp(S, (size_t)r0, 3 * (size_t)H), aX, mr, H);
         }
+        rank_first(seg * n_moe_run, Ts);
         tick(K_EMBED);
+        if (o.verbose) fprintf(stderr, "prefill: segment %d: embeddings done at %.3f s, %.1f ms, %zu requests so far\n", seg, t_all.sec(), 1e3 * t_seg.sec(), emb.reads());
         if (has_moe) st->needed.resize((size_t)(seg + 1) * c.n_moe, 0);
 
         for (int b = 0; b < nb; b++) {
@@ -690,6 +905,7 @@ void Prefill::Impl::run(const Request& rq) {
             };
 
             // ---------------- P1: shortcut read, router logits + latent, host routing, needed set
+            const int gjob = moe && o.schedule >= 1 ? seg * n_moe_run + (int)(std::find(moe_blocks.begin(), moe_blocks.end(), b) - moe_blocks.begin()) : -1;
             auto p1b = [&]() {
                 // schedule 1: the router logits of micro-batch kk are downloaded asynchronously into a pinned buffer
                 // (double-buffered) and routed on the host while the GPU computes micro-batch kk + 1. Same function
@@ -754,6 +970,7 @@ void Prefill::Impl::run(const Request& rq) {
                     if (kk > 0) route_mb(kk - 1);         // host routing of the previous micro-batch while the GPU runs this one
                     service();
                 }
+                if ((gjob + 1) % n_moe_run) rank_queue(gjob + 1, Ts);      // (same segment) while the host routes the last micro-batch
                 route_mb(n_mb - 1);
                 tick(K_ROUTE);
                 st->sec_route_host += sec_route;
@@ -860,7 +1077,6 @@ void Prefill::Impl::run(const Request& rq) {
             // routing does not need, add what is needed and not queued (FIFO: in front of any later job)
             double t_line[3] = {0, 0, 0};                     // (verbose only)
             int pend[2] = {0, 0};
-            const int gjob = moe && o.schedule >= 1 ? seg * n_moe_run + (int)(std::find(moe_blocks.begin(), moe_blocks.end(), b) - moe_blocks.begin()) : -1;
             int n_need_ssd = 0;
             auto issue_reads_b = [&]() {
                 auto lk = rlock();
@@ -924,10 +1140,12 @@ void Prefill::Impl::run(const Request& rq) {
                         if (count[(size_t)e] && !(P.src_ && P.src_->device_record(k.spec.moe_ord, e)) && slot_job[(size_t)slot_of(gjob, e)] != gjob)
                             die("prefill: block %d (MoE %d, job %d): slot %d holds the record of job %d, not this block's expert %d (stale slot)", b, k.spec.moe_ord, gjob,
                                 slot_of(gjob, e), slot_job[(size_t)slot_of(gjob, e)], e);
+                if (P.src_ && o.retain_share > 0 && seg == n_seg - 1) P.src_->consumed(k.spec.moe_ord);
             };
 
             // ---------------- P2: mixer read, mixer, mixer write (+ dense FFN)
-            const bool tail = o.skip_tail && b == nb - 1 && !moe && !o.fault && !rq.capture && !(hpos < rq.n_h && rq.h_rows[hpos] < s0 + Ts);
+            const bool tail = o.skip_tail && b == nb - 1 && !moe && !o.fault && !rq.capture && !(hpos < rq.n_h && rq.h_rows[hpos] < s0 + Ts) &&
+                              !(rq.on_hidden && s0 + Ts > rq.hidden_from);
             auto p2 = [&]() {
                 std::vector<int> order((size_t)n_mb);
                 for (int kk = 0; kk < n_mb; kk++) order[(size_t)kk] = kk;
@@ -949,13 +1167,23 @@ void Prefill::Impl::run(const Request& rq) {
                     if (k.spec.mixer == 'M') {
                         const gpu::GdpDims& d = gpu::gdp_dims(k.gdp);
                         const dptr qkvg = aBIG, db = al256(qkvg + (dptr)((size_t)mr * d.qkvg_cols() * 4)), y = al256(db + (dptr)((size_t)mr * d.db_cols() * 4));
-                        if (k.wdb.w) {
-                            prod(k.wqkvg, aX, qkvg, mr);
-                            prod(k.wdb, aX, db, mr);
-                        } else {       // the engine's fuse_db layout: wdb's rows are behind wqkvg's own
-                            if (k.wqkvg.rows != d.qkvg_cols() + d.db_cols()) die("prefill: block %d: wdb is absent and wqkvg has %d rows, not %d + %d", b, k.wqkvg.rows, d.qkvg_cols(), d.db_cols());
-                            prod(k.wqkvg, 0, d.qkvg_cols(), aX, H, qkvg, d.qkvg_cols(), mr);
-                            prod(k.wqkvg, d.qkvg_cols(), d.db_cols(), aX, H, db, d.db_cols(), mr);
+                        if (!k.wdb.w && k.wqkvg.rows != d.qkvg_cols() + d.db_cols()) die("prefill: block %d: wdb is absent and wqkvg has %d rows, not %d + %d", b, k.wqkvg.rows, d.qkvg_cols(), d.db_cols());
+                        auto inputs = [&](dptr x, dptr yq, int ldq, dptr yd, int ldd, int rows) {
+                            prod(k.wqkvg, 0, d.qkvg_cols(), x, H, yq, ldq, rows);
+                            if (k.wdb.w) prod(k.wdb, 0, d.db_cols(), x, H, yd, ldd, rows);
+                            else prod(k.wqkvg, d.qkvg_cols(), d.db_cols(), x, H, yd, ldd, rows);     // the engine's fuse_db layout: wdb's rows are behind wqkvg's own
+                        };
+                        const Fold f = b == 0 ? fold[(size_t)kk] : Fold();
+                        if (f.fresh < 0) inputs(aX, qkvg, d.qkvg_cols(), db, d.db_cols(), mr);
+                        else {
+                            if (f.fresh) {
+                                const dptr tab = rowp(R, (size_t)f.at, (size_t)fold_w);
+                                gpu::gather_rows(aX, H, FI + (dptr)((size_t)f.gat * 4), f.fresh, aXS, H, H);
+                                inputs(aXS, tab, fold_w, tab + (dptr)((size_t)d.qkvg_cols() * 4), fold_w, f.fresh);
+                            }
+                            const dptr slot = FI + (dptr)(((size_t)T + (size_t)kk * m) * 4);
+                            gpu::gather_rows(R, fold_w, slot, mr, qkvg, d.qkvg_cols(), d.qkvg_cols());
+                            gpu::gather_rows(R + (dptr)((size_t)d.qkvg_cols() * 4), fold_w, slot, mr, db, d.db_cols(), d.db_cols());
                         }
                         tick(K_DENSE);
                         gpu::gdp_prefill(k.gdp, qkvg, db, y, mr);
@@ -1047,6 +1275,7 @@ void Prefill::Impl::run(const Request& rq) {
                         if (!pr.count(e)) continue;
                         const dptr rec = P.src_ ? P.src_->device_record(k.spec.moe_ord, e) : 0;     // looked up now, never cached
                         g.push_back(rec ? pr.group(e, -1, rec) : pr.group(e, gjob >= 0 ? slot_of(gjob, e) : e));
+                        g.back().rec_cols = rec && P.src_->device_cols(k.spec.moe_ord, e);
                     }
                     gpu::pexp_run(bank, rowp(R, (size_t)t0, (size_t)L), rowp(Z, (size_t)t0, (size_t)L), tc, g.data(), (int)g.size(), c.act_clamp, false);
                     gpu::flush();
@@ -1128,13 +1357,21 @@ void Prefill::Impl::run(const Request& rq) {
             const int r0 = kk * m, mr = mb_rows(kk);
             const int lo = s0 + r0, hi = s0 + r0 + mr;
             const bool want = hpos < rq.n_h && rq.h_rows[hpos] < hi;
-            if (!want && !rq.capture) continue;
+            const bool give = rq.on_hidden && hi > rq.hidden_from;
+            if (!want && !rq.capture && !give) continue;
             gpu::Read rh;
             memcpy(rh.r, M.r_out, sizeof rh.r);
             rh.gain = M.g_out;
             rh.out = aHH;
             gpu::residual_batch(rowp(S, (size_t)r0, 3 * (size_t)H), mr, H, 0, 0, nullptr, nullptr, &rh, 1, eps);
             if (rq.capture) { gpu::sync(); rq.capture("h", -1, lo, mr, aHH, H, H); }
+            if (give) {
+                Request::Hidden q;
+                q.t0 = lo; q.n = mr; q.h = aHH; q.rows = m; q.pin = emb_pin;
+                q.a[0] = aX; q.a[1] = aXS; q.a[2] = aU; q.a[3] = aF;
+                q.big = aBIG; q.big_floats = big_floats;
+                rq.on_hidden(q);
+            }
             if (want) {
                 hh_host.resize((size_t)mr * H);
                 gpu::download(hh_host.data(), aHH, (size_t)mr * H * 4);
@@ -1189,6 +1426,9 @@ void Prefill::Impl::run(const Request& rq) {
                             "%llu records withdrawn, %llu read for nothing\n", (unsigned long long)is.requests, (double)is.records / std::max<u64>(is.requests, 1),
                     1e3 * is.sec_busy / std::max<u64>(is.requests, 1), is.sec_inflight, is.bytes / 1e9 / std::max(1e-9, is.sec_inflight), is.sec_first_last,
                     (unsigned long long)is.host_runs, 1e3 * is.sec_host / std::max<u64>(is.host_runs, 1), (unsigned long long)is.cancelled, (unsigned long long)st->records_unneeded);
+        if (o.verbose && o.retain_share > 0)
+            fprintf(stderr, "prefill: %llu records offered to the source to keep, %llu more with every buffer for that taken\n", (unsigned long long)is.kept,
+                    (unsigned long long)is.not_kept);
         delete reader;
         reader = nullptr;
     }
@@ -1196,11 +1436,14 @@ void Prefill::Impl::run(const Request& rq) {
         if (lgp[i]) { gpu::free_pinned(lgp[i]); lgp[i] = nullptr; }
         if (evp[i]) { gpu::event_destroy(evp[i]); evp[i] = {}; }
     }
+    if (rank_h) { gpu::free_pinned(rank_h); gpu::event_destroy(rank_ev); }
     if (bank) { gpu::pexp_free(bank); bank = nullptr; }
     for (auto& e : ev) gpu::event_destroy(e);
     ev.clear();
     gpu::free_pinned(emb_pin);
     gpu::gemm_mv_scratch(0, 0);
+    gpu::gemm_mv_weights(0, 0);
+    gpu::mix11_forget(mixbuf);
     free_all();
     gpu::gdp_prefill_release_scratch();
     gpu::attnb_release_scratch();

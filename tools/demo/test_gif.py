@@ -183,14 +183,18 @@ def main():
     try:
         size, written = rd.write_gif(path, frames, [10] * len(frames))
         w, h, dec, delays = decode_gif(path)
-        pal, lut = rd.build_palette(frames, 255)
-        expect = [pal[lut[rd.key15(f)]] for f in frames]
+        pal = rd.build_palette(frames, 255)
+        expect = [pal[rd.to_indices(f, pal)] for f in frames]
         same = all(np.array_equal(dec[i], expect[i]) for i in range(len(dec)))
         check("GIF: size and frame count", (w, h) == (200, 120) and len(dec) == written == len(frames) - 1,
               "%d frames stored of %d" % (written, len(frames)))
         check("GIF: decoded frames equal the quantised input", same)
         check("GIF: an unchanged frame lengthens the previous one", delays[-1] == 20, str(delays))
-        check("GIF: flat colours are kept within 4 levels", int(np.abs(dec[3].astype(int) - frames[3].astype(int)).max()) <= 4)
+        check("GIF: flat colours are kept exactly", np.array_equal(dec[3], frames[3]))
+        many = rng.integers(0, 256, size=(60, 60, 3), dtype=np.uint8)
+        many[:30] = (17, 18, 20)
+        pal = rd.build_palette([many], 200)
+        check("palette: at most the colours asked for, the common one exact", len(pal) <= 200 and tuple(pal[0]) == (17, 18, 20), "%d" % len(pal))
     finally:
         os.remove(path)
     if len(sys.argv) > 1:

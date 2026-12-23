@@ -100,6 +100,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
 7. **Start and chat:** saves your folders in `start.settings.json`, launches `start.ps1`, loads the model (~15 s with
    the expert file), and opens the chat page at `http://127.0.0.1:8080/` in your browser.
 
+**Leaving it alone for the night.** The PC does not go to sleep by itself while the installer works; the screen may
+switch off, and closing the lid of a laptop can still suspend it. A download that is cut goes on where it stopped, as
+often as needed while it advances. After about half an hour without a single new byte the installer stops: run the same
+command again. What it did is in `logs\install.log`: steps, file names, sizes and errors, with folders, names and the
+token replaced. Nothing is sent.
+
 **Useful options:**
 
 | Option | Effect |
@@ -165,6 +171,8 @@ Then your browser opens the chat page. Type a message and press Enter.
 | Use all the memory (nothing else running) | `.\start.bat -RamGB 20 -EngineArgs '--vram-reserve-mb 256'`: read [USAGE.md, Using all the memory](USAGE.md#using-all-the-memory) first |
 | Use another port | `.\start.bat -Port 8090` |
 | Keep your options in a file | [`nc.toml`](USAGE.md#a-configuration-file), and `.\start.bat -Profile NAME` |
+| Try the experimental [speculative head](USAGE.md#the-speculative-head) (off by default) | `.\start.bat -EngineArgs '--mtp-spec on'` |
+| Use it from another computer at home | a key first: [how, and what it does not protect](USAGE.md#use-the-engine-from-another-computer) |
 | Turn on MCP servers | `.\start.bat -EngineArgs '--mcp on'` ([MCP servers](USAGE.md#mcp-servers)) |
 | See the state of the engine beside the clock | [the notification-area icon](USAGE.md#the-notification-area-icon) |
 | See what a PC can run | `powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1`: a verdict, settings and an estimate from the measurements of 1.1.0 |
@@ -185,8 +193,8 @@ it starts and uses what it finds.
 **With a release ZIP**, `update.ps1` does the work and can undo it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.1-win-x64.zip -DryRun   # shows the plan
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.2.1-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.0-win-x64.zip -DryRun   # shows the plan
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.0-win-x64.zip
 powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 ```
 
@@ -210,10 +218,15 @@ Then:
    start-up `the expert file is not used: ...` (or `the second expert file is not used: ...`) and runs without it.
    Delete that file then and run `.\install.ps1` again. Coming from 1.0.1, run `.\install.ps1` once to build
    `data\experts2.ncx` (46.5 GB more, on a processor with AVX-512 only), or pass `-SkipExpertFile2`.
-2. The first start after an update compiles the GPU kernels again, once.
-3. Snapshots saved in the library of the page fit only the build that wrote them. Read those documents again.
+2. The first start after an update compiles the GPU kernels again, once, and is slower. With 1.3.0 it was ready after about 20
+   s instead of 14, and its first long prompt (4K tokens) took about 19 s instead of 4 (one run). Later starts are normal.
+3. **If you start the server with `--allow-remote` and have no key, add one before the update**: 1.3.0 does not start without
+   a key of at least 20 characters. `dist\nc.exe newkey` of the new version makes one; put it in `NC_API_KEY`
+   ([how](USAGE.md#use-the-engine-from-another-computer)). Visitors then get the model and nothing else.
+4. Snapshots saved in the library of the page fit only the build that wrote them. Read those documents again.
 
-What changes in behaviour with 1.2.0: [CHANGELOG.md](../CHANGELOG.md#know-this-before-you-update).
+What changes in behaviour: [with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and
+[with 1.2.0](../CHANGELOG.md#know-this-before-you-update) if you come from an older version.
 
 ## Storage
 
@@ -281,6 +294,8 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | **The engine is busy with other requests** | another program is using the same engine | wait a moment; the engine answers one request at a time |
 | `host_not_allowed` | the page was opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/`, or start with `--allow-host NAME` |
 | Answers are much slower than usual | other programs use the GPU, RAM or SSD, or cold usage statistics | close them; keep `dist\usage.bin` |
+| The first start or the first long prompt is slow | installation or update: the GPU kernels are compiled once | wait; the next start is normal |
+| `would be open to other computers` | `--allow-remote` without a good key | make one with `dist\nc.exe newkey` ([how](USAGE.md#use-the-engine-from-another-computer)) |
 | The screen freezes or flickers after you lowered `--vram-reserve-mb` | the display needs the VRAM left free (1 GB by default) | go back to the default ([USAGE.md](USAGE.md#using-all-the-memory)) |
 
 Still stuck: run `.\start.bat -SelfTest`, then `powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1`. The

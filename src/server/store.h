@@ -31,6 +31,8 @@ class WorkspaceStore {
 
     const std::string& root() const { return root_; }
     static bool valid_id(std::string_view id);
+    static std::string json_text(const Json& j);                 // back to compact JSON
+    static constexpr size_t kFileLimit = (size_t)32 << 20;       // one attachment
 
     // Projects
     StoreResult list_projects();
@@ -73,6 +75,7 @@ class WorkspaceStore {
     bool file_exists(std::string_view id);
 
   private:
+    friend class WorkspaceBackup;                                // backup.h: reads and writes whole objects
     std::string root_;
     std::mutex mu_;
     u64 seq_ = 0;
@@ -94,6 +97,17 @@ class WorkspaceStore {
     std::string mark_nodes(const Json& arr, const std::string& conv, std::vector<taint::Source>& all);
     void mark_conversation(const std::string& conv, const std::string& project, const std::string& sys, const Json& body, const Json* cur,
                            std::string& msgs_json, std::string& extra);
+    // new objects under an id given by the caller (create_*, upload_file and the restore of a backup); caller holds mu_
+    StoreResult new_project(const std::string& id, const Json& body, i64 created, i64 updated);
+    StoreResult new_conversation(const std::string& id, const Json& body, i64 created, i64 updated);
+    StoreResult new_file(const std::string& id, const std::string& name, const std::string& mime, const std::vector<u8>& bytes);
+    // the same from a backup: they take the lock; the times stay (0 = now)
+    StoreResult restore_project(const std::string& id, const Json& body, i64 created, i64 updated);
+    StoreResult restore_conversation(const std::string& id, const Json& body, i64 created, i64 updated);
+    StoreResult restore_file(const std::string& id, const Json& meta, const std::string& b64);
+    bool id_in_use(const std::string& id) const;
+    // file ids that a conversation or project names (attachments of messages and nodes, file_ids)
+    static void file_refs_of(const Json& j, std::vector<std::string>& out);
     // file ids referenced by any conversation (messages, nodes, file_ids) or project; caller holds mu_
     void collect_file_refs(std::vector<std::string>& out);
     // deletes the given files that nothing references any more; caller holds mu_. Returns the number deleted.

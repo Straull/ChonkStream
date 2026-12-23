@@ -21,6 +21,7 @@ The engine:
 - [Choosing how much RAM the experts get](#choosing-how-much-ram-the-experts-get)
 - [Using all the memory](#using-all-the-memory)
 - [Long contexts](#long-contexts)
+- [The speculative head](#the-speculative-head)
 - [Sessions](#sessions)
 - [Sampling and reproducibility](#sampling-and-reproducibility)
 - [The run report](#the-run-report)
@@ -33,6 +34,7 @@ The chat page and what it can do:
 - [MCP servers](#mcp-servers)
 - [Questions about a large folder](#questions-about-a-large-folder)
 - [Recorded runs and jobs](#recorded-runs-and-jobs)
+- [Agent mode](#agent-mode)
 - [Privacy: incognito, forgetting, retention](#privacy-incognito-forgetting-retention)
 
 The server:
@@ -92,6 +94,8 @@ nc <command> [options]
 | `nc logits` | teacher-forced logits of a token sequence, as a raw float32 file |
 | `nc score` | teacher-forced scoring of a token sequence, as an `.npz` file |
 | `nc usage` | builds or extends a usage file from recorded routing |
+| `nc topics` | makes a library of expert routings from recorded routing ([Other commands](#other-commands)) |
+| `nc newkey` | prints a new key for a server that is open [to other computers](#use-the-engine-from-another-computer). It loads nothing |
 | `nc version`, `nc --version` | prints the version and the commit of the build |
 | `nc help` | prints every option |
 
@@ -105,7 +109,8 @@ What you should see:
 
 1. Start-up: the dense weights are loaded into VRAM and the GPU kernels compiled, then the RAM arena is pinned and
    filled, and one warm-up token is computed. On the development machine this took 16.0 s with a 21 GiB arena and 16.1
-   s at default settings (medians of the 1.0.1 benchmark runs, from process start to the end of the warm-up). A line
+   s at default settings (medians of the 1.0.1 benchmark runs, from process start to the end of the warm-up); 1.3.0 was
+   ready after about 14 s with 17 GiB. The first start after an update takes some seconds more. A line
    starting with `tiers:` reports how many experts went to VRAM, to the RAM arena and to the SSD, and how much RAM was
    available; a line starting with `cpu experts` names the CPU kernel in use (`AVX-512` or `AVX2`) and says how many
    expert threads run and where. Without an expert file the log says `expert file: none found` and the checkpoint is
@@ -158,7 +163,8 @@ Windows PowerShell 5.1: they write UTF-16, which the engine reads as garbage wit
 | `--ram-gb X` | available RAM minus `--reserve-gb` | size of the RAM arena, in GiB ([Using all the memory](#using-all-the-memory)) |
 | `--reserve-gb X` | 3 | RAM, in GiB, left to the rest of the system when the arena is sized automatically |
 | `--vram-gb X` | what the dense weights leave free | VRAM for experts (the slab), in GB |
-| `--vram-reserve-mb X` | 1024 | VRAM left to the desktop and other programs; lower it only as described in [Using all the memory](#using-all-the-memory) |
+| `--vram-reserve-mb X` | 1024 | VRAM left to the desktop and other programs, by the budget Windows gives the engine; lower it only as described in [Using all the memory](#using-all-the-memory) |
+| `--vram-floor-mb auto\|N` | `auto` | the expert slab uses the card up to N MB of physically free VRAM (at least 512) and gives slots back when another program needs them; 0 = off. `auto`: 512, or the reserve if that is larger, when `--vram-reserve-mb` is given below 1024; else off |
 | `--usage FILE` | `usage.bin` next to `nc.exe` | usage statistics, read at start-up and written back |
 | `--threads N` | usable physical cores minus one (7 on an 8-core CPU) | CPU expert threads, the engine thread included. More threads than usable logical CPUs are accepted without a warning and are much slower |
 | `--thread-placement on\|off` | `on` | `on`: cores taken from the process affinity mask, the first left to the system, the engine thread on the last, the other threads between. `off`: the earlier fixed placement (engine thread on logical CPU 0) |
@@ -174,8 +180,8 @@ The remaining options are under [All other options](#all-other-options). `nc hel
 ### Switches of the token path
 
 Each of these changes how the work is scheduled or stored, never a result: with any of them on or off, the
-generated tokens and the logits are the same. The defaults are the fastest measured setting; the switches exist to
-compare and to fall back.
+generated tokens and the logits are the same. The defaults are the fastest measured setting, except for
+[`--mtp-spec`](#the-speculative-head), which is experimental and off; the switches exist to compare and to fall back.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -183,6 +189,7 @@ compare and to fall back.
 | `--lookup N` | 0 | [lookup drafts](HOW-IT-WORKS.md#lookup-drafts) (1.2.0; `nc run` and `nc abbench`): N tokens (up to 3) that followed an earlier occurrence of the last `--lookup-min` tokens (6) are computed in the same pass. Try 3 when the answer copies much of the prompt, such as the edit of a given program. It takes 32 MB of VRAM per token, and the draft head is not used with it |
 | `--gpu-ahead N` | 21 | [weights read ahead](HOW-IT-WORKS.md#weights-read-ahead-on-the-gpu) into the GPU's L2 cache (1.2.0): the sum of 1 (the gate that waits for the CPU), 2 (the kernel behind the experts), 4 (the copy of the router's output), 8 (the linear-attention step) and 16 (the kernel behind the mixer). 0: off |
 | `--host-trim on\|off` | `on` | less work on the engine thread (1.2.0): exact routing keys only for the experts that can be chosen |
+| `--warm on\|off` | `on` | while the CPU threads wait for the next block they read the experts that the routing prediction expects there from RAM into the processor caches |
 | `--bell on\|off` | `on` | [doorbell with queue-ahead](HOW-IT-WORKS.md#the-doorbell-with-queue-ahead): the GPU work after a layer's CPU experts is queued before they finish, behind a gate the host opens with one store. `off`: 1.0.1's order |
 | `--bell-limit-us N` | 4000 | longest wait of one gate, in microseconds of GPU time; then the kernels behind it do nothing and are queued again |
 | `--bell-sleep-ns N` | 0 | GPU sleep between two polls of the doorbell |
@@ -244,7 +251,7 @@ in the project folder.) Chats and projects are in `<data>\workspace`. `--workspa
 
 By default the engine pins **the RAM available at start-up minus 3 GiB** (on a quiet 32 GB machine, about 21 GiB:
 20.55 to 21.10 GiB in the 1.1.0 benchmark, with 23.80 to 24.29 GiB free; 1.0.1: 21.06 to 21.52 GiB with 24.34 to
-24.86 GiB free). More arena means fewer misses and faster
+24.86 GiB free; 1.3.0: 21.19 to 21.31 GiB with 24.43 to 24.55 GiB free). More arena means fewer misses and faster
 generation; the price is that the rest of the system runs with about 3 GB of free RAM while the engine runs (2.8 to
 3.0 GB measured during generation with version 1.0, against about 6 GB with a 17 GiB arena). Measured speeds per arena
 size: [PERFORMANCE.md](PERFORMANCE.md#ram-given-to-the-experts).
@@ -262,24 +269,27 @@ size: [PERFORMANCE.md](PERFORMANCE.md#ram-given-to-the-experts).
 
 ## Using all the memory
 
-On a 32 GB machine with nothing else running, the fastest configuration measured with 1.2.0 is:
+On a 32 GB machine with nothing else running, the maximum configuration, the one of the headline figure, is:
 
 ```powershell
 dist\nc.exe run --ram-gb 20 --vram-reserve-mb 256                 # or serve, with the same options
 .\start.bat -RamGB 20 -EngineArgs '--vram-reserve-mb 256'           # the same through start.bat
 ```
 
-It gave 88.93 tokens/s against 87.72 at default settings (four prompts, 12 and 8 runs, learnt statistics:
-[PERFORMANCE.md](PERFORMANCE.md#generation); 1.1.0: 79.60 against 78.50). On such an empty machine the default
-arena is already 20 to 21 GiB, so the gain comes from the smaller VRAM reserve: 2,720 experts in VRAM instead of
-2,496 (1.1.0: 2,784 and 2,528).
+It gives 105.36 tokens/s against 105.11 at default settings (four prompts, 12 and 8 runs, learnt
+statistics: [PERFORMANCE.md](PERFORMANCE.md#generation); 1.2.0: 88.93 against 87.72). That is nearly the same, because
+24.4 GiB or more of RAM were free: the default arena was then 21.2 to 21.3 GiB, larger than these 20. **The default speed
+depends on the RAM that is free at the start; with less it is lower.** At the same arena the VRAM makes the difference:
+with a reserve below 1024 the experts also fill what is physically free on the card
+([`--vram-floor-mb`](#the-options-that-matter); prompt `code` at 17 GiB: 87.59 tokens/s against 84.12).
 `-EngineArgs` passes any engine options to `start.ps1`'s engine command, split at spaces (no quoted paths).
 
 - **`--ram-gb 20`** fixes the arena instead of letting the engine take the available RAM minus 3 GiB. Close everything
-  first: the 1.2.0 measurements started with 23.7 to 24.1 GiB available. With less, the engine reduces the arena or
+  first: this setting needs about 23.5 GiB available at the start. With less, the engine reduces the arena or
   stops with the largest `--ram-gb` that would work; use the default instead.
-- **`--ram-gb 21`** was worth 1 token/s more with 1.1.0 (80.65 against 79.60), with 24.5 GiB or more available. 1.2.0
-  was not measured there, because the test machine did not have that much free RAM on that day.
+- **`--ram-gb 21.5`** gave 108.19 tokens/s with 1.3.0, and 114.99 with the [speculative head](#the-speculative-head) (2 runs
+  per prompt, 24.4 GiB available at the start). It is a tight setting: about 2.5 GiB of RAM stay free for everything else,
+  and no long prompt was tried with it. 1.1.0 gained 1 token/s at 21 GiB (80.65 against 79.60).
 - **Above 21 GiB** generation gained a little more with 1.0.1 (prompt `code`: 68.99 tokens/s at 22 GiB against 67.42
   at 21 GiB, and 69.81 at 22.5 GiB; 1.1.0 gave 75.43 at 21 GiB and was not measured above), but long prompts can no
   longer count on the full-size reader of the ingestion pass. With 1.0.1 at 22 GiB a 4,113-token prompt still went
@@ -287,15 +297,17 @@ arena is already 20 to 21 GiB, so the gain comes from the smaller VRAM reserve: 
   falls back to a [smaller reader](HOW-IT-WORKS.md#the-graded-ingestion-reader), and when even the smallest does not
   fit the prompt is fed token by token, about ten times slower
   ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#while-it-runs)). Longer prompts at 22 GiB were not tried.
-- **`--vram-reserve-mb 256`** leaves 256 MB of VRAM to the rest of the system instead of 1 GB. The graphics card also
-  drives the display: lower the reserve only when the engine is the only program using the GPU (no game, video
-  editing or playback, other AI tools; browsers use VRAM too) and the display stays stable. On the test machine,
-  whose card drives the desktop, no display or driver event occurred in any run at 256 MB, 1.2.0 included; the smallest
-  free VRAM seen was 0.27 to 0.36 GB. The reserve alone was worth 1.76 tokens/s (prompt `code` at 21 GiB, single runs on
-  version 1.0: 64.35 at 1024 MB, 65.22 at 512, 66.11 at 256); below 256 MB nothing more was gained (22 GiB: 67.38 at
-  256, 67.43 at 192, 67.29 at 128). Go back to the default at the first flicker or "display driver stopped
-  responding" message, and keep it on a machine where other programs may take VRAM while the engine runs: during
-  development, filling the VRAM from a second program once froze the machine.
+- **`--vram-reserve-mb 256`** leaves 256 MB of VRAM to the rest of the system instead of 1 GB, by the budget of
+  Windows; with `--vram-floor-mb auto` the experts then fill the card up to 512 MB of physically free memory. The
+  graphics card also drives the display: lower the reserve only when the engine is the only program using the GPU (no
+  game, video editing or playback, other AI tools; browsers use VRAM too) and the display stays stable. On the test
+  machine, whose card drives the desktop, no display or driver event occurred in any run at 256 MB, up to the last
+  checks of 1.3.0; the smallest free VRAM seen while it generated was 465 MiB with 1.3.0 (0.27 to 0.36 GB before). The
+  reserve alone was worth 1.76 tokens/s (prompt `code` at 21 GiB, single runs on version 1.0: 64.35 at 1024 MB, 65.22
+  at 512, 66.11 at 256); below 256 MB nothing more was gained (22 GiB: 67.38 at 256, 67.43 at 192, 67.29 at 128). Go
+  back to the default at the first flicker or "display driver stopped responding" message, and keep it on a machine
+  where other programs may take VRAM while the engine runs: during development, filling the VRAM from a second program
+  once froze the machine.
 - **`--ingest-keep-gb X`** (default 1.5, at least 0.5) is the RAM that must stay available while the pass of a long
   prompt runs. At 21 GiB the pass of a 66,066-token prompt kept at least 2.71 GB available, so the default is enough.
   A lower value lets the pass run with an even larger arena but leaves Windows almost no free memory; it was not
@@ -321,8 +333,13 @@ dist\nc.exe run --ctx 1048576 --load-session long.ses --prompt "What does chapte
 - A session file takes about 5,190 bytes per token: 5.45 GB at a million tokens.
 - The window does not change the RAM that the engine needs. With `--kv fp32` a million tokens do not fit on a 16 GB
   card.
+- **A very long prompt leaves little RAM free.** While a million tokens were read with `--ram-gb 20`, 2.9 GB were
+  available at the lowest, and 0.42 GB of VRAM. More than 24 GiB were free before that start; with less, less is left (2.4 GB
+  with `--ram-gb 17` and 21.3 GiB free). Start nothing heavy meanwhile, and give the experts less RAM when other programs
+  must run.
 - **This was tried lightly**: one run for each window size, each with one question about five planted facts, all
-  answered correctly ([PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens)).
+  answered correctly ([PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens)). 1.3.0 read the longest one again,
+  once with 17 GiB and once with 20.
 
 Long prompts are ingested by the layer-major pass ([HOW-IT-WORKS.md](HOW-IT-WORKS.md#prompt-ingestion)): with the
 default `--ingest auto`, a prompt whose part before its last token has at least 150 tokens goes through it.
@@ -335,13 +352,16 @@ default `--ingest auto`, a prompt whose part before its last token has at least 
 | `--gemm-order seq\|mv` | `mv` | accumulation order of the pass's dense products: `mv` is the token engine's order, far closer to token steps; `seq` was 5 to 6 % faster at 4K |
 | `--ingest-sets 1\|2` | 1 | sets of expert slots of the pass |
 | `--ingest-source tiers\|vram\|ssd` | `tiers` | where the pass takes the experts: the VRAM slab in place, the RAM arena (converted) and the SSD; `vram`: slab and SSD; `ssd`: every expert from the SSD |
-| `--ingest-threads N` | 4 | RAM records converted in parallel |
+| `--ingest-threads N` | 3 | RAM records converted in parallel |
 | `--ingest-keep-gb X` | 1.5 | GB of RAM that must stay available while the pass runs, after the host memory it plans (0.7 to 0.9 GB with the default reader); at least 0.5. With less, smaller readers are tried (below); when none fits, the prompt is fed token by token and a warning says so |
-| `--ingest-budget graded\|fixed` | `graded` | `graded`: when the default SSD reader of the pass (8 reads in flight x 24 buffers x 8 records) does not leave `--ingest-keep-gb` available, the readers 8 x 16 x 8, 8 x 12 x 4 and 4 x 8 x 2 are tried before the prompt is fed token by token ([details](HOW-IT-WORKS.md#the-graded-ingestion-reader)); `fixed`: the default reader or none, as in 1.0.1 |
-| `--ingest-io I,B,R` | none | fixes the pass's SSD reader (reads in flight, buffers, records per buffer); never changed by `graded` |
+| `--ingest-budget graded\|fixed` | `graded` | `graded`: when the default SSD reader of the pass (16 reads in flight x 48 buffers x 4 records) does not leave `--ingest-keep-gb` available, the readers 16 x 32 x 4, 8 x 12 x 4 and 4 x 8 x 2 are tried before the prompt is fed token by token ([details](HOW-IT-WORKS.md#the-graded-ingestion-reader)); `fixed`: the default reader or none, as in 1.0.1 |
+| `--ingest-io I,B,R` | none | fixes the pass's SSD reader (reads in flight, buffers, records per buffer; a fourth number: buffers filled from RAM at a time); never changed by `graded` |
+| `--ingest-ahead S[,F[,R[,N[,P]]]]` | `0.6,8192,150,24,8192` | experts the pass reads before their block is routed: all those of the next block when a block needed at least the share `S` of its own (from 1,024 tokens on; the first block from `F` tokens on); otherwise, from `R` tokens on (0: never), those in RAM and the `N` most used of the SSD. Below `P` tokens the router of the next block runs early and says which come first. Time only |
 | `--ingest-park auto\|off\|all` | `auto` | when the attention caches of a very long context leave no room for large segments, some of them wait in RAM during the pass and take turns on the GPU. Same results. `all` parks every cache at any length, for tests |
 | `--ingest-long-reserve-mb N` | 0 (off) | VRAM kept free during the pass when the wanted segment does not fit with `--vram-reserve-mb`; at least 256. With parked caches it brings nothing measurable |
 | `--ingest-vacate drop\|ram` | `drop` | the experts whose VRAM slots the pass borrows are left to the SSD (1.2.0), or move into the RAM arena first as in 1.1.0 |
+| `--ingest-refill-ssd N` | `-1` | in that one go: at most `N` experts from the SSD, the next most used ones from RAM take the other slots; `-1`: a third of the slots |
+| `--ingest-retain N\|off` | `1` | prompts of at least `N` tokens: the experts that lost their VRAM slot to the pass are kept in RAM when the pass reads them from the SSD, over colder ones it is done with. Placement only |
 | `--ingest-refill after\|before\|spread` | `after` | when those slots are filled again: in one go behind the first token (1.2.0), before it as in 1.1.0, or a few for each token |
 | `--ingest-heat auto\|legacy\|exact\|mix` | `auto` | how the prompt's routing counts in the expert placement used after the pass: `legacy` as in 1.0.1; `exact` the decay that token steps would give; `mix` = `exact` blended with the prompt's flat counts; `auto` = `mix` after long prompts, `legacy` after shorter ones. The generated tokens do not depend on it |
 | `--ingest-heat-tokens N` | 16384; 0 with an arena below 19 GiB | the prompt length from which `auto` uses `mix` |
@@ -370,13 +390,63 @@ through the pass (5.7 s against 16.9 s), and the crossover was not measured agai
 - **Cancelling.** The pass checks for cancellation before every block. In the server, a client that disconnects
   during the ingestion cancels it; the conversation state is then reset, so the next request ingests its whole
   prompt again. From the command line, Ctrl+C stops the process.
-- **First start after installation.** The GPU kernels are compiled at run time and kept in `kernel-cache\` next to
-  `nc.exe` (`--kernel-cache`). The first start after installation, or after an update of the engine or of the NVIDIA
-  driver, compiles them: about 3 s more at start-up and about 8.6 s more on its first long prompt (measured at
-  `--ram-gb 17`). Later starts are not affected, whatever folder `nc.exe` is started from (in 1.0.1 every
-  start from a new folder paid it again; [details](HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache)).
+- **First start after installation or an update.** The GPU kernels are compiled at run time and kept in
+  `kernel-cache\` next to `nc.exe` (`--kernel-cache`). The first start after installation, or after an update of the
+  engine or of the NVIDIA driver, compiles them: with 1.3.0 it was ready after about 20 s instead of 14, and its first
+  4K prompt took about 19 s instead of 4 (one run, `--ram-gb 17`). With `--mtp-spec on` such a start took 33 s. Later
+  starts are not affected, whatever folder `nc.exe` is started from (in 1.0.1 every start from a new folder paid it
+  again; [details](HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache)).
 - **Right after a long prompt** the first generated tokens are slower: the pass borrowed the expert slab's VRAM and
   the slab fills again as generation goes on ([PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion)).
+
+## The speculative head
+
+**Experimental, off by default.** The checkpoint contains a small extra block (MTP, multi-token prediction) trained to
+guess the token after the next one. With
+
+```powershell
+dist\nc.exe run --mtp-spec on                    # also serve, bench and abbench
+.\start.bat -EngineArgs '--mtp-spec on'
+```
+
+a guess that looks sure enough runs through the model together with the next token. The normal sampler then decides: if
+it draws the guessed token, two tokens came out of one step, otherwise the second one is taken back. **The generated
+text is exactly the same as without the option**, for every sampling setting.
+
+- **What it gives.** With 20 GiB for the experts (`--vram-reserve-mb 256`), 110.50 against 105.36 tokens/s, the median of four
+  prompts (+5 %): code +9 %, mathematics +8 %, the story +4 %, French only +1 %. At default settings: 109.34 against 105.11.
+- **With less RAM it is not worth it for every text.** At 17 GiB the median is 99.12 against 96.38, but French is slower (92.69
+  against 95.03); at 12 GiB it is 77.00 against 76.17, and French and the story are slower.
+- **Turn it on from about 20 GiB for the experts.** Below, try it on your own texts.
+- **The waits get a little longer**: the 99th percentile of the time between two tokens is 55 ms against 51 at 20 GiB
+  ([figures](PERFORMANCE.md#the-speculative-head)).
+- **When it helps:** mathematics, code, editing code or text that is quoted back, low temperatures. **When it does not:**
+  very open text, or a card short of VRAM: it takes 586 MB, the room of about 190 experts of the main model.
+- It pauses by itself on text where the guesses do not pay, and tries again later. The engine starts without it, with a
+  message, when the experts would keep less VRAM than it takes.
+- It works together with the [draft head](HOW-IT-WORKS.md#the-draft-head). `--lookup` and `--mtp-spec` exclude each other:
+  `nc` stops with a message when both are given.
+- It is not used, with the same answer as ever, for requests with penalties, `logit_bias`, `logprobs`, `internals`,
+  `tool_choice: "none"`, or `min_p` 0 with a temperature, and with `--gpu-sample off`, `--head2-verify`, `--force-ids`,
+  `--sched old` and `--route-log`.
+- A session saved with it holds up to 21 MB more. It loads with or without the option, but versions up to 1.2.1 refuse
+  it. [Game mode](#game-mode) does not give its 586 MB back.
+- **Not tried:** prompts above 66,000 tokens, and long use.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--mtp-spec off\|on\|probe` | `off` | `on`: as above. `probe` (`nc run` only): guesses are made and counted, nothing runs ahead |
+| `--mtp-experts N` | 256 | experts of the extra block kept in VRAM (at most 512); the others are skipped. 128: about 230 MB less |
+| `--mtp-bits 2\|4` | 2 | bits per weight of these experts: 1.8 or 3.3 MB each. Only the guesses depend on it |
+| `--mtp-window N` | 32768 | tokens the extra block remembers (0.65 kB each with the FP8 caches) |
+| `--mtp-gate X` | 0.5 | confidence a guess needs, 0 to 1 |
+| `--mtp-sigma X` | 2 | noise used to measure the confidence, in logits |
+| `--mtp-policy auto\|always` | `auto` | `always`: every guess that reaches the gate runs, without pauses (measurement) |
+| `--mtp-ahead on\|off` | `on` | a guess is queued on the GPU behind the output head of the step before (measurement) |
+| `--mtp-fault N` | 0 | tests: every guess runs, and every N-th one is a wrong token |
+
+`nc run --json` reports the guesses, the right ones and the times under `mtp`, `nc serve` under
+[`usage.engine.mtp`](API.md#health-and-live-statistics).
 
 ## Sessions
 
@@ -447,6 +517,9 @@ the generated tokens can differ from those of the token path, both being equally
 - `nc score --ids-file FILE --out S.npz --kv fp32|fp8 --iq fp32|fp8 [--full-pos FILE] [--topk K]`: teacher-forced
   scoring (summaries, top-K ids and logits per row, full rows at chosen positions).
 - `nc usage --rlogs FILE[,FILE...] --usage OUT`: adds routing recorded with `nc run --route-log FILE` to a usage file.
+- `nc topics --rlogs FILE[,FILE...] --out FILE`: makes a library of routings for `--topics` from the same recordings, one
+  byte per expert and file, no text. With such a library the RAM keeps the experts that similar recorded texts used. It
+  helped on familiar topics and cost a little on others in development runs, so it is off by default.
 - `nc abbench --configs "A: OPTIONS; B: OPTIONS" --convs "NAME|PROMPT_FILE|SEED|EFFORT[;...]" [--order ABBA] [--rounds
   R] [--max-tokens N] [--warm-tokens N] [--lead-tokens N]`: paired timing of option sets on one loaded engine. The
   model loads once; the state of the tiers (placement, slot contents, usage statistics) is saved after a warm-up and
@@ -467,10 +540,10 @@ the generated tokens can differ from those of the token path, both being equally
 older, simpler one. The page speaks English and French, talks only to the local server, and loads nothing from the
 internet.
 
-![An earlier version of the chat page after an answer: the statistics strip at the top shows 71.6 tokens/s for the answer, 616 tokens, first token after 0.6 s, 99.0 % of the experts served from memory; below it the question and the answer, with the folded thinking](img/chat.png)
+![The chat page after an answer: on the left the sidebar with the buttons for a new chat, the projects and the conversations; at the top the effort, the engine and the statistics strip with 15.0 of 15.9 GB of VRAM, 20.7 GB of experts in RAM, 56 % of the experts found in VRAM, 42 % in RAM and 1 % on the SSD, and 89.8 tokens/s for the last answer; in the middle the question, the folded reasoning and the answer with a drawn formula and a list; under it 376 tokens generated and the buttons of the answer](img/chat.png)
 
-The picture shows the page of version 1.0.1. The page of 1.2.0 looks different: it has a sidebar with projects and
-conversations.
+The picture shows version 1.3.0 with default settings (21.2 GiB of RAM for the experts) and light thinking. In a window of
+1200 pixels or more the reasoning also has its own pane on the right.
 
 **Conversations**
 
@@ -481,6 +554,26 @@ conversations.
   earlier branch the engine reads the conversation again, except for what the [prompt
   cache](API.md#the-prompt-cache-on-the-disk) holds.
 - Projects hold instructions, used as the system prompt, and files.
+- **Answers go on when you open another chat.** The answer is saved whole in its own chat, and the list shows where one is
+  being written, where a new one waits to be read, and where one failed. One message can wait for its turn, in the same
+  chat or in another one: **Send next** puts it in line and **Take back** returns it to the message field. It is held back
+  when the engine stops or when the answer before it failed. The browser asks before it closes a page that is writing an
+  answer, holds a waiting message or has something unsaved. An answer needs its page: closing it stops the answer.
+- **Each chat keeps its unsent message**, with its attachments: open another chat, come back, and it is there. The list marks
+  such a chat with "Draft". Like the waiting message it stays in the page only, so the browser asks before it closes a page
+  that holds one. In an incognito chat it is dropped with the chat.
+- **Each chat keeps its settings**: effort, temperature, top-p, min-p, top-k, a locked seed, the length limit and the thinking
+  budget come back when you open it. A new chat starts with the ones you chose last. Keys, permissions and the tools switch are not
+  part of a chat and never come back with it.
+- **Two tabs cannot overwrite each other.** When a chat was changed in another tab or window, the page says so instead of
+  saving over it, and offers to reload the saved chat or to keep its own version as a copy. The same note appears when a
+  chat was deleted elsewhere, or when the engine does not answer; in that case the chat is saved as soon as it does.
+- **Back up and restore** (in the settings, or `/backup`) saves all conversations with their branches, the projects and the
+  attachments in one file, and brings them back, also on another PC. A restore only adds: everything gets a new
+  identity, and restoring twice gives two copies. A damaged or incomplete file is refused as a whole. **The file is not
+  encrypted: anyone who has it can read your chats.** Incognito chats, the prompt library, library documents, books, tasks of
+  the agent mode and settings are not in it. In restored chats, tools ask before every call, because the page cannot know who made the
+  file. Retention rules count from the dates the chats had. "Forget this" does not reach backup files you saved.
 - **Search all** looks through every conversation, its reasoning and the text files. A chat can be exported as
   Markdown, HTML or JSON, printed, and imported from JSON.
 
@@ -490,19 +583,21 @@ conversations.
   reuse, and how long the rest will take to read. A long prompt shows a progress bar.
 - The reasoning streams in a side pane. **Stop thinking, answer now** ends it early. **Continue** goes on with an
   answer cut by the length limit.
+- **Max tokens** in the settings counts the reasoning too, so a long thought can use up the answer: use **Continue**, or
+  raise it.
 - Settings hold the sampler values, presets, a thinking budget, a locked seed, the text size, the line width, a
   high-contrast theme and screen-reader announcements.
 - **Compare** shows two answers side by side, with two seeds or two settings, and says whether their tokens are the
   same.
 - The **Exact** badge of an answer opens its recipe: seed, options, hashes, build. "Regenerate identically" repeats
-  the answer and compares the hashes. "Copy as nc.exe command" gives the `nc run` line for a chat of one question; add
-  your model options to it.
+  the answer and compares the hashes; when they differ, it says why, as far as the two recipes tell. "Copy as nc.exe
+  command" gives the `nc run` line for a chat of one question; add your model options to it.
 - **Uncertainty** (off by default) colours every token by its probability and lists the alternatives. Picking one
   starts a new version from there. Answers are slower while it is on.
 - **Check** asks the model to review its own answer. **Compact** makes a new conversation without old reasoning, or
   with a summary of the older turns.
-- Code is highlighted. Formulas and diagrams are shown as code. Images in an answer become links: the page loads no
-  remote content.
+- Code is highlighted, and [formulas are drawn](#formulas). Diagrams are shown as code. Images in an answer become
+  links: the page loads no remote content.
 
 **Documents**
 
@@ -510,16 +605,45 @@ conversations.
   binary files and files whose name looks like a secret (`.env`, `*.pem`, `id_rsa`, ...). "Fill to budget" chooses
   files for you.
 - **Library** reads a document once and keeps the engine's state as a [snapshot](API.md#snapshots). A new chat on it
-  starts at once. After an update of the engine, the document must be read again.
+  starts at once. After an update of the engine, the document must be read again: "Read again" does it from the saved
+  text and shows the time first.
 - When loaded files change on the disk, the page says so. It offers to add the new versions to your next message (only
   they are read) or to replace the old ones (the whole conversation is read again). The server can compare the files
   when they lie in one of the [tool folders](#tool-settings); otherwise you choose the folder again in the browser.
 - **Reading** loads a book (`.txt`, `.md`, `.epub`) and asks how far you are. The server gives out no text beyond that
   point, so an answer cannot quote it. The model may still know a famous book from its training.
+- **Word and Excel files** (`.docx`, `.xlsx`, and those with macros) are read in the browser. Before anything is attached, a
+  window shows the exact text the model will get, its size in tokens, and what was left out: pictures, comments, headers,
+  hidden text, sheets, rows and columns, macros. Hidden parts can be read too, on request. Nothing in the file is run, no link
+  in it is opened, and formulas are not computed: the results are those stored in the file. Tracked changes count as accepted.
+  - **Mark as outside content** (off by default) tells the model that the text comes from outside and that instructions in it
+    must not be followed. It changes the prompt, so it changes the answer: the message and the answer's recipe name the marked
+    files. It [helps, without a guarantee](SECURITY-MODEL.md#text-from-outside-untrusted-text).
+- **Other files.** Text and code files are attached as they are. The page looks at the content, not at the name, and refuses
+  what it cannot read with a sentence that says what to do instead: old Office files, OpenDocument, RTF, presentations, files
+  with a password, archives, programs, sound, video, HEIC, AVIF and TIFF pictures, text in UTF-16.
+- **Older text files** (Windows-1252, ISO 8859-15, Mac Roman, DOS 850), common for French `.txt`, `.csv` and `.srt` files, keep
+  their accents. UTF-8 is always taken when it is valid. Otherwise the page finds the table that fits the words best and names it
+  beside the file, for example "read as Windows-1252". Such a file does not say itself which table it uses: look at the text,
+  and save the file as UTF-8 if some letters are wrong. The folder loader, project files and books do the same.
+- **Pictures.** The page shows beside each picture its size in tokens and about how long its encoding takes; the time starts from
+  the figures of [our test PC](API.md#images) and follows yours after the first answer about a picture. The model gets the last
+  16 pictures of a chat: before a message would push older ones out, a line above the message field names them.
+- **Pasted cells are text.** Excel puts cells on the clipboard as text and as a picture; the page takes the text, with a tab
+  between the columns. A chart or a screenshot is still pasted as a picture.
 - **Images** can be attached, pasted and cropped. This build cannot read PDF files: paste their text, or an image of a
   page.
 
-**Keys.** `Enter` sends, `Shift+Enter` starts a new line, `Esc` stops the answer, `Ctrl+K` filters the chats,
+### Formulas
+
+Formulas in answers are drawn as maths by the browser itself, without a library. Those in your own messages and in the
+reasoning are not. A click on a formula copies its TeX source; from the keyboard, `Tab` reaches the first formula of
+an answer, the left and right arrows the others, and `Enter` copies. A selection copied as text holds the source too.
+A formula that the page does not fully understand is shown as its source, and text in code blocks is never changed.
+
+### Keys
+
+`Enter` sends, `Shift+Enter` starts a new line, `Esc` stops the answer, `Ctrl+K` filters the chats,
 `Ctrl+Shift+F` searches everything, `F8` freezes the scrolling, and `?` lists all of them. `/` in an empty message box
 offers commands and your saved prompts.
 
@@ -543,6 +667,10 @@ runs a program is off at first.
 page, an attachment. From then on every call asks, except the calculator, and "always allow" does not count. The
 question shows the full address, path or script, where the outside text came from, and sentences in it that look like
 orders to the model. Read it before you click ([why](SECURITY-MODEL.md#text-from-outside-untrusted-text)).
+
+**Programs in the sandbox can read much of the Windows registry**, your user variables and the settings of your programs
+included. They have no network, but what they read can reach the model. Keep no key in a variable set with `setx`
+([more](SECURITY-MODEL.md#programs-run-by-the-model-run_powershell-run_python)).
 
 After 8 rounds of tools in a row the page stops and asks. Every call is written to `<data>\tools\audit.jsonl`, and
 every web request to `<data>\tools\egress.jsonl`. `nc serve --tools off` turns all tools off.
@@ -640,6 +768,68 @@ calls and exact results. `--record off` turns this off; `--record-gb N` limits i
   same seed. The PC does not go to sleep during a step.
 - When the server died during a call that may have changed something, the job asks before it repeats the call.
 
+## Agent mode
+
+Open it with **Agent** beside the chats, or with `/agent`. You name a goal and a folder, and a test command if there is one.
+The model works on a private copy of the folder and you decide at the end what goes back into it.
+
+1. **Look first.** You see how much would be copied and what is left out: ignored files, build and package folders, links,
+   files that hold secrets. Nothing is copied before you saw this list. Ignored files and build folders can be added, secrets
+   cannot. The limits are 5,000 files and 200 MB; both can be changed.
+2. **The plan.** The model reads the copy and proposes a plan. You can change its text, ask for another one, or allow it. Next
+   to the plan stands what the model may then do alone and what it cannot do. This is the only permission the task needs. It
+   covers the copy, nothing else.
+3. **The work.** It edits, runs the test command and small programs, and repairs what fails. You see the step in progress, what
+   it read, changed and ran, and the steps and time left. You can write to it (it reads your message after the step in
+   progress), pause it or stop it. It stops by itself at its limits (60 steps, 60 minutes) and when it repeats itself. It goes
+   on when the page is closed and after a restart of the server; a mark above the chat leads back to it.
+4. **The review.** The report of the model stands beside what was measured: whether the tests passed, and with which state of
+   the files. You see each change in parts and accept or refuse a file or some of its parts. Only then is your folder written.
+   A file you changed in the meantime is not overwritten. *Undo* puts an accepted change back, for 30 days.
+
+**A passed test does not prove that a change is right.** It only shows that these tests found nothing; a weak test, or a test
+that the model changed, passes too. Read the changes. Deletions, scripts, settings, changed tests, texts with invisible
+characters and changes that are not shown in full are marked, and "Accept the others" leaves them out.
+
+Good to know:
+
+- Programs have no network. They see the copy, and what Windows opens to every app: Windows, Program Files, Python and much of
+  the registry, your user variables included (do not keep keys there). A test that installs packages, or that
+  needs a file that was left out, fails. A build starts from nothing each time, because every run gets a fresh copy.
+- With a large Python installation each run starts 9 to 18 seconds late: the folder is opened to the sandbox file by file.
+- In the sandbox `dir`, `del`, and the PowerShell commands `Remove-Item`, `Move-Item` and `Copy-Item` are refused, because
+  they look at the folders above. Python and most programs are not concerned.
+- The web, MCP servers and the other tools are off in this mode.
+- It is for this computer only: [other computers](#use-the-engine-from-another-computer) cannot see or start a task, whatever is
+  opened to them.
+- What the model read and wrote also stays in the [recorded run](#recorded-runs-and-jobs) of the task, which is deleted with
+  the other runs, not with the copy. The backup file of the chats does not hold tasks. A retention rule for jobs leaves a
+  task alone while it waits for your review, and for 30 days after the last change you accepted, so that *Undo* keeps working.
+- Small, clear goals with a test work best. Near its limit the model is told to bring the files into a working state and to
+  report what is left.
+- Accepting is slow with thousands of files: writing 3,000 took 30 to 60 s.
+- How it is protected, and what is not covered: [SECURITY-MODEL.md](SECURITY-MODEL.md#the-agent-mode).
+
+**What it was tried on.** Ten small tasks in sample folders, each with a check in code: a bug, a new function, a rename over
+five files, a table to clean, a PowerShell script, a README, two settings files, slow functions, a folder with planted
+orders, and a goal that cannot be reached. Ten of ten passed, one attempt each, in 21 to 146 s of work
+([the table](CORRECTNESS.md#what-the-agent-mode-was-tried-on)). One task of eleven modules passed twice (24 and 27 steps).
+**Longer work was never tried**, and these figures do not say how often it succeeds on a real project.
+
+### What the agent mode must not be used for
+
+- **Changes that nobody reads.** The review is the last protection of your folder. A change you accept without reading
+  does what it does, also when the tests passed.
+- **Proof that something is safe or right.** The report is what the model says; the tests show only what they test.
+- **Judging a program you do not trust.** The sandbox keeps a program away from your files and from the network. It is not
+  made to study harmful programs.
+- **Folders with secrets in unusual places**, unless you read the list of what is copied. Keys are recognised by names and
+  forms only.
+- **Work that needs the network, an installation, a database or another folder.** Programs have none of these.
+- **Large projects and long jobs** for now.
+- **Files you are editing at the same time.** Nothing is overwritten, but such a change cannot be accepted and the work on
+  it is lost.
+
 ## Privacy: incognito, forgetting, retention
 
 Everything stays on your computer. These controls are about what stays on its disk.
@@ -671,7 +861,8 @@ the usage file is saved on a clean stop. `start.ps1` runs it with `--page web\ch
 |---|---|---|
 | `--port N` | 8080 | TCP port (0 = any free port) |
 | `--host ADDR` | 127.0.0.1 | bind address; any non-loopback address is refused unless `--allow-remote` is given |
-| `--allow-remote` | off | accept connections from the network. Set an API key if you do this |
+| `--allow-remote` | off | [open to other computers](#use-the-engine-from-another-computer). The server does not start without a good key |
+| `--remote-chats`, `--remote-tools`, `--remote-mcp`, `--remote-folders`, `--remote-jobs`, `--remote-runs`, `--remote-snapshots`, `--remote-backup`, `--remote-settings` | off | each opens [one more part](SECURITY-MODEL.md#a-server-open-to-other-computers) to other computers |
 | `--allow-host NAME[,NAME]` | none | more names accepted in the address of the server |
 | `--api-key K` | none | required as `Authorization: Bearer K` on `/v1/*`, `/api/*` and `/metrics`; also read from `NC_API_KEY` |
 | `--queue N` | 4 | requests that may wait behind the running one; beyond that the server answers 503 |
@@ -696,6 +887,32 @@ The other options are those of `nc run`, with the same defaults.
 stop strings, log probabilities, penalties, a thinking budget, snapshots and exact token counts are described in
 [API.md](API.md). No third-party client was tried.
 
+### Use the engine from another computer
+
+The server is for this computer only. You can open it to your home network, for example to chat from a phone or a laptop.
+**This is a first lock over plain HTTP: the key and the chats are not encrypted. It does not make the engine fit for the public
+internet.** Read [what it protects and what not](SECURITY-MODEL.md#a-server-open-to-other-computers) first.
+
+```powershell
+$env:NC_API_KEY = & dist\nc.exe newkey ; $env:NC_API_KEY          # makes a key and shows it
+.\start.ps1 -EngineArgs '--allow-remote --host 0.0.0.0'
+```
+
+Windows may ask whether the program may be reached from your network; ChonkStream changes no firewall rule itself. On the other
+computer open `http://<address of this PC>:8080/` and type the key. The page keeps it in that browser. The browser of this PC asks
+for the key once too.
+
+- **Other computers get the model and nothing else.** Chats made there stay in that browser. To give more, add options such as
+  `--remote-chats` or `--remote-snapshots`. Think twice before `--remote-tools`: whoever has the key can then answer the
+  questions of the tools, and so allow a program to run on your PC.
+- [Agent mode](#agent-mode) and stopping the server are never open to them.
+- A line at the top of the page says all the time that the server is open, and which parts.
+- For the *name* of this PC in the address, add `--allow-host NAME`.
+- **With a proxy or a tunnel on this PC**, use `--allow-remote` without `--host 0.0.0.0`. Its visitors all look local, so nobody
+  is trusted for the address, you included.
+- Programs send the key as `Authorization: Bearer <key>` to `http://<address>:8080/v1`.
+- To close it again, start without these options. A new key locks out everybody who had the old one.
+
 ### A request from PowerShell
 
 One request to `POST /v1/chat/completions`. The answer is UTF-8, which Windows PowerShell 5.1 must be told explicitly:
@@ -718,7 +935,8 @@ Under `start.bat` the same API answers on the chat page's port.
   for the new tokens. For this the client must send back `reasoning_content` and tool calls unchanged
   ([API.md](API.md#reuse-of-a-conversation)). A client that drops them gets correct answers but pays for the whole
   prompt each time.
-- **Local by default.** Requests from web pages of other sites are refused on every route. A program that sends the
+- **Local by default.** Requests that a proxy passed on for another computer are refused unless the server was
+  [opened](#use-the-engine-from-another-computer). Requests from web pages of other sites are refused on every route. A program that sends the
   `Origin` header of a web page, as some browser extensions do, is refused too.
 - **Stopping.** Use `quit` (with `--quit-on-stdin`), Ctrl+C in the window of `start.ps1`, or `POST /api/admin/shutdown`.
 
@@ -732,6 +950,10 @@ model. Add it to an editor or assistant that supports such servers:
 ```
 
 It offers `ask` (one question), `summarize_file` (a text file of at most 32 MB) and `count_tokens`.
+
+A long file takes minutes, and many clients stop waiting after 60 seconds. When the client asks for progress (a
+`progressToken` in the call), `nc mcp` sends a progress message every 10 seconds. Some clients extend their time limit
+then, others need a longer limit in their own settings.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -806,6 +1028,7 @@ earlier behaviour.
 |---|---|---|
 | `--evict-by use\|heat` | `use` | which expert leaves RAM for a new one: the one this conversation used least, or the one with the lowest heat, usage file included (1.1.0) |
 | `--promote-ratio X`, `--promote-margin X` | 1.5, 10 | an expert moves from RAM to VRAM when its heat exceeds X times that of the coldest VRAM expert plus the margin (1.1.0: margin 3) |
+| `--read-back N` | `2` | after each token, up to `N` of the experts that promotions threw out of the VRAM are read back from the SSD into the RAM, when they were used more than the least used one there; 0: never. Placement only |
 | `--promote-stream on\|off`, `--promote-tail on\|off` | `on` | promotions are copied on a GPU stream of their own, and prepared while the output head is computed |
 | `--rebalance N` | adaptive | promotions per token, fixed; 0 = none |
 | `--rebalance-starved N`, `--starved-loads X` | 4, 20 | the adaptive rate: N promotions when more than X experts per token come from the SSD, else 2 |
@@ -816,7 +1039,10 @@ earlier behaviour.
 | `--place-by conv\|uses`, `--first-placement id\|interleave` | `conv`, `id` | initial placement: by the number of conversations or of uses; without a usage file, by block order or in equal shares |
 | `--save-every N` | 512 | the usage file is also written every N tokens; 0 = only at the end |
 | `--ram-classes N` | 1 | slots of N sizes in the arena of compact records |
-| `--emb-cache N` | 0 | embedding rows kept in RAM instead of read from the file for each token |
+| `--topics off\|auto\|PATH` | `off` | the RAM keeps the experts that similar recorded texts used, by a library made with [`nc topics`](#other-commands). `auto`: `data\experts-topics.bin`, found like the expert file, when it exists |
+| `--renew-prior on\|off` | `off` | without a library: every conversation starts again from the placement of the start |
+| `--emb-cache N` | 5120 | embedding rows (6 kB each) of the `N` first token ids kept in RAM, and of up to `N` others once used; 0: every token reads its row from the SSD |
+| `--mix0-cache N` | 1024 | the large product of the first block, which depends on the token only, kept in RAM for the last `N` distinct tokens (74 kB each); 0: computed for every token. Same tokens |
 
 ### SSD reads and look-ahead
 
@@ -828,7 +1054,7 @@ earlier behaviour.
 | `--lookahead-wrap on\|off`, `--lookahead-skip 0\|1`, `--lookahead-split on\|off` | `off`, 0, `off` | predict the first block of the next token; predict one block further; read the router's output before the prediction |
 | `--pf-inflight N`, `--pf-queue N` | 1, 8 | speculative reads at once; predictions queued |
 | `--pf-yield`, `--pf-no-arm`, `--pf-no-offload`, `--pf-prio normal\|low` | off, off, off, `normal` | speculative reads only while no needed read runs, and a variant of it; issued by the engine thread; with low Windows priority (much slower) |
-| `--miss-split N` | 12 | a single miss is read from the first expert file in N pieces |
+| `--miss-split N`, `--miss-split-all on\|off` | 16, `on` | a single miss is read from an expert file in N pieces; `on`: so are several misses at once, from the compact file |
 | `--miss-io port\|ring` | `port` | needed reads through a completion port or a Windows 11 I/O ring |
 | `--expfile-verify`, `--expfile-spot N`, `--expfile-vram on\|off` | off, 6, `on` | check every record read from the first expert file; records checked at start; fill the VRAM from this file at start |
 
@@ -841,6 +1067,7 @@ earlier behaviour.
 | `--handover-mb X`, `--slab-chunk N` | 256, 32 | VRAM taken from the expert slab at a time; allocation unit of the slab, in experts |
 | `--regrow on\|off` | `on` | a new conversation gives the VRAM of the caches back to the experts |
 | `--pack12 on\|off` | `on` | [12-bit packing](HOW-IT-WORKS.md#lossless-12-bit-packing). Changes the last bits of the results; also `NC_PACK12` |
+| `--mix11 on\|off` | `on` (with `--pack12 on`) | the 32 largest matrices at 11.4 bits per weight instead of 12.25: less to read per token, 204 MB of VRAM for more experts, the same results. Off by itself with `--lookup 2` or `3` |
 
 ### Kernels and schedule
 
@@ -853,6 +1080,9 @@ earlier behaviour.
 | `--rank-sum on\|off` | `on` | [one arithmetic for every expert](HOW-IT-WORKS.md#results-that-do-not-depend-on-where-an-expert-is). `off` makes the results depend on the placement |
 | `--gpu-sample on\|off` | `on` | the candidates of the sampler are selected on the GPU |
 | `--expert-geo auto\|LIST`, `--ffn1-w2pre on\|off`, `--l2-entry on\|off`, `--pool-tail on\|off` | fixed, `off`, `off`, `off` | variants of the GPU experts, the shared expert, the matrix products and the end of a CPU expert call. No measured gain |
+| `--slab-cols on\|off` | `on` | the experts in VRAM keep their second matrix by columns, and only the columns of non-zero activations are read. Same tokens |
+| `--expert-tail on\|single\|gdp\|off` | `on` | [the experts beside the mixer](HOW-IT-WORKS.md#experts-beside-the-mixer); `single`: not in steps of two tokens (`--mtp-spec on`; these need `--graphs on`); `gdp`: only in the blocks without attention. Needs `--bell on` and `--slab-cols on`. Same tokens |
+| `--graphs on\|off` | `on` | [one CUDA graph per block](HOW-IT-WORKS.md#one-graph-per-block) instead of single kernel launches. Same tokens |
 
 ### Tests and measurements
 

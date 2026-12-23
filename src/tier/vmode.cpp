@@ -11,6 +11,7 @@
 #include "../common/base.h"
 #include "../gpu/cuda.h"
 #include "../gpu/expert.h"
+#include "../gpu/vram.h"
 #include "../model/engine.h"
 #include "../server/hooks.h"
 #include "tier.h"
@@ -37,6 +38,12 @@ void refresh() {
 std::string set_vram_mode(Engine& eng, Tiers* tiers, const std::string& mode, double vram_gb) {
     gpu::ExpertSlab* slab = eng.slab();
     if (!slab || eng.slab_target() <= 0) return "game mode needs an expert slab (this engine keeps no expert in VRAM)";
+    if (mode == "floor") {
+        if (tiers) tiers->promote_drain();
+        eng.keep_floor();
+        g_slab_bytes.store(gpu::slab_bytes(slab));
+        return "";
+    }
     const size_t stride = gpu::slab_stride(slab);
     const int full = eng.slab_target();
     int target = 0;
@@ -95,19 +102,30 @@ std::string health_json() {
 
 // ---- automatic trigger
 typedef HRESULT(WINAPI* QunsFn)(int*);
-static void auto_loop(double gb) {
+static void auto_loop(bool auto_mode, double gb, size_t floor) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     HMODULE sh = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     QunsFn quns = sh ? (QunsFn)(void*)GetProcAddress(sh, "SHQueryUserNotificationState") : nullptr;
-    if (!quns) { fprintf(stderr, "game mode: auto: SHQueryUserNotificationState is not available; the automatic trigger is off\n"); return; }
+    if (auto_mode && !quns) { fprintf(stderr, "game mode: auto: SHQueryUserNotificationState is not available; the automatic trigger is off\n"); auto_mode = false; }
     // test: with NC_GAME_MODE_TEST=FILE a "full-screen application" runs while FILE exists; Windows is not asked
     wchar_t tf[MAX_PATH] = {};
     const DWORD tn = GetEnvironmentVariableW(L"NC_GAME_MODE_TEST", tf, MAX_PATH);
     const bool test = tn > 0 && tn < MAX_PATH;
     AutoState st;
     bool warned = false;
+    int low = 0;                               // polls in a row under the floor; negative: a pause after a request
     for (;;) {
         Sleep(2000);
+        size_t fr = 0;
+        if (low < 0) low++;
+        else if (floor > 0 && g_slab_bytes.load() > 0 && gpu::vram_phys_poll(&fr) && fr < floor) low++;
+        else low = 0;
+        if (low >= 2 && !g_auto_pending.load() && hooks::request_vram()) {
+            hooks::request_vram()("floor", 0.0);
+            low = -5;
+            continue;
+        }
+        if (!auto_mode) continue;
         int s = 0;
         const bool full = test ? GetFileAttributesW(tf) != INVALID_FILE_ATTRIBUTES
                                : SUCCEEDED(quns(&s)) && (s == 3 /*QUNS_RUNNING_D3D_FULL_SCREEN*/ || s == 2 /*QUNS_BUSY*/);
@@ -141,7 +159,7 @@ void attach(Engine& eng, Tiers* tiers, bool auto_mode, double auto_gb) {
     }
     g_auto.store(auto_mode);
     g_attached.store(true);
-    if (auto_mode) std::thread(auto_loop, auto_gb).detach();
+    if (auto_mode || eng.options().vram_floor > 0) std::thread(auto_loop, auto_mode, auto_gb, eng.options().vram_floor).detach();
 }
 
 std::function<void(int)> test_plan(const std::string& spec, Engine& eng, Tiers* tiers, std::function<void(int)> chain) {

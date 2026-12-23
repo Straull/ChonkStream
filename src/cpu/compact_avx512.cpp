@@ -4,6 +4,7 @@
 // expander and the scalar evaluator are in compact.cpp, compiled for the program's baseline.
 #define NOMINMAX
 #include "compact_avx512.h"
+#include "conv_avx512.h"
 
 #include <cstdint>
 #include <cstring>
@@ -361,6 +362,326 @@ void reduce_slice(float* const* pp, int sl, float* o) {
     for (int c = 0; c < 4; c++) _mm512_storeu_ps(o + 16 * c, a[c]);
 }
 const ek::AltKernel* alt_kernel() { return &ALT_KERNEL; }
+} // namespace avx512
+
+// ================================================================================================ compact -> canonical bytes
+namespace {
+using namespace conv512;
+
+// scale units: 4 index vectors (16 fields of w bits each) -> 64 bytes, vector v in 128-bit lane v
+struct UnpackTables {
+    alignas(64) u8 qw[5][64];       // vpermb: the 8 bytes from the start of vector v into both qwords of lane v
+    alignas(64) u8 sh[5][64];       // vpmultishiftqb: bit offset of field L
+    constexpr UnpackTables() : qw(), sh() {
+        for (int w = 1; w <= 4; w++)
+            for (int v = 0; v < 4; v++)
+                for (int L = 0; L < 16; L++) {
+                    const int src = 2 * w * v + (L & 7);
+                    qw[w][16 * v + L] = (u8)(src < 8 * w ? src : 63);      // (byte 63 of the load is zero: at most 32 are read)
+                    sh[w][16 * v + L] = (u8)(w * L);
+                }
+    }
+};
+constexpr UnpackTables UNP{};
+struct ByteUnit {
+    int w;
+    const u8* idx;
+    __m512i pal, qw, sh, mask;
+    size_t size;
+};
+CX_INLINE void open_bytes(const u8* p, int V, ByteUnit& U) {
+    const int w = p[0];
+    U.w = w;
+    if (w == 0) { U.pal = _mm512_set1_epi8((char)p[1]); U.idx = p + 2; U.size = 2; return; }
+    if (w == 8) { U.idx = p + 1; U.size = 1 + (size_t)16 * V; return; }
+    const int np = 1 << w;
+    U.pal = _mm512_broadcast_i32x4(_mm_maskz_loadu_epi8((__mmask16)((1u << np) - 1), p + 1));
+    U.qw = _mm512_load_si512((const void*)UNP.qw[w]);
+    U.sh = _mm512_load_si512((const void*)UNP.sh[w]);
+    U.mask = _mm512_set1_epi8((char)(np - 1));
+    U.idx = p + 1 + np;
+    U.size = 1 + (size_t)np + (size_t)2 * w * V;
+}
+CX_INLINE __m512i bytes4(const ByteUnit& U, int v) {        // the scale bytes of vectors v .. v + 3 (v a multiple of 4)
+    if (U.w == 0) return U.pal;
+    if (U.w == 8) return _mm512_loadu_si512((const void*)(U.idx + (size_t)16 * v));
+    const __m512i raw = _mm512_maskz_loadu_epi64((__mmask8)((1u << U.w) - 1), U.idx + (size_t)2 * U.w * v);
+    const __m512i f = _mm512_and_si512(_mm512_multishift_epi64_epi8(U.sh, _mm512_permutexvar_epi8(U.qw, raw)), U.mask);
+    return _mm512_shuffle_epi8(U.pal, f);
+}
+alignas(64) const u8 ZERO_COL[384] = {};
+struct TileMem {                                             // 512 bytes of every W2 row, on the heap of the threads that convert
+    u8* p = nullptr;
+    ~TileMem() { if (p) _mm_free(p); }
+    u8* get() { if (!p) p = (u8*)_mm_malloc((size_t)NO * 512, 64); if (!p) die("out of memory for a conversion buffer"); return p; }
+};
+} // namespace
+
+namespace avx512 {
+
+void to_canonical(const u8* rec, u8* can, int mode) {
+    Header h;
+    memcpy(&h, rec, 64);
+    u8* const w1n = can;
+    u8* const w1s = w1n + ek::CANON_W1_NIB;
+    u8* const w2n = w1s + ek::CANON_W1_SCALE;
+    u8* const w2s = w2n + ek::CANON_W2_NIB;
+    const bool nt = mode != 0 && ((uintptr_t)can & 63) == 0;
+    alignas(64) u8 s2[NB2][NO];                              // W2 scale bytes by block, then transposed
+    const u8* col[NH];                                       // W2 column of every unit
+    memset(w1s, 127, ek::CANON_W1_SCALE);
+    memset(s2, 0, sizeof s2);
+    const u8* const sc = rec + h.scales_off;
+    const __m512i sperm = _mm512_load_si512(TB.sc_inv), zero = _mm512_setzero_si512();
+    // ---- W1 codes and scales, and the W2 scales
+    for (int u = 0; u < NTASK; u++) {
+        const int p0 = rd16(rec + PREFIX_OFF + 2 * u);
+        const u64 mask = rd64(rec + MASK_OFF + 8 * u);
+        int live[64], n = 0;
+        const u8* c2 = rec + h.w2_off + 384ull * p0;
+        for (int k = 0; k < 64; k++) {
+            const int j = 64 * u + k;
+            if (mask >> k & 1) { live[n] = j; col[j] = c2 + 384ull * n; n++; continue; }
+            col[j] = ZERO_COL;
+            for (int i = 0; i < 6; i++) put(w1n + (size_t)j * 384 + 64 * i, zero, nt);
+        }
+        const u8* tc = rec + CODES_OFF + 384ull * p0;
+        const u8* sp = sc + rd32(rec + SOFF_OFF + 4 * u);
+        const int full = n >> 4, pairs = full >> 1;
+        for (int gi = 0; 16 * gi < n; gi++) {
+            const int r = gi < full ? 16 : n - 16 * full;
+            const bool paired = gi < 2 * pairs;
+            const u8* g = tc + (paired ? (size_t)12288 * (gi >> 1) + 256 * (size_t)(gi & 1) : (size_t)6144 * gi);
+            const size_t ts = paired ? 512 : (size_t)16 * r, ls = (size_t)4 * r;
+            const __mmask16 lm = (__mmask16)((1u << r) - 1);
+            ByteUnit U;
+            open_bytes(sp, NB1, U);
+            sp += U.size;
+            for (int k = 0; k < NB1 / 4; k++) {
+                __m512i o[16], x[16];
+                for (int j = 0; j < 16; j++) o[j] = w1_nib_inv(_mm512_maskz_loadu_epi32(lm, g + ts * (size_t)(4 * k + (j >> 2)) + ls * (size_t)(j & 3)));
+                tr16_dwords(o, x);
+                alignas(64) u32 s4[16];
+                _mm512_store_si512((void*)s4, _mm512_permutexvar_epi8(sperm, bytes4(U, 4 * k)));
+                for (int L = 0; L < r; L++) {
+                    const size_t row = (size_t)live[16 * gi + L];
+                    put(w1n + row * 384 + 64 * k, x[L], nt);
+                    memcpy(w1s + row * NB1 + 4 * k, &s4[L], 4);
+                }
+            }
+        }
+        for (int B = 2 * u; B < 2 * u + 2; B++) {
+            if (!((B & 1 ? mask >> 32 : mask) & 0xFFFFFFFFull)) continue;
+            ByteUnit U;
+            open_bytes(sp, 48, U);
+            sp += U.size;
+            for (int v = 0; v < 48; v += 4) _mm512_store_si512((void*)(s2[B] + 16 * v), bytes4(U, v));
+        }
+    }
+    // ---- W2 codes, 128 columns (64 bytes of every row) at a time: the columns are read in the order of the record
+    const __m512i m0f = _mm512_set1_epi8(0x0F);
+    const size_t row2 = NH / 2;
+    static thread_local TileMem tl;
+    u8* const tile = mode == 2 ? tl.get() : nullptr;
+    for (int s = 0; s < (int)(row2 / 64); s++) {
+        const u8* const* cc = col + 128 * s;
+        for (int c = 0; c < 128; c++)                        // (all six lines of the columns of this step and, ahead, of the next)
+            for (int i = 0; i < 6; i++) _mm_prefetch((const char*)(cc[c] + 64 * i + (cc[c] == ZERO_COL ? 0 : 49152)), _MM_HINT_T0);
+        for (int ml = 0; ml < NO / 128; ml++) {
+            __m512i e[64], od[64], te[64], to[64];
+            for (int c = 0; c < 64; c++) { te[c] = ld(cc[2 * c] + 64 * ml); to[c] = ld(cc[2 * c + 1] + 64 * ml); }
+            tr64_bytes(te, e);
+            tr64_bytes(to, od);
+            u8* base = mode == 2 ? tile + (size_t)128 * ml * 512 + 64 * (s & 7) : w2n + (size_t)128 * ml * row2 + 64 * s;
+            const size_t step = mode == 2 ? 512 : row2;
+            const bool st = nt && mode != 2;
+            for (int mm = 0; mm < 4; mm++)
+                for (int n = 0; n < 16; n++) {
+                    const __m512i ev = e[16 * mm + n], ov = od[16 * mm + n];
+                    put(base + (size_t)(32 * mm + n) * step, sel(m0f, ev, _mm512_slli_epi16(ov, 4)), st);
+                    put(base + (size_t)(32 * mm + 16 + n) * step, sel(m0f, _mm512_srli_epi16(ev, 4), ov), st);
+                }
+        }
+        if (mode == 2 && (s & 7) == 7)
+            for (int o = 0; o < NO; o++)
+                for (int i = 0; i < 8; i++) put(w2n + (size_t)o * row2 + 64 * (size_t)(s - 7 + i), ld(tile + (size_t)o * 512 + 64 * i), nt);
+    }
+    // ---- W2 scales
+    for (int u = 0; u < NO / 64; u++)
+        for (int s = 0; s < NB2 / 64; s++) {
+            __m512i in[64], out[64];
+            for (int c = 0; c < 64; c++) in[c] = ld(s2[64 * s + c] + 64 * u);
+            tr64_bytes(in, out);
+            for (int n = 0; n < 64; n++) put(w2s + (size_t)(64 * u + n) * NB2 + 64 * s, out[n], nt);
+        }
+    if (nt) _mm_sfence();
+}
+
+} // namespace avx512
+
+// ================================================================================================ raw -> compact
+namespace {
+// put_unit of compact.cpp: one scale unit of V vectors of 16 bytes (V a multiple of 4), the lanes L >= r of every vector
+// not valid. Writes at most 8 bytes past the unit.
+size_t pack_unit(u8* dst, const u8* vals, int r, int V, int* w_out) {
+    const int nz = V / 4;
+    const u64 ok = r == 16 ? ~0ull : (u64)((1u << r) - 1) * 0x0001000100010001ull;
+    __m512i v[12];
+    u64 left[12];
+    for (int i = 0; i < nz; i++) { v[i] = ld(vals + 64 * i); left[i] = ok; }
+    u8 val[16];
+    int d = 0;
+    bool raw = false;
+    for (int i = 0; i < nz && !raw; i++)
+        while (left[i]) {                                    // the distinct values, in the order they appear
+            if (d == 16) { raw = true; break; }
+            const u8 x = vals[64 * i + (int)_tzcnt_u64(left[i])];
+            val[d++] = x;
+            const __m512i xx = _mm512_set1_epi8((char)x);
+            for (int k = i; k < nz; k++) left[k] &= ~_mm512_cmpeq_epi8_mask(v[k], xx);
+        }
+    size_t p = 0;
+    if (raw) {
+        *w_out = 8;
+        dst[p++] = 8;
+        for (int i = 0; i < nz; i++, p += 64) _mm512_storeu_si512((void*)(dst + p), _mm512_mask_mov_epi8(_mm512_set1_epi8(127), ok, v[i]));
+        return p;
+    }
+    for (int i = 1; i < d; i++) {                            // ascending
+        const u8 x = val[i];
+        int k = i;
+        for (; k > 0 && val[k - 1] > x; k--) val[k] = val[k - 1];
+        val[k] = x;
+    }
+    const int w = d <= 1 ? 0 : d <= 2 ? 1 : d <= 4 ? 2 : d <= 8 ? 3 : 4;
+    *w_out = w;
+    dst[p++] = (u8)w;
+    if (w == 0) { dst[p++] = val[0]; return p; }
+    const int np = 1 << w;
+    for (int k = 0; k < np; k++) dst[p++] = k < d ? val[k] : val[d - 1];
+    const u64 field = 0x0101010101010101ull * (u64)(np - 1);
+    for (int i = 0; i < nz; i++) {
+        __m512i ix = _mm512_setzero_si512();
+        for (int k = 1; k < d; k++) ix = _mm512_mask_mov_epi8(ix, _mm512_cmpeq_epi8_mask(v[i], _mm512_set1_epi8((char)val[k])), _mm512_set1_epi8((char)k));
+        alignas(64) u64 q[8];
+        _mm512_store_si512((void*)q, _mm512_maskz_mov_epi8(ok, ix));
+        for (int k = 0; k < 4; k++, p += 2 * (size_t)w) {
+            const u64 acc = _pext_u64(q[2 * k], field) | _pext_u64(q[2 * k + 1], field) << (8 * w);
+            memcpy(dst + p, &acc, 8);
+        }
+    }
+    return p;
+}
+} // namespace
+
+namespace avx512 {
+
+size_t encode(const u8* raw, u8* out, Info* info) {
+    Info I;
+    const __m512i ff = _mm512_set1_epi8((char)0xFF), mag = _mm512_set1_epi8(0x77);
+    for (int G = 0; G < NH / 16; G++)
+        for (int k = 0; k < NB1 / 4; k++) I.n255 += (int)_mm_popcnt_u64(_mm512_cmpeq_epi8_mask(ld(raw + (size_t)G * ek::W1_GROUP_BYTES + (size_t)k * ek::W1_QUAD_BYTES), ff));
+    u64 mask[NTASK] = {};
+    for (int B = 0; B < NB2; B++) {
+        const u8* bp = raw + ek::W1_BYTES + (size_t)B * ek::W2_BLOCK_BYTES;
+        for (int i = 0; i < NO / 64; i++) I.n255 += (int)_mm_popcnt_u64(_mm512_cmpeq_epi8_mask(ld(bp + 64 * i), ff));
+        u64 live = 0;                                        // a unit with a code that is not +0 / -0
+        for (int c = 0; c < 32; c++) {
+            const u8* col = bp + NO + (size_t)c * ek::W2_COL_BYTES;
+            __m512i o = _mm512_ternarylogic_epi64(ld(col), ld(col + 64), ld(col + 128), 0xFE);
+            o = _mm512_or_si512(o, _mm512_ternarylogic_epi64(ld(col + 192), ld(col + 256), ld(col + 320), 0xFE));
+            live |= (u64)(_mm512_test_epi8_mask(o, mag) != 0) << c;
+        }
+        mask[B >> 1] |= live << (32 * (B & 1));
+    }
+    if (I.n255) { if (info) *info = I; return 0; }
+    u16 prefix[NTASK + 1] = {};
+    int n_live = 0;
+    for (int u = 0; u < NTASK; u++) { prefix[u] = (u16)n_live; n_live += (int)_mm_popcnt_u64(mask[u]); }
+    prefix[NTASK] = (u16)n_live;
+    I.n_live = n_live;
+    I.n_dead = NH - n_live;
+    memset(out, 0, CODES_OFF);
+    const u32 scales_off = CODES_OFF + 768u * (u32)n_live;
+    u8* const sc = out + scales_off;
+    size_t sp = 0;
+    u32 soff[NTASK + 1] = {};
+    alignas(64) u32 row[NB1 * 4][80];                        // tile line by tile line: the live rows of the task, close together
+    alignas(64) u8 rs[NB1][80], vals[NB1 * 16];
+    for (int u = 0; u < NTASK; u++) {
+        soff[u] = (u32)sp;
+        const u64 m = mask[u];
+        const int n = prefix[u + 1] - prefix[u], full = n >> 4, pairs = full >> 1, r_last = n - 16 * full;
+        const u8* const g0 = raw + (size_t)(4 * u) * ek::W1_GROUP_BYTES;
+        u8* const tc = out + CODES_OFF + 384ull * prefix[u];
+        int at[4];
+        for (int g = 0, a = 0; g < 4; g++) { at[g] = a; a += (int)_mm_popcnt_u32((u32)(m >> (16 * g)) & 0xFFFF); }
+        for (int b = 0; b < NB1; b++) {
+            const size_t t = ek::w1_tile_off(b), s = ek::w1_scale_off(b);
+            for (int q = 0; q < 4; q++)
+                for (int g = 0; g < 4; g++)
+                    _mm512_storeu_si512((void*)(row[4 * b + q] + at[g]),
+                                        _mm512_maskz_compress_epi32((__mmask16)(m >> (16 * g)), ld(g0 + (size_t)g * ek::W1_GROUP_BYTES + t + 64 * (size_t)q)));
+            for (int g = 0; g < 4; g++) {
+                const __m512i x = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(g0 + (size_t)g * ek::W1_GROUP_BYTES + s)));
+                _mm_storeu_si128((__m128i*)(rs[b] + at[g]), _mm512_cvtepi32_epi8(_mm512_maskz_compress_epi32((__mmask16)(m >> (16 * g)), x)));
+            }
+        }
+        for (int gi = 0; 16 * gi < n; gi++) {
+            const int r = gi < full ? 16 : r_last;
+            const bool paired = gi < 2 * pairs;
+            u8* const g = tc + (paired ? (size_t)12288 * (gi >> 1) + 256 * (size_t)(gi & 1) : (size_t)6144 * gi);
+            const size_t ts = paired ? 512 : (size_t)16 * r, ls = (size_t)4 * r;
+            const __mmask16 lm = (__mmask16)((1u << r) - 1);
+            for (int b = 0; b < NB1; b++) {
+                for (int q = 0; q < 4; q++) _mm512_mask_storeu_epi32(g + ts * (size_t)b + ls * (size_t)q, lm, ld((const u8*)(row[4 * b + q] + 16 * gi)));
+                memcpy(vals + 16 * b, rs[b] + 16 * gi, 16);
+            }
+            int w;
+            sp += pack_unit(sc + sp, vals, r, NB1, &w);
+            I.w1_w[w]++;
+            I.w1_units++;
+        }
+        u8* c2 = out + CODES_OFF + 384ull * (size_t)n_live + 384ull * prefix[u];
+        for (int B = 2 * u; B < 2 * u + 2; B++) {
+            const u8* bp = raw + ek::W1_BYTES + (size_t)B * ek::W2_BLOCK_BYTES;
+            u32 lv = (u32)(m >> (32 * (B & 1)));
+            if (!lv) continue;
+            for (; lv; lv &= lv - 1, c2 += 384) {
+                const u8* col = bp + NO + (size_t)_tzcnt_u32(lv) * ek::W2_COL_BYTES;
+                for (int i = 0; i < 6; i++) put(c2 + 64 * i, ld(col + 64 * i), false);
+            }
+            int w;
+            sp += pack_unit(sc + sp, bp, 16, 48, &w);
+            I.w2_w[w]++;
+            I.w2_units++;
+        }
+    }
+    soff[NTASK] = (u32)sp;
+    const size_t total = ((size_t)scales_off + sp + TAIL_PAD + 63) & ~(size_t)63;
+    memset(sc + sp, 0, total - scales_off - sp);
+    Header h{};
+    h.magic = MAGIC; h.layout_version = LAYOUT_VERSION; h.header_bytes = 64; h.total_bytes = (u32)total;
+    h.n_live = (u16)n_live; h.n_dead = (u16)(NH - n_live); h.codes_off = CODES_OFF; h.scales_off = scales_off; h.scale_bytes = (u32)sp;
+    h.w1_units = (u32)I.w1_units; h.w2_units = (u32)I.w2_units; h.w2_off = CODES_OFF + 384u * (u32)n_live;
+    memcpy(out, &h, 64);
+    memcpy(out + MASK_OFF, mask, sizeof mask);
+    memcpy(out + PREFIX_OFF, prefix, sizeof prefix);
+    memcpy(out + SOFF_OFF, soff, sizeof soff);
+    I.scale_bytes = sp;
+    I.total = total;
+    if (info) *info = I;
+    return total;
+}
+
+void copy_nt(u8* dst, const u8* src, size_t n) {
+    if ((uintptr_t)dst & 63) { memcpy(dst, src, n); return; }
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) put(dst + i, ld(src + i), true);
+    _mm_sfence();
+    memcpy(dst + i, src + i, n - i);
+}
+
 } // namespace avx512
 
 } // namespace nc::cx

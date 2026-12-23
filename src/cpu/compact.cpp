@@ -6,6 +6,7 @@
 #include "canon.h"
 #include "expert_kernel.h"
 #include "compact_avx512.h"
+#include "cpuexp_avx2.h"
 #include "../common/cpudispatch.h"
 
 #include <windows.h>
@@ -118,6 +119,7 @@ void dead_units(const u8* raw, u8* dead) {
 }
 
 size_t encode(const u8* raw, u8* out, Info* info, const u8* drop_override, int min_width) {
+    if (!drop_override && min_width == 0 && cpu_use_avx512()) return avx512::encode(raw, out, info);
     Info I;
     u8 dead[NH];
     if (drop_override) memcpy(dead, drop_override, NH); else dead_units(raw, dead);
@@ -231,6 +233,13 @@ void expand(const u8* cxr, u8* raw, u8* dead_out) {
         }
     }
     if (dead_out) memcpy(dead_out, dead, NH);
+}
+
+void to_canonical(const u8* cxr, u8* canonical) {
+    if (cpu_use_avx512()) { avx512::to_canonical(cxr, canonical, 2); return; }
+    if (tl_buf.size() < RAW_BYTES) tl_buf.resize(RAW_BYTES);
+    expand(cxr, tl_buf.data());
+    unconvert_fast_avx2(tl_buf.data(), canonical);
 }
 
 bool check_against_raw(const u8* cxr, const u8* raw, std::string* why, RawCheck* st) {

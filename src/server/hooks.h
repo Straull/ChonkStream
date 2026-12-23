@@ -26,6 +26,7 @@ struct HttpCall {
     std::string query;           // after '?', without it
     std::string body;            // POST / PUT: already checked to be valid JSON (application/json)
     bool engine_ready = false;
+    unsigned closed = 0;         // families of guard.h that are closed to this visitor (0: a visitor on this computer)
 };
 struct HttpReply {
     int status = 200;

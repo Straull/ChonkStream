@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../load/config.h"
+#include "warmlist.h"
 
 namespace ek { struct AltKernel; }
 
@@ -97,6 +98,13 @@ struct CpuExperts {
     // generic path (no fast kernel) evaluates everything in join.
     void evaluate_each_start(const f32* r, const u8* const* records, const u8* alt, const ek::AltKernel* ak, int n, f32* const* y);
     void evaluate_each_join();
+    // evaluate_each_start for two inputs r0, r1 (ek::Pool::evaluate_pair_start): y[2 k + i] = the row of record k for input i,
+    // null = not wanted. ak != nullptr: every record is of the second layout. Joined by evaluate_each_join.
+    void evaluate_pair_start(const f32* r0, const f32* r1, const u8* const* records, const ek::AltKernel* ak, int n, f32* const* y);
+    // ek::Pool::warm / warm_resume: memory the idle helpers prefetch (time only; nothing on the generic path)
+    void warm(const ek::WarmRange* r, int n);
+    void warm_resume();
+    void warm_quiesce();                                   // before the memory of the list is freed
     // The same on CANONICAL records (any path; scalar canon::eval_canonical, ~1.3 ms per expert on one thread for Nano).
     void evaluate_each_canonical(const f32* r, const u8* const* canonical, int n, f32* const* y) const;
 
@@ -108,6 +116,7 @@ struct CpuExperts {
     Impl* impl_ = nullptr;
     bool fast_ = false;
     bool started_ = false;                                  // evaluate_each_start without its join yet
+    const f32* st_r1_ = nullptr;                            // ... its second input (evaluate_pair_start)
     const f32* st_r_ = nullptr;                             // generic path: the started call, evaluated in the join
     const u8* const* st_rec_ = nullptr;
     int st_n_ = 0;

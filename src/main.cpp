@@ -15,7 +15,9 @@
 
 #include "common/config.h"
 #include "common/opsrt.h"
+#include "gpu/graph.h"
 #include "gpu/linear.h"
+#include "gpu/vram.h"
 #include "load/json.h"
 #include "model/check.h"
 #include "model/direct.h"
@@ -23,6 +25,7 @@
 #include "model/npzw.h"
 #include "model/replay.h"
 #include "model/draftgen.h"
+#include "model/mtpdraft.h"
 #include "model/sampler.h"
 #include "model/session.h"
 #include "runs/jobs.h"
@@ -38,6 +41,7 @@
 #include "common/version.h"
 #include "cpu/cpuexp.h"
 #include "tier/tier.h"
+#include "tier/topics_make.h"
 #include "tier/tprov.h"
 #include "tier/vmode.h"
 #include "vision/vision.h"
@@ -69,9 +73,14 @@ static const char* const USAGE =
     "            (POST /v1/chat/completions with text + image_url vision inputs, GET /v1/models); /api/* stores\n"
     "            projects, conversations and attached files on disk under --workspace-dir (default data\\workspace);\n"
     "            GET /health: state and engine statistics. Tier options as for run. --queue: requests that may wait\n"
-    "            behind the running one. A non-loopback --host needs --allow-remote.\n"
+    "            behind the running one.\n"
+    "            --allow-remote opens the server to other computers and needs a key (nc newkey makes one), with --host 0.0.0.0\n"
+    "            or the address of one network card; with a loopback --host: for a proxy or tunnel on this PC. The key gives\n"
+    "            the model only; --remote-chats, --remote-tools, --remote-mcp, --remote-folders, --remote-jobs, --remote-runs,\n"
+    "            --remote-snapshots, --remote-backup and --remote-settings each open one part more (docs/SECURITY-MODEL.md).\n"
+    "            A first lock over plain HTTP: not fit for the public internet\n"
     "            --allow-host NAME[,NAME] (more names accepted in the address of the server; default: localhost and, with\n"
-    "            --allow-remote, IP addresses). The /api/ routes need the header X-NC-Token: the page has it, scripts of\n"
+    "            a non-loopback --host, IP addresses). The /api/ routes need the header X-NC-Token: the page has it, scripts of\n"
     "            this Windows account find it in data\\run\\server-PORT.json while the server runs\n"
     "            --page FILE: serve FILE at GET / instead of the built-in chat page (for example web\\chat.html; read once\n"
     "            at start, at most 4 MB, UTF-8; same headers and content security policy as the built-in page, so its\n"
@@ -106,7 +115,7 @@ static const char* const USAGE =
     "            --time-attn: synchronise around every attention mixer and report its GPU time per token (measurement only)\n"
     "  nc abbench --configs \"A: OPTIONS; B: OPTIONS[; ...]\" (--convs \"NAME|PROMPT_FILE|SEED|EFFORT[;...]\" | --prompt-file F --seed S\n"
     "            [--effort E]) [--max-tokens N (500)] [--order ABBA] [--rounds R (1)] [--warm-tokens N (64)] [--lead-tokens N (= --max-tokens)]\n"
-    "            [--max-foreign X (3)]\n"
+    "            [--max-foreign X (3)]   (a PROMPT_FILE that ends in .ids holds token ids, given to the model as they are)\n"
     "            paired timing of option sets on ONE loaded engine: the model is loaded once; the tier state (placement, slot\n"
     "            contents, usage statistics, heat, the provider's counters) is snapshotted after the warm-up and restored before\n"
     "            every run, so that each run replays the same conversation (prompt, seed, sampler as for run) from the same\n"
@@ -133,6 +142,8 @@ static const char* const USAGE =
     "            routing near-ties are followed in the traced and in the untraced passes (--no-follow: nowhere)\n"
     "  nc usage --rlogs FILE[,FILE...] --usage OUT     adds recorded routing (--route-log files, one conversation each) to\n"
     "            a usage file (version 2: uses and conversation counts; read first if it exists)\n"
+    "  nc topics --rlogs FILE[,FILE...] --out FILE     makes a library of routings (--topics) from recorded routing: one byte per\n"
+    "            expert and file, its uses per token; no text. The first token of every file (the warm-up of nc run) is left out\n"
     "  nc tokens --prompt TEXT [--system TEXT] [--effort E] [--out ids.txt]     prints the prompt's token ids\n"
     "  nc logits --ids-file FILE --out FILE [--from N]   teacher-forced logits of rows >= N as raw f32 [rows][vocab]\n"
     "  nc config [show] [serve|run|bench] [--config FILE|off] [--profile NAME]\n"
@@ -179,7 +190,8 @@ static const char* const USAGE =
     "                          file; a mismatch: re-read from the shards, file dropped)  --expfile-vram on|off (the start-up fill of the\n"
     "                          VRAM slab reads the file too; default on)  --expfile-spot N (records checked at open, default 6 + 2)\n"
     "                          --miss-split N (a miss alone on the SSD is read from the expert file as N concurrent pieces, 1..16;\n"
-    "                          default 12; reads from the shards are never split)\n"
+    "                          default 16; reads from the shards are never split)  --miss-split-all on|off (also the misses that are\n"
+    "                          not alone, when they are read from the compact file; default on)\n"
     "            --lookahead P (routing lookahead: predict the next MoE block's routing at every MoE block and prefetch its top-P\n"
     "                          experts from the SSD; 0 = off; default 6)  --lookahead-depth 1|2 (2: also predict the block after the next;\n"
     "                          default 1)  --lookahead-p2 P (P of the second block ahead, default = P)\n"
@@ -197,12 +209,18 @@ static const char* const USAGE =
     "                          --miss-io ring|port (reads of routed experts from the compact file: a Windows 11 I/O ring, or\n"
     "                          the completion port; default port)  --promote-stream on|off (promotions into the VRAM are\n"
     "                          copied on a stream of their own)  --promote-tail on|off (promotions are prepared and issued during the\n"
-    "                          output head instead of at the end of the token)\n"
+    "                          output head instead of at the end of the token)  --read-back N (after them, up to N of the experts that\n"
+    "                          promotions threw out of the VRAM are read back into the RAM; 0 = never; default 2)\n"
+    "                          --mix0-cache N (the large product of the first block, kept for the last N distinct tokens, 74 kB of RAM\n"
+    "                          each; same values; default 1024, 0 = computed every time)\n"
     "                          --emb-cache N (embedding rows of the N first token ids, and of up to N others once used, stay in\n"
     "                          RAM; 0: every token reads its row from the file)\n"
     "                          --evict-by heat|use (the RAM resident that leaves for a new expert: the one with the lowest heat, usage\n"
     "                          file included, or the one this conversation used least)\n"
-    "                          --host-trim, --pool-tail, --l2-entry on|off (time only, for comparisons: engine-thread\n"
+    "                          --topics auto|off|PATH (library of past expert routings made by nc topics: the experts that similar\n"
+    "                          texts used stay in RAM; auto = data\\experts-topics.bin beside the directory of nc.exe, when it exists)\n"
+    "                          --renew-prior on|off (without a library: every conversation starts from the placement of the start)\n"
+    "                          --host-trim, --pool-tail, --warm, --l2-entry on|off (time only, for comparisons: engine-thread\n"
     "                          work, end of a CPU expert call, L2 prefetch in the GPU mat-vecs)\n"
     "                          --ram-classes N (slots of N sizes in a compact RAM arena: a few more records in the same bytes;\n"
     "                          default 1)\n"
@@ -211,7 +229,13 @@ static const char* const USAGE =
     "                          16 the residual behind the mixer; default 21, 0 off)  --gpu-ahead-mix-mb X (MB of the mixer\n"
     "                          matrix, default 24)  --gpu-ahead-min-cpu N (1 only for blocks with a demand read or N experts on the\n"
     "                          CPU, default 6)  --ffn1-w2pre on|off (default off)  --expert-geo auto|r1,ru1,r2,ru2,pipe,w2pre (thread\n"
-    "                          geometry of the GPU experts, default 32,4,4,4,0,0)\n"
+    "                          geometry of the GPU experts, default 32,4,4,4,0,0)  --slab-cols on|off (the second matrix of the\n"
+    "                          experts in VRAM by columns, only those of non-zero activations read; default on)\n"
+    "                          --mix11 on|off (the mixer matrices at 11.35 bits per weight instead of 12.25, lossless; needs\n"
+    "                          --pack12 on; default on; off with --lookup 2 or 3)\n"
+    "                          --expert-tail on|single|gdp|off (the GPU experts are queued with the mixer of their block and run beside its\n"
+    "                          end; single: not in steps of two tokens; gdp: only in blocks without attention; default on)\n"
+    "                          --graphs on|off (the kernels of a block are submitted as one CUDA graph; default on)\n"
     "                          --inject-gate N, --inject-mix N (measurement: N empty kernels behind the gate / behind the mixer)\n"
     "            CPU threads: --threads N (CPU expert threads, the engine thread included; tier provider: default one per\n"
     "                          usable physical core minus one, see --thread-placement; direct provider: default 4)\n"
@@ -230,6 +254,9 @@ static const char* const USAGE =
     "                          --handover-mb X (VRAM a hand-over takes from the expert slab at least, default 256)\n"
     "                          --slab-chunk N (expert slab allocation unit in slots, default 32)  --vram-reserve-mb X (VRAM left free when\n"
     "                          the slab is sized automatically, and restored after setup; default 1024)\n"
+    "                          --vram-floor-mb auto|N (the expert slab follows the memory physically free on the card, as NVML reports it, and keeps N MB\n"
+    "                          of it free for other programs, at least 512; slots go back while the engine runs when less is free; 0 = off: only\n"
+    "                          --vram-reserve-mb counts; default auto: 512, or the reserve when larger, with a --vram-reserve-mb below 1024, else off)\n"
     "            --pack12 on|off (12-bit lossless packing of the large BF16 matrices in VRAM, src/gpu/linear.h; default on for\n"
     "                          run / bench / serve, off for check / logits; the environment variable NC_PACK12=0|1 overrides the default)\n"
     "            --sched old|d (MoE block schedule, default d: the mixer and the shared expert are queued before the router\n"
@@ -266,6 +293,14 @@ static const char* const USAGE =
     "                          for four tokens, mostly while the engine waits for the SSD, and corrects a wrong proposal before\n"
     "                          the token is shown: same tokens; takes about 165 MB of VRAM; text appears in groups of up to four\n"
     "                          tokens; default on)  --draft-fault MODE[:N] (tests: disturbs every N-th proposal)\n"
+    "            --mtp-spec off|on|probe (experimental: the checkpoint's MTP block guesses the token after the next one; on: a sure\n"
+    "                          enough guess runs together with the next token, same tokens; probe, nc run only: guesses are only\n"
+    "                          counted; default off)  --mtp-experts N (experts of that block kept in VRAM; default 256)\n"
+    "                          --mtp-bits 2|4 (bits per weight of these experts: 1.8 or 3.3 MB each; default 2)\n"
+    "                          --mtp-window N (tokens it remembers; default 32768)  --mtp-gate X (confidence needed, 0..1; default 0.5)\n"
+    "                          --mtp-policy auto|always (auto: only while the guesses save time, by the times and the hits of the\n"
+    "                          text so far; default auto)  --mtp-ahead on|off (a guess is queued behind the output head of the\n"
+    "                          step before; default on)  --mtp-fault N (tests: every guess runs, every N-th one is a wrong token)\n"
     "            --ffn1 on|off (dense FFNs and shared experts in ONE launch each, their second matrix stored by columns and the\n"
     "                          columns of hidden units that are exactly +0 not read: bit-identical results; default on)\n"
     "            --no-flush (do not flush the driver queue before CPU work: measurement only)  --quiet (no load log)\n"
@@ -282,7 +317,7 @@ static const char* const USAGE =
     "                          mat-vec order: far closer to token steps, +6 % at 4K, +30 % at 16K; default mv)  --ingest-sets 1|2 (expert bank slot sets, default 1)\n"
     "                          --ingest-source tiers|vram|ssd (where the pass takes the experts: slab in place + RAM arena converted\n"
     "                          + SSD, default tiers; vram: slab + SSD; ssd: every expert from the SSD)  --ingest-threads N (RAM\n"
-    "                          records converted in parallel, default 4)  --ingest-verbose (one line per segment and block)\n"
+    "                          records converted in parallel, default 3)  --ingest-verbose (one line per segment and block)\n"
     "                          --ingest-park auto|off|all (very long contexts: attention caches that leave no room for large segments wait\n"
     "                          in RAM during the pass and take turns on the GPU; same results; default auto; all = every cache, for tests)\n"
     "                          --ingest-long-reserve-mb N (VRAM kept free during the pass when the wanted segment does not fit with\n"
@@ -290,9 +325,13 @@ static const char* const USAGE =
     "                          --ingest-keep-gb X (GB of RAM that must stay available while the pass runs, at least 0.5,\n"
     "                          default 1.5; with less, the prompt is fed by token steps, much slower, and a warning names the remedy)\n"
     "                          --ingest-budget graded|fixed (graded: when the RAM available does not leave --ingest-keep-gb next to the\n"
-    "                          pass's SSD reader of 8 reads in flight x 24 buffers x 8 records, the smaller readers 8x16x8, 8x12x4 and\n"
+    "                          pass's SSD reader of 16 reads in flight x 48 buffers x 4 records, the smaller readers 16x32x4, 8x12x4 and\n"
     "                          4x8x2 are tried before the prompt is fed by token steps; fixed: the default reader or none; default\n"
-    "                          graded; --ingest-io INFLIGHT,BUFFERS,RECORDS fixes the reader)\n"
+    "                          graded; --ingest-io INFLIGHT,BUFFERS,RECORDS[,RAM BUFFERS] fixes the reader)\n"
+    "                          --ingest-ahead SHARE[,FIRST[,RAM[,N[,ROUTER]]]] (measurement: experts read before the routing of their block: all of\n"
+    "                          the next block's when a block needed at least SHARE of its own, of the first block from FIRST tokens on;\n"
+    "                          else, from RAM tokens on, those in RAM and the N most used on the SSD; below ROUTER\n"
+    "                          tokens the next block's router runs early and orders them; default 0.6,8192,150,24,8192)\n"
     "                          --ingest-heat legacy|exact|mix (how the prompt's routing counts in the expert placement used after the\n"
     "                          pass: legacy = two counted blocks, exact = the decay of token steps applied to every prompt token, mix =\n"
     "                          exact blended with the prompt's flat counts by --ingest-heat-alpha X in [0, 1], default 0.75; the\n"
@@ -300,8 +339,10 @@ static const char* const USAGE =
     "                          tokens (default 16384; 0 when the RAM arena is below 19 GiB), legacy after shorter ones;\n"
     "                          default auto)  --ingest-refill before|after|spread (when the VRAM slots taken by the pass are filled\n"
     "                          with experts again: before the first token, in one go behind it, or a few per token; default after)\n"
+    "                          --ingest-refill-ssd N (at most N of them from the SSD in one go; default -1 = a third of the slots)\n"
     "                          --ingest-vacate ram|drop (the experts of those slots move into the RAM arena before the pass, or are\n"
-    "                          left on the SSD; default drop)  --heat-snapshot FILE (diagnostic: the placement\n"
+    "                          left on the SSD; default drop)  --ingest-retain off|N (prompts of at least N tokens: those experts are\n"
+    "                          kept in RAM when the pass reads them from the SSD; default 1)  --heat-snapshot FILE (diagnostic: the placement\n"
     "                          and heat before the refill of every pass, overwritten each time)\n"
     "            configuration: --config FILE|off (default nc.toml in the root folder: the folder of nc.exe, or its parent\n"
     "                          when that folder is named build; read when it exists; off = none)  --profile NAME (a [profile.NAME]\n"
@@ -348,16 +389,16 @@ static Args parse_args() {
                                                  "provider", "gpu-experts", "gpu-rule", "cache", "threads", "fault", "fault-block",
                                                  "vram-gb", "ram-gb", "usage", "rebalance", "reserve-gb", "route-log", "half-life",
                                                  "kv", "iq", "kv-chunk-mb", "kv-reserve", "headroom-mb", "handover-mb", "slab-chunk",
-                                                 "vram-reserve-mb", "tol-logits", "prompt-file", "ids-file", "from",
+                                                 "vram-reserve-mb", "vram-floor-mb", "tol-logits", "prompt-file", "ids-file", "from",
                                                  "lookahead", "lookahead-depth", "lookahead-p2", "lookahead-min", "pf-inflight", "pf-queue",
                                                  "pack12", "rebalance-every", "promote-ratio", "promote-margin", "demote", "first-placement",
                                                  "rebalance-starved", "starved-loads", "sched", "fuse", "fuse-db", "gpu-sample",
                                                  "rank-sum", "regrow", "place-by", "refill", "save-every", "kv-reserve-pattern", "rlogs",
                                                  "json", "force-ids", "save-session", "load-session", "save-at", "session-verify",
                                                  "port", "host", "allow-host", "api-key", "queue", "model-name", "full-pos", "topk",
-                                                 "expfile", "expfile-vram", "expfile-spot", "miss-split", "expfile2", "expfile2-spot",
+                                                 "expfile", "expfile-vram", "expfile-spot", "miss-split", "miss-split-all", "expfile2", "expfile2-spot",
                                                  "ingest", "ingest-min", "ingest-segment", "ingest-seg-max", "gemm-order", "ingest-sets",
-                                                 "ingest-source", "ingest-park", "ingest-long-reserve-mb", "ingest-threads", "ingest-io", "ingest-keep-gb",
+                                                 "ingest-source", "ingest-park", "ingest-long-reserve-mb", "ingest-threads", "ingest-io", "ingest-ahead", "ingest-retain", "ingest-keep-gb",
                                                  "thread-placement", "page", "early-flush", "gap-probe", "head2", "draft-head", "draft-fault", "ffn1", "configs", "order", "convs",
                                                  "bell", "bell-limit-us", "bell-sleep-ns", "bell-fault", "miss-delay-ms", "bell-submit", "bell-blocks",
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
@@ -367,12 +408,18 @@ static Args parse_args() {
                                                  "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
                                                  "vram-test", "record", "record-gb",
                                                  // 1.2, speed of the generation
-                                                 "ingest-heat-tokens", "ingest-refill", "ingest-vacate", "pf-prio", "lookahead-wrap",
-                                                 "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "ram-classes", "emb-cache",
-                                                 "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "lookup", "lookup-min", "draft-probe"};
+                                                 "ingest-heat-tokens", "ingest-refill", "ingest-refill-ssd", "ingest-vacate", "pf-prio", "lookahead-wrap",
+                                                 "lookahead-skip", "lookahead-split", "miss-io", "promote-stream", "promote-tail", "read-back", "ram-classes", "emb-cache", "mix0-cache",
+                                                 "evict-by", "host-trim", "pool-tail", "warm", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "slab-cols", "mix11", "expert-tail", "graphs", "lookup", "lookup-min", "draft-probe",
+                                                 "topics", "renew-prior", "after",
+                                                 // two tokens per step, measurement (docs/DESIGN.md)
+                                                 "pair-probe", "pair-wrong", "pair-single",
+                                                 // the MTP draft head (docs/DESIGN.md)
+                                                 "mtp-spec", "mtp-experts", "mtp-bits", "mtp-window", "mtp-gate", "mtp-sigma", "mtp-policy", "mtp-ahead", "mtp-fault"};
     static const std::set<std::string> flags = {"show-thinking", "head2-verify", "no-follow", "scalar", "quiet", "help", "no-flush", "logits", "replay", "no-lock",
                                                 "pf-yield", "pf-no-offload", "pf-no-arm", "no-grow", "time-attn", "explained-ties", "rebalance-sync",
-                                                "continue", "allow-remote", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
+                                                "continue", "allow-remote", "remote-chats", "remote-tools", "remote-mcp", "remote-folders", "remote-jobs", "remote-runs",
+                                                "remote-snapshots", "remote-backup", "remote-settings", "quit-on-stdin", "expfile-verify", "ingest-verbose", "expfile2-verify",
                                                 "version", "log-content"};
     int argc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);       // wide argv -> UTF-8
@@ -453,6 +500,9 @@ static const char* const kDefaultKv = "fp8";
 // VRAM left free for the rest of the machine (automatic slab size, cache growth, after setup). 512 MB left the desktop
 // compositor, which shares this GPU, without room (a display driver timeout, LiveKernelEvent 141, was seen): 1024 since.
 static const double kDefaultVramReserveMb = 1024.0;
+// The least VRAM that --vram-floor-mb may leave physically free: 535 MB of experts beyond the budget of Windows ran beside an
+// idle desktop with 0.5 GB physically free; less was not tried.
+static const double kVramFloorMinMb = 512.0;
 // 12-bit lossless packing of the BF16 matrices for run / bench (every weight verified bit-identical at load, -1.3..-1.4
 // ms per token of floor, 1.43 GB of dense VRAM freed = +427 expert slots, +0.7 s start-up: docs/DESIGN.md Â§3 "12-bit
 // packing"). check / logits keep plain BF16 unless asked (exception rows sum in another
@@ -488,7 +538,9 @@ static const bool kDefaultExpfileVram = true;
 // Only reads of the expert FILE are split. Splitting shard reads too was measured slower: a run without the file
 // (--expfile off, no file, a refused or dropped file) fell to 44.8 tokens/s against 55.8 without splitting (a lone miss
 // in 12 pieces from a shard: 2.2 ms instead of 0.84 ms). docs/DESIGN.md section 2 (the derived expert file).
-static const int kDefaultMissSplit = 12;
+// 16 pieces, and the misses of the compact file that are not alone split too (--miss-split-all): a lone miss 0.717 -> 0.696 ms (4,400
+// lone misses, two runs of each).
+static const int kDefaultMissSplit = 16;
 // Placement of the CPU expert threads (ek::Pool, "Thread placement" in src/cpu/expert_kernel.h): the engine thread off
 // the first physical core (where it measured slower; the likely reason, the GPU driver's interrupt work on logical CPU
 // 0, was not measured) onto the last one, the helpers on the
@@ -546,18 +598,37 @@ static const int  kDefaultLookaheadSkip = 0;
 static const bool kDefaultMissRing = false;
 static const bool kDefaultPromoteStream = true;      // with promote-tail: about -0.14 ms per token at --ram-gb 17 (all 5 undisturbed pairs)
 static const bool kDefaultPromoteTail = true;
+static const int  kDefaultReadBack = 2;             // against 0: -0.19 ms per token (all 8 pairs), with --mtp-spec on -0.10 (7 of 8)
 static const double kDefaultPromoteMargin = 10.0;    // against 3 (the default until 1.1.0): median -0.36 ms per token at --ram-gb 17 (all 9 undisturbed pairs)
 static const int  kDefaultRamClasses = 1;            // 3 sizes: 60 more records, under 0.05 ms per token
-static const int  kDefaultEmbCache = 0;              // 5120: about -0.03 ms per token, below what is kept as a default
+static const int  kDefaultEmbCache = 5120;           // rows of 6 kB: the shards are read unbuffered, a row read at every token would cost a disk request
 static const char* const kDefaultEvictBy = "use";
+static const char* const kDefaultTopics = "off";     // TierOptions::topics_path
+static const bool kDefaultRenewPrior = false;
 // time on the processor and the GPU, same values bit for bit
 static const bool kDefaultHostTrim = true;
 static const bool kDefaultPoolTail = false;
+static const bool kDefaultWarm = true;               // with --mtp-spec on, --ram-gb 17, paired: -0.26, -0.17, -0.23, 0.00 ms per token (code, French, mathematics, story)
 static const bool kDefaultL2Entry = false;
 // GPU chain (EngineOptions::gpu_ahead, linear_tune.ffn1_w2pre, gpu::experty_tune): time only, docs/HOW-IT-WORKS.md
 static const int kDefaultGpuAhead = 21, kDefaultGpuAheadMixMb = 24, kDefaultGpuAheadMinCpu = 6;
 static const bool kDefaultFfn1W2pre = false;
 static const char* const kDefaultExpertGeo = "32,4,4,4,0,0";
+static const int kDefaultMix0Cache = 1024;              // EngineOptions::mix0_cache (76 MB)
+static const bool kDefaultSlabCols = true;              // EngineOptions::slab_cols
+static const bool kDefaultMix11 = true;                 // EngineOptions::mix11
+static const char* const kDefaultExpertTail = "on";     // EngineOptions::expert_tail: -0.25 to -0.30 ms per token (docs/PERFORMANCE.md)
+static const bool kDefaultGraphs = true;                // EngineOptions::graphs (docs/PERFORMANCE.md)
+// off | gdp | single (every mixer, steps of one token) | on (steps of two tokens too), then optionally :LIMIT_US[:FAULT] (tests)
+static void expert_tail_arg(const std::string& s, int* bits, int* limit_us, int* fault) {
+    const size_t c = s.find(':');
+    const std::string v = s.substr(0, c);
+    *bits = v == "off" ? 0 : v == "gdp" ? 1 : v == "single" ? 3 : v == "on" ? 7 : -1;
+    *limit_us = EngineOptions().expert_tail_limit_us;
+    *fault = 0;
+    if (*bits < 0 || (c != std::string::npos && sscanf(s.c_str() + c, ":%d:%d", limit_us, fault) < 1) || *limit_us < 1 || *limit_us > 100000 || *fault < 0)
+        die("--expert-tail: off, gdp, single or on");
+}
 // "auto" (by the number of experts) or "r1,ru1,r2,ru2,pipe,w2pre" (gpu::ExpertYTune)
 static gpu::ExpertYTune expert_geo(const std::string& s) {
     gpu::ExpertYTune t;
@@ -604,6 +675,16 @@ static std::string expfile_auto_path(std::string* looked) {
     return std::string();
 }
 
+// --topics: data\experts-topics.bin found the same way
+static std::string topics_path(const std::string& v) {
+    if (v == "off") return std::string();
+    if (v != "auto") return v;
+    const std::string d = exe_dir(), f = "\\data\\experts-topics.bin";
+    const size_t cut = d.find_last_of("\\/");
+    const std::string c1 = (cut == std::string::npos ? std::string(".") : d.substr(0, cut)) + f;
+    return file_exists(c1) ? c1 : file_exists(d + f) ? d + f : std::string();
+}
+
 // run / bench sample from candidates selected on the GPU (Engine::step_cands, Sampler::sample_cands):
 // the same token and the same random draw as the host path on the whole row (tests/t_gsamp.cpp), a few KB downloaded
 // instead of the vocabulary. --gpu-sample off restores the full download.
@@ -617,9 +698,27 @@ static DraftFault parse_draft_fault(const std::string& v) {
     if (sscanf(v.c_str(), "%d:%d", &f.mode, &f.every) < 1 || f.mode < 0 || f.mode > 7 || f.every < 1) die("--draft-fault MODE[:N], MODE 0..7");
     return f;
 }
+// --mtp-spec on: DraftGen also (or only, with --draft-head off) uses the guesses of the MTP head
+static MtpSpec g_mtp;
+static MtpPolicy g_mtp_policy;                   // what a step costs is known from one answer to the next
+static void parse_mtp(const Args& a, MtpSpec& m) {        // all but --mtp-spec
+    m.gate = (f32)a.num("mtp-gate", m.gate);
+    m.sigma = (f32)a.num("mtp-sigma", m.sigma);
+    m.fault = a.integer("mtp-fault", m.fault);
+    const std::string ah = a.str("mtp-ahead", m.ahead ? "on" : "off");
+    if (ah != "on" && ah != "off") die("--mtp-ahead must be on or off");
+    m.ahead = ah == "on";
+    const std::string p = a.str("mtp-policy", m.always ? "always" : "auto");
+    if (p != "auto" && p != "always") die("--mtp-policy must be auto or always");
+    m.always = p == "always";
+    if (!(m.gate >= 0) || !(m.sigma >= 0) || m.fault < 0) die("--mtp-gate, --mtp-sigma and --mtp-fault must be >= 0");
+}
 static std::unique_ptr<DraftGen> draft_gen(Engine& eng, Sampler& smp, f32 delta, int eos) {
-    if (!g_draft_head || !eng.draft_ready() || eng.options().head2_verify) return nullptr;
-    return std::unique_ptr<DraftGen>(new DraftGen(eng, smp, delta, eos, g_draft_fault));
+    if (eng.options().head2_verify) return nullptr;
+    MtpSpec m = g_mtp;
+    m.on = m.on && eng.mtp_ready();
+    if (!m.on && !(g_draft_head && eng.draft_ready())) return nullptr;
+    return std::unique_ptr<DraftGen>(new DraftGen(eng, smp, delta, eos, g_draft_fault, m, &g_mtp_policy, g_draft_head));
 }
 // Lookup drafts (--lookup N, off by default): the tokens that followed the last occurrence of the recent suffix (at least
 // `min_match` tokens) are proposed and computed in the same pass as the current one (Engine::step_rows, EXACT: same tokens).
@@ -748,6 +847,15 @@ static GpuRule parse_rule(const std::string& s) {
     die("unknown GPU rule \"%s\" (none|even|all)", s.c_str());
 }
 
+// --vram-floor-mb (gpu/vram.h): 0 = off. auto: only for those who asked for a small reserve; the default leaves 1 GB by the
+// budget of Windows, for displays, browsers and games whose needs are not known here.
+static double vram_floor_mb(const Args& a, double reserve_mb) {
+    if (a.str("vram-floor-mb", "auto") == "auto") return a.has("vram-reserve-mb") && reserve_mb < kDefaultVramReserveMb ? std::max(kVramFloorMinMb, reserve_mb) : 0.0;
+    const double v = a.num("vram-floor-mb", 0);
+    if (v != 0 && !(v >= kVramFloorMinMb && v <= 1e6)) die("--vram-floor-mb must be auto, 0 (off) or at least %.0f", kVramFloorMinMb);
+    return v;
+}
+
 static void open_session(const Args& a, Session& s, bool trace, int max_blocks, const char* default_provider = "direct") {
     const std::string pv = a.str("provider", default_provider);
     if (pv != "direct" && pv != "tier") die("unknown provider \"%s\" (tier|direct)", pv.c_str());
@@ -776,6 +884,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
     eo.handover_bytes = (size_t)(a.num("handover-mb", 256) * 1048576.0);
     eo.slab_chunk_slots = a.integer("slab-chunk", 32);
     eo.vram_reserve = (size_t)(reserve_mb * 1048576.0);
+    eo.vram_floor = (size_t)(vram_floor_mb(a, reserve_mb) * 1048576.0);
     eo.time_attn = false;       // bench --time-attn: switched on for a measured tail only (cmd_bench)
     if (eo.max_ctx < 1) die("--ctx must be >= 1");
     eo.vram_slots = a.integer("gpu-experts", 0);
@@ -802,7 +911,24 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.head2_verify = a.has("head2-verify");
         eo.draft_head = g_draft_head = onoff("draft-head", (a.cmd == "run" || a.cmd == "bench") && kDefaultDraftHead);
         g_draft_fault = parse_draft_fault(a.str("draft-fault", "0"));
+        // --mtp-spec: off | probe (nc run: a draft before every step, compared with the token that comes, nothing is run ahead) |
+        // on (DraftGen: a sure enough draft runs as the second token of the step)
+        const std::string mt = a.str("mtp-spec", "off");
+        if (mt != "off" && mt != "on" && mt != "probe") die("--mtp-spec must be on, off or probe");
+        eo.mtp = mt != "off";
+        eo.mtp_experts = a.integer("mtp-experts", eo.mtp_experts);
+        eo.mtp_bits = a.integer("mtp-bits", eo.mtp_bits);
+        if (eo.mtp_bits != 2 && eo.mtp_bits != 4) die("--mtp-bits must be 2 or 4");
+        eo.mtp_window = a.integer("mtp-window", eo.mtp_window);
+        if (eo.mtp_experts < 0 || eo.mtp_window < 64) die("--mtp-experts must be >= 0 and --mtp-window >= 64");
+        eo.two_rows = a.has("pair-probe") || mt == "on";
+        g_mtp.on = mt == "on";
+        parse_mtp(a, g_mtp);
         eo.ffn1 = onoff("ffn1", kDefaultFfn1);
+        eo.slab_cols = onoff("slab-cols", kDefaultSlabCols);
+        eo.mix11 = onoff("mix11", kDefaultMix11);
+        expert_tail_arg(a.str("expert-tail", kDefaultExpertTail), &eo.expert_tail, &eo.expert_tail_limit_us, &eo.expert_tail_fault);
+        eo.graphs = onoff("graphs", kDefaultGraphs);
         eo.gap_probe = onoff("gap-probe", false);
         eo.bell = onoff("bell", kDefaultBell);
         eo.bell_limit_us = a.integer("bell-limit-us", kDefaultBellLimitUs);
@@ -850,7 +976,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         if (isrc != "tiers" && isrc != "vram" && isrc != "ssd") die("--ingest-source must be tiers, vram or ssd");
         g_ing.io.src_vram = isrc != "ssd";
         g_ing.io.src_ram = isrc == "tiers";
-        g_ing.io.host_threads = a.integer("ingest-threads", 4);
+        g_ing.io.host_threads = a.integer("ingest-threads", g_ing.io.host_threads);
         if (g_ing.io.host_threads < 1 || g_ing.io.host_threads > 16) die("--ingest-threads must be in [1, 16]");
         g_ing.io.verbose = a.has("ingest-verbose");
         {
@@ -865,10 +991,21 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         g_ing.io.host_keep_ram_gb = a.num("ingest-keep-gb", g_ing.io.host_keep_ram_gb);
         if (!(g_ing.io.host_keep_ram_gb >= 0.5) || !std::isfinite(g_ing.io.host_keep_ram_gb))
             die("--ingest-keep-gb must be a number of GB >= 0.5 (RAM that must stay available while the ingestion pass runs)");
-        if (a.has("ingest-io")) {       // measurement: "inflight,buffers,run_records" of the pass's SSD reader
-            if (sscanf(a.str("ingest-io").c_str(), "%d,%d,%d", &g_ing.io.io_inflight, &g_ing.io.io_buffers, &g_ing.io.io_run_records) != 3 ||
-                g_ing.io.io_inflight < 1 || g_ing.io.io_buffers < 1 || g_ing.io.io_run_records < 1)
-                die("--ingest-io must be INFLIGHT,BUFFERS,RUN_RECORDS (positive integers)");
+        if (a.has("ingest-io")) {       // measurement: "inflight,buffers,run_records[,host runs in flight]" of the pass's reader
+            if (sscanf(a.str("ingest-io").c_str(), "%d,%d,%d,%d", &g_ing.io.io_inflight, &g_ing.io.io_buffers, &g_ing.io.io_run_records, &g_ing.io.host_inflight) < 3 ||
+                g_ing.io.io_inflight < 1 || g_ing.io.io_buffers < 1 || g_ing.io.io_run_records < 1 || g_ing.io.host_inflight < 1)
+                die("--ingest-io must be INFLIGHT,BUFFERS,RUN_RECORDS[,HOST_RUNS] (positive integers)");
+        }
+        if (a.has("ingest-ahead")) {    // measurement: IngestOptions::ahead_*
+            if (sscanf(a.str("ingest-ahead").c_str(), "%lf,%d,%d,%d,%d", &g_ing.io.ahead_share, &g_ing.io.ahead_first, &g_ing.io.ahead_ram, &g_ing.io.ahead_hot, &g_ing.io.ahead_router) < 1 ||
+                g_ing.io.ahead_router < 0 || !(g_ing.io.ahead_share >= 0) || g_ing.io.ahead_first < 1 || g_ing.io.ahead_ram < 0 || g_ing.io.ahead_hot < 0)
+                die("--ingest-ahead must be SHARE[,FIRST_TOKENS[,RAM_TOKENS[,SSD_RECORDS[,ROUTER_TOKENS]]]]");
+        }
+        {
+            const std::string rt = a.str("ingest-retain", "");
+            if (rt == "off") g_ing.io.retain_tokens = 0;
+            else if (!rt.empty()) g_ing.io.retain_tokens = a.integer("ingest-retain", 0);
+            if (g_ing.io.retain_tokens < 0) die("--ingest-retain must be off or a number of tokens >= 0");
         }
         {
             // graded reader (IngestOptions::io_graded): only the default reader steps down; --ingest-io fixes the reader
@@ -890,11 +1027,15 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         eo.lookahead_split = on_off(a, "lookahead-split", kDefaultLookaheadSplit);
         eo.lookahead_skip = a.integer("lookahead-skip", kDefaultLookaheadSkip);
         eo.emb_cache = a.integer("emb-cache", kDefaultEmbCache);
+        eo.mix0_cache = a.integer("mix0-cache", kDefaultMix0Cache);
+        if (eo.mix0_cache < 0 || eo.mix0_cache > 65536) die("--mix0-cache must be in [0, 65536]");
         g_lookup.n = a.integer("lookup", 0);
         g_lookup.min_match = a.integer("lookup-min", 6);
         if (g_lookup.n < 0 || g_lookup.n > 3) die("--lookup must be in [0, 3]");
         if (g_lookup.min_match < 1 || g_lookup.min_match > 16) die("--lookup-min must be in [1, 16]");
         if (g_lookup.n && a.cmd != "run") die("--lookup works with nc run and nc abbench");
+        // each of the two runs guessed tokens beside the next one, and takes the wrong ones back in its own way
+        if (g_lookup.n && (eo.mtp || eo.two_rows)) die("--lookup and --mtp-spec (or --pair-probe) exclude each other: both run guessed tokens beside the next one. Give one of them");
         if (g_lookup.n && a.str("provider", "tier") == "tier") eo.max_rows = 1 + g_lookup.n;
         if (g_lookup.n && !a.has("draft-head")) eo.draft_head = g_draft_head = false;      // generate() uses one of the two: no VRAM for the other
         eo.host_trim = on_off(a, "host-trim", kDefaultHostTrim);
@@ -940,6 +1081,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
     if (eo.verbose) fprintf(stderr, "kernel cache: %s\n", gpu::kernel_cache_desc().c_str());
     hooks::set_load("checkpoint", -1);    // the dense weights are read and uploaded, the expert slab allocated
     s.eng.reset(new Engine(s.ck, eo));
+    if (g_ing.mode != 2) s.eng->load_pass_kernels(g_ing.io.gemm_order);
     eo.vram_slots = s.eng->slab_slots();
     if (a.has("route-log")) {       // binary trace of the routing: per MoE block evaluation, int32 block then top_k int32 expert ids
         FILE* rl = fopen(a.str("route-log").c_str(), "wb");
@@ -989,6 +1131,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             const std::string mi = a.str("miss-io", kDefaultMissRing ? "ring" : "port");
             if (mi != "ring" && mi != "port") die("--miss-io must be ring or port");
             to.miss_ring = mi == "ring";
+            to.warm = on_off(a, "warm", kDefaultWarm);
             to.promote_stream = on_off(a, "promote-stream", kDefaultPromoteStream);
             to.ram_classes = a.integer("ram-classes", kDefaultRamClasses);
             if (to.ram_classes < 1 || to.ram_classes > 8) die("--ram-classes must be in [1, 8]");
@@ -1008,6 +1151,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             const std::string eb = a.str("evict-by", kDefaultEvictBy);
             if (eb != "heat" && eb != "use") die("--evict-by must be heat or use");
             to.evict_by_use = eb == "use";
+            to.topics_path = topics_path(a.str("topics", kDefaultTopics));
+            to.renew_prior = on_off(a, "renew-prior", kDefaultRenewPrior);
         }
         {
             const std::string fp = a.str("first-placement", "id");
@@ -1032,7 +1177,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             to.expfile_vram = xv == "on";
             to.expfile_spot = a.integer("expfile-spot", to.expfile_spot);
             to.miss_split = a.integer("miss-split", kDefaultMissSplit);
-            to.max_rows = s.eng->options().max_rows;
+            to.miss_split_all = on_off(a, "miss-split-all", true);
+            to.max_rows = s.eng->options().step_rows();
             to.debug_miss_delay_ms = a.integer("miss-delay-ms", 0);       // fault injection: slower demand reads (tests)
             if (to.miss_split < 1 || to.miss_split > 16) die("--miss-split must be in [1, 16]");
             if (to.expfile_spot < 0 || to.expfile_spot > 1000) die("--expfile-spot must be in [0, 1000]");
@@ -1086,6 +1232,8 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         const double la_min = a.num("lookahead-min", kDefaultLookaheadMin);
         if (la_min < 0) die("--lookahead-min must be >= 0");
         tpo.promote_tail = on_off(a, "promote-tail", kDefaultPromoteTail);
+        tpo.read_back = a.integer("read-back", kDefaultReadBack);
+        if (tpo.read_back < 0 || tpo.read_back > 4) die("--read-back must be in [0, 4]");
         tpo.lookahead_off_loads = la_min;
         tpo.lookahead_on_loads = la_min > 0 ? la_min + 2.0 : 0.0;
         tpo.refill_per_token = a.integer("refill", tpo.refill_per_token);
@@ -1114,6 +1262,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             if (vc != "ram" && vc != "drop") die("--ingest-vacate must be ram or drop");
             tpo.ingest_refill = rf == "before" ? IngestRefill::before : rf == "after" ? IngestRefill::after : IngestRefill::spread;
             tpo.ingest_vacate_drop = vc == "drop";
+            tpo.ingest_refill_ssd = a.integer("ingest-refill-ssd", tpo.ingest_refill_ssd);
         }
         s.tprov.reset(new TierProvider(*s.tiers, tpo));
         s.base = s.tprov.get();
@@ -1172,6 +1321,12 @@ static void warm_up(Session& s, int token, bool cands = false) {
     if (cands) s.eng->step_cands(token, 0.0f);
     else s.eng->step(token, true);
     if (cands && g_draft_head) s.eng->draft_warm();
+    s.eng->pair_warm();
+    s.eng->mtp_warm();
+    if (g_mtp.on) {
+        std::string why = s.eng->mtp_status();
+        if (!s.eng->mtp_ready() || !s.eng->pair_ready(&why)) { fprintf(stderr, "warning: --mtp-spec on: generation without it: %s\n", why.c_str()); g_mtp.on = false; }
+    }
     // the warm-up token is not a conversation of the user's: without this every start of run / bench counted
     // one more "conversation" of the 280 experts the BOS token routes in the usage file (--place-by conv, conv_min)
     if (s.tiers) s.tiers->conversation_abort();
@@ -1180,6 +1335,7 @@ static void warm_up(Session& s, int token, bool cands = false) {
     s.eng->reset_stats();
     s.reset_provider_stats();
     s.slab_start = s.eng->slab_slots();
+    s.eng->finish_pass_kernels();
     if (s.eng->options().verbose) fprintf(stderr, "warm-up token (kernel compilation): %.2f s; %.2f GB VRAM free\n", t.sec(), (double)gpu::mem_free() / 1e9);
 }
 
@@ -1290,8 +1446,73 @@ static double ram_free_gib() {
 }
 static double g_ram_free_start = 0;      // top of main()
 
+// --pair-probe (measurement, docs/DESIGN.md): the second token of every two-token step is read from a file of token ids (the
+// output of an earlier run: always right), except every `wrong`-th one, which is another id. Every `single`-th step takes one
+// token, for comparison in the same run. The tokens handed out are the sampler's, as without it.
+// With --mtp-spec probe there is one token per step: the MTP head's guess is only compared with the token that comes.
+struct PairProbe {
+    std::vector<int> ids;
+    bool mtp = false;
+    f32 gate = 0.5f, sigma = 2.0f;
+    struct Guess { int tok, best; f32 conf; int next; };       // best: the head's most likely token; next: what came
+    std::vector<Guess> guess;
+    int wrong = 0, single = 0;
+    // kind 0: one token, 1: two, kept, 2: two, taken back. sure: --mtp-spec probe: bit 0: the guess of the next token reaches
+    // the gate, bit 1: this token was itself such a guess, and right
+    struct Rec { int kind; double ms, keep_ms, misses; int sure = 0; };
+    std::vector<Rec> rec;
+    u64 n = 0, n_wrong = 0;
+    int tok = -1;                                                // the undecided second token
+    bool guess_open = false;                                     // the last guess waits for its token
+};
+static void print_pair_probe(const PairProbe& p) {
+    const char* const names[3] = {"one token", "two tokens, second kept", "two tokens, second taken back"};
+    for (int k = 0; k < 3; k++) {
+        double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, keep = 0;
+        std::vector<double> z;                                    // steps without a miss
+        for (const PairProbe::Rec& r : p.rec) {
+            if (r.kind != k) continue;
+            n++; sx += r.misses; sy += r.ms; sxx += r.misses * r.misses; sxy += r.misses * r.ms; keep += r.keep_ms;
+            if (r.misses == 0) z.push_back(r.ms);
+        }
+        if (n < 2) continue;
+        const double d = n * sxx - sx * sx, b = d > 0 ? (n * sxy - sx * sy) / d : 0.0, a0 = (sy - b * sx) / n;
+        std::sort(z.begin(), z.end());
+        printf("pair probe: %-30s %4.0f steps, %7.3f ms (head of the second token: %.3f ms more), %.2f misses; line fit %.3f ms + %.3f ms per miss; "
+               "%zu steps without a miss, median %.3f ms\n", names[k], n, sy / n, keep / n, sx / n, a0, b, z.size(), z.empty() ? 0.0 : z[z.size() / 2]);
+    }
+}
+
+static void print_mtp(const PairProbe& p, const EngineStats& s) {
+    // what the steps cost that a two-token step replaces: those whose next token is a sure guess, and those of such a token
+    for (int k = 0; k < 4; k++) {
+        double n = 0, ms = 0, mi = 0;
+        for (const PairProbe::Rec& r : p.rec) if (r.sure == k) { n++; ms += r.ms; mi += r.misses; }
+        if (n > 0) printf("mtp: steps %s, %s: %.0f, %.2f ms, %.2f misses\n", k & 2 ? "of a token guessed right" : "of another token        ", k & 1 ? "next guess sure  " : "next guess unsure", n, ms / n, mi / n);
+    }
+    // at every token the head's proposal against the token that came
+    double n = 0, best = 0, same = 0, bn[6] = {}, ba[6] = {}, dn = 0, da = 0;
+    for (const PairProbe::Guess& g : p.guess) {
+        if (g.next < 0) continue;
+        n++;
+        best += g.best == g.next;
+        same += g.tok == g.next;
+        const int b = std::min(5, (int)(g.conf * 5.0f));
+        bn[b]++;
+        ba[b] += g.tok == g.next;
+        if (g.conf >= p.gate) { dn++; da += g.tok == g.next; }
+    }
+    if (n < 1) { printf("mtp: no draft\n"); return; }
+    printf("mtp: %.0f positions: most likely token right %.3f, proposal right %.3f; confidence >= %.2f: %.3f of them, right %.3f; %.0f us per draft; %llu without a draft\n", n, best / n,
+           same / n, (double)p.gate, dn / n, dn > 0 ? da / dn : 0.0, 1e6 * s.mtp.sec / std::max<u64>(1, s.mtp.drafts), (unsigned long long)s.mtp.none);
+    printf("mtp: by confidence (share of the positions / right):");
+    for (int b = 0; b < 6; b++) printf(" %s %.2f/%.2f", b == 5 ? "all" : strf("%.1f+", b / 5.0).c_str(), bn[b] / n, bn[b] > 0 ? ba[b] / bn[b] : 0.0);
+    printf("\n");
+}
+
 // optional controls and probes of generate()
 struct GenCtl {
+    PairProbe* pair = nullptr;                   // --pair-probe
     const std::vector<int>* force = nullptr;     // --force-ids: the engine is fed these ids instead of the sampled ones
     int forced = 0, forced_match = 0;            // forced ids used / equal to the sampler's own choice
     std::vector<int>* fed = nullptr;             // every id fed to the engine is appended (session save)
@@ -1426,6 +1647,53 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
     struct Unset { std::function<void()>& f; ~Unset() { f = nullptr; } } unset{C.settle};
     if (dg) C.settle = [&] { dg->settle(); };
     int dtok = -1;
+    std::unique_ptr<MtpPicker> picker;
+    if (C.pair && C.pair->mtp) picker.reset(new MtpPicker(smp));
+    // --pair-probe: feeds tk, the token generated last, possibly together with a guess of the next one
+    auto pair_step = [&](int tk) {
+        PairProbe& P = *C.pair;
+        auto ms_since = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() * 1e3; };
+        const auto t0 = std::chrono::steady_clock::now();
+        logits = nullptr;
+        if (eng.pair_open()) {
+            if (tk == P.tok) {
+                cd = eng.pair_keep(delta);
+                if (!cd) logits = eng.fetch_logits();
+                P.rec.back().keep_ms = ms_since(t0);
+                return;
+            }
+            eng.pair_drop();
+            P.rec.back().kind = 2;
+        }
+        const u64 mi = C.tiers ? C.tiers->stats().misses : 0;
+        bool two;
+        if (P.mtp) {
+            // the token after tk: the head's candidates and the random number the sampler will use for it
+            const LogitCands* q = eng.mtp_draft(tk, MtpPicker::window(delta));
+            const MtpPick pk = picker->pick(q, smp, P.sigma);
+            int best = -1;
+            if (q) for (int i = 0; i < q->n; i++) if (q->val[i] == q->max) { best = q->id[i]; break; }
+            const int sure = (pk.tok >= 0 && pk.conf >= P.gate) + 2 * (!P.guess.empty() && P.guess.back().next == tk && P.guess.back().tok == tk && P.guess.back().conf >= P.gate);
+            if (pk.tok >= 0) P.guess.push_back({pk.tok, best, pk.conf, -1});
+            const auto t1 = std::chrono::steady_clock::now();
+            step_logits(tk);
+            P.guess_open = pk.tok >= 0;
+            P.rec.push_back({0, ms_since(t1), 0.0, (double)((C.tiers ? C.tiers->stats().misses : 0) - mi), sure});
+            return;
+        }
+        two = g.n_gen < (int)P.ids.size() && !(P.single > 0 && ++P.n % (u64)P.single == 0) && eng.pair_ready();
+        if (two) {
+            P.tok = P.ids[(size_t)g.n_gen];
+            if (P.wrong > 0 && ++P.n_wrong % (u64)P.wrong == 0) {
+                const int w = P.ids[((size_t)g.n_gen + 97) % P.ids.size()];
+                P.tok = w != P.tok ? w : (w + 1) % vocab;
+            }
+            cd = eng.step_pair(tk, P.tok, delta);
+            if (!cd) logits = eng.fetch_logits();
+        } else step_logits(tk);
+        P.rec.push_back({two ? 1 : 0, ms_since(t0), 0.0, (double)((C.tiers ? C.tiers->stats().misses : 0) - mi)});
+    };
+    if (C.pair) { dg.reset(); C.settle = [&] { if (eng.pair_open()) eng.pair_drop(); }; }
     while (g.n_gen < max_new) {
         int tok_ref = -1;
         if (cd && eng.options().head2_verify && eng.head2_active()) {   // the full row's token, from a copy of the sampler
@@ -1445,6 +1713,7 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
             C.forced_match += f == tok;
             tok = f;
         }
+        if (C.pair && C.pair->guess_open) { C.pair->guess.back().next = tok; C.pair->guess_open = false; }
         g.n_gen++;
         g.t_gen = t.sec();
         if (g.n_gen == 1) C.ttft = wall_now() - C.c0.wall;      // wall clock: includes the snapshots between the two timers
@@ -1476,12 +1745,14 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         if ((dg ? dg->pos() : eng.pos()) >= eng.options().max_ctx) { g.ctx_full = true; break; }
         counters(&m0, &l0);
         if (dg) { cd = nullptr; logits = nullptr; dtok = dg->next(tok, max_new - g.n_gen); }
+        else if (C.pair && gs) pair_step(tok);
         else next_logits(tok, max_new - g.n_gen);
         if (C.fed) C.fed->push_back(tok);
         *unfed = -1;
     }
     if (dg) dg->settle();
     if (open) eng.rows_end();
+    if (C.pair && eng.pair_open()) eng.pair_drop();
     if (g.n_gen > 0) C.c2 = cpu_snap();         // end of the generation window (the last sample + its on_token)
     return g;
 }
@@ -1496,8 +1767,25 @@ static std::string dist_line(std::vector<double> v, const char* fmt) {
     std::string f = strf("mean %s, median %s, p90 %s, p99 %s, max %s", fmt, fmt, fmt, fmt, fmt);
     return strf(f.c_str(), sum / (double)v.size(), q(0.5), q(0.9), q(0.99), v.back());
 }
+// The tokens of a certified group are handed out within microseconds: the times between groups are what a reader sees.
+struct Arrivals { size_t groups = 0; double p50 = 0, p99 = 0, max = 0, per_group = 0; };
+static Arrivals arrivals(const std::vector<double>& ms) {
+    Arrivals r;
+    std::vector<double> v;
+    for (double x : ms) if (x > 0.2) v.push_back(x);
+    if (v.empty()) return r;
+    std::sort(v.begin(), v.end());
+    r.groups = v.size();
+    r.p50 = v[v.size() / 2];
+    r.p99 = v[std::min(v.size() - 1, (size_t)((double)v.size() * 0.99))];
+    r.max = v.back();
+    r.per_group = (double)ms.size() / (double)v.size();
+    return r;
+}
 static void print_tok_log(const TokLog& tl) {
     if (tl.ms.empty()) return;
+    const Arrivals ar = arrivals(tl.ms);
+    printf("arrival of the text: %zu groups of %.2f tokens on average; between groups median %.1f ms, p99 %.1f ms, max %.1f ms\n", ar.groups, ar.per_group, ar.p50, ar.p99, ar.max);
     printf("generation latency per token (engine step + sample, %zu tokens): %s ms\n", tl.ms.size(), dist_line(tl.ms, "%.2f").c_str());
     if (!tl.tiers) return;
     size_t zero = 0;
@@ -1725,6 +2013,8 @@ static std::string json_phases(const EngineStats& a, const EngineStats& b, int i
     if (n > 0) o.num("total", tot * 1e3 / n);
     else o.null("total");
     o.num("launches_per_token", n > 0 ? (double)(b.launches - a.launches) / n : NAN);
+    o.num("mix0_hit_share", b.mix0_hits + b.mix0_miss > a.mix0_hits + a.mix0_miss
+          ? (double)(b.mix0_hits - a.mix0_hits) / (double)(b.mix0_hits + b.mix0_miss - a.mix0_hits - a.mix0_miss) : NAN);     // EngineOptions::mix0_cache
     o.num("early_cpu_blocks_per_token", n > 0 ? (double)(b.early_cpu - a.early_cpu) / n : NAN);     // EngineOptions::early_cpu
     return o.done();
 }
@@ -1791,6 +2081,8 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         cf.boolean("rebalance_sync", !s.tpo.rebalance_async);
         cf.str("demote", s.to.demote_keep ? "ram" : "ssd");
         cf.str("place_by", s.to.place_by_conv ? "conv" : "uses");
+        cf.boolean("topics", s.tiers && s.tiers->topics_active());
+        cf.boolean("renew_prior", s.to.renew_prior);
         cf.num("half_life", s.to.half_life_tokens);
         cf.str("first_placement", s.to.interleave ? "interleave" : "id");
         cf.integer("refill", s.tpo.refill_per_token);
@@ -1799,6 +2091,7 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         cf.boolean("expfile_verify", s.to.expfile_verify);
         cf.boolean("expfile_vram", s.to.expfile_vram);
         cf.integer("miss_split", s.to.miss_split);
+        cf.boolean("miss_split_all", s.to.miss_split_all);
         cf.str("expfile2", opt_or("expfile2", opt_or("expfile", kDefaultExpfile) == "auto" ? kDefaultExpfile2 : "off"));
         cf.boolean("expfile2_verify", s.to.expfile2_verify);
     }
@@ -1808,6 +2101,7 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     cf.str("gpu_experts", opt_or("gpu-experts", "auto"));
     cf.str("vram_gb", opt_or("vram-gb", "none"));
     cf.num("vram_reserve_mb", a.num("vram-reserve-mb", kDefaultVramReserveMb));
+    cf.num("vram_floor_mb", (double)eo.vram_floor / 1048576.0);
     cf.boolean("rank_sum", eo.rank_sum);
     cf.str("sched", eo.sched ? "d" : "old");
     cf.boolean("fuse", eo.fuse);
@@ -1819,7 +2113,13 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
     cf.boolean("head2", eo.head2);
     cf.boolean("head2_verify", eo.head2_verify);
     cf.boolean("draft_head", eo.draft_head);
+    cf.str("mtp_spec", !eo.mtp ? "off" : g_mtp.on ? (g_mtp.always ? "always" : "on") : "probe");
     cf.boolean("ffn1", eo.ffn1);
+    cf.boolean("slab_cols", eo.slab_cols);
+    cf.integer("expert_tail", eo.expert_tail);
+    cf.boolean("graphs", eo.graphs);
+    cf.integer("mix0_cache", eo.mix0_cache);
+    cf.boolean("mix11", eo.mix11);
     cf.boolean("gpu_sample", g_gpu_sample);
     cf.boolean("regrow", eo.regrow);
     cf.str("ingest", g_ing.mode == 0 ? "auto" : g_ing.mode == 1 ? "pass" : "steps");
@@ -1840,6 +2140,8 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         cf.num("ingest_heat_alpha", s.tpo.heat_alpha);
         cf.str("ingest_refill", s.tpo.ingest_refill == IngestRefill::before ? "before" : s.tpo.ingest_refill == IngestRefill::after ? "after" : "spread");
         cf.str("ingest_vacate", s.tpo.ingest_vacate_drop ? "drop" : "ram");
+        cf.integer("ingest_retain", g_ing.io.retain_tokens);
+        cf.integer("ingest_refill_ssd", s.tpo.ingest_refill_ssd);
     }
     cf.str("effort", r.effort);
     cf.num("temperature", (double)r.sp.temperature);
@@ -1902,6 +2204,23 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         for (int k = 0; k < EngineStats::H2H; k++) hist += strf("%s%llu", k ? "," : "", (unsigned long long)(e2.h2_hist[k] - C.e1.h2_hist[k]));
         h.raw("rows_hist_log2", hist + "]");
         o.raw("head2", h.done());
+    }
+    if (g_mtp.on) {   // MTP speculation over the generation window
+        JObj h(4);
+        const EngineStats::SpecStats &x = e2.spec, &y = C.e1.spec;
+        h.u64v("guesses", e2.mtp.drafts - C.e1.mtp.drafts);
+        h.u64v("no_guess", e2.mtp.none - C.e1.mtp.none);
+        h.num("guess_ms", (e2.mtp.sec - C.e1.mtp.sec) * 1e3 / (double)std::max<u64>(1, e2.mtp.drafts + e2.mtp.none - C.e1.mtp.drafts - C.e1.mtp.none));
+        h.u64v("guesses_right", x.right - y.right);
+        h.u64v("steps_one", x.single - y.single);
+        h.u64v("steps_two_kept", x.n_kept() - y.n_kept());
+        h.u64v("steps_two_dropped", x.n_dropped() - y.n_dropped());
+        h.num("ms_one", (x.ms_single - y.ms_single) / (double)std::max<u64>(1, x.single - y.single));
+        h.num("ms_two_kept", (x.ms_kept - y.ms_kept) / (double)std::max<u64>(1, x.n_kept() - y.n_kept()));
+        h.num("ms_two_dropped", (x.ms_dropped - y.ms_dropped) / (double)std::max<u64>(1, x.n_dropped() - y.n_dropped()));
+        h.u64v("pauses", x.pauses - y.pauses);
+        h.u64v("tokens_in_pauses", x.paused - y.paused);
+        o.raw("mtp", h.done());
     }
     {
         EngineStats z;
@@ -1975,6 +2294,8 @@ static std::string run_json(const Args& a, Session& s, const GenStats& g, const 
         ef.num("vram_slab_gb", (double)s.eng->vram_slab_bytes() / 1e9);
         ef.num("kv_committed_gb", (double)s.eng->kv_bytes_committed() / 1e9);
         ef.num("vram_free_gb_end", (double)gpu::mem_free() / 1e9);
+        if (gpu::vram_phys_on()) ef.num("vram_physical_free_gb_end", (double)gpu::vram_phys_free() / 1e9);
+        if (gpu::vram_phys_on()) ef.integer("vram_floor_gives", s.eng->kv_stats().floor_gives);
         const KvStats& kv = s.eng->kv_stats();
         ef.integer("kv_handovers", kv.handovers);
         ef.integer("kv_handover_slots", kv.slots);
@@ -2138,6 +2459,14 @@ static SavedExtra parse_extra(const std::vector<u8>& x) {
     return e;
 }
 
+// session_save with the engine's cores; the MTP head's cache goes along when the engine has one
+static bool session_save_engine(Session& s, const std::string& path, const SessionMeta& m, SessionStats* st, std::string* err) {
+    std::vector<gpu::AttCore*> att = s.eng->attn_cores();
+    SessionSaveOpts so;
+    if (gpu::AttCore* a = s.eng->mtp_core_for_save()) { att.push_back(a); so.aux_att = 1; }
+    return session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), att, err, so, st);
+}
+
 static bool session_save_conv(Session& s, const std::string& path, const ConvState& cs, const Sampler& smp, const std::string& extra,
                               SessionStats* st, std::string* err) {
     SessionMeta m;
@@ -2148,7 +2477,7 @@ static bool session_save_conv(Session& s, const std::string& path, const ConvSta
     m.has_rng = true;
     for (int i = 0; i < 4; i++) m.rng[i] = smp.rng().s[i];
     m.extra.assign(extra.begin(), extra.end());
-    const bool ok = session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), err, {}, st);
+    const bool ok = session_save_engine(s, path, m, st, err);
     if (ok) write_session_sidecar(path, build_json(build_identity_of(s)));
     return ok;
 }
@@ -2168,7 +2497,17 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
     lo.verify_first = verify;
     lo.vocab = s.ck.cfg.vocab;
     if (kept) *kept = false;
-    if (!session_load(path, id, s.eng->gdp_cores(), s.eng->attn_cores(), &m, err, lo, st)) {
+    // a file written with the MTP head holds its cache behind the trunk's: loaded when this engine has the head and room for it
+    std::vector<gpu::AttCore*> cores = s.eng->attn_cores();
+    bool with_mtp = false;
+    SessionInfo info;
+    if (session_peek(path, &info, nullptr) && info.n_att == (int)cores.size() + 1) {
+        MtpDraft* mt = s.eng->mtp();
+        with_mtp = mt && info.att_rows.back() <= gpu::attn_max_ctx(mt->core());
+        if (with_mtp) cores.push_back(mt->core());
+        else lo.skip_att = 1;
+    }
+    if (!session_load(path, id, s.eng->gdp_cores(), cores, &m, err, lo, st)) {
         // untouched attention cores still hold pos0 rows each; a failed filling pass leaves them empty (session.h)
         const std::vector<gpu::AttCore*> att = s.eng->attn_cores();
         bool intact = pos0 > 0 && !att.empty();
@@ -2181,7 +2520,7 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
         cs = ConvState();
         return false;
     }
-    s.eng->restore_pos(m.pos);        // also tells the provider that another sequence starts (as reset() does)
+    s.eng->restore_pos(m.pos, with_mtp);        // also tells the provider that another sequence starts (as reset() does)
     // the session replaced a longer conversation: the VRAM its caches released goes back to the expert slab, as after
     // a reset(); not when the load itself took VRAM from the slab (the hand-over's margin would be undone at once)
     if (s.eng->kv_stats().handovers == handovers0) s.eng->regrow_slab();
@@ -2352,6 +2691,24 @@ static int cmd_run(const Args& a_in) {
         ctl.fed = &cs.fed;
         ctl.tiers = s.tiers.get();
         if (!force.empty()) ctl.force = &force;
+        PairProbe pair;
+        if (a.has("pair-probe")) {
+            Args pa;
+            pa.kv["ids-file"] = a.str("pair-probe");
+            pair.ids = parse_ids(read_ids_file(pa), s.ck.cfg.vocab);
+            pair.wrong = a.integer("pair-wrong", 0);
+            pair.single = a.integer("pair-single", 0);
+            std::string why;
+            if (!s.eng->pair_ready(&why)) die("--pair-probe: %s", why.c_str());
+            ctl.pair = &pair;
+        }
+        if (s.eng->options().mtp && !ctl.pair && !g_mtp.on) {
+            if (!g_gpu_sample) die("--mtp-spec needs --gpu-sample on");
+            pair.mtp = true;
+            pair.gate = g_mtp.gate;
+            pair.sigma = g_mtp.sigma;
+            if (s.eng->mtp_ready()) ctl.pair = &pair;
+        }
         const int save_at = a.integer("save-at", 0);
         if (a.has("save-at") && save_at < 1) die("--save-at must be >= 1");
         bool saved = false;
@@ -2405,6 +2762,9 @@ static int cmd_run(const Args& a_in) {
         printf("sampler: temperature %g, min_p %g, top_p %g, top_k %d, seed %llu%s\n", (double)sp.temperature, (double)sp.min_p, (double)sp.top_p, sp.top_k,
                (unsigned long long)sp.seed, loading && meta.has_rng && !a_in.has("seed") ? " (random state restored from the session)" : "");
         printf("generated ids hash: %016llx (%d tokens)\n", (unsigned long long)id_hash, g.n_gen);
+        if (ctl.pair) print_pair_probe(pair);
+        if (pair.mtp) print_mtp(pair, s.eng->stats());
+        if (g_mtp.on) printf("mtp policy: %s\n", g_mtp_policy.line().c_str());
         if (!force.empty())
             printf("replay: %d forced ids fed, %d equal to the sampler's own choice\n", ctl.forced, ctl.forced_match);
         if (saving && !saved) {
@@ -2654,17 +3014,23 @@ struct AbRun {
     bool disturbed = false;
     EngineStats::GapStats gap;
     EngineStats::BellStats bell;
+    EngineStats::TailStats tail;
     u64 early = 0;                                    // EngineStats::early_cpu
+    double mix0 = 0;                                  // share of EngineStats::mix0_hits
     EngineStats::DraftStats dh;
+    EngineStats::MtpStats mtp;
+    EngineStats::SpecStats spec;
+    Arrivals arr;
     double ph[PH_COUNT] = {};                         // seconds per phase (EngineStats::sec), all steps of the run
     u64 launches = 0;
     u64 steps = 0;
 };
-const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "draft-head", "draft-fault", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
+const char* const kAbOptions[] = {"sched", "fuse", "flush", "early-flush", "gap-probe", "bell", "bell-limit-us", "bell-submit", "bell-blocks", "draft-head", "draft-fault", "mtp-spec", "mtp-gate", "mtp-policy", "mtp-ahead", "mtp-fault", "early-cpu", "gpu-sample", "lookahead", "lookahead-min", "rebalance",
                                   "rebalance-starved", "starved-loads", "rebalance-every", "refill", "promote-ratio", "promote-margin", "demote",
                                   "threads", "thread-placement", "lookahead-wrap", "pf-prio", "lookahead-skip", "lookahead-split",
-                                  "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "pf-inflight", "pf-queue", "emb-cache",
-                                  "evict-by", "host-trim", "pool-tail", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "lookup", "lookup-min", "draft-probe"};
+                                  "lookahead-depth", "miss-io", "promote-stream", "promote-tail", "read-back", "pf-inflight", "pf-queue", "emb-cache", "mix0-cache",
+                                  "evict-by", "host-trim", "pool-tail", "warm", "l2-entry", "gpu-ahead", "gpu-ahead-mix-mb", "gpu-ahead-min-cpu", "inject-gate", "inject-mix", "ffn1-w2pre", "expert-geo", "slab-cols", "mix11", "expert-tail", "graphs", "lookup", "lookup-min", "draft-probe",
+                                  "topics", "renew-prior"};
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && isspace((unsigned char)s[a])) a++;
@@ -2769,6 +3135,12 @@ static int cmd_abbench(const Args& a_in) {
     }
     if (convs.empty()) die("--convs: no conversation");
     for (AbConv& c : convs) {
+        if (c.file.size() > 4 && c.file.compare(c.file.size() - 4, 4, ".ids") == 0) {      // token ids, given as they are
+            Args pa;
+            pa.kv["ids-file"] = c.file;
+            c.ids = parse_ids(read_ids_file(pa), s.ck.cfg.vocab);
+            continue;
+        }
         std::string text;
         if (c.file.empty()) text = prompt_text(a);
         else {
@@ -2789,6 +3161,19 @@ static int cmd_abbench(const Args& a_in) {
     // ---- the reference state
     Engine& E = *s.eng;
     Tiers& T = *s.tiers;
+    std::string topics_now = s.to.topics_path;
+    const bool after = a.has("after");           // every run is the second conversation of the process, after this one
+    if (after) {
+        const std::vector<std::string> f = split(a.str("after"), '|');
+        if (f.size() != 3) die("--after PROMPT_FILE|SEED|EFFORT");
+        Args pa;
+        pa.kv["prompt-file"] = trim(f[0]);
+        SamplerParams sp = sampler_params(a);
+        sp.seed = (u64)strtoull(trim(f[1]).c_str(), nullptr, 10);
+        Sampler smp(sp);
+        int unfed = -1;
+        generate(E, smp, build_prompt(tok, {{"user", prompt_text(pa), "", {}}}, trim(f[2])), max_new, tok.eos, &unfed, [](int) {}, false);
+    }
     s.tprov->set_options([&] { TierProviderOptions o = s.tprov->options(); o.save_every = 0; return o; }());    // abbench never writes the usage file
     T.promote_drain();
     T.prefetch_wait();
@@ -2801,6 +3186,7 @@ static int cmd_abbench(const Args& a_in) {
     const int la_p0 = eo0.lookahead;
     const bool gs0 = g_gpu_sample, dh0 = g_draft_head;
     const DraftFault df0 = g_draft_fault;
+    const MtpSpec mt0 = g_mtp;
     const f32 pr0 = T.promote_ratio(), pm0 = T.promote_margin();
     const bool dk0 = T.demote_keep();
     const bool lp0 = a.str("pf-prio", "normal") == "low";
@@ -2849,6 +3235,13 @@ static int cmd_abbench(const Args& a_in) {
         g_draft_head = onoff("draft-head", dh0);
         if (g_draft_head && !E.draft_ready()) die("--configs: --draft-head on needs abbench started with --draft-head on (%s)", E.draft_status().c_str());
         g_draft_fault = c.has("draft-fault") ? parse_draft_fault(c.str("draft-fault")) : df0;
+        // off: the engine does not keep the MTP head up to date either (it still holds its VRAM, as every configuration here)
+        g_mtp = mt0;
+        g_mtp.on = onoff("mtp-spec", mt0.on);
+        if (g_mtp.on && !(E.mtp_built() && eo0.two_rows)) die("--configs: --mtp-spec on needs abbench started with --mtp-spec on (%s)", E.mtp_status().c_str());
+        parse_mtp(c, g_mtp);
+        g_mtp_policy = MtpPolicy();                  // every run starts from the same expectations
+        E.set_mtp(g_mtp.on);
         E.set_early_cpu(onoff("early-cpu", eo0.early_cpu));
         g_gpu_sample = onoff("gpu-sample", gs0);
         if (c.has("lookahead")) {
@@ -2867,6 +3260,7 @@ static int cmd_abbench(const Args& a_in) {
         E.set_lookahead_split(onoff("lookahead-split", eo0.lookahead_split));
         E.set_lookahead_skip(c.integer("lookahead-skip", eo0.lookahead_skip));
         E.set_emb_cache(c.integer("emb-cache", eo0.emb_cache));
+        E.set_mix0_cache(c.integer("mix0-cache", eo0.mix0_cache));
         g_lookup.n = c.integer("lookup", 0);                 // (a configuration without it runs without drafts)
         g_lookup.min_match = c.integer("lookup-min", 6);
         if (g_lookup.n < 0 || g_lookup.n >= eo0.max_rows + (eo0.max_rows == 1)) die("--configs: --lookup %d: start abbench with at least that --lookup", g_lookup.n);
@@ -2880,19 +3274,35 @@ static int cmd_abbench(const Args& a_in) {
         s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), onoff("pool-tail", on_off(a, "pool-tail", kDefaultPoolTail)));
         gpu::linear_tune.p12_l2pre = onoff("l2-entry", on_off(a, "l2-entry", kDefaultL2Entry));
         E.set_gpu_ahead(c.integer("gpu-ahead", eo0.gpu_ahead), c.integer("gpu-ahead-mix-mb", eo0.gpu_ahead_mix_mb), c.integer("gpu-ahead-min-cpu", eo0.gpu_ahead_min_cpu));
+        E.set_mix11(onoff("mix11", eo0.mix11));
         E.set_inject(c.integer("inject-gate", eo0.inject_gate), c.integer("inject-mix", eo0.inject_mix));
         gpu::linear_tune.ffn1_w2pre = onoff("ffn1-w2pre", on_off(a, "ffn1-w2pre", kDefaultFfn1W2pre));
         gpu::experty_tune = expert_geo(c.str("expert-geo", a.str("expert-geo", kDefaultExpertGeo)));
         {
+            int bits = eo0.expert_tail, us = eo0.expert_tail_limit_us, fault = eo0.expert_tail_fault;
+            if (c.has("expert-tail")) expert_tail_arg(c.str("expert-tail"), &bits, &us, &fault);
+            E.set_expert_tail(bits, us, fault);
+            E.set_graphs(onoff("graphs", eo0.graphs));
+        }
+        if (E.slab()) { const bool on = onoff("slab-cols", eo0.slab_cols); gpu::slab_set_cols(E.slab(), on); gpu::slab_turn(E.slab()); }
+        {
             const std::string v = c.str("evict-by", s.to.evict_by_use ? "use" : "heat");
             if (v != "heat" && v != "use") die("--configs: --evict-by must be heat or use");
             T.set_evict_by_use(v == "use");
+        }
+        {
+            const std::string v = topics_path(c.str("topics", a.str("topics", kDefaultTopics)));
+            if (v != topics_now) fprintf(stderr, "abbench: %s\n", T.open_topics(v).c_str());
+            if (!v.empty() && !T.topics_active()) die("--configs: --topics %s was refused", v.c_str());
+            topics_now = v;
+            T.set_renew_prior(onoff("renew-prior", s.to.renew_prior));
         }
         E.set_lookahead_depth(c.integer("lookahead-depth", eo0.lookahead_depth));
         {
             const std::string v = c.str("miss-io", s.to.miss_ring ? "ring" : "port");
             if (v != "ring" && v != "port") die("--configs: --miss-io must be ring or port");
             T.set_miss_ring(v == "ring");
+            T.set_warm(onoff("warm", s.to.warm));
             T.set_prefetch_limits(c.integer("pf-inflight", s.to.prefetch_inflight), c.integer("pf-queue", s.to.prefetch_queue));
         }
         T.set_promote_stream(onoff("promote-stream", s.to.promote_stream));
@@ -2913,6 +3323,7 @@ static int cmd_abbench(const Args& a_in) {
             o.lookahead_on_loads = x > 0 ? x + 2.0 : 0.0;
         }
         o.promote_tail = onoff("promote-tail", tpo0.promote_tail);
+        o.read_back = c.integer("read-back", tpo0.read_back);
         if (c.has("rebalance")) { o.rebalance_moves = c.integer("rebalance", 0); o.rebalance_moves_starved = 0; }
         if (c.has("rebalance-starved")) o.rebalance_moves_starved = c.integer("rebalance-starved", 0);
         if (c.has("starved-loads")) o.rebalance_starved_loads = c.num("starved-loads", 20);
@@ -2960,6 +3371,7 @@ static int cmd_abbench(const Args& a_in) {
         s.tprov->set_state(ps);
         std::string why;
         if (!T.state_equal(*snap, &why)) die("abbench: the tier state differs from the reference after the restore (%s)", why.c_str());
+        if (after) T.conversation_end();
         gpu::sync();
         E.reset_stats();
         s.reset_provider_stats();
@@ -3019,8 +3431,13 @@ static int cmd_abbench(const Args& a_in) {
         r.disturbed = r.foreign_other > max_foreign;
         r.gap = es.gap;
         r.bell = es.bell;
+        r.tail = es.tail;
         r.early = es.early_cpu;
+        r.mix0 = es.mix0_hits + es.mix0_miss ? (double)es.mix0_hits / (double)(es.mix0_hits + es.mix0_miss) : 0;
         r.dh = es.dh;
+        r.mtp = es.mtp;
+        r.spec = es.spec;
+        r.arr = arrivals(tl.ms);
         for (int ph = 0; ph < PH_COUNT; ph++) r.ph[ph] = es.sec[ph];
         r.launches = es.launches;
         r.la_on = s.tprov->state().tokens_on - pstate.tokens_on;
@@ -3104,7 +3521,16 @@ static int cmd_abbench(const Args& a_in) {
                                (unsigned long long)r.dh.at_gate, (unsigned long long)r.dh.at_end, (unsigned long long)r.dh.full, (unsigned long long)r.dh.wrong,
                                (unsigned long long)r.dh.slot[0], (unsigned long long)r.dh.slot[1], (unsigned long long)r.dh.slot[2], (unsigned long long)r.dh.slot[3],
                                (unsigned long long)r.dh.restores, (unsigned long long)r.dh.replayed);
+                    if (r.spec.seen) printf(" | mtp: %s | %s", spec_line(r.mtp, r.spec).c_str(), spec_phases(r.spec).c_str());
+                    printf(" | arrivals: %zu groups of %.2f, ms between them p50 %.1f p99 %.1f max %.1f", r.arr.groups, r.arr.per_group, r.arr.p50, r.arr.p99, r.arr.max);
                     if (r.early) printf(" | early_cpu %.2f/step", (double)r.early / n);
+                    if (r.tail.blocks) printf(" | tail: blocks %.2f/step experts %.2f late %.2f (%.2f blocks) too late %llu wait %.1f us", (double)r.tail.blocks / n, (double)r.tail.pairs / n,
+                                              (double)r.tail.late_pairs / n, (double)r.tail.late_blocks / n, (unsigned long long)r.tail.given_up, r.tail.wait_us / n);
+                    {
+                        const gpu::GraphStats g = gpu::graph_stats();        // of the process
+                        if (g.launched) printf(" | graphs %llu built, %llu dropped, launched %llu times, %llu kernels alone", (unsigned long long)g.built, (unsigned long long)g.dropped, (unsigned long long)g.launched, (unsigned long long)g.single);
+                    }
+                    if (r.mix0 > 0) printf(" | block 0 from the table %.1f %%", 100 * r.mix0);
                     if (r.bell.gates) {
                         const EngineStats::BellStats& bs = r.bell;
                         printf(" | bell: gates %.2f/step given_up %llu wait %.1f us/step (<2/<5/<20/<50/<200/<1000/>=1000 us: %llu %llu %llu %llu %llu %llu %llu) "
@@ -3386,6 +3812,20 @@ static int cmd_usage(const Args& a) {
     return 0;
 }
 
+// nc topics --rlogs a.rlog,... --out FILE : a library of routings (src/tier/topics.h)
+static int cmd_topics(const Args& a) {
+    if (!a.has("rlogs") || !a.has("out")) die("nc topics needs --rlogs FILE[,FILE...] and --out FILE");
+    Checkpoint ck = Checkpoint::open(ckpt_dir(a), a.str("params"));
+    if (ck.cfg.n_moe <= 0) die("nc topics: the model has no MoE block");
+    CpuExperts cpu(ck.cfg, 1);
+    TierOptions to;
+    to.ram_bytes = (size_t)ck.cfg.top_k * ((expert_bytes(ck.cfg) + 63) & ~(size_t)63);
+    to.lock_memory = false;
+    to.verbose = !a.has("quiet");
+    Tiers T(ck, nullptr, cpu, to);
+    return topics::make_library(ck.cfg, T.identity(), split(a.str("rlogs"), ','), a.str("out"));
+}
+
 // teacher-forced scoring straight into an NPZ archive (layout: src/model/npzw.h and the usage text of `nc score`):
 // row i (0 <= i < N = len(ids) - 1) holds the logits after ids[i]; its target is ids[i + 1]. The summaries are computed
 // in double from the fp32 row (npzw.h score_row) on a helper thread while the engine computes the next row; the full
@@ -3522,7 +3962,7 @@ struct LiveStats {
     }
     void sample_vram() {
         vram_total = (u64)gpu::mem_total();
-        const u64 f = (u64)gpu::mem_free();
+        const u64 f = (u64)(gpu::vram_phys_on() ? gpu::vram_phys_free() : gpu::mem_free());      // (cuMemGetInfo reads 0 when the slab is past the budget)
         vram_used = vram_total > f ? vram_total - f : 0;
         vram_known = vram_total > 0;
     }
@@ -3806,7 +4246,7 @@ struct EngineGenerator : Generator {
         m.extra.assign(x.begin(), x.end());
         std::string err;
         SessionStats st;
-        if (!::nc::session_save(path, checkpoint_identity(s.ck), m, s.eng->gdp_cores(), s.eng->attn_cores(), &err, {}, &st)) return err;
+        if (!session_save_engine(s, path, m, &st, &err)) return err;
         si.created = (long long)std::time(nullptr);
         si.tokens = (long long)held.size();
         si.bytes = st.file_bytes;
@@ -3864,7 +4304,9 @@ struct EngineGenerator : Generator {
         return "";
     }
     u64 state_bytes(size_t tokens) const {        // the file size of a state of that many tokens (+ room for its sidecar)
-        return session_file_bytes(s.eng->gdp_cores(), s.eng->attn_cores(), (int)tokens, tokens, 4096) + ((u64)1 << 20);
+        std::vector<gpu::AttCore*> att = s.eng->attn_cores();
+        if (MtpDraft* mt = s.eng->mtp()) att.push_back(mt->core());
+        return session_file_bytes(s.eng->gdp_cores(), att, (int)tokens, tokens, 4096) + ((u64)1 << 20);
     }
     // A14: the held state becomes an entry. "saved" | "exists" | "too_short" | "failed"
     const char* cache_state(const SavedConv& conv) {
@@ -4718,6 +5160,7 @@ struct EngineGenerator : Generator {
             rec_ms += tr.ms();
         };
         FinishReason why = FinishReason::Length;
+        const EngineStats::SpecStats sp0 = eng.stats().spec;
         u64 st0[5] = {};                              // usage.engine: the tier counters of the generation loop
         if (s.tiers) LiveStats::counts(s.tiers->stats(), st0);
         Timer t_gen;
@@ -4824,6 +5267,12 @@ struct EngineGenerator : Generator {
         u.engine_json += strf(",\"prompt_cache\":\"%s\",\"prompt_cache_tokens\":%lld", !cache.enabled() ? "off" : pc_tokens ? "hit" : "miss", pc_tokens);
         if (pc_tokens) u.engine_json += strf(",\"prompt_cache_load_ms\":%.0f", pc_ms);
         if (pc_saved) u.engine_json += strf(",\"prompt_state\":\"%s\"", pc_saved);
+        if (g_mtp.on) {                                // --mtp-spec: steps with two tokens, and how many of them gave both
+            const EngineStats::SpecStats& x = eng.stats().spec;
+            const u64 kept = x.n_kept() - sp0.n_kept(), drop = x.n_dropped() - sp0.n_dropped();
+            u.engine_json += strf(",\"mtp\":{\"guesses\":%llu,\"right\":%llu,\"steps_two\":%llu,\"kept\":%llu,\"tokens_in_pauses\":%llu}", (unsigned long long)(x.seen - sp0.seen),
+                                  (unsigned long long)(x.right - sp0.right), (unsigned long long)(kept + drop), (unsigned long long)kept, (unsigned long long)(x.paused - sp0.paused));
+        }
         if (!r.session.empty()) { u.engine_json += ",\"session\":"; json_quote(u.engine_json, r.session); u.engine_json += strf(",\"session_load_ms\":%.0f", session_ms); }
         if (!ing_note.empty()) { u.engine_json += ",\"ingest_note\":"; json_quote(u.engine_json, ing_note); }
         if (s.tiers && st1[0] >= st0[0] && st1[1] >= st0[1] && st1[2] >= st0[2] && st1[3] >= st0[3] && st1[4] >= st0[4]) {
@@ -4943,10 +5392,12 @@ static void watch_device() {
 
 static int cmd_serve(const Args& a) {
     fprintf(stderr, "nc %s (commit %s) serve\n", build_version().c_str(), build_commit().c_str());
-    // bind address: loopback unless a non-loopback --host is asked for explicitly together with --allow-remote
+    // open to other computers? (src/server/remote.h): refused here, before anything listens, without a good key
     const std::string host = a.str("host", "127.0.0.1");
-    if (!http::is_loopback_address(host) && !a.has("allow-remote"))
-        die("serve: --host %s is not a loopback address: add --allow-remote to accept connections from the network (and set --api-key)", host.c_str());
+    const char* env_key = getenv("NC_API_KEY");
+    const std::string api_key = !a.str("api-key").empty() ? a.str("api-key") : env_key ? env_key : "";
+    remote::Options door;
+    if (const std::string e = remote::configure(a.kv, host, api_key, door); !e.empty()) die("serve: %s", e.c_str());
     // the other serve options are checked before the model is loaded too (a bad --port was reported after
     // 10 s of loading; --max-tokens 0 or less silently became 1 token per request, the API's lower clamp)
     const int port = a.integer("port", 8080), queue = a.integer("queue", 4), default_max = a.integer("max-tokens", 2048);
@@ -5033,9 +5484,8 @@ static int cmd_serve(const Args& a) {
         if (wd.empty()) wd = data + "\\workspace";
         if (!http::iequals(wd, "off") && !http::iequals(wd, "none")) o.workspace_dir = wd;
     }
-    o.api_key = a.str("api-key", "");
-    if (o.api_key.empty())
-        if (const char* k = getenv("NC_API_KEY")) o.api_key = k;
+    o.api_key = api_key;
+    o.door = door;
     // --allow-host NAME[,NAME]: more names in the Host header (a name of this PC on the network, a reverse proxy)
     for (std::string l = a.str("allow-host"), n; !l.empty();) {
         const size_t c = std::min(l.find_first_of(",;"), l.size());
@@ -5048,8 +5498,7 @@ static int cmd_serve(const Args& a) {
     }
     o.max_queue = queue;
     o.log = [](const std::string& l) { fprintf(stderr, "%s\n", l.c_str()); };
-    if (!http::is_loopback_address(o.http.bind) && o.api_key.empty())
-        fprintf(stderr, "warning: %s is reachable from the network and no --api-key is set\n", o.http.bind.c_str());
+    if (const std::string n = remote::notice(a.kv, door); !n.empty()) fprintf(stderr, "warning: %s\n", n.c_str());
     // the model's tools (src/tools/register.h): settings and logs in --data-dir, the sandbox clean-up, the MCP servers
     for (const char* k : {"tools", "mcp"})
         if (a.has(k) && a.str(k) != "on" && a.str(k) != "off") die("serve: --%s must be on or off", k);
@@ -5069,7 +5518,7 @@ static int cmd_serve(const Args& a) {
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
     // the token of this start, for scripts of this account (guard.h); deleted at every exit
     atexit(guard::remove_token_file);
-    if (std::string e = guard::write_token_file(data_dir, strf("http://%s:%d", host.find(':') != std::string::npos ? ("[" + host + "]").c_str() : host.c_str(), srv.port()),
+    if (std::string e = guard::write_token_file(data_dir, strf("http://%s:%d", host == "0.0.0.0" ? "127.0.0.1" : host == "::" ? "[::1]" : host.find(':') != std::string::npos ? ("[" + host + "]").c_str() : host.c_str(), srv.port()),
                                                 srv.port(), srv.token()); !e.empty())
         fprintf(stderr, "warning: no token file for scripts: %s\n", e.c_str());
     if (!o.page_html.empty() && o.page_html.find("__NC_NONCE__") == std::string::npos)
@@ -5184,7 +5633,7 @@ int main() {
     if (a.cmd == "version" || a.has("version")) { printf("%s\n", version_line().c_str()); return 0; }     // loads nothing
     if (a.cmd.empty() || a.cmd == "help" || a.has("help")) { fputs(USAGE, stdout); return a.cmd.empty() && !a.has("help") ? 2 : 0; }
     {   // "nc <name>" commands of the other parts (hooks.h): they need no model
-        static const std::set<std::string> builtin = {"run", "bench", "abbench", "check", "tokens", "usage", "logits", "score", "serve"};
+        static const std::set<std::string> builtin = {"run", "bench", "abbench", "check", "tokens", "usage", "topics", "logits", "score", "serve"};
         auto it = hooks::commands().find(a.cmd);
         if (!builtin.count(a.cmd) && it != hooks::commands().end() && it->second) {
             std::map<std::string, std::string> kv = a.kv;
@@ -5199,6 +5648,7 @@ int main() {
     if (a.cmd == "check") return cmd_check(a);
     if (a.cmd == "tokens") return cmd_tokens(a);
     if (a.cmd == "usage") return cmd_usage(a);
+    if (a.cmd == "topics") return cmd_topics(a);
     if (a.cmd == "logits") return cmd_logits(a);
     if (a.cmd == "score") return cmd_score(a);
     if (a.cmd == "serve") return cmd_serve(a);

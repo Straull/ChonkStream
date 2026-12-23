@@ -211,12 +211,45 @@ function Get-DriveFree([string]$Path) {
     } catch { return -1.0 }
 }
 
+# The log: logs\install.log. Steps, file names, sizes, attempts and errors; folders, the account and PC names and the
+# token are replaced (tools\bugreport.ps1 copies its lines). It never stops the installation.
+$InstallLog = Join-Path $Root 'logs\install.log'
+function Write-Log([string]$Text) {
+    if ($DryRun) { return }
+    try {
+        if ($HfToken) { $Text = $Text.Replace($HfToken, '<token>') }
+        $dirs = @(@($ModelDir, '<model>'), @($ExpertFile, '<expert file>'), @($ExpertFile2, '<expert file 2>'), @($ToolchainDir, '<toolchain>'), @($Root, '<root>'), @($env:USERPROFILE, '<home>'))
+        foreach ($d in ($dirs | Where-Object { $_[0] -and $_[0].TrimEnd('\').Length -gt 3 } | Sort-Object { $_[0].Length } -Descending)) {
+            $Text = [regex]::Replace($Text, [regex]::Escape($d[0].TrimEnd('\')).Replace('\\', '[\\/]+'), $d[1], 'IgnoreCase')
+        }
+        foreach ($n in @($env:USERNAME, $env:COMPUTERNAME)) { if ($n -and $n.Length -ge 3) { $Text = [regex]::Replace($Text, '(?<![A-Za-z0-9])' + [regex]::Escape($n) + '(?![A-Za-z0-9])', '<name>', 'IgnoreCase') } }
+        New-Item -ItemType Directory -Force (Split-Path $InstallLog) | Out-Null
+        if ((Test-Path -LiteralPath $InstallLog) -and (Get-Item -LiteralPath $InstallLog).Length -gt 1MB) { Move-Item -LiteralPath $InstallLog -Destination ($InstallLog -replace '\.log$', '.prev.log') -Force }
+        [IO.File]::AppendAllText($InstallLog, ('install: {0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), ($Text -replace '\s*\r?\n\s*', ' ')) + "`r`n", (New-Object Text.UTF8Encoding $false))
+    } catch { }
+}
+
+# Keeps Windows from going to sleep while the installer works (the screen may switch off). A request of this thread only,
+# not a setting: Set-KeepAwake $false, or the end of the window, takes it back.
+function Set-KeepAwake([bool]$On) {
+    try {
+        if (-not ('NcInstall.Power' -as [type])) {
+            Add-Type -Namespace NcInstall -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);' -ErrorAction Stop
+        }
+        [void][NcInstall.Power]::SetThreadExecutionState([uint32]$(if ($On) { 2147483649 } else { 2147483648 }))      # ES_CONTINUOUS, with ES_SYSTEM_REQUIRED
+    } catch { }
+}
+
 function Invoke-ResumableDownload([string]$Url, [string]$PartPath, [long]$ExpectedBytes, [string]$BearerHost = '', [string]$BearerToken = '') {
-    $maxTries = 6
+    # A cut is not a failure: an attempt that brought new bytes starts the count again. It gives up after $maxTries attempts
+    # in a row without any (about half an hour: the pauses grow to 60 s), or at an answer that will not change.
+    $maxTries = 30
+    $best = if (Test-Path -LiteralPath $PartPath) { (Get-Item -LiteralPath $PartPath).Length } else { [long]0 }
     for ($try = 1; $try -le $maxTries; $try++) {
         $have = if (Test-Path -LiteralPath $PartPath) { (Get-Item -LiteralPath $PartPath).Length } else { [long]0 }
         if ($have -eq $ExpectedBytes) { return }
         if ($have -gt $ExpectedBytes) { Remove-Item -LiteralPath $PartPath -Force; $have = [long]0 }
+        $why = 'the connection ended early'
         try {
             $req = [Net.HttpWebRequest]::Create($Url)
             $req.Method = 'GET'
@@ -255,23 +288,27 @@ function Invoke-ResumableDownload([string]$Url, [string]$PartPath, [long]$Expect
             } finally { $resp.Close() }
             if ((Get-Item -LiteralPath $PartPath).Length -eq $ExpectedBytes) { return }
         } catch [Net.WebException] {
+            $why = $_.Exception.Message
             Write-Host ''
             $r = $_.Exception.Response
             if ($r -and [int]$r.StatusCode -eq 416 -and (Test-Path -LiteralPath $PartPath) -and (Get-Item -LiteralPath $PartPath).Length -eq $ExpectedBytes) { return }
             if ($r -and ([int]$r.StatusCode -eq 401 -or [int]$r.StatusCode -eq 403)) {
                 throw "HTTP $([int]$r.StatusCode) accessing $Url. If the repository requires authentication, pass -HfToken or set `$env:HF_TOKEN."
             }
-            if ($try -eq $maxTries) { throw }
-            Write-Host ("    interrupted (attempt {0}/{1}): {2}; resuming in {3} s..." -f $try, $maxTries, $_.Exception.Message, (2 * $try)) -ForegroundColor Yellow
-            Start-Sleep -Seconds (2 * $try)
+            if ($r -and [int]$r.StatusCode -ge 400 -and [int]$r.StatusCode -lt 500 -and @(408, 416, 429) -notcontains [int]$r.StatusCode) { throw }
         } catch {
             Write-Host ''
-            if ($try -eq $maxTries) { throw }
-            Write-Host ("    interrupted (attempt {0}/{1}): {2}; resuming in {3} s..." -f $try, $maxTries, $_.Exception.Message, (2 * $try)) -ForegroundColor Yellow
-            Start-Sleep -Seconds (2 * $try)
+            $why = $_.Exception.Message
         }
+        $now = if (Test-Path -LiteralPath $PartPath) { (Get-Item -LiteralPath $PartPath).Length } else { [long]0 }
+        if ($now -gt $best) { $best = $now; $try = 1 }
+        if ($try -eq $maxTries) { break }
+        $pause = [int][math]::Min(60, 5 * [math]::Pow(2, $try - 1))
+        Write-Host ("    interrupted at {0} (attempt {1}/{2} without progress): {3}; resuming in {4} s..." -f (Format-Size $now), $try, $maxTries, $why, $pause) -ForegroundColor Yellow
+        Write-Log ("download of {0} interrupted at {1} of {2} bytes (attempt {3}/{4} without progress): {5}" -f (Split-Path -Leaf $PartPath), $now, $ExpectedBytes, $try, $maxTries, $why)
+        Start-Sleep -Seconds $pause
     }
-    throw "download of $Url did not reach expected size ($ExpectedBytes bytes)"
+    throw "download of $Url stopped: $maxTries attempts in a row brought nothing (last: $why). Run install.ps1 again: it goes on where it stopped."
 }
 
 # ---------------------------------------------------------------------------------------------- resolve folders
@@ -369,7 +406,7 @@ Write-Host ('  Expert file 2: {0}{1}' -f $ExpertFile2, $(if ($SkipExpertFile2) {
 if ($needBuildNc -or $needBuildXf -or $needBuildXf2) {
     Write-Host ('  Toolchain    : {0}' -f $ToolchainDir)
 } else {
-    Write-Host '  Engine       : prebuilt dist\nc.exe found (no compiler needed)' -ForegroundColor Green
+    Write-Host ('  Engine       : {0} found (no compiler needed)' -f $(if ($haveNc) { 'prebuilt dist\nc.exe' } else { 'build\nc.exe' })) -ForegroundColor Green
 }
 Write-Host ''
 
@@ -419,7 +456,7 @@ if ($haveNc -and -not $needBuildXf -and -not $needBuildXf2) {
 }
 Write-Host ''
 
-Write-Host '  4. Expert file (data\experts.ncx, optional, ~5 min, 49.6 GB; needs ~110 GB free while building)'
+Write-Host '  4. Expert file (data\experts.ncx, optional, ~8.5 min, 49.6 GB; needs ~110 GB free while building)'
 if ($SkipExpertFile) {
     Write-Host '     - Skipped (-SkipExpertFile).' -ForegroundColor DarkGray
 } elseif ($expDone) {
@@ -510,6 +547,9 @@ if ($DryRun) {
     Write-Host 'Dry run complete. Nothing was downloaded or modified.' -ForegroundColor Green
     exit 0
 }
+# From here to the settings of step 6: errors go to the log, and the finally block lets the PC sleep again.
+Write-Log ('started: Windows build {0}, PowerShell {1}; to download {2}; free on the model drive {3}; engine {4}' -f [Environment]::OSVersion.Version.Build, $PSVersionTable.PSVersion, (Format-Size $totalDownloadBytes), (Format-Size $mdFree), $(if ($needBuildNc) { 'to build' } else { 'present' }))
+try {
 if ($modelDownloadBytes -gt 0 -and $mdFree -ge 0 -and $mdFree -lt ($modelDownloadBytes + 1e9)) {
     throw ("Not enough free space on {0} for the remaining model files: {1} free, {2} needed (plus 1 GB margin). Free some space or choose another -ModelDir." -f $mdRoot, (Format-Size $mdFree), (Format-Size $modelDownloadBytes))
 }
@@ -519,7 +559,8 @@ $docScript = Join-Path $Root 'doctor.ps1'
 if (Test-Path -LiteralPath $docScript -PathType Leaf) {
     Write-Host ''
     Write-Host 'Checking hardware (GPU, CPU, RAM)...' -ForegroundColor Cyan
-    & $docScript -ModelDir $ModelDir -ToolchainDir $ToolchainDir -ExpertFile $ExpertFile -ExpertFile2 $ExpertFile2
+    & $docScript -ModelDir $ModelDir -ToolchainDir $ToolchainDir -ExpertFile $ExpertFile -ExpertFile2 $ExpertFile2 -Installing
+    Write-Log "hardware check: doctor.ps1 exit code $LASTEXITCODE"
     if ($LASTEXITCODE -eq 2) {
         throw 'This PC does not meet the hardware requirements shown above (doctor.ps1 exited with code 2).'
     }
@@ -535,13 +576,18 @@ if (-not $Yes) {
     $ans = Read-Host 'Proceed with this installation plan? [y/N]'
     if ($ans -notmatch '^(y|yes)$') {
         Write-Host 'Installation cancelled.' -ForegroundColor Yellow
+        Write-Log 'cancelled at the question'
         exit 0
     }
 }
+Set-KeepAwake $true
+Write-Host ''
+Write-Host 'The PC stays awake until the installer ends (the screen may switch off). Log: logs\install.log' -ForegroundColor DarkGray
 
 # ---------------------------------------------------------------------------------------------- step 1: model files
 Write-Host ''
 Write-Host '=== Step 1: Model files ===' -ForegroundColor Cyan
+Write-Log 'step 1: model files'
 New-Item -ItemType Directory -Force $ModelDir | Out-Null
 foreach ($mp in $modelPlan) {
     $mf = $mp.File
@@ -570,6 +616,7 @@ foreach ($mp in $modelPlan) {
     }
     $url = "$HfBase/$($mf.Name)"
     Write-Host ("  downloading {0} ({1}) ..." -f $mf.Name, (Format-Size $mf.Size))
+    Write-Log ('downloading {0} [{1}]' -f $mf.Name, $mp.Status)
     Invoke-ResumableDownload -Url $url -PartPath $part -ExpectedBytes $mf.Size -BearerHost 'huggingface.co' -BearerToken $HfToken
     Write-Host ("  verifying SHA-256 of {0} ..." -f $mf.Name) -NoNewline
     $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $part).Hash.ToLowerInvariant()
@@ -581,11 +628,13 @@ foreach ($mp in $modelPlan) {
     $verified[$dst] = @{ sha256 = $h; size = $mf.Size; mtime = (Get-Item -LiteralPath $dst).LastWriteTimeUtc.ToString('o') }
     Save-State $verified
     Write-Host ' OK' -ForegroundColor Green
+    Write-Log ('{0} complete, SHA-256 verified' -f $mf.Name)
 }
 
 # ---------------------------------------------------------------------------------------------- step 2: NVRTC DLLs
 Write-Host ''
 Write-Host '=== Step 2: NVIDIA NVRTC DLLs ===' -ForegroundColor Cyan
+Write-Log 'step 2: NVRTC'
 New-Item -ItemType Directory -Force $DistDir | Out-Null
 if ($haveNvrtc) {
     Write-Host ("  [OK] NVRTC DLLs already in {0}" -f $DistDir) -ForegroundColor Green
@@ -602,6 +651,7 @@ if ($haveNvrtc) {
 # ---------------------------------------------------------------------------------------------- step 3: engine binary
 Write-Host ''
 Write-Host '=== Step 3: ChonkStream engine ===' -ForegroundColor Cyan
+Write-Log 'step 3: engine'
 if (-not $needBuildNc -and -not $needBuildXf -and -not $needBuildXf2) {
     if (-not $haveNc) {
         Copy-Item -LiteralPath $buildNc -Destination $distNc -Force
@@ -658,6 +708,7 @@ if (-not $needBuildNc -and -not $needBuildXf -and -not $needBuildXf2) {
 # ---------------------------------------------------------------------------------------------- step 4: expert file
 Write-Host ''
 Write-Host '=== Step 4: Expert file (optional) ===' -ForegroundColor Cyan
+Write-Log 'step 4: expert file'
 $expUsed = ''
 if ($SkipExpertFile) {
     Write-Host '  skipped (-SkipExpertFile).' -ForegroundColor DarkGray
@@ -680,7 +731,7 @@ if ($SkipExpertFile) {
         Write-Host '  running xf_expfile selftest ...'
         & $xfExe selftest
         if ($LASTEXITCODE -ne 0) { throw "xf_expfile selftest failed (exit $LASTEXITCODE)" }
-        Write-Host ("  building {0} (49.6 GB, resumable; ~5 min on NVMe) ..." -f $ExpertFile)
+        Write-Host ("  building {0} (49.6 GB, resumable; ~8.5 min on NVMe with the check) ..." -f $ExpertFile)
         & $xfExe build --out $ExpertFile
         if ($LASTEXITCODE -ne 0) {
             throw "xf_expfile build exited with code $LASTEXITCODE (run install.ps1 again to resume)"
@@ -696,6 +747,7 @@ if ($SkipExpertFile) {
 # ---------------------------------------------------------------------------------------------- step 5: second expert file
 Write-Host ''
 Write-Host '=== Step 5: Second expert file (optional) ===' -ForegroundColor Cyan
+Write-Log ('step 5: second expert file (first one: {0})' -f $(if ($expUsed) { 'in use' } else { 'not used' }))
 $exp2Used = ''
 $exp2State = Get-ExpertFile2State $ExpertFile2
 # Check the processor again now that the engine binary of step 3 exists (its own CPU check is the authority).
@@ -769,6 +821,16 @@ $settingsObj = [ordered]@{
     ToolchainDir = $(if (Test-Path -LiteralPath $clangExe -PathType Leaf) { (Resolve-Path -LiteralPath $ToolchainDir).Path } else { '' })
 }
 ($settingsObj | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
+Write-Log ('complete (second expert file: {0})' -f $(if ($exp2Used) { 'in use' } else { 'not used' }))
+} catch {
+    Write-Log "failed: $($_.Exception.Message)"
+    Write-Host ''
+    Write-Host 'The installation stopped (the reason is below). Run install.ps1 again to go on where it stopped; what is complete is kept.' -ForegroundColor Yellow
+    Write-Host 'The log is logs\install.log. For a problem report: powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1' -ForegroundColor Yellow
+    throw
+} finally {
+    Set-KeepAwake $false
+}
 
 Write-Host ''
 Write-Host 'Installation complete.' -ForegroundColor Green

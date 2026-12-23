@@ -68,6 +68,9 @@ struct ExpertProvider {
     //     GPU). Schedule D: y is host-mapped memory read in place by a kernel queued after finish_y returns: every row
     //     must be written before returning and the pointer must not be kept.
     virtual bool ranked() const { return false; }
+    // true: begin_ranked() (and begin_pair()) makes no GPU call that waits (a synchronous copy into a slot, for one). Needed by EngineOptions::expert_tail:
+    // while begin_ranked() runs, a gate on the GPU waits for its result, and work submitted later does not pass that gate.
+    virtual bool begin_no_wait() const { return false; }
     virtual void begin_ranked(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) {
         (void)moe_ord; (void)ids; (void)k; (void)gpu_slots; (void)gpu_ranks;
         die("ExpertProvider::begin_ranked: this provider does not implement the rank-order interface");
@@ -91,6 +94,20 @@ struct ExpertProvider {
     }
     virtual void start_rows(const f32* const* r, int B, f32* y) { (void)r; (void)B; (void)y; }
     virtual void finish_rows(const f32* const* r, int B, f32* y) { (void)r; (void)B; (void)y; die("ExpertProvider::finish_rows: not implemented"); }
+    // ---- TWO TOKENS PER STEP, the second on trial (Engine::step_pair). max_rows() >= 2: begin_pair / start_pair / finish_pair take the place of
+    // begin_ranked / start_y / finish_y in such a step: ids[2 * k] (row 0, then row 1), gpu_ranks and the rows of y are
+    // positions 0 .. 2k - 1. end_token() once per step; then pair_done(keep) says whether row 1 counts as a token (keep) or
+    // never happened as far as the statistics go.
+    virtual void begin_pair(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks) {
+        (void)moe_ord; (void)ids; (void)k; (void)gpu_slots; (void)gpu_ranks;
+        die("ExpertProvider::begin_pair: this provider takes one row per step");
+    }
+    virtual void start_pair(const f32* r0, const f32* r1, f32* y) { (void)r0; (void)r1; (void)y; }
+    virtual void finish_pair(const f32* r0, const f32* r1, f32* y) { (void)r0; (void)r1; (void)y; die("ExpertProvider::finish_pair: not implemented"); }
+    virtual void pair_done(bool keep) { (void)keep; }
+    // SSD loads (misses and speculative reads waited for) up to the last end_token(), all or those only the second row of a
+    // two-row step needed; 0 when the provider does not count them
+    virtual u64 loads(bool second_row) const { (void)second_row; return 0; }
     // demand reads the open step waits for (blocks with a "miss"); 0 when the provider does not know or has none
     virtual int pending_misses() const { return 0; }
     // Recording only (Engine::set_record): bit i of *mask = position i of the open begin_ranked() step waits for a read from
@@ -121,6 +138,15 @@ struct ExpertProvider {
     virtual int ingest_slot(int moe_ord, int e) const { (void)moe_ord; (void)e; return -1; }
     virtual bool ingest_host(int moe_ord, int e) const { (void)moe_ord; (void)e; return false; }
     virtual void ingest_host_fill(int moe_ord, int e, u8* dst) const { (void)moe_ord; (void)e; (void)dst; die("ExpertProvider::ingest_host_fill: not implemented"); }
+    //   ingest_retain_wanted(moe_ord, e) / ingest_retain(moe_ord, e, record): the provider would like to keep this expert,
+    //     which it dropped when the slab was shrunk, if the pass reads it from the SSD / its canonical record (valid during
+    //     the call). Worker threads, several at a time. ingest_consumed(moe_ord): on the pass's thread, in the last segment:
+    //     no query about this ordinal follows (its RAM residents may be overwritten by kept experts).
+    virtual bool ingest_retain_wanted(int moe_ord, int e) const { (void)moe_ord; (void)e; return false; }
+    virtual void ingest_retain(int moe_ord, int e, const u8* record) { (void)moe_ord; (void)e; (void)record; }
+    virtual void ingest_consumed(int moe_ord) { (void)moe_ord; }
+    //   ingest_heat(moe_ord, e): how much the expert was used so far (for reads ahead of the routing; 0 = unknown).
+    virtual float ingest_heat(int moe_ord, int e) const { (void)moe_ord; (void)e; return 0; }
     virtual int ingest_recent_tokens() const { return 0; }
     //   ingest_borrow_ram(bytes): between ingest_begin and ingest_end: a contiguous range of the provider's page-locked RAM
     //     (its experts leave it for the SSD), nullptr = not possible. ingest_return_ram(): gives it back (before

@@ -1,5 +1,6 @@
 // linear.cpp — see linear.h. The mat-vec is kernel "C" (the third design measured for it; rationale below).
 #include "linear.h"
+#include "mix11.h"
 #include <algorithm>
 #include <map>
 #include <thread>
@@ -850,7 +851,7 @@ const KFn& mvp_fn(int B, int ru, bool act, bool xpre = false) {
 const char* kind_name(MatKind k);
 
 // ---- packed-12 registry: everything about a packed matrix that does not fit in Mat, keyed by its row-data pointer
-struct P12Info { int rows, cols; size_t rb; dptr w, tab, ent; size_t n_exc, wbytes, tbytes; };
+using P12Info = PackInfo;                    // mix11.h (pw > 0: the 11-bit form of a mixer matrix)
 std::map<dptr, P12Info> g_p12;
 // initial value: environment variable NC_PACK12=1 (lets the unchanged engine binary be validated with packing on)
 bool g_pack12 = [] { const char* e = getenv("NC_PACK12"); return e && !strcmp(e, "1"); }();
@@ -1208,6 +1209,11 @@ void mv_impl(const Mat& W, dptr x, dptr y, int B, MvGeom g, bool act, f32 clamp,
     int nbt = W.cols / 32, rows = W.rows, ru = g.RU;
     if (g.R % ru) ru = 1;
     const P12Info* pk = p12_find(W, who);
+    if (pk && pk->pw) {   // the 11-bit form: its own kernel, same values
+        if (act) die("%s: the fused activation does not read the 11-bit form of a packed matrix", who);
+        mix11_mv(*pk, rows, x, y, B);
+        return;
+    }
     if (pk) {   // packed-12: same segment / geometry logic, other kernel and arguments
         const int variant = act ? 0 : linear_tune.p12_variant;     // benchmark-only alternatives (linear.h)
         if (variant < 0 || variant > 3) die("%s: linear_tune.p12_variant = %d", who, variant);
@@ -1371,7 +1377,9 @@ MvGeom mv_geom_p12(int rows, int cols, int B) {
     return geom_impl([](MatKind, int b) { return &mvp_fn(b, 2, false); }, MatKind::BF16, kP12R1, rows, cols, B, "mv_geom_p12");
 }
 static MvGeom auto_geom(const Mat& W, int B, const char* who) {
-    return p12_find(W, who) ? mv_geom_p12(W.rows, W.cols, B) : mv_geom(W.kind, W.rows, W.cols, B);
+    const P12Info* pk = p12_find(W, who);
+    if (pk && pk->pw) return {4, 1};             // mix11.cpp has its own geometry
+    return pk ? mv_geom_p12(W.rows, W.cols, B) : mv_geom(W.kind, W.rows, W.cols, B);
 }
 
 void mv_g(const Mat& W, dptr x, dptr y, int B, MvGeom g) { mv_impl(W, x, y, B, g, false, 0.0f, "mv_g"); }
@@ -1421,6 +1429,10 @@ size_t p12_row_bytes(int cols) {
     if (cols < 32 || cols % 32 || cols > kMaxCols) die("p12_row_bytes: cols = %d (multiple of 32 in 32..%d)", cols, kMaxCols);
     return ((size_t)cols + (size_t)cols / 2 + (size_t)cols / 32 + 15) & ~(size_t)15;
 }
+const PackInfo* pack_find(const Mat& W, const char* who) { return p12_find(W, who); }
+void pack_set(const PackInfo& i) { g_p12[i.w] = i; }
+void pack_drop(dptr w) { g_p12.erase(w); }
+int  kernel_attr(Fn f, int attr) { return func_attr(f, attr); }
 bool mat_is_p12(const Mat& W) { return p12_find(W, "mat_is_p12") != nullptr; }
 void run_ahead_mat(const Mat& W, size_t max_bytes) {
     if (!W.w) return;

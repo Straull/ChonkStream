@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -47,6 +48,10 @@ struct Request {
     std::wstring stdin_file;                                 // when set, stdin_data becomes this file of the scratch folder instead
     bool keep_scratch = false;
     bool log_args = false;
+    bool scratch_ready = false;                              // <scratch_base>\<call_id> exists already, filled by the caller
+    std::wstring cwd;                                        // a folder of the scratch folder: current directory of the command
+    unsigned disk_mb = 0;                                    // the call ends when it has written more than this (0 = no limit)
+    std::function<bool()> stop;                              // asked several times per second; true: the call is ended
 };
 
 struct Result {
@@ -59,7 +64,8 @@ struct Result {
     std::string network;                                     // what the network isolation is for this call
     std::string out, err;
     bool out_truncated = false, err_truncated = false;
-    std::vector<std::string> limits_hit;                     // wall_time cpu_time memory processes output leftover_processes_killed
+    bool stopped = false;                                    // ended by Request::stop
+    std::vector<std::string> limits_hit;                     // wall_time cpu_time memory processes output disk leftover_processes_killed
     std::wstring scratch;                                    // kept scratch folder (keep_scratch)
     uint64_t duration_ms = 0;
     std::string json;                                        // the broker's whole answer
@@ -209,7 +215,7 @@ inline std::wstring broker_next_to_module() {
 
 // runs the broker with a command line; returns its stdout ("" + err on failure)
 inline bool run_broker(const std::wstring& broker, const std::wstring& args, const std::string* stdin_data, DWORD timeout_ms,
-                       std::string& out, std::string& err) {
+                       std::string& out, std::string& err, const std::function<bool()>* stop = nullptr) {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE out_r, out_w, in_r, in_w;
     if (!CreatePipe(&out_r, &out_w, &sa, 0)) { err = "pipe"; return false; }
@@ -256,8 +262,12 @@ inline bool run_broker(const std::wstring& broker, const std::wstring& args, con
         char buf[65536]; DWORD n = 0;
         while (ReadFile(out_r, buf, sizeof buf, &n, nullptr) && n) out.append(buf, n);
     });
-    bool done = WaitForSingleObject(pi.hProcess, timeout_ms) == WAIT_OBJECT_0;
-    if (!done) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); err = "broker_timeout"; }
+    bool done = false, stopped = false;
+    for (const ULONGLONG until = GetTickCount64() + timeout_ms; !done && !stopped && GetTickCount64() < until;) {
+        done = WaitForSingleObject(pi.hProcess, stop ? 100 : timeout_ms) == WAIT_OBJECT_0;
+        stopped = !done && stop && (*stop)();
+    }
+    if (!done) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); err = stopped ? "stopped" : "broker_timeout"; }
     tout.join();
     CloseHandle(out_r);
     CancelSynchronousIo(tin.native_handle());
@@ -289,16 +299,20 @@ inline Result run(const Request& q) {
     else if (q.send_stdin) a += L" --stdin";
     if (q.keep_scratch) a += L" --keep-scratch";
     if (q.log_args) a += L" --log-args";
+    if (q.scratch_ready) a += L" --scratch-ready";
+    if (!q.cwd.empty()) a += L" --cwd " + quote(q.cwd);
+    if (q.disk_mb) a += L" --disk-mb " + std::to_wstring(q.disk_mb);
     a += L" -- " + quote(q.program);
     for (auto& x : q.args) a += L" " + quote(x);
     std::wstring broker = q.broker.empty() ? detail::broker_next_to_module() : q.broker;
     std::string out, err;
-    detail::run_broker(broker, a, q.send_stdin || !q.stdin_file.empty() ? &q.stdin_data : nullptr, (q.wall_s + 60) * 1000, out, err);
+    detail::run_broker(broker, a, q.send_stdin || !q.stdin_file.empty() ? &q.stdin_data : nullptr, (q.wall_s + 60) * 1000, out, err, q.stop ? &q.stop : nullptr);
     r.json = out;
     detail::Parser p(out);
     detail::J v = p.value();
     if (p.bad || v.t != detail::J::Obj) {
         r.refused = err.empty() ? "broker_answer_unreadable" : err;
+        r.stopped = err == "stopped";
         return r;
     }
     r.ran = v.boolean("ok");

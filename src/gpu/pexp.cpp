@@ -7,6 +7,7 @@
 //      into one pinned metadata buffer, copied asynchronously to the device (ring of 4 buffers guarded by events).
 //   2. per chunk, phase 1, one launch per tile height: H[row] = act(R[tok(row)] . W1^T)   grid = (hidden / 128, tiles)
 //      then phase 2, same kernels:                    Y[row] = H[row] . W2^T             grid = (latent / 128, tiles)
+//      (or px_s2 for the slots whose W2 was turned to columns: it skips the zero activations; tiles of its own)
 //   3. once per wave, ordered reduction:  Z[t] = Z[t] + w * Y[row] for the rows of t in rank order
 //   (per-pair output slots + one ordered reduction per token, no atomics, activations bounded by the rows in flight.)
 //
@@ -199,6 +200,185 @@ KDEF(64)
 KDEF(32)
 KDEF(16)
 
+// ---- phase 2 on a record whose W2 is stored by columns (px_flip), reading only the hidden units that are not zero.
+// About one activation in eight is not zero (actf is +0 for every unit that is not positive). A block computes 64 rows x 256
+// outputs with 8 warps; a warp owns 4 groups of 2 rows, 16 rows apart, a lane 8 outputs of each. Rows a tile does not have cost
+// almost nothing (measured: a tile of 16 rows takes 4 us, one of 64 rows 7.6 us), so there is one tile height only. Per step of 32 units the weights are
+// decoded into shared memory as BF16 pairs (exact: at most 2 significant bits), one step ahead of the products; every group
+// has a mask of the units at least one of its 2 rows needs, and walks its set bits in ascending order.
+// Same bits as gemm<., 2>: a chain starts at +0, and the steps left out add (+0) x (finite weight), which changes no value.
+// The one possible difference is a chain that ends on an underflow to -0 (kept here, turned into +0 there by the next zero
+// unit); px_comb multiplies by the weight and adds to a sum that starts at +0, where both give the same Z.
+// Scale bytes that can decode to an infinite weight (0 x inf is a NaN) switch the masks off for the rest of the block.
+__device__ __forceinline__ u32 bfpair(float lo, float hi) { return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xFFFF0000u); }
+__device__ __forceinline__ void sgemm(const Tile* __restrict__ tiles, const float* __restrict__ H, float* __restrict__ Y, const int hoff) {
+    constexpr int RG = 4, KPW = 4;                       // groups of 2 rows per warp; units of a step a warp decodes
+    __shared__ __align__(16) u32 Bs[2][32][128];
+    __shared__ __align__(16) float As[8 * RG][32][2];
+    __shared__ int sFull;
+    const Tile tl = tiles[blockIdx.y];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, n0 = blockIdx.x * 256 + lane * 8, row = warp * 2;      // group g: rows row + 16 g, + 1
+    const bool bok = n0 < LATENT;
+    const unsigned char* bc = (const unsigned char*)tl.rec + (u64)W2_OFF + (bok ? n0 / 2 : 0);       // codes  [HIDDEN][LATENT / 2]
+    const unsigned char* bs = (const unsigned char*)tl.rec + (u64)W2S_OFF + (bok ? n0 : 0);          // scales [HIDDEN / 32][LATENT]
+    const float* ap = H + (size_t)(tl.row0 - hoff + (row < tl.nrows ? row : 0)) * HIDDEN + lane;
+    if (tid == 0) sFull = 0;
+    u32 rb[KPW]; uint2 rs; float ra[RG][2], av[RG][2]; u32 mask[RG];
+    auto gload = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < KPW; ++i) rb[i] = *(const u32*)(bc + (size_t)(k0 + warp * KPW + i) * (LATENT / 2));
+        rs = *(const uint2*)(bs + (size_t)(k0 / 32) * LATENT);
+#pragma unroll
+        for (int g = 0; g < RG; ++g)
+#pragma unroll
+            for (int r = 0; r < 2; ++r) ra[g][r] = row + 16 * g + r < tl.nrows ? ap[(size_t)(16 * g + r) * HIDDEN + k0] : 0.0f;
+    };
+    auto stage = [&](int b) {                            // decodes the step loaded last into buffer b
+        float fa[8], fb[8]; bool big = false;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const u32 s = bok ? ((j < 4 ? rs.x : rs.y) >> (8 * (j & 3))) & 255u : 127u;
+            fa[j] = __uint_as_float((s + 126u) << 23); fb[j] = 1.0f;
+#if BUG == 2
+            fa[j] = __uint_as_float(min(s + 127u, 254u) << 23);
+#else
+            if (s > 128u) { big = true; fa[j] = __uint_as_float(((s >> 1) + 127u) << 23); fb[j] = __uint_as_float((s - (s >> 1) + 126u) << 23); if (s > 250u) sFull = 1; }
+#endif
+        }
+#pragma unroll
+        for (int i = 0; i < KPW; ++i) {
+            float v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = nib(rb[i], j) * fa[j];
+            if (big) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] *= fb[j];
+            }
+            *(uint4*)&Bs[b][warp * KPW + i][lane * 4] = make_uint4(bfpair(v[0], v[1]), bfpair(v[2], v[3]), bfpair(v[4], v[5]), bfpair(v[6], v[7]));
+        }
+#pragma unroll
+        for (int g = 0; g < RG; ++g) {
+            bool nz = false;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) { av[g][r] = ra[g][r]; nz |= !(ra[g][r] == 0.0f); }
+            mask[g] = __ballot_sync(0xffffffffu, nz);
+        }
+    };
+    float acc[RG][2][8];
+#pragma unroll
+    for (int g = 0; g < RG; ++g)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[g][0][j] = acc[g][1][j] = 0.0f;
+    gload(0);
+    __syncthreads();
+    stage(0);
+    if (32 < HIDDEN) gload(32);
+    for (int k0 = 0; k0 < HIDDEN; k0 += 32) {
+        __syncthreads();                                 // step k0 is in its buffer, and nobody reads the other one any more
+        const int b = (k0 >> 5) & 1;
+        const bool full = sFull != 0;
+        u32 m[RG];
+#pragma unroll
+        for (int g = 0; g < RG; ++g) { m[g] = full ? 0xffffffffu : mask[g]; *(float2*)&As[warp * RG + g][lane][0] = make_float2(av[g][0], av[g][1]); }
+        if (k0 + 32 < HIDDEN) {
+            stage(b ^ 1);
+            if (k0 + 64 < HIDDEN) gload(k0 + 64);
+        }
+#pragma unroll
+        for (int g = 0; g < RG; ++g) {
+            u32 mm = m[g];
+            while (mm) {
+                const int k = __ffs(mm) - 1;
+                mm &= mm - 1;
+                const float2 x = *(const float2*)&As[warp * RG + g][k][0];
+                const uint4 w = *(const uint4*)&Bs[b][k][lane * 4];
+                const u32 wv[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float bw = __uint_as_float(j & 1 ? wv[j >> 1] & 0xFFFF0000u : wv[j >> 1] << 16);
+                    acc[g][0][j] = fmaf(x.x, bw, acc[g][0][j]);
+                    acc[g][1][j] = fmaf(x.y, bw, acc[g][1][j]);
+                }
+            }
+        }
+    }
+    if (!bok) return;
+#pragma unroll
+    for (int g = 0; g < RG; ++g)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int m = row + 16 * g + r;
+            if (m >= tl.nrows) continue;
+            float4* o = (float4*)(Y + (size_t)(tl.row0 + m) * LATENT + n0);
+            const float* a = acc[g][r];
+            o[0] = make_float4(a[0], a[1], a[2], a[3]); o[1] = make_float4(a[4], a[5], a[6], a[7]);
+        }
+}
+// two blocks per SM at least, i.e. 128 registers: with 157 and one block it ran 1.5 times slower
+extern "C" __global__ void __launch_bounds__(256, 2) px_s2(const Tile* t, const int* trow, const float* H, float* Y, float clamp, int hoff) { sgemm(t, H, Y, hoff); }
+
+// W2 of a record from the checkpoint's order, codes [LATENT][HIDDEN / 2] | scales [LATENT][HIDDEN / 32], to columns,
+// codes [HIDDEN][LATENT / 2] | scales [HIDDEN / 32][LATENT], for the FLIPN or fewer records of a launch (grid y): px_flip
+// writes them to a scratch, px_back copies them back. A thread turns 8 rows x 32 columns.
+struct Recs { u64 rec[FLIPN]; };
+#define W2B ((size_t)LATENT * (HIDDEN / 32) * 17)
+// How far each expert is from being routed, over the rows of a micro-batch: out[e] = max over the rows of (key of e - the
+// row's K-th largest key), in steps of 2^-20 (pexp_margins). One block per row, one thread per expert; the K-th key is found
+// bit by bit on the keys taken as ordered integers.
+extern "C" __global__ void px_marg(const float* __restrict__ lg, const float* __restrict__ bias, int* __restrict__ out, int E, int K, int score) {
+    const int e = threadIdx.x;
+    float k = 0.0f;
+    unsigned u = 0;
+    if (e < E) {
+        const float l = lg[(size_t)blockIdx.x * E + e];
+        k = (score ? 1.0f / (1.0f + expf(-l)) : l) + bias[e];
+        const int b = __float_as_int(k);
+        u = b < 0 ? ~(unsigned)b : (unsigned)b | 0x80000000u;
+    }
+    unsigned t = 0;
+    for (unsigned bit = 0x80000000u; bit; bit >>= 1) {
+        const unsigned c = t | bit;
+        if (__syncthreads_count(u >= c) >= K) t = c;
+    }
+    if (e >= E) return;
+    const float kth = __int_as_float((t & 0x80000000u) ? (int)(t & 0x7FFFFFFFu) : (int)~t);
+    const float d = fminf(fmaxf((k - kth) * 1048576.0f, -1e9f), 1e9f);     // (NaN: -1e9)
+    atomicMax(out + e, (int)d);
+}
+extern "C" __global__ void px_back(Recs rs, const uint4* __restrict__ tmp) {
+    const size_t x = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (x < W2B / 16) ((uint4*)(rs.rec[blockIdx.y] + (u64)W2_OFF))[x] = tmp[blockIdx.y * (W2B / 16) + x];
+}
+extern "C" __global__ void px_flip(Recs rs, unsigned char* __restrict__ tmp) {
+    const unsigned char* src = (const unsigned char*)rs.rec[blockIdx.y] + (u64)W2_OFF;
+    unsigned char* dst = tmp + blockIdx.y * W2B;
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, n8 = x % (LATENT / 8), kb = x / (LATENT / 8);
+    if (kb >= HIDDEN / 32) return;
+    u32 a[4][8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const uint4 v = *(const uint4*)(src + (size_t)(8 * n8 + r) * (HIDDEN / 2) + 16 * kb);
+        a[0][r] = v.x; a[1][r] = v.y; a[2][r] = v.z; a[3][r] = v.w;
+    }
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {                        // transpose 8 x 8 nibbles
+        u32* q = a[w];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { const u32 s = q[r], t = q[r + 4]; q[r] = (s & 0xFFFFu) | (t << 16); q[r + 4] = (s >> 16) | (t & 0xFFFF0000u); }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) if (!(r & 2)) { const u32 s = q[r], t = q[r + 2]; q[r] = (s & 0x00FF00FFu) | ((t & 0x00FF00FFu) << 8); q[r + 2] = ((s >> 8) & 0x00FF00FFu) | (t & 0xFF00FF00u); }
+#pragma unroll
+        for (int r = 0; r < 8; r += 2) { const u32 s = q[r], t = q[r + 1]; q[r] = (s & 0x0F0F0F0Fu) | ((t & 0x0F0F0F0Fu) << 4); q[r + 1] = ((s >> 4) & 0x0F0F0F0Fu) | (t & 0xF0F0F0F0u); }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) *(u32*)(dst + (size_t)(32 * kb + 8 * w + i) * (LATENT / 2) + 4 * n8) = q[i];
+    }
+    const unsigned char* ss = src + (size_t)LATENT * (HIDDEN / 2) + kb;
+    u32 s0 = 0u, s1 = 0u;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) { s0 |= (u32)ss[(size_t)(8 * n8 + r) * (HIDDEN / 32)] << (8 * r); s1 |= (u32)ss[(size_t)(8 * n8 + 4 + r) * (HIDDEN / 32)] << (8 * r); }
+    *(uint2*)(dst + (size_t)LATENT * (HIDDEN / 2) + (size_t)kb * LATENT + 8 * n8) = make_uint2(s0, s1);
+}
+
 // ordered reduction: Z[t] = Z[t] + w * Y[row], rows of t in the given order (rank order); product and sum rounded
 // separately (no FMA), exactly like z = z + w * y in numpy fp32
 extern "C" __global__ void px_comb(const int* __restrict__ ctok, const int* __restrict__ coff, const int* __restrict__ crow,
@@ -248,11 +428,19 @@ static_assert(sizeof(TileH) == 16, "tile layout");
 constexpr int RING = 4;
 constexpr int CHUNK_RING = 8;   // chunks queued ahead (Nano: 8192 rows = 206 GFLOP ~ 14 ms each -> ~0.1 s of queued work)
 constexpr int BMS[3] = {64, 32, 16};
+constexpr int FLIPN = 8;        // records turned by one px_flip launch
+// tile ranges of a chunk: tiles of 64, 32 and 16 rows for phase 1, each split into the records whose W2 is by columns and
+// the others, which use the same tiles in phase 2; then the tiles of phase 2 for the former, 64 rows or fewer
+constexpr int NCLS = 7;
 constexpr long long PEXP_LAUNCH_FMA = 1LL << 35;   // max multiply-adds of one GEMM launch (34 G: ~5 ms at 14 TFLOP/s)
+constexpr int PEXP_FLIP_ROWS = 128;                  // default PexpTune::flip_rows
 constexpr int PEXP_DEFAULT_ROWS = 8192;              // default H rows in flight
 constexpr long long PEXP_COMB_BYTES = 1LL << 30;     // max bytes of output slots read by one reduction launch
-size_t pexp_meta_bytes(int max_pairs) { return ((size_t)max_pairs * 36 + 64 + 255) & ~(size_t)255; }
+size_t pexp_meta_bytes(int max_pairs) { return ((size_t)max_pairs * 52 + 64 + 255) & ~(size_t)255; }
 }
+
+static bool by_columns(const PexpTune& t) { return t.mode == 0 && t.flip_rows >= 0; }                 // slots may hold W2 by columns
+static size_t w2_bytes(int latent, int hidden) { return (size_t)latent * hidden / 32 * 17; }         // codes + scales of W2
 
 size_t pexp_device_bytes_for(int latent, int hidden, int n_slots, int max_pairs, const PexpTune* tune) {
     const PexpTune t = tune ? *tune : PexpTune();
@@ -260,7 +448,7 @@ size_t pexp_device_bytes_for(int latent, int hidden, int n_slots, int max_pairs,
     rows = std::min({rows, pexp_rows_cap(latent, hidden), max_pairs});
     const size_t stride = (pexp_record_bytes(latent, hidden) + 255) & ~(size_t)255;
     return (size_t)n_slots * stride + (size_t)rows * hidden * 4 + (size_t)max_pairs * latent * 4 + RING * pexp_meta_bytes(max_pairs) +
-           (t.mode == 1 ? (size_t)t.dec_max * 2 * latent * hidden * 4 : 0);
+           (by_columns(t) && n_slots > 0 ? FLIPN * w2_bytes(latent, hidden) : 0) + (t.mode == 1 ? (size_t)t.dec_max * 2 * latent * hidden * 4 : 0);
 }
 
 struct PexpBank {
@@ -272,6 +460,10 @@ struct PexpBank {
     std::vector<Event> staged_ev, used_ev;
     Stream copy = nullptr;
     dptr H = 0, Y = 0, dec = 0;
+    bool cols = false;               // runs may store the W2 of a slot by columns (px_flip): phase 2 is then px_s2
+    std::vector<u8> turned;          // [n_slots] W2 is by columns
+    size_t w2_off = 0;
+    dptr w2tmp = 0;                  // scratch of px_flip / px_back, FLIPN W2
     size_t meta_bytes = 0;
     void* hmeta[RING] = {};
     dptr dmeta[RING] = {};
@@ -279,7 +471,7 @@ struct PexpBank {
     Event chunk_ev[CHUNK_RING] = {};   // throttle: at most CHUNK_RING chunks queued ahead of the GPU
     long long chunk_seq = 0;
     int ring = 0;
-    Fn p1[3] = {}, p2[3] = {}, comb = nullptr, decf = nullptr;
+    Fn p1[3] = {}, p2[3] = {}, s2 = nullptr, flip = nullptr, back = nullptr, comb = nullptr, decf = nullptr, marg = nullptr;
     PexpTune tune;
     bool have_stream = false;
     Stream run_stream = nullptr;
@@ -297,6 +489,28 @@ int pexp_rows_cap(int latent, int hidden) {
     const long long c = PEXP_LAUNCH_FMA / ((long long)latent * hidden);
     return (int)std::max(64LL, std::min(c, (long long)(1 << 26)));
 }
+
+static Module* pexp_module(int latent, int hidden, int mode, int bug) {
+    side_wait();
+    const size_t w1s_off = (size_t)hidden * (latent / 2);
+    const size_t w2_off = w1s_off + (size_t)hidden * (latent / 32);
+    const size_t w2s_off = w2_off + (size_t)latent * (hidden / 2);
+    std::vector<std::string> defs = {strf("LATENT=%d", latent), strf("HIDDEN=%d", hidden), strf("W1S_OFF=%zuull", w1s_off),
+                                     strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off),
+                                     strf("DECODED=%d", mode == 1 ? 1 : 0), strf("BUG=%d", bug), strf("FLIPN=%d", FLIPN)};
+    // One compiled module per (dimensions, variant), kept for the life of the process: cuda.h has no way to unload a
+    // module, so compiling at every pexp_create would leak one module (and cost an NVRTC compilation) per bank, e.g.
+    // per prompt when the ingestion engine sizes its bank to the prompt.
+    static std::mutex mod_mu;
+    static std::map<std::string, Module*> mod_cache;
+    std::string key;
+    for (const std::string& d : defs) { key += d; key += ';'; }
+    std::lock_guard<std::mutex> lk(mod_mu);
+    Module*& slot = mod_cache[key];
+    if (!slot) slot = compile("pexp", PEXP_KSRC, defs);
+    return slot;
+}
+void pexp_load(int latent, int hidden) { pexp_module(latent, hidden, PexpTune().mode, PexpTune().bug); }
 
 PexpBank* pexp_create_dims(int latent, int hidden, int n_slots, int max_pairs, const PexpTune* tune) {
     NC_CHECK(is_init(), "gpu::init() must be called before pexp_create");
@@ -319,11 +533,14 @@ PexpBank* pexp_create_dims(int latent, int hidden, int n_slots, int max_pairs, c
     b->stride = (b->rec_bytes + 255) & ~(size_t)255;
     if (n_slots > 0) b->slots = alloc((size_t)n_slots * b->stride);
     b->filled.assign(n_slots, 0);
+    b->turned.assign(n_slots, 0);
     b->slot_mark.assign(n_slots, -1);
     b->staged_ev.resize(n_slots);
     b->used_ev.resize(n_slots);
     for (int i = 0; i < n_slots; i++) { b->staged_ev[i] = event_create(); b->used_ev[i] = event_create(); }
     b->copy = stream_create(true);
+    b->cols = by_columns(b->tune);
+    if (b->cols && n_slots > 0) b->w2tmp = alloc(FLIPN * w2_bytes(latent, hidden));
     b->H = alloc((size_t)b->rows * hidden * 4);
     b->Y = alloc((size_t)max_pairs * latent * 4);
     if (b->tune.mode == 1) b->dec = alloc((size_t)b->tune.dec_max * 2 * latent * hidden * 4);
@@ -335,43 +552,30 @@ PexpBank* pexp_create_dims(int latent, int hidden, int n_slots, int max_pairs, c
     }
     for (int i = 0; i < CHUNK_RING; i++) b->chunk_ev[i] = event_create(true);
     b->dev_bytes = (size_t)n_slots * b->stride + (size_t)b->rows * hidden * 4 + (size_t)max_pairs * latent * 4 + RING * b->meta_bytes +
-                   (b->tune.mode == 1 ? (size_t)b->tune.dec_max * 2 * latent * hidden * 4 : 0);
+                   (b->cols && n_slots > 0 ? FLIPN * w2_bytes(latent, hidden) : 0) + (b->tune.mode == 1 ? (size_t)b->tune.dec_max * 2 * latent * hidden * 4 : 0);
 
-    const size_t w1s_off = (size_t)hidden * (latent / 2);
-    const size_t w2_off = w1s_off + (size_t)hidden * (latent / 32);
-    const size_t w2s_off = w2_off + (size_t)latent * (hidden / 2);
-    NC_ASSERT(w2s_off + (size_t)latent * (hidden / 32) == b->rec_bytes);
+    const size_t w2_off = (size_t)hidden * (latent / 2) + (size_t)hidden * (latent / 32);
+    NC_ASSERT(w2_off + (size_t)latent * (hidden / 2) + (size_t)latent * (hidden / 32) == b->rec_bytes);
     NC_ASSERT(w2_off % 16 == 0);
-    std::vector<std::string> defs = {strf("LATENT=%d", latent), strf("HIDDEN=%d", hidden), strf("W1S_OFF=%zuull", w1s_off),
-                                     strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off),
-                                     strf("DECODED=%d", b->tune.mode == 1 ? 1 : 0), strf("BUG=%d", b->tune.bug)};
-    // One compiled module per (dimensions, variant), kept for the life of the process: cuda.h has no way to unload a
-    // module, so compiling at every pexp_create would leak one module (and cost an NVRTC compilation) per bank, e.g.
-    // per prompt when the ingestion engine sizes its bank to the prompt.
-    static std::mutex mod_mu;
-    static std::map<std::string, Module*> mod_cache;
-    std::string key;
-    for (const std::string& d : defs) { key += d; key += ';'; }
-    Module* m = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(mod_mu);
-        Module*& slot = mod_cache[key];
-        if (!slot) slot = compile("pexp", PEXP_KSRC, defs);
-        m = slot;
-    }
+    b->w2_off = w2_off;
+    Module* m = pexp_module(latent, hidden, b->tune.mode, b->tune.bug);
     for (int i = 0; i < 3; i++) {
         b->p1[i] = function(m, strf("px_p1_%d", BMS[i]).c_str());
         b->p2[i] = function(m, strf("px_p2_%d", BMS[i]).c_str());
     }
     b->comb = function(m, "px_comb");
     b->decf = function(m, "px_dec");
+    b->s2 = function(m, "px_s2");
+    b->flip = function(m, "px_flip");
+    b->back = function(m, "px_back");
+    b->marg = function(m, "px_marg");
     return b;
 }
 
 void pexp_free(PexpBank* b) {
     if (!b) return;
     sync();
-    release(b->slots); release(b->H); release(b->Y); release(b->dec);
+    release(b->slots); release(b->H); release(b->Y); release(b->dec); if (b->w2tmp) release(b->w2tmp);
     for (int i = 0; i < RING; i++) { free_pinned(b->hmeta[i]); release(b->dmeta[i]); event_destroy(b->meta_ev[i]); }
     for (int i = 0; i < CHUNK_RING; i++) event_destroy(b->chunk_ev[i]);
     for (int i = 0; i < b->n_slots; i++) { event_destroy(b->staged_ev[i]); event_destroy(b->used_ev[i]); }
@@ -396,7 +600,7 @@ void pexp_stage(PexpBank* b, int slot, const void* host_record) {
     upload_async(d, host_record, b->rec_bytes, b->copy);
     record(b->staged_ev[slot], b->copy);
     flush(b->copy);
-    b->filled[slot] = 1;
+    b->filled[slot] = 1; b->turned[slot] = 0;
 }
 void pexp_stage_dev(PexpBank* b, int slot, dptr src) {
     const dptr d = pexp_slot_ptr(b, slot);
@@ -408,14 +612,14 @@ void pexp_stage_dev(PexpBank* b, int slot, dptr src) {
     }
     record(b->staged_ev[slot], b->copy);
     flush(b->copy);
-    b->filled[slot] = 1;
+    b->filled[slot] = 1; b->turned[slot] = 0;
 }
 bool pexp_stage_done(PexpBank* b, int slot) { pexp_slot_ptr(b, slot); return event_done(b->staged_ev[slot]); }
 void pexp_stage_wait(PexpBank* b, int slot) { pexp_slot_ptr(b, slot); event_wait(b->staged_ev[slot]); }
 
 // ---------------------------------------------------------------------------------------------------------- run
 namespace {
-struct Piece { int g; int off; int cnt; dptr rec; };
+struct Piece { int g; int off; int cnt; dptr rec; bool cols; };
 struct CEnt { i32 key; i32 row; f32 w; };
 }
 
@@ -431,7 +635,7 @@ static void run_sub(PexpBank* b, dptr R, dptr Z, const PexpGroup* groups, const 
 
     // ---- tiles. The wave's rows (one per pair, piece after piece) are processed in CHUNKS of b->rows consecutive
     // rows (the H buffer); a tile never crosses a chunk boundary. Tiles are stored chunk by chunk, and inside a chunk
-    // by height class (64, 32, 16), so that every (chunk, class) is one contiguous range = one launch.
+    // by class (NCLS), so that every (chunk, class) is one contiguous range.
     auto cut = [&](int cnt, auto&& emit) {
         int rem = cnt, row = 0;
         while (rem > 0 && rem >= b->tune.t64) { const int t = std::min(64, rem); emit(0, row, t); row += t; rem -= t; }
@@ -449,23 +653,29 @@ static void run_sub(PexpBank* b, dptr R, dptr Z, const PexpGroup* groups, const 
             base += pcs[pi].cnt;
         }
     };
-    std::vector<int>& cnt3 = b->chunk_nt;            // [nchunk][3] tile counts
-    cnt3.assign((size_t)nchunk * 3, 0);
+    std::vector<int>& cnt3 = b->chunk_nt;            // [nchunk][NCLS] tile counts
+    cnt3.assign((size_t)nchunk * NCLS, 0);
     int ntt = 0;
     for (int c = 0; c < nchunk; c++)
-        for_segments(c, [&](int, int, int n) { cut(n, [&](int k, int, int) { cnt3[(size_t)c * 3 + k]++; ntt++; }); });
-    NC_ASSERT(ntt <= P);
+        for_segments(c, [&](int pi, int, int n) {
+            const int raw = pcs[pi].cols ? 0 : 1;
+            cut(n, [&](int k, int, int) { cnt3[(size_t)c * NCLS + 2 * k + raw]++; ntt++; });
+            if (!raw) { cnt3[(size_t)c * NCLS + 6] += (n + 63) / 64; ntt += (n + 63) / 64; }
+        });
+    NC_ASSERT(ntt <= 2 * P);
     TileH* tiles = (TileH*)hm;
     i32* trow = (i32*)(tiles + ntt);
     {
         int pos = 0;
         for (int c = 0; c < nchunk; c++) {
-            int tpos[3] = {pos, pos + cnt3[(size_t)c * 3], pos + cnt3[(size_t)c * 3] + cnt3[(size_t)c * 3 + 1]};
+            int tpos[NCLS];
+            for (int k = 0; k < NCLS; k++) { tpos[k] = pos; pos += cnt3[(size_t)c * NCLS + k]; }
             for_segments(c, [&](int pi, int r0, int n) {
                 const u64 rec = b->tune.mode == 1 ? (u64)(b->dec + (size_t)pi * 2 * b->latent * b->hidden * 4) : (u64)pcs[pi].rec;
-                cut(n, [&](int k, int row, int t) { tiles[tpos[k]++] = TileH{rec, r0 + row, t}; });
+                const int raw = pcs[pi].cols ? 0 : 1;
+                cut(n, [&](int k, int row, int t) { tiles[tpos[2 * k + raw]++] = TileH{rec, r0 + row, t}; });
+                if (!raw) for (int row = 0; row < n; row += 64) tiles[tpos[6]++] = TileH{rec, r0 + row, std::min(64, n - row)};
             });
-            pos += cnt3[(size_t)c * 3] + cnt3[(size_t)c * 3 + 1] + cnt3[(size_t)c * 3 + 2];
         }
         NC_ASSERT(pos == ntt);
         int base = 0;
@@ -541,34 +751,39 @@ static void run_sub(PexpBank* b, dptr R, dptr Z, const PexpGroup* groups, const 
     }
     // per chunk: phase 1 (R -> H), then phase 2 (H -> Y slots); each launch covers at most b->rows rows of one chunk
     // (<= PEXP_LAUNCH_FMA multiply-adds), which bounds the duration of every kernel whatever T is
-    auto gemm_launch = [&](Fn* fns, u32 gx, dptr tp, const int* nt, dptr A, dptr out, int hoff) {
-        for (int k = 0; k < 3; k++) {
-            // a launch = cnt tiles of BMS[k] (padded) rows: cnt * BMS[k] * latent * hidden multiply-adds <= launch_fma
-            const int cap = (int)std::clamp(b->launch_fma / ((long long)BMS[k] * b->latent * b->hidden), 1LL, 65535LL);
-            int left = nt[k];
-            while (left > 0) {
-                const int cnt = std::min(left, cap);
-                void* args[] = {&tp, (void*)&d_trow, &A, &out, &clamp, &hoff};
-                launch(fns[k], gx, (u32)cnt, 1, 128, 1, 1, 0, args);
-                tp += (size_t)cnt * 16;
-                left -= cnt;
-            }
+    auto gemm_launch = [&](Fn fn, int bm, u32 gx, u32 thr, dptr tp, int left, dptr A, dptr out, int hoff) {
+        // a launch = cnt tiles of bm (padded) rows: cnt * bm * latent * hidden multiply-adds <= launch_fma
+        const int cap = (int)std::clamp(b->launch_fma / ((long long)bm * b->latent * b->hidden), 1LL, 65535LL);
+        while (left > 0) {
+            const int cnt = std::min(left, cap);
+            void* args[] = {&tp, (void*)&d_trow, &A, &out, &clamp, &hoff};
+            launch(fn, gx, (u32)cnt, 1, thr, 1, 1, 0, args);
+            tp += (size_t)cnt * 16;
+            left -= cnt;
         }
     };
     {
         dptr tp = d_tiles;
         for (int c = 0; c < nchunk; c++) {
-            const int* nt = cnt3.data() + (size_t)c * 3;
+            const int* nt = cnt3.data() + (size_t)c * NCLS;
             const int hoff = c * b->rows;
             // throttle: never more than CHUNK_RING chunks queued ahead of the GPU (keeps the queued work ~0.1 s, so
             // the display stays responsive even for one call over 65,536 tokens)
             Event& ce = b->chunk_ev[b->chunk_seq % CHUNK_RING];
             if (b->chunk_seq >= CHUNK_RING) { flush(); event_wait(ce); }
-            gemm_launch(b->p1, (u32)((b->hidden + 127) / 128), tp, nt, R, b->H, hoff);
-            gemm_launch(b->p2, (u32)((b->latent + 127) / 128), tp, nt, b->H, b->Y, hoff);
+            const u32 g1 = (u32)((b->hidden + 127) / 128), g2 = (u32)((b->latent + 127) / 128), gs = (u32)((b->latent + 255) / 256);
+            dptr t1 = tp;
+            for (int k = 0; k < 3; k++) { const int n = nt[2 * k] + nt[2 * k + 1]; gemm_launch(b->p1[k], BMS[k], g1, 128, t1, n, R, b->H, hoff); t1 += (size_t)n * 16; }
+            gemm_launch(b->s2, 64, gs, 256, t1, nt[6], b->H, b->Y, hoff);
+            t1 = tp;
+            for (int k = 0; k < 3; k++) {
+                t1 += (size_t)nt[2 * k] * 16;
+                gemm_launch(b->p2[k], BMS[k], g2, 128, t1, nt[2 * k + 1], b->H, b->Y, hoff);
+                t1 += (size_t)nt[2 * k + 1] * 16;
+            }
             record(ce);
             b->chunk_seq++;
-            tp += (size_t)(nt[0] + nt[1] + nt[2]) * 16;
+            for (int k = 0; k < NCLS; k++) tp += (size_t)nt[k] * 16;
         }
     }
     const u32 cb = (u32)std::min(256, b->latent);
@@ -614,6 +829,7 @@ void pexp_run(PexpBank* b, dptr R, dptr Z, int T, const PexpGroup* groups, int n
             if (!b->filled[g.slot]) die("pexp_run: group %d: slot %d was never staged", gi, g.slot);
             if (b->slot_mark[g.slot] < 0) { b->slot_mark[g.slot] = 1; used_slots.push_back(g.slot); }
         } else {
+            if (g.rec_cols && b->tune.mode) die("pexp_run: group %d: mode %d reads W2 by rows only", gi, b->tune.mode);
             if (g.slot != -1) die("pexp_run: group %d: slot = %d", gi, g.slot);
             if (!g.rec || (g.rec & 15)) die("pexp_run: group %d: rec must be a non-null 16-byte aligned device address", gi);
         }
@@ -627,6 +843,27 @@ void pexp_run(PexpBank* b, dptr R, dptr Z, int T, const PexpGroup* groups, int n
         }
     }
     for (int s : used_slots) { stream_wait(cur, b->staged_ev[s]); b->slot_mark[s] = -1; }
+    // the W2 of an expert that serves many tokens is turned to columns once, by the first run that needs it so
+    if (b->cols) {
+        const int from = b->tune.flip_rows > 0 ? b->tune.flip_rows : PEXP_FLIP_ROWS;
+        struct { u64 rec[FLIPN]; } rs = {};
+        int k = 0;
+        auto turn = [&] {
+            const u32 tb = (u32)(((size_t)b->latent / 8 * (b->hidden / 32) + 255) / 256), bb = (u32)((w2_bytes(b->latent, b->hidden) / 16 + 255) / 256);
+            void* args[] = {&rs, &b->w2tmp};
+            launch(b->flip, tb, (u32)k, 1, 256, 1, 1, 0, args);
+            launch(b->back, bb, (u32)k, 1, 256, 1, 1, 0, args);
+            k = 0;
+        };
+        for (int gi = 0; gi < n_groups; gi++) {
+            const PexpGroup& g = groups[gi];
+            if (g.slot < 0 || g.n < from || b->turned[g.slot]) continue;
+            b->turned[g.slot] = 1;
+            rs.rec[k++] = pexp_slot_ptr(b, g.slot);
+            if (k == FLIPN) turn();
+        }
+        if (k) turn();
+    }
 
     if (!accumulate) fill8(Z, 0, (size_t)T * b->latent * 4);
 
@@ -644,13 +881,20 @@ void pexp_run(PexpBank* b, dptr R, dptr Z, int T, const PexpGroup* groups, int n
                 pcs.clear(); rows = 0;
             }
             const int take = std::min(g.n - off, b->max_pairs - rows);
-            pcs.push_back(Piece{gi, off, take, rec});
+            pcs.push_back(Piece{gi, off, take, rec, g.slot >= 0 ? b->turned[g.slot] != 0 : g.rec_cols});
             rows += take; off += take;
         }
     }
     if (!pcs.empty()) run_sub(b, R, Z, groups, pcs, clamp);
     for (int s : used_slots) record(b->used_ev[s]);
     flush();
+}
+
+void pexp_margins(PexpBank* b, dptr logits, dptr bias, int M, int E, int K, bool score_space, dptr out, bool first) {
+    if (E < 1 || E > 1024 || K < 1 || K > E || M < 1) die("pexp_margins: %d rows, %d experts, top %d", M, E, K);
+    if (first) fill8(out, 0x80, (size_t)E * 4);
+    int ss = score_space ? 1 : 0;
+    launch1(b->marg, (u32)M, (u32)((E + 31) / 32 * 32), logits, bias, out, E, K, ss);
 }
 
 PexpRouting pexp_route(int n_experts, int top_k, int T, const int* n, const int* ids, const f32* w) {

@@ -32,6 +32,8 @@
 //   w1 codes [hidden][latent/2] | w1 scales [hidden][latent/32] | w2 codes [latent][hidden/2] | w2 scales [latent][hidden/32]
 //   (low nibble = even column, magnitudes {0,.5,1,1.5,2,3,4,6}, bit 3 = sign; E8M0 scale per row and 32 input columns)
 // latent and hidden must be multiples of 32 (tiny: 32 / 64, Nano: 768 / 4096 -> 3,342,336 bytes).
+// In a slot of the bank, pexp_run may turn W2 to columns (codes [hidden][latent/2] | scales [hidden/32][latent]) when the
+// expert serves many tokens; the next staging of the slot starts from the canonical order again. See PexpTune::flip_rows.
 // A record is read either from a SLOT of the bank (staged by pexp_stage*, dependencies tracked automatically) or from
 // any device address (e.g. gpu::slab_slot_ptr of the decode engine's VRAM slab: no copy at all; the caller then
 // guarantees that the record is valid when the queued kernels run). Records must be 16-byte aligned.
@@ -70,6 +72,11 @@ struct PexpTune {
     long long launch_fma = 0; // max multiply-adds of one GEMM launch, counting the PADDED tile rows (0 = 2^35). A launch
                            // always holds at least one tile. Also bounds a reduction launch to launch_fma / latent pairs
                            // (at least one token). Results do not depend on it (tests use tiny values).
+    int flip_rows = 0;     // phase 2 of an expert that serves at least this many tokens of a call reads only the hidden
+                           //     units that are not zero, on a W2 stored by columns: the first such call turns the slot's
+                           //     W2 in place (0 = 128 tokens, -1 = never: every unit is multiplied, as for a record given by
+                           //     address). Turning costs about 9 us, what one call gets back with about 128 tokens; a caller that
+                           //     runs a slot through several calls can ask for less. Results do not depend on it.
     int bug = 0;          // checker self-test only: 1 = wrong magnitudes, 2 = scale off by one, 3 = nibble order,
                            // 4 = reduction order reversed. Must make the test FAIL (except 4: bitwise change only).
 };
@@ -82,10 +89,10 @@ struct PexpTune {
 // The activations H are bounded by the rows in flight: rows = min(tune.rows_inflight (0 = 8192), pexp_rows_cap,
 // max_pairs) rows of [hidden] fp32. Dies on bad dimensions or OOM.
 // DEVICE MEMORY (pexp_device_bytes_for): n_slots * record (256-aligned) + rows * hidden * 4 + max_pairs * latent * 4
-//   + 4 * max_pairs * 36 (metadata ring; the same amount of pinned host memory) [+ mode 1 decode buffers].
-//   Nano, max_pairs = 10 T, rows 8192: 128 MiB + T * 32,160 bytes (+ slots: 3.19 MiB each):
-//   T = 4096: 254 MiB, T = 16384: 631 MiB, T = 65536: 2138 MiB (of which 1920 MiB = 1.875 GiB of output slots)
-//   (measured with pexp_device_bytes; + 1,440 bytes per token of pinned host memory for the metadata ring).
+//   + 4 * max_pairs * 52 (metadata ring; the same amount of pinned host memory) + 8 W2 matrices (13 MB) [+ mode 1 decode buffers].
+//   Nano, max_pairs = 10 T, rows 8192: 128 MiB + T * 32,800 bytes (+ slots: 3.19 MiB each):
+//   T = 4096: 270 MiB, T = 16384: 654 MiB, T = 65536: 2191 MiB (of which 1920 MiB = 1.875 GiB of output slots)
+//   (measured with pexp_device_bytes; + 2,080 bytes per token of pinned host memory for the metadata ring).
 // KERNEL DURATION: every GEMM launch covers at most `rows` rows of one chunk AND at most PEXP_LAUNCH_FMA = 2^35
 //   multiply-adds counting the padded rows of its tiles (a 1-row group still costs a 16-row tile: the launch is cut by
 //   tile count, 170 / 341 / 682 tiles of 64 / 32 / 16 rows at Nano size), a few ms on the RTX 5070 Ti whatever T and
@@ -96,6 +103,7 @@ PexpBank* pexp_create_dims(int latent, int hidden, int n_slots, int max_pairs, c
 template <class Cfg> inline PexpBank* pexp_create(const Cfg& cfg, int n_slots, int max_pairs) {
     return pexp_create_dims(cfg.latent, cfg.exp_hidden, n_slots, max_pairs, nullptr);
 }
+void   pexp_load(int latent, int hidden);            // compiles and loads the kernels of such banks (any thread, gpu::use_context)
 void   pexp_free(PexpBank*);             // gpu::sync() first, then releases everything
 size_t pexp_record_bytes(int latent, int hidden);   // latent * hidden * 17 / 16
 size_t pexp_device_bytes(const PexpBank*);           // slots + scratch + metadata ring
@@ -104,7 +112,7 @@ int    pexp_rows_cap(int latent, int hidden);        // max rows per launch: max
 int    pexp_slots(const PexpBank*);
 int    pexp_max_pairs(const PexpBank*);
 int    pexp_rows_inflight(const PexpBank*);
-dptr   pexp_slot_ptr(const PexpBank*, int slot);     // device address of a slot (256-byte aligned)
+dptr   pexp_slot_ptr(const PexpBank*, int slot);     // device address of a slot (256-byte aligned; W2 perhaps by columns, see above)
 
 // ---- staging (asynchronous, on the bank's copy stream)
 void pexp_stage(PexpBank*, int slot, const void* host_record);     // host -> slot (pinned memory recommended)
@@ -117,6 +125,7 @@ Stream pexp_copy_stream(const PexpBank*);
 struct PexpGroup {
     int slot = -1;              // >= 0: the record staged in this slot of the bank ...
     dptr rec = 0;               // ... else this device address (slot must be -1)
+    bool rec_cols = false;      // the W2 of the record at rec is by columns (gpu/expert.h slab_slot_cols)
     int n = 0;                  // tokens served by this expert (0 allowed: the group is skipped)
     const i32* tok = nullptr;   // [n] token indices in [0, T); a token may appear at most ONCE per group (checked, dies)
     const f32* w = nullptr;     // [n] mixing weights
@@ -126,6 +135,11 @@ struct PexpGroup {
 // R [T][latent] fp32 (16-byte aligned), Z [T][latent] fp32 (4-byte aligned); 1 <= T. 0 < clamp <= 1e30.
 // accumulate = false: Z is zeroed first (tokens without any pair get 0). Host arrays may be reused at once on return.
 void pexp_run(PexpBank*, dptr R, dptr Z, int T, const PexpGroup* groups, int n_groups, f32 clamp, bool accumulate);
+
+// ---- an estimate of a routing, for the order of reads: out[e] (int32 [E], on the device) = the largest margin over the M rows
+// between the key of expert e (as nc::route_topk forms it) and the row's K-th largest key, in steps of 2^-20: >= 0 when at
+// least one row routes e. logits [M][E], bias [E]; first = out is started, else the rows are added to it. E <= 1024.
+void pexp_margins(PexpBank*, dptr logits, dptr bias, int M, int E, int K, bool score_space, dptr out, bool first);
 
 // ---- routing helper: token-major routing lists -> expert-major groups
 // The pairs of token t are ids[t*top_k + j], w[t*top_k + j] for j < n[t] (descending routing key, ref order).

@@ -20,6 +20,8 @@ extended with longer prompts measured outside the suite's profile):
                                                                                     min-max range with the range
              "series_labels": {"<series>": "legend text", ...},                     legend of a series (below)
              "decimals": 2,                                                         decimals of values under 100
+             "decimals_100": 2,                                                     decimals of values from 100 on
+                                                                                    (default 0)
              "value_suffix": "",                                                    text after a memory value
              "y_min": 30}                                                           memory chart: axis start
 Optional keys of an entry of "memory": "series" (points with the same value form one line, with its own colour and
@@ -73,13 +75,14 @@ def text_w(s, size):
 
 
 DECIMALS = 1        # decimals of values under 100 in labels; the summary's optional "plot": {"decimals": N} changes it
+DECIMALS_100 = 0    # the same from 100 on: "decimals_100"
 
 
 def num(v):
     if v is None:
         return "-"
     if abs(v) >= 100:
-        return "{:,.0f}".format(v)
+        return "{:,.{}f}".format(v, DECIMALS_100)
     return "{:.{}f}".format(v, DECIMALS)
 
 
@@ -373,7 +376,12 @@ def chart_domain(summary, theme):
         svg.text(X(v), T - 20, "all prompts: %s" % value_label(overall["gen_tps"], summary), size=12.5, color="ink2", anchor="middle")
     for i, e in enumerate(rows):
         cy = T + band * (i + 0.5)
-        svg.text(X(med(e["gen_tps"])) + 8, cy + 4.5, value_label(e["gen_tps"], summary), size=13.5, weight="bold", halo=True)
+        lx, txt = X(med(e["gen_tps"])) + 8, value_label(e["gen_tps"], summary)
+        if overall:            # a label that the reference line would cross goes to the right of the line
+            xo = X(med(overall["gen_tps"]))
+            if lx - 4 < xo < lx + text_w(txt, 13.5) + 4:
+                lx = xo + 8
+        svg.text(lx, cy + 4.5, txt, size=13.5, weight="bold", halo=True)
     return svg.render(), None
 
 
@@ -416,12 +424,6 @@ def chart_ingestion(summary, theme):
             svg.add('<circle cx="%.1f" cy="%.1f" r="5" fill="%s"/>' % (lx, T - 16, t["series"][i]))
             svg.text(lx + 10, T - 11.5, lt, size=12.5)
             lx += 30 + text_w(lt, 12.5)
-    elif len(opts) > 1:        # long legend texts: one per line, in the lower right corner of the plot
-        lw = max(text_w(slabels.get(o, o), 12.5) for o in opts)
-        for i, o in enumerate(opts):
-            ly = B - 18 - 19 * (len(opts) - 1 - i)
-            svg.add('<circle cx="%.1f" cy="%.1f" r="5" fill="%s"/>' % (R - lw - 16, ly - 4.5, t["series"][i]))
-            svg.text(R - lw - 6, ly, slabels.get(o, o), size=12.5)
     lo = 2 ** math.floor(math.log2(min(p[0] for p in allpts)) - 0.3)
     hi = 2 ** math.ceil(math.log2(max(p[0] for p in allpts)) + 0.3)
     k0, k1 = int(round(math.log2(lo))), int(round(math.log2(hi)))
@@ -439,6 +441,12 @@ def chart_ingestion(summary, theme):
         svg.text(X(v), B + 20, lab, size=12.5, color="ink2", anchor="middle")
     svg.text(L, T - 12, "tokens per second", size=12.5, color="ink2")
     svg.text((L + R) / 2, B + 40, "prompt length (tokens, logarithmic scale)", size=12.5, color="ink2", anchor="middle")
+    if len(opts) > 1 and slabels:   # long legend texts: one per line, in the lower right corner, over the grid lines
+        lw = max(text_w(slabels.get(o, o), 12.5) for o in opts)
+        for i, o in enumerate(opts):
+            ly = B - 18 - 19 * (len(opts) - 1 - i)
+            svg.add('<circle cx="%.1f" cy="%.1f" r="5" fill="%s"/>' % (R - lw - 16, ly - 4.5, t["series"][i]))
+            svg.text(R - lw - 6, ly, slabels.get(o, o), size=12.5, halo=True)
     for i, o in enumerate(opts):
         col, pts = t["series"][i], series[o]
         # one segment per pair of neighbours; dashed when the two points were measured in different modes
@@ -476,8 +484,9 @@ def main():
     a = ap.parse_args()
     with open(a.summary, "r", encoding="utf-8-sig") as fh:
         summary = json.load(fh)
-    global DECIMALS
+    global DECIMALS, DECIMALS_100
     DECIMALS = int((summary.get("plot") or {}).get("decimals", 1))
+    DECIMALS_100 = int((summary.get("plot") or {}).get("decimals_100", 0))
     out = a.out or os.path.dirname(os.path.abspath(a.summary))
     os.makedirs(out, exist_ok=True)
     written = 0

@@ -5,6 +5,8 @@
 #   - runs the tests that touch neither the GPU nor the model files
 #   - runs the numpy reference (ref/ncref.py --selftest) and the tiny synthetic checkpoint (ref/make_tiny.py)
 #   - runs the chat-page relay against the mock engine (tests/test_relay.py)
+#   - runs the page's own functions on hostile text in the installed browser, without a network (tests/test_page_untrusted.py)
+#   - runs the installer against a small local server that cuts the connection (tests/test_install.py; no download)
 #   - checks that every PowerShell script parses and every Python file compiles
 #   - checks that every option printed by "nc help" is described in docs/USAGE.md
 #
@@ -104,7 +106,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $targets = @('nc', 'xf_expfile2', 't_cpucheck', 't_tok', 't_npzw', 't_server', 't_vision', 't_workspace', 't_load', 't_placement', 't_avx2', 't_compact')
+          $targets = @('nc', 'xf_expfile2', 't_cpucheck', 't_tok', 't_npzw', 't_server', 't_remote', 't_vision', 't_workspace', 't_load', 't_placement', 't_avx2', 't_compact')
           & .\build.ps1 @targets -Jobs 4
 
       - name: Run the tests that need neither a GPU nor the model
@@ -132,7 +134,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "make_tiny.py failed ($LASTEXITCODE)" }
 
           # the CPU part of "build.ps1 check", with the same arguments, plus t_placement
-          $list = @(@('t_tok'), @('t_npzw', $scratch), @('t_server'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_placement'), @('t_avx2'), @('t_compact', '--no-real'))
+          $list = @(@('t_tok'), @('t_npzw', $scratch), @('t_server'), @('t_remote'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_placement'), @('t_avx2'), @('t_compact', '--no-real'))
           $failed = @()
           foreach ($c in $list) {
             $exe = Join-Path $PWD "build\$($c[0]).exe"
@@ -189,6 +191,18 @@ jobs:
           } finally {
             foreach ($p in $relay, $mock) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
           }
+
+      - name: Text from outside stays inert in the chat page (headless browser, no network)
+        shell: pwsh
+        run: |
+          python -I tests\test_page_untrusted.py $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "test_page_untrusted.py failed ($LASTEXITCODE; 2 = no browser)" }
+
+      - name: Installer against a server that cuts the connection
+        shell: pwsh
+        run: |
+          python -I tests\test_install.py
+          if ($LASTEXITCODE -ne 0) { throw "test_install.py failed ($LASTEXITCODE)" }
 
       - name: Python package against its mock server
         shell: pwsh

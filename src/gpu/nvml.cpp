@@ -81,6 +81,36 @@ Sample read() {
     return s;
 }
 
+struct nvmlMemory_v2_t { unsigned version; unsigned long long total, reserved, free, used; };
+struct nvmlMemory_t { unsigned long long total, free, used; };
+static nvmlReturn_t (*p_handle_bus)(const char*, nvmlDevice_t*) = nullptr;
+static nvmlReturn_t (*p_mem2)(nvmlDevice_t, nvmlMemory_v2_t*) = nullptr;
+static nvmlReturn_t (*p_mem1)(nvmlDevice_t, nvmlMemory_t*) = nullptr;
+static nvmlDevice_t g_mem_dev = nullptr;
+
+bool memory_open(const char* pci_bus_id) {
+    std::lock_guard<std::mutex> g(g_mu);
+    if (!open_locked()) return false;
+    HMODULE h = load_dll();              // (loaded already: the same module)
+    if (!h) return false;
+    sym(h, "nvmlDeviceGetHandleByPciBusId_v2", p_handle_bus);
+    sym(h, "nvmlDeviceGetMemoryInfo_v2", p_mem2);
+    sym(h, "nvmlDeviceGetMemoryInfo", p_mem1);
+    g_mem_dev = nullptr;
+    return p_handle_bus && (p_mem2 || p_mem1) && pci_bus_id && *pci_bus_id && p_handle_bus(pci_bus_id, &g_mem_dev) == 0 && g_mem_dev;
+}
+
+bool memory(u64* total, u64* free) {
+    std::lock_guard<std::mutex> g(g_mu);
+    if (!g_mem_dev) return false;
+    nvmlMemory_v2_t m{};
+    m.version = (unsigned)(sizeof m | (2u << 24));
+    if (p_mem2 && p_mem2(g_mem_dev, &m) == 0) { *total = m.total; *free = m.free; return true; }
+    nvmlMemory_t o{};
+    if (p_mem1 && p_mem1(g_mem_dev, &o) == 0) { *total = o.total; *free = o.free; return true; }
+    return false;
+}
+
 // nvmlClocksThrottleReasons: SwPowerCap 0x4, HwSlowdown 0x8, SwThermalSlowdown 0x20, HwThermalSlowdown 0x40,
 // HwPowerBrakeSlowdown 0x80
 const std::vector<const char*>& all_throttle_reasons() {

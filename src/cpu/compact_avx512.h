@@ -18,5 +18,13 @@ void run_task(void* scratch, const ek::XDigits& xq, const u8* rec, int u, float*
 void reduce_slice(float* const* pp, int sl, float* out);
 // The AltKernel of ek::Pool (expert_kernel.h) for compact records.
 const ek::AltKernel* alt_kernel();
+// cx::to_canonical (compact.h). mode: how the output is written: 0 = plain stores, 1 = streaming stores, 2 = streaming
+// stores with the W2 codes gathered 512 bytes of a row at a time (1 and 2: plain stores when `canonical` is not 64-byte
+// aligned).
+void to_canonical(const u8* rec, u8* canonical, int mode);
+// cx::encode (compact.h) without its test arguments: the same bytes and the same Info.
+size_t encode(const u8* raw, u8* out, Info* info);
+// memcpy with streaming stores (plain ones when dst is not 64-byte aligned): the copy leaves nothing in the caches.
+void copy_nt(u8* dst, const u8* src, size_t n);
 
 } // namespace nc::cx::avx512

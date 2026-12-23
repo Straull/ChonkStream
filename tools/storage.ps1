@@ -122,9 +122,9 @@ function Get-Inventory {
     }
     $own = @()
     foreach ($d in @((Join-Path $Root 'data'), (Join-Path $Root 'dist\data'))) {
-        foreach ($n in @('workspace', 'sessions', 'prompt-cache', 'runs', 'internals', 'tools', 'retrieval', 'logs')) { $x = Join-Path $d $n; if (Test-Path -LiteralPath $x) { $own += $x } }
+        foreach ($n in @('workspace', 'sessions', 'prompt-cache', 'runs', 'agent', 'internals', 'tools', 'retrieval', 'logs')) { $x = Join-Path $d $n; if (Test-Path -LiteralPath $x) { $own += $x } }
     }
-    Add-Inv 'Chats and their data' $own 'no' 'chats, attachments, snapshots, recorded runs, jobs, recordings, indexes, logs; delete them in the chat page (the cross of a chat, retention rules, Runs); never deleted here'
+    Add-Inv 'Chats and their data' $own 'no' 'chats, attachments, snapshots, recorded runs, jobs, tasks of the agent with their copies, recordings, indexes, logs; delete them in the chat page (the cross of a chat, retention rules, Runs, Agent); never deleted here'
     Add-Inv 'Session files' $ses 'no' 'your saved conversations (in the project folder; others are where you saved them); never deleted here'
     Add-Inv 'Hash list (model)' @($ModelHashList) 'yes' 'tools\storage.ps1 -Verify'
     return $items

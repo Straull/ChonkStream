@@ -125,6 +125,28 @@ stream, and nothing in them may make another stream current. Why:
 Code that ever moves work to another stream must order it with events against every reader and writer of the slab
 and of the mapped buffers, and replace every `gpu::flush()` / `gpu_flush()` of the engine.
 
+**Experts beside the mixer: the exception for kernels (`EngineOptions::expert_tail`, engine.cpp `tail_*`; with graphs: next paragraph).** The GPU experts of a
+block run on a second stream, in the submission that holds the block's mixer. Event `tl.mix`, recorded on the default stream
+behind the mixer's large product, is waited for by the second stream; event `tl.done`, recorded behind the experts, is waited for
+by the default stream right after the routing, before anything else of the block is queued there (`tail_take`). With these two:
+- a copy into a slot queued before the mixer is complete before the experts read it; a copy queued after the routing (default
+  stream, or promotion stream, which waits for an event of the default stream) starts after they have read it. The last MoE block
+  waits before `moe_done()`, where the promotions of the token are issued;
+- the experts read the latent input in `gd`, the default stream overwrites it with the next router, behind `tl.done`; they write
+  rows of `yg` that the previous routed sum read before `tl.mix`; the scratch of the slab is used by one of them at a time.
+The gate (`ey_gate`) starts behind `tl.mix` and polls a host word for at most `expert_tail_limit_us`; the host always releases a
+ticket, with an empty list when the block is queued again (`tail_drop`) or when a step ended in an exception. Before the doorbell
+of a block, or before its routed sum is queued without one, the host reads the gate's outcome: "gave up" leaves the doorbell to its
+time limit and queues the experts again from the mapped readback (the router behind the doorbell gate has overwritten `gd`).
+
+**Graphs (`EngineOptions::graphs`, gpu/graph.h).** `GraphScope` in `step_impl` holds the launches of the thread; every function of
+cuda.cpp that touches a stream calls `graph_cut()` first, which submits them as one graph, or one by one when the sequence is new. A
+direct driver call elsewhere must do the same (`gpu_flush`). With graphs on, `expert_tail` uses no second stream: `tail_anchor` is
+`graph_fork()`, the gate and the two expert kernels are a side branch (`GraphSide`), and the default stream itself orders everything
+after the graph, slot copies included, behind them; `tl.mix` and `tl.done` are not used (`tl.side`). Launched one by one the side branch
+goes last: its gate waits for a list that the host writes after a readback of the main branch. The router readback must therefore
+stay in front of the anchor. In a step of two tokens the experts take both inputs (`experts_early_queue` with `r_stride`).
+
 **Schedule D (the schedule-D step, default; `--sched old|d`, `EngineOptions::sched`).** The MoE block of the diagram above, with
 steps 5 and 6 swapped and the two synchronisations replaced: 2 / 2b router + lookahead, then `to_host` (one 1-block
 kernel copies logits + latent [+ predicted logits] into host-mapped memory and writes a sequence number into a mapped
@@ -622,15 +644,15 @@ so one 3.3 MB expert often spans two or three extents) while the 49.6 GB file ha
 the two streams interleaved) 4.31-4.33 s: the same, so the default reads everything from the file. 6 GB (4062 experts,
 12.6 GB): 3.03-3.08 -> 2.30-2.34 s. Opening the file (identity, header, table, probe, 8 records checked): 15-16 ms.
 
-*Split reads (`--miss-split`, step 4).* The research probe (n = 30: 788 us in one
-piece, 753 / 753 / 742 / 719 us in 2 / 4 / 7 / 12) is confirmed: t_tier one-miss step 0.851-0.857 ms (file, 1 piece),
-0.784-0.785 (4), 0.759-0.762 (12); in the engine the read of a lone miss 0.83-0.84 -> 0.78 (4) -> 0.76 ms (12). Paired series
-with the file on (`sp17_summary.txt`, 8 runs per configuration): 1 / 4 / 12 pieces 61.22 / 61.79 / 62.14 tokens/s, 17.06 /
-16.90 / 16.81 ms per token; 12 pieces faster than 1 in 8 of 8 pairs (+0.5..+2.7 %); 6 GB (`sp6_summary.txt`, 6 pairs):
-35.18 -> 35.62 tokens/s, 6 of 6 pairs. The gain (+1.5 % / +1.2 %) is about the run-to-run spread of single runs but every
-pair has the same sign, so 12 pieces is the default of `nc` (`TierOptions::miss_split` stays 1 for the library). A miss that
-is not alone (another read in flight) is never split (t_tier steps of 10 misses: no read split, 5.67-5.69 ms with 1 piece
-configured against 5.74-5.79 ms with 4 / 12, i.e. within the noise).
+*Split reads (`--miss-split`, step 4).* The research probe (n = 30: 788 us in one piece, 753 / 753 / 742 / 719 us in 2
+/ 4 / 7 / 12) is confirmed: t_tier one-miss step 0.851-0.857 ms (file, 1 piece), 0.784-0.785 (4), 0.759-0.762 (12); in
+the engine the read of a lone miss 0.83-0.84 -> 0.78 (4) -> 0.76 ms (12). Paired series with the file on
+(`sp17_summary.txt`, 8 runs per configuration): 1 / 4 / 12 pieces 61.22 / 61.79 / 62.14 tokens/s, 17.06 / 16.90 /
+16.81 ms per token; 12 pieces faster than 1 in 8 of 8 pairs (+0.5..+2.7 %); 6 GB (`sp6_summary.txt`, 6 pairs): 35.18
+-> 35.62 tokens/s, 6 of 6 pairs. The gain (+1.5 % / +1.2 %) is about the run-to-run spread of single runs but every
+pair has the same sign, so 12 pieces became the default of `nc` (16 since 1.3.0; `TierOptions::miss_split` stays 1 for
+the library). A miss that is not alone (another read in flight) is never split (t_tier steps of 10 misses: no read
+split, 5.67-5.69 ms with 1 piece configured against 5.74-5.79 ms with 4 / 12, i.e. within the noise).
 
 *`--expfile-verify`* costs 0.14 ms of I/O-thread time per record (t_tier: one-miss step 0.851 -> 0.983-0.985 ms; 10-miss step
 5.67 -> 5.85-5.87 ms): as much as the conversion the file saves, so it is a diagnostic, off by default.
@@ -839,7 +861,7 @@ from the slab, not added.
 
 *CLI* (`--ingest auto|pass|steps` default auto for run / chat / bench / serve, steps for logits / check / score unless
 given; `--ingest-min N` 150; `--ingest-segment N` 0; `--ingest-seg-max N` 65536; `--gemm-order seq|mv` mv;
-`--ingest-sets 1|2` 1; `--ingest-source tiers|vram|ssd` tiers; `--ingest-threads N` 4; `--ingest-io I,B,R` (measurement);
+`--ingest-sets 1|2` 1; `--ingest-source tiers|vram|ssd` tiers; `--ingest-threads N` 3 (4 up to 1.2.0); `--ingest-io I,B,R` (measurement);
 `--ingest-verbose`; since 1.0.1 `--ingest-keep-gb X` 1.5, X >= 0.5). `bench --replay` uses token steps. Statistics
 line `ingestion: ...` after `prefill:` and run.json `"ingest"` (result pass / not_run / cancelled / token_steps, note, tokens, seconds, tokens_per_s, prepare / pass / after /
 wait_reads seconds, segments, segment, bank_sets, bytes_read, experts_vram / ram / ssd, slab before / during / after,
@@ -1155,6 +1177,229 @@ Independent checks of the five changes on the same machine, with the final sourc
 - *Texts.* Corrected in this review: the fallback model folder of eight test programs was an absolute path of the
   development machine (now `<NC_CKPT not set>`: set `NC_CKPT`); development-stage tags that remained in test labels
   and comments; references in this document to material that is not part of the repository.
+
+### Version 1.3.0: two tokens per step, graphs, supply of experts
+
+What the users see is in `docs/HOW-IT-WORKS.md`, what each change gave in `docs/PERFORMANCE.md`. This section holds the
+interfaces and the rules that later changes must keep.
+
+#### Rules
+
+- **No buffered handle on a checkpoint shard, anywhere in the process.** Use `Checkpoint::read_bytes`, or open the file with
+  `FILE_FLAG_NO_BUFFERING`. One buffered read of 8 KB is enough to lose the rate of all later reads of that file (6.4 to
+  about 4 GB/s), and closing the handle restores only part of it. An unbuffered read always costs a request to the SSD, so
+  rows of the token embedding stay in memory (`EmbeddingRows`, `--emb-cache`).
+- **Device memory goes through `alloc`, `try_alloc` or `vmm_commit`**, or is reported with `gpu::device_note(bytes)`: the
+  ledger that the slab's floor relies on (`gpu/vram.h`) counts them, and the graphs with 128 KB each. Room is judged with
+  `vram_free()`, not `mem_free()`, outside the ingestion pass and borrowed VRAM.
+- **A direct driver call that touches a stream needs `gpu::graph_cut()` first.** Code that unloads kernel modules calls
+  `graphs_clear()`. At most `GraphTune::max_graphs` (384) graphs exist; the one not launched for longest makes room.
+- **Whoever frees or unmaps the RAM arena calls `CpuExperts::warm_quiesce()` first** (`--warm`).
+- **Kernels of the ingestion pass are listed in `prefill::load_kernels`**, or the first prompt of a process pays for them.
+  `Engine::load_pass_kernels` starts the side thread; a thread that compiles calls `gpu::use_context()` first, and a
+  function that keeps a kernel under a lock calls `gpu::side_wait()` before the lock. With an empty kernel cache the thread
+  stops after 2 s (`gpu::SideRule`) and goes on once the engine has started: the start may need the same table of kernels.
+  A prompt that arrives earlier ends the thread and compiles what it needs. The table of packed matrices has no lock: it
+  is read on the engine's thread only (`gemm_mv_form`, before the side thread starts).
+
+#### The speculation loop
+
+`DraftGen` (`src/model/draftgen.*`) is the one loop for both heads; its contract (`next`, `pos`, `settle`) is
+described in `draftgen.h`.
+
+- **One state after the other.** A window still holds four states. A state comes from a step of its own, or it is the
+  second token of the step before: then only its output head runs (`pair_keep_draft`). The two rows may lie in two
+  windows; the checkpoint at the start of the second window is then the state the pair saved after its first token
+  (the buffers change places, no copy).
+- **The second token stays undecided** until the next step is wanted. Whoever feeds a token at that position keeps it
+  (same token) or takes it back. `settle()`, a checkpoint that is loaded and a reset take it back.
+- **Two kinds of errors, two depths.** A wrong guess of the MTP head is undone by `pair_drop` before anything depends
+  on it. A wrong draft of the output head is found up to eight states later; its checkpoint also undoes every
+  two-token step made since, with the MTP head's own cache (`forget`).
+- **Without the draft of the output head** (`--draft-head off`, or during the 128 tokens after two wrong drafts) the
+  same code runs with `step_pair` / `pair_keep`: nothing to certify, tokens one by one.
+- No guess is made for the last token the caller accepts, and the end-of-text token never runs ahead.
+- **Automatic part** (`MtpPolicy`). A guess runs when the time it is expected to save is positive:
+  `p (one - kept) - (1 - p) dropped`, with p the share of right guesses of that confidence in this text (six classes,
+  half forgotten after 64) and the running means of the host times of the three kinds of steps (the first times of a
+  one-token step count more, so that the built-in expectation is soon forgotten; when every guess runs, one step in 33
+  takes one token all the same, and its time stays known). After 64 guesses whose balance, with their own time, is
+  negative: a pause of 128 tokens, then 256, .. 2,048; back to 128 after a stretch that paid. Every try starts with
+  half of what was learned forgotten. The times are kept from one answer to the next.
+- **What a one-token step costs where a guess runs.** At temperature 0 these steps are the unsure ones and load up to 3 more
+  experts from the SSD, so every guess seemed to pay. `MtpPolicy::one` corrects their mean time by 0.6 ms per load of
+  difference to the first token of the two-token steps (the tier manager counts the loads of the second token apart).
+- `Engine::set_mtp(false)`: the steps cost what they cost without the head, which `nc abbench` uses for
+  `--mtp-spec off` (the VRAM stays taken, so both sides of a comparison pay for it).
+
+#### The MTP block as a draft head
+
+| Part | Where |
+|---|---|
+| the block, its cache, the pairs, ingestion, the choice of the proposal | `src/model/mtpdraft.*` |
+| its small kernels, routing on the GPU | `src/gpu/mtpg.*` |
+| which experts stay in VRAM, best first | `src/model/mtpset.h` |
+| engine: `mtp_draft`, `mtp_core_for_save`, `EngineOptions::mtp*` | `src/model/engine.*` |
+
+```
+const LogitCands* q = eng.mtp_draft(tok, delta);            // tok: sampled, not fed yet. Candidates for the token after it
+MtpPick g = picker.pick(q, sampler);                        // sampler: as it is after drawing tok
+if (g.conf >= gate) cands = eng.step_pair(tok, g.tok, delta);  // then pair_keep / pair_drop as below
+else                cands = eng.step_cands(tok, delta);
+```
+
+- **Pairs.** The block reads pairs (token, final hidden state of the position before it). Its cache has one row per pair, and a
+  row depends on nothing but its pair. A pair of a prompt or of an accepted guess therefore needs three matrix products, not the
+  whole block; at most one such pair waits and is computed as a second row of the next draft. The engine does all of this:
+  every step stores its final hidden states in a ring of 32, `pair_drop`, `ckpt_load`, `reset` and `restore_pos` take back what
+  has to go. A caller only calls `mtp_draft`, or does not. Proposing for one token and feeding another is allowed.
+- **Experts in 2 bits** (`src/gpu/mtpx.*`). The checkpoint's experts have 4 bits per weight (MXFP4). A draft need not
+  be exact, so the block's own are coded again while loading: a sign bit, a magnitude bit (1 or 3 times the scale) and
+  one scale byte per 32 columns (steps of an eighth of an octave, least squared error). The sign of a zero counts: the
+  checkpoint keeps it, and with every zero taken as positive the right guesses fell from 0.64 to 0.62 on code and from
+  0.49 to 0.43 on the story. `--mtp-bits 4` keeps the exact record.
+- **Queued ahead.** After a one-token step and after a kept pair the next thing is a guess. Its 28 kernels take the
+  host 0.19 ms to launch, so they are queued right behind the output head whose token they need (`Engine::mtp_arm_`):
+  a gate kernel waits for a host-mapped doorbell and then copies the token's embedding (`mtp_gate`). `mtp_draft` rings
+  it. After 4 ms the gate gives up; the draft is then dropped and made again without a gate. `mtp_cancel_` drops one
+  that nobody asked for: every entry point that reads the GPU or changes the sequence calls it. The ranking has its
+  own score row and scratch, because the output head's may be needed again.
+- **On the GPU only.** The routing, the choice of the experts present and their weights are computed by a kernel
+  (`mtp_route`), so a draft waits for the GPU once, at its end. Routed experts that are not in VRAM are left out of the sum; the
+  weights of the others stay as if all ten were there.
+- **Logits.** The 1-bit ranking of the output head, then the exact logits of the rows within the sampler's window plus
+  2 of the best estimate. More than 4,096 of them: no proposal (1 to 2 % of the positions). A margin of 4 gave the
+  same proposals and none at one position in seven.
+- **Proposal and confidence** (`MtpPicker`). The random number of the next draw is already known, so the proposal is
+  the token the sampler would draw from the head's distribution with that number. 32 repetitions with fixed noise on
+  the logits vote; the winner is proposed, its share of the votes is the confidence. The candidates are always those
+  of a window of at least 5.3 logits (`MtpPicker::window`), that of temperature 1 with min_p 0.005. At temperature 0
+  the sampler's own window holds one candidate, all votes agreed and every guess ran; with the wider one the
+  confidence separates as it does at temperature 1.
+- **Window.** The block has no notion of distance, so a missing row only removes something to attend to. The cache is
+  a fixed allocation of `mtp_window` rows; when it is full the older half goes. It never grows and takes no part in
+  the hand-over of VRAM.
+- **After an ingestion** the block's cache is complete at once: the pass computes the rows of the prompt from the
+  final hidden states at the end of each segment, in its own buffers (`Request::on_hidden`; the last block of the pass
+  is then computed to its end, which `skip_tail` leaves out otherwise). No measurable time (6.68 s against 6.87 s for
+  3,375 tokens). Of a prompt longer than the window, the last three quarters of a window are kept.
+- **After loading a session** the hidden state of the last position is not known: one step without a guess.
+- `ready()`: guesses need every pair of the text so far, or at least 64 pairs.
+
+#### Two tokens in one step
+
+```
+std::string why;
+if (eng.pair_ready(&why)) {
+    cands = eng.step_pair(t0, t1, delta);     // = step_cands(t0, delta), same bits; t1 runs along at the next position
+    if (sample(cands) == t1) cands = eng.pair_keep(delta);      // = step_cands(t1, delta)
+    else eng.pair_drop();                     // as if t1 had never been fed
+}
+```
+
+- Exactly one of `pair_keep` / `pair_drop` must follow before anything else touches the engine; other steps, checkpoints and
+  the access to the caches for a session save stop the program otherwise. `reset()` and `ckpt_load()` imply the drop.
+- After `step_pair` the engine's position is one further, after `pair_keep` two. `fetch_logits()` gives the whole row of the
+  token decided last.
+- `step_pair_draft` / `pair_keep_draft` take the candidates from the draft of the output head and keep the hidden state in
+  a slot of a window, as `step_draft` does. `ckpt_save` while the second token is undecided: the state before that token.
+- Requirements (`pair_ready`): schedule D, rank-order sum, no trace, no route hook (`--route-log`), no internals
+  recording (`set_record`), no `time_attn`, a provider with `max_rows() >= 2` (the tier manager with
+  `TierOptions::max_rows = 2`), two free positions.
+
+##### Beside `step_rows` (`--lookup`)
+
+The engine has two passes over several tokens. `step_rows` (`engine_rows.inl`) takes up to four and runs the mixer,
+the experts and the sums of every row in launches of their own; `step_pair` takes two and has kernels for both rows at
+once. They share the step buffers (`EngineOptions::step_rows()` rows of each), the hidden state the output head reads
+(`Impl::hcur`), the read requests and RAM slots kept for the misses of a step (`Tiers`, `step_k`) and the ranked
+positions of the provider (row * k + i). They do not run in one engine at the same time: the MTP head follows single
+steps and pairs only, and `step_rows` stops the program while it is in use.
+
+`--gpu-ahead` works in both. In a step with two tokens the gate of `moe_sum_rmsnorm_pair` reads the next weights into
+the L2 while it waits, as the gate for one token does.
+
+##### Why every row has the bits of a step of its own
+
+| Part | Two rows |
+|---|---|
+| dense products, feed-forward layers, norms, residual streams | the existing kernels with a batch of two: a row never sees the other |
+| mixer (`gdp_step_pair`) | the one-row kernel's source with two tokens in order; it also writes the state after the first token to a second buffer |
+| attention (`attn_step`) | the context is split into blocks whose size depends on its length (changes at 512, 1,024 and 1,536 tokens) and the split decides the order of the sums. A batch whose rows need different splits now runs row by row: at most three positions of a conversation. Crossing into the sparse regime at 2,048 needs nothing: a row at the limit goes through the sparse path with all its rows, the same operations |
+| GPU experts (`experts_run_y_pair`) | one list for both rows; a record both rows use is read and decoded once |
+| CPU experts (`evaluate_pair_start`) | one pool call for both rows; a task of an expert both rows use runs twice on the same thread, the second time from its cache |
+| routed sum and doorbell (`moe_sum_rmsnorm_pair`) | both rows behind one gate; a gate that gives up repeats both |
+| output head | per row, the second one only when its token is kept |
+
+Before the change of `attn_step`, a pair at 512, 1,024 or 1,536 tokens gave the first row other bits than a single step (seen in
+the test with the rule switched off), and everything after it differed.
+
+##### Taking the second token back
+
+The mixer states after the first token are copied back (30 MB, one launch, about 0.05 ms), the attention caches only
+get shorter, the random generator and the sampler were never involved. In the tier manager the uses counted for the
+second row (totals, conversations, both decayed counters) are restored to the values before; the experts it loaded
+stay in memory. When the token is kept, the decay clock advances by a token; its uses were then counted one token
+early, so the decayed counters differ slightly from those of single steps (placement only).
+
+A two-row step can miss up to 20 experts: `max_rows = 2` adds ten staging buffers (33 MB of RAM). VRAM: 34 MB.
+
+#### Measuring the pairs
+
+`nc run --pair-probe FILE` runs with two tokens per step and takes every second token from FILE (token ids of an
+earlier run, separated by spaces or commas). `--pair-wrong N` replaces every N-th of them by another id,
+`--pair-single N` takes one token in every N-th step. The generated tokens are the same as without it. The times per
+kind of step and a line fit of time against SSD misses are printed at the end. The draft of the output head is not
+used in such a run. On the real model, `--mtp-fault N` together with `--draft-fault MODE[:N]` forces both kinds of
+errors, as options or in the configurations of `nc abbench`, which also takes `--mtp-spec`, `--mtp-gate` and
+`--mtp-policy` per configuration when it is started with `--mtp-spec on`.
+
+At 17 GiB (code, one run each) a second row costs 3.1 to 3.8 ms without misses, and a miss 0.5 to 0.7 ms in both kinds of
+steps. The first expert matrix is read at 285 GB/s for two rows instead of 428: that kernel is limited by its arithmetic.
+
+#### The mixer matrices at 11.37 bits (`src/gpu/mix11.*`)
+
+The exponent distance of a weight takes 3 bits instead of 4; larger ones go to a pool of the row group. Passes of three and
+four rows (`--lookup 2` and `3`) are slower in this form (+16 and +80 us per product), so the engine keeps the 12-bit rows
+there. The ingestion pass still works on 12-bit rows: each matrix is opened once per block and segment into one buffer of
+87 MB (7 ms per segment). A direct decoder would need, per row and per group of 1,024 columns, one full warp with one lane
+per 32-column block: `load11()` and `deltas()` give each lane its block's distances as nibbles and its exponent, exactly
+what the 12-bit rows hold, but the place of a block's escapes in the pool depends on all blocks before it in the group.
+
+#### Ingestion: products, supply, refill
+
+- **Dense products** (`src/gpu/gemm.cpp`, the bound is explained next to `GEMX_SRC`). `gpu::gemm_mv_weights(memory, bytes)`
+  lends the memory for decoded weights; `gemm_mv_forget()` and `gemm_mv_forget_at()` drop decoded copies when a matrix takes
+  the address of another. `prefill::Options::mv_decode_min` (8,192) is the smallest request that uses it, 0 = never. Test:
+  `t_gemm --mv-wide`, on both sides of the bound; rates: `t_gemm --bench-mv`.
+- **Early router.** `gpu::pexp_margins` reduces a micro-batch of router outputs to one number per expert: how close it came to
+  being chosen. The fifth value of `--ingest-ahead` is the length below which it runs.
+- **One-step conversion** (`cx::`, AVX-512) of a compact record into checkpoint bytes, and a vector form of the encoder
+  (`cx::encode`, 0.13 ms per record instead of 0.44). The conversion and the unbuffered reads pay only together: faster reads
+  slowed the old conversion from 1.9 to 2.8 ms per record.
+- **Kept experts** (`--ingest-retain`). A third of the reader's buffers (16 of 48) may wait for the encoding, two thirds from
+  8,192 tokens on. At 4K two thirds keep more experts but delay the first token by 0.05 s.
+- **Routed experts of the pass** keep the second matrix by columns too (`PexpTune::flip_rows`, internal). The gain follows
+  the share of non-zero activations: 12 % on a short text, 18 % on a very long one, none at about 30 %.
+- **A segment is cut into equal parts of at most 21,846 tokens** (`Options::pexp_chunk`), for up to 420 MB more VRAM
+  in the pass.
+- **`nc abbench`** takes prompts given as token ids (a file that ends in `.ids`).
+
+Reading a prompt in pieces leaves the same state, byte for byte (53 MB, a 4,113-token prompt in up to four pieces, also with a
+last piece of one token). The wait after the last piece, at 17 GiB: 0.27 s for 1 token, 0.54 for 16, 0.82 for 32, 1.36 for 64,
+1.81 for 128, 2.27 for 256, against 4.2 for the whole prompt. Nothing was built on it.
+
+#### Tried and left out
+
+- The router product that raises the host's flag itself: 5 to 7 us later with the read-ahead that the copy carries.
+- The shared expert and the GPU experts of a block at the same time: 1 to 2 us per block saved.
+- Refilling the VRAM while the last two blocks of the pass run: the copies do not start while the pass keeps the GPU busy.
+- Converting the experts on the GPU during the pass: 0.12 s at 4K for 320 MB of VRAM; the SSD then gives 5.7 to 5.8 GB/s
+  instead of 6.0.
+- 96 buffers of 2 records, 24 reads in flight, 64 SSD experts read ahead instead of 24, embedding rows read first.
+- For the MTP block: a ranking on half of the columns (13 to 75 of 500 positions more without a guess), one bit per weight
+  with all 512 experts (as good as 256 at 2 bits for 10 % more room), a gate of 0.4 or 0.6, giving up the second token inside
+  a step that loads much.
 
 ## 3. Numerics
 

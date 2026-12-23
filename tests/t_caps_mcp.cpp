@@ -213,6 +213,7 @@ static void mock_serve(http::Request& rq, http::Exchange& ex) {
     if (rq.path == "/v1/chat/completions") {
         std::string sys;
         if (const tj::Value* m = b.get("messages"); m && m->is_arr() && !m->a.empty() && m->a[0].str_or("role", "") == "system") sys = m->a[0].str_or("content", "");
+        if (last_user(b) == "slow") std::this_thread::sleep_for(std::chrono::milliseconds(500));
         std::string content = "echo[" + b.str_or("reasoning_effort", "?") + "," + std::to_string((long long)b.int_or("max_tokens", -1)) +
                               (sys.empty() ? "" : ",sys=" + sys) + (b.bool_or("stream", true) ? ",stream" : "") + "]:" + last_user(b);
         tj::Value r = J(R"({"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"stop"}]})");
@@ -448,6 +449,22 @@ int main(int argc, char** argv) {
         CHECK(is_err(r) && text(r).find("path_not_allowed") != std::string::npos, "%s", r.dump().c_str());
         r = tcall(o, "ask", "{\"prompt\":\"hello\",\"system\":\"be brief\",\"max_tokens\":50}");
         CHECK(!is_err(r) && text(r) == "echo[high,50,sys=be brief]:hello", "%s", r.dump().c_str());
+        {   // progress while a tool runs, only when the client asks for it; the reply is the same
+            mcp::NcMcpOptions fast = o;
+            fast.progress_ms = 100;
+            std::vector<tj::Value> got;
+            auto on = [&](const std::string& l) { got.push_back(J(l)); };
+            const std::string head = R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ask","arguments":{"prompt":"slow"})";
+            const std::string quiet = mcp::ncmcp_handle(fast, head + "}}", on);
+            CHECK(got.empty() && quiet.find("]:slow") != std::string::npos, "no token, no progress: %s", quiet.c_str());
+            CHECK(mcp::ncmcp_handle(fast, head + R"(,"_meta":{"progressToken":"p1"}}})", on) == quiet && got.size() >= 2 && got.size() <= 5, "%zu notifications", got.size());
+            double last = 0;
+            for (auto& n : got) {
+                const tj::Value* p = n.get("params");
+                CHECK(n.str_or("method", "") == "notifications/progress" && !n.get("id") && p && p->str_or("progressToken", "") == "p1" && p->num_or("progress", 0) > last, "%s", n.dump().c_str());
+                if (p) last = p->num_or("progress", 0);
+            }
+        }
         r = tcall(o, "summarize_file", "{\"path\":" + tj::quoted(allowed + "\\a.txt") + ",\"instructions\":\"One line.\"}");
         CHECK(text(r) == "echo[high,1024]:<file path=\"allowed/a.txt\">\nhello file\n</file>\n\nOne line.", "%s", r.dump().c_str());
         r = tcall(o, "summarize_file", "{\"path\":" + tj::quoted(allowed + "\\link\\secret.txt") + "}");

@@ -2,16 +2,64 @@
 //   * the engine steps only when ready_ is empty: every token before the oldest open window has then been handed out, so
 //     no caller can ask for a position before that window's checkpoint, and the other checkpoint may be overwritten;
 //   * a checkpoint at position p holds the state after the tokens at positions < p; those tokens were right if p <= the
-//     position of the first token that is not certified: restore_ keeps only such checkpoints.
+//     position of the first token that is not certified: restore_ keeps only such checkpoints;
+//   * an open second token (Engine::pair_open) sits at the engine's position and is not part of any state above: whoever feeds
+//     a token there keeps it (the same token) or takes it back; ckpt_load drops it by itself.
 #include "draftgen.h"
 
+#include <chrono>
 #include <cstring>
 
 namespace nc {
 
-DraftGen::DraftGen(Engine& eng, Sampler& smp, f32 delta, int eos, DraftFault fault)
-    : eng_(eng), smp_(smp), dsmp_(smp), csmp_(smp), delta_(delta), eos_(eos), vocab_(eng.cfg().vocab), max_ctx_(eng.options().max_ctx), fault_(fault), P_(eng.pos()) {
-    if (!eng.draft_ready()) die("DraftGen: %s", eng.draft_status().c_str());
+// ------------------------------------------------------------------------------------------------ do the guesses pay
+// before anything was seen: measured on four texts, worth 16 guesses each
+static const double kRight[6] = {0.10, 0.22, 0.42, 0.54, 0.74, 0.92};
+void MtpPolicy::new_text() {
+    for (int i = 0; i < 6; i++) { n_[i] = 16; hit_[i] = 16 * kRight[i]; }
+    net_ = 0;
+    since_ = pause_ = 0;
+    len_ = 128;
+}
+bool MtpPolicy::ask() {
+    if (pause_ == 0) return true;
+    if (--pause_ == 0) {                              // another try: half of what was learned is forgotten
+        net_ = 0;
+        since_ = 0;
+        for (int i = 0; i < 6; i++) { n_[i] = 0.5 * n_[i] + 8; hit_[i] = 0.5 * hit_[i] + 8 * kRight[i]; }
+        tk_ = 0.5 * (tk_ + kKept);
+        td_ = 0.5 * (td_ + kDropped);
+    }
+    return false;
+}
+double MtpPolicy::gain(f32 conf) const { const double p = right(conf); return p * (one() - tk_) - (1.0 - p) * td_; }
+void MtpPolicy::guessed(double g) {
+    since_++;
+    net_ += (g - tg_ - net_) / (since_ < 64 ? since_ : 64);
+    if (since_ < 64) return;
+    if (net_ > 0) { len_ = 128; return; }
+    pause_ = len_;
+    len_ = len_ < 2048 ? 2 * len_ : 2048;
+    n_pause_++;
+}
+void MtpPolicy::seen(f32 conf, bool ok) {
+    const int b = bin_(conf);
+    const double k = 1.0 - 1.0 / 92.0;
+    n_[b] = n_[b] * k + 1.0;
+    hit_[b] = hit_[b] * k + ok;
+}
+std::string MtpPolicy::line() const {
+    return strf("one token %.2f ms (where a guess runs %.2f), a second one +%.2f kept / +%.2f taken back, a guess %.2f; expected right by confidence %.2f %.2f %.2f %.2f %.2f %.2f; "
+                "last balance %+.2f ms per guess", t1_, one(), tk_, td_, tg_, hit_[0] / n_[0], hit_[1] / n_[1], hit_[2] / n_[2], hit_[3] / n_[3], hit_[4] / n_[4], hit_[5] / n_[5], net_);
+}
+
+// ------------------------------------------------------------------------------------------------ the loop
+DraftGen::DraftGen(Engine& eng, Sampler& smp, f32 delta, int eos, DraftFault fault, const MtpSpec& mtp, MtpPolicy* policy, bool head)
+    : eng_(eng), smp_(smp), dsmp_(smp), csmp_(smp), delta_(delta), eos_(eos), vocab_(eng.cfg().vocab), max_ctx_(eng.options().max_ctx), fault_(fault), P_(eng.pos()),
+      head_(head && eng.draft_ready()), mtp_(mtp), pol_(policy ? *policy : own_policy_), picker_(smp) {
+    if (mtp_.on && !eng.mtp_ready()) die("DraftGen: no MTP head: %s", eng.mtp_status().c_str());
+    if (!head_ && !mtp_.on) die("DraftGen: %s", eng.draft_status().c_str());
+    if (mtp_.on) pol_.new_text();
     if (fault_.every < 1) die("DraftGen: fault every %d", fault_.every);
 }
 
@@ -41,6 +89,8 @@ void DraftGen::settle() {
     drop_();
     ready_.clear();
     restore_(P_);
+    unpair_(-1);
+    guess_ = MtpPick();
 }
 
 void DraftGen::restore_(int p) {
@@ -59,7 +109,119 @@ void DraftGen::restore_(int p) {
     }
 }
 
-void DraftGen::step_(int tok) {
+static void add(EngineStats::SpecStats::Kind& a, const EngineStats::SpecStats::Kind& b) {
+    for (int p = 0; p < PH_COUNT; p++) a.sec[p] += b.sec[p];
+    a.loads += b.loads;
+    a.loads1 += b.loads1;
+}
+void DraftGen::mark_now_() {
+    for (int p = 0; p < PH_COUNT; p++) mark_.sec[p] = eng_.stats().sec[p];
+    mark_.loads = eng_.expert_loads();
+    mark_.loads1 = eng_.expert_loads(true);
+}
+void DraftGen::since_(EngineStats::SpecStats::Kind& k) const {
+    for (int p = 0; p < PH_COUNT; p++) k.sec[p] += eng_.stats().sec[p] - mark_.sec[p];
+    const u64 l = eng_.expert_loads();
+    k.loads += l >= mark_.loads ? l - mark_.loads : l;
+    const u64 l1 = eng_.expert_loads(true);
+    k.loads1 += l1 >= mark_.loads1 ? l1 - mark_.loads1 : l1;
+}
+
+void DraftGen::unpair_(int tok) {
+    if (!eng_.pair_open() || tok == pair_tok_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    eng_.pair_drop();
+    if (tok < 0) return;                              // abandoned, not wrong
+    EngineStats::SpecStats& st = eng_.stats().spec;
+    const double ms = pair_ms_ + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.dropped[pair_v_]++;
+    st.ms_dropped += ms;
+    add(st.by[2], pair_k_);
+    pol_.dropped(ms, step_loads_);
+}
+
+void DraftGen::came_(int tok) {
+    if (guess_.tok < 0) return;
+    const bool ok = tok == guess_.tok;
+    eng_.stats().spec.seen++;
+    eng_.stats().spec.right += ok;
+    pol_.seen(guess_.conf, ok);
+    guess_ = MtpPick();
+}
+
+// tok goes to the engine's position: only the head of a second token that ran before, else a step, with a guess of the next token
+// when one is sure enough. s: the sampler as it is after tok was drawn
+const LogitCands* DraftGen::feed_(int tok, int room, const Sampler& s, int bank, int v, bool* exact) {
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms = [&](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double, std::milli>(now() - a).count(); };
+    if (!mtp_.on) return bank < 0 ? eng_.step_cands(tok, delta_) : eng_.step_draft(tok, delta_, bank, v, exact);
+    EngineStats::SpecStats& st = eng_.stats().spec;
+    unpair_(tok);
+    const LogitCands* cd;
+    // will the token after this one be guessed for? `room` counts it: then a second token must still be wanted
+    auto ahead = [&] { eng_.mtp_ahead(mtp_.ahead && room > 1 && !mtp_.oracle && (mtp_.fault || mtp_.always || !pol_.paused()), MtpPicker::window(delta_)); };
+    auto t0 = now();
+    if (eng_.pair_open()) {
+        mark_now_();
+        ahead();
+        cd = bank < 0 ? eng_.pair_keep(delta_) : eng_.pair_keep_draft(delta_, bank, v, exact);
+        const double t = pair_ms_ + ms(t0);
+        st.kept[pair_v_]++;
+        st.ms_kept += t;
+        since_(pair_k_);
+        add(st.by[1], pair_k_);
+        pol_.kept(t, step_loads_);
+        return cd;
+    }
+    bool two = false;
+    guess_ = MtpPick();
+    if (room > 0 && (mtp_.oracle || eng_.mtp_ready()) && eng_.pair_ready()) {        // (the head may have been given up: Engine::handover)
+        if (mtp_.oracle) {
+            guess_ = {mtp_.oracle(eng_.pos() + 1), 1.0f};
+            two = true;
+        } else if (!mtp_.fault && !eng_.mtp()->ready(eng_.pos())) {
+            // too little of the text is known to the head (after a session without its cache, for example): costs nothing
+        } else if (mtp_.fault || mtp_.always || pol_.ask()) {
+            guess_ = picker_.pick(eng_.mtp_draft(tok, MtpPicker::window(delta_)), s, mtp_.sigma);
+            pol_.guess_ms(ms(t0));
+            if (mtp_.fault) {
+                two = true;
+                if (guess_.tok < 0) guess_.tok = 0;
+                if (++n_guess_ % (u64)mtp_.fault == 0) guess_.tok = (guess_.tok + 1) % vocab_;
+            } else {
+                const double g = pol_.gain(guess_.conf);
+                two = guess_.tok >= 0 && guess_.tok != eos_ && guess_.conf >= mtp_.gate && (mtp_.always || (g > 0 && !pol_.single_due()));
+                const u64 n0 = pol_.pauses();
+                if (!mtp_.always) pol_.guessed(two ? g : 0.0);
+                st.pauses += pol_.pauses() - n0;
+            }
+            t0 = now();
+        } else st.paused++;
+    }
+    mark_now_();
+    ahead();
+    if (two) {
+        pair_tok_ = guess_.tok;
+        pair_v_ = bank < 0 ? 4 : v;
+        cd = bank < 0 ? eng_.step_pair(tok, pair_tok_, delta_) : eng_.step_pair_draft(tok, pair_tok_, delta_, bank, v, exact);
+        pair_ms_ = ms(t0);
+        pair_k_ = EngineStats::SpecStats::Kind();
+        since_(pair_k_);
+        step_loads_ = (double)(pair_k_.loads - pair_k_.loads1);
+    } else {
+        cd = bank < 0 ? eng_.step_cands(tok, delta_) : eng_.step_draft(tok, delta_, bank, v, exact);
+        const double t = ms(t0);
+        const u64 n0 = st.by[0].loads;
+        st.single++;
+        st.ms_single += t;
+        since_(st.by[0]);
+        pol_.single(t, (double)(st.by[0].loads - n0));
+    }
+    return cd;
+}
+
+void DraftGen::step_(int tok, int room) {
+    unpair_(tok);
     if (nw_ == 0 || w_[nw_ - 1].n == 4) {             // a new window: checkpoint; the full one before it is certified meanwhile
         if (nw_ == 0) dsmp_.set_rng(smp_.rng().s);
         Win& w = w_[nw_];
@@ -79,10 +241,11 @@ void DraftGen::step_(int tok) {
     Win& w = w_[nw_ - 1];
     Step& s = w.st[w.n];
     hist_[eng_.pos() % 32] = tok;
-    const LogitCands* cd = eng_.step_draft(tok, delta_, w.slot, w.n, &s.exact);
+    const LogitCands* cd = feed_(tok, room, dsmp_, w.slot, w.n, &s.exact);
     s.r0 = state(dsmp_);
     s.out = sample_(dsmp_, cd);
     s.r1 = state(dsmp_);
+    came_(s.out);
     w.n++;
     if (fault_.mode) {
         const bool now = ++n_draft_ % (u64)fault_.every == 0;
@@ -128,22 +291,23 @@ void DraftGen::verify_() {
 void DraftGen::fill_(int tok, int budget) {
     if (nw_ == 0) {
         restore_(P_);
-        if (plain_ > 0) {
-            plain_--;
-            const LogitCands* cd = eng_.step_cands(tok, delta_);
+        if (plain_ > 0 || !head_) {
+            if (plain_ > 0) plain_--;
             hist_[P_ % 32] = tok;
+            const LogitCands* cd = feed_(tok, budget - 1, smp_, -1, 0, nullptr);
             const int t = sample_(smp_, cd);
+            came_(t);
             ready_.push_back({t, state(smp_)});
             return;
         }
-        step_(tok);
+        step_(tok, budget - 1);
     }
     for (;;) {
         const Win& c = w_[nw_ - 1];
         const int open = (nw_ == 2 ? w_[0].n : 0) + c.n;
         const int out = c.st[c.n - 1].out;
         if (open >= budget || out == eos_ || eng_.pos() >= max_ctx_ || (nw_ == 2 && c.n == 4)) { verify_(); return; }
-        step_(out);
+        step_(out, budget - open - 1);
     }
 }
 

@@ -64,8 +64,12 @@ New-Item -ItemType Directory -Force $CacheDir | Out-Null
 $whlPart = Join-Path $CacheDir ($WheelName + '.part')
 
 function Invoke-ResumableDownload([string]$Url, [string]$PartPath, [long]$ExpectedBytes) {
-    $maxTries = 5
+    # as in install.ps1: an attempt that brought new bytes starts the count again; it gives up after $maxTries in a row
+    # without any (about half an hour), or at an answer that will not change
+    $maxTries = 30
+    $best = if (Test-Path -LiteralPath $PartPath) { (Get-Item -LiteralPath $PartPath).Length } else { [long]0 }
     for ($try = 1; $try -le $maxTries; $try++) {
+        $why = 'the connection ended early'
         $have = if (Test-Path -LiteralPath $PartPath) { (Get-Item -LiteralPath $PartPath).Length } else { [long]0 }
         if ($have -eq $ExpectedBytes) { return }
         if ($have -gt $ExpectedBytes) { Remove-Item -LiteralPath $PartPath -Force; $have = [long]0 }
@@ -106,12 +110,18 @@ function Invoke-ResumableDownload([string]$Url, [string]$PartPath, [long]$Expect
             if ($finalLen -eq $ExpectedBytes) { return }
         } catch {
             Write-Host ''
-            if ($try -eq $maxTries) { throw }
-            Write-Host ("  download interrupted (attempt {0}/{1}): {2}; retrying..." -f $try, $maxTries, $_.Exception.Message) -ForegroundColor Yellow
-            Start-Sleep -Seconds (2 * $try)
+            $why = $_.Exception.Message
+            $r = if ($_.Exception -is [Net.WebException]) { $_.Exception.Response } else { $null }
+            if ($r -and [int]$r.StatusCode -ge 400 -and [int]$r.StatusCode -lt 500 -and @(408, 416, 429) -notcontains [int]$r.StatusCode) { throw }
         }
+        $now = if (Test-Path -LiteralPath $PartPath) { (Get-Item -LiteralPath $PartPath).Length } else { [long]0 }
+        if ($now -gt $best) { $best = $now; $try = 1 }
+        if ($try -eq $maxTries) { break }
+        $pause = [int][math]::Min(60, 5 * [math]::Pow(2, $try - 1))
+        Write-Host ("  download interrupted (attempt {0}/{1} without progress): {2}; resuming in {3} s..." -f $try, $maxTries, $why, $pause) -ForegroundColor Yellow
+        Start-Sleep -Seconds $pause
     }
-    throw "download of $Url did not reach expected size ($ExpectedBytes bytes)"
+    throw "download of $Url stopped: $maxTries attempts in a row brought nothing (last: $why)"
 }
 
 Invoke-ResumableDownload -Url $WheelUrl -PartPath $whlPart -ExpectedBytes $WheelBytes

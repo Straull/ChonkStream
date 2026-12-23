@@ -9,10 +9,12 @@ features: [USAGE.md](USAGE.md#tools). How to report a problem: [SECURITY.md](../
 - [In short](#in-short)
 - [Who the attacker is](#who-the-attacker-is)
 - [Protections](#protections): [the local server](#the-local-server),
+  [a server open to other computers](#a-server-open-to-other-computers),
   [programs run by the model](#programs-run-by-the-model-run_powershell-run_python),
   [local MCP servers](#local-mcp-servers), [approval of MCP servers](#mcp-servers-approved-once-then-pinned),
   [servers over HTTP](#servers-reached-over-http), [web pages](#web-pages-web_fetch),
   [text from outside](#text-from-outside-untrusted-text), [private text going out](#private-text-going-out),
+  [the agent mode](#the-agent-mode),
   [folders, settings and logs](#folders-settings-and-logs)
 - [What is stored on your disk](#what-is-stored-on-your-disk)
 - [What this does NOT protect against](#what-this-does-not-protect-against)
@@ -33,6 +35,11 @@ features: [USAGE.md](USAGE.md#tools). How to report a problem: [SECURITY.md](../
 - Once a conversation holds text from outside (a page, a file, a tool result, an attachment), **every tool call in it
   asks you** (except the calculator, which touches nothing), and the card shows where that text came from and what in
   it looks like an order to the model.
+- **The server is for this computer only** unless you open it. It then needs a key, and other computers get the model and
+  nothing else until you open more, part by part. This is a first lock over plain HTTP: not for the public internet.
+- **Programs in the sandbox can read much of the Windows registry**, your user variables included. Keep no key in a variable
+  set with `setx`.
+- The [agent mode](#the-agent-mode) works on a private copy of a folder. Your folder changes only when you accept a change.
 - An MCP server works only after you have seen its tools and approved it. If its program, its access or its tools change
   later, it is stopped and you see what changed.
 - **The weak point is what you allow.** An allowed site receives whatever the model puts in the address. An MCP server
@@ -46,6 +53,7 @@ features: [USAGE.md](USAGE.md#tools). How to report a problem: [SECURITY.md](../
 2. **A hostile or compromised MCP server or program.**
 3. **A web page open in your browser.** Any site can make your browser send requests to `127.0.0.1`. See "The local
    server" below for what stops it.
+4. **Somebody on your network**, only when you open the server to other computers.
 
 What is protected: your files, your passwords and browser data, the computer itself, and your conversations.
 
@@ -59,8 +67,8 @@ refused request that has a body closes its connection.
 
 1. **Address.** The `Host` header must be `localhost`, `127.0.0.1`, `[::1]`, the address given with `--host`, or a
    name given with `--allow-host NAME[,NAME]`. This stops a site whose name is made to point to your computer (DNS
-   rebinding). With `--allow-remote`, IP addresses are accepted too, but the name of your computer must be given with
-   `--allow-host`.
+   rebinding). A server that listens on the network (`--allow-remote` with such a `--host`) accepts IP addresses too, but
+   the name of your computer must be given with `--allow-host`.
 2. **Origin.** A request that the browser marks as coming from another site, or from another local port, is refused
    (403, `foreign_origin`) on every route. Only a normal link to the chat page works. The server never sends CORS
    headers.
@@ -99,11 +107,71 @@ What this does not cover:
 
 - **Programs on this computer.** Any program can open the page and read the token, also one of another Windows
   account. The token stops web pages, not programs. An API key stops the other accounts.
-- **A server opened to the network** (`--allow-remote`) gives the page, and so the token, to every machine that
-  reaches it. Only `--api-key` protects it.
 - **A browser extension** with access to the page can do what you can do.
 - **Snapshots** (`.ncsess`) are checked against damage and for the right model, sizes and token numbers. They are not
   signed: whoever can write in the data folder can change what a saved conversation holds.
+
+### A server open to other computers
+
+**This is a first lock, over plain HTTP. It does not make the engine fit for the public internet.** Whoever can listen on the
+network between the two computers reads the key and the chats. There is one key for everybody, no user accounts, and no protection
+against a flood of requests. Use it in a home network you trust, or through an encrypted tunnel with a sign-in of its own.
+
+The server is open only when it is started with `--allow-remote`
+([how](USAGE.md#use-the-engine-from-another-computer)). ChonkStream changes no firewall rule and makes no certificate.
+
+1. **No key, no start.** The server ends with a sentence that says what to type when there is no key (`--api-key` or
+   `NC_API_KEY`), when it has fewer than 20 characters, or when it looks like an example. `nc newkey` makes a good one. Prefer the
+   variable: other programs of this computer can read a command line.
+2. **Another computer gets a page without a token**, and `/health` tells it only that the server is there. The page asks for the
+   key, and reads itself again with it.
+3. **With the key it can use the model**, the routes `/v1/*` and `/metrics`, and nothing else. Each other part needs its own option:
+
+| option | opens to everybody who has the key |
+|---|---|
+| `--remote-chats` | your projects, chats, files, prompts, presets and books, to read, change and delete, and their search |
+| `--remote-tools` | the tools that you turned on, the questions that wait (**who answers them can allow a program to run on your PC**), and the tool log |
+| `--remote-mcp` | the MCP servers: their tools, and their approval |
+| `--remote-folders` | the folders of the tool settings: file tools, search indexes, reading changed files again |
+| `--remote-jobs` | all jobs. A job that uses tools also needs the options of these tools |
+| `--remote-runs` | the recorded runs, with everything the tools read, and replay |
+| `--remote-snapshots` | snapshots, library documents and the prompt cache. A snapshot also saves the chat the engine holds, whoever wrote it |
+| `--remote-backup` | the file with all chats, and restore |
+| `--remote-settings` | the tool settings, "always allow", retention rules and game mode |
+
+   Never open: the [agent mode](#the-agent-mode), stopping the server, and the recordings of the internals API. Tasks of the agent
+   mode, their recorded runs and their lines in the tool log are also left out of what `--remote-jobs`, `--remote-runs` and
+   `--remote-tools` show. "Forget this" needs chats, jobs, runs and snapshots.
+4. **Wrong keys are slowed down.** After five from one address, each further one starts a pause of 1, 2, 4 ... 60 seconds in which no
+   key from there is looked at. Keys are compared in constant time. The log names the address, never a key.
+5. **The page shows a line that stays**, here and on the other computer: the server is open, and which parts.
+6. **On this computer nothing else changes**: it has everything, with the key.
+
+**Who counts as this computer.** A request is local when it comes from `127.0.0.1` or `::1`, when its `Host` is `localhost`,
+`127.0.0.1` or `[::1]`, and when no header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP` and the like) names an
+address of another computer. The network address of this PC does not count, also in its own browser.
+
+**Proxies and tunnels** (nginx, `cloudflared`, `ngrok`, `ssh -R`, `netsh portproxy` ...) make every visitor come from `127.0.0.1`.
+
+- *Seen*: one that adds such a header, or that passes on the name the visitor typed. The visitor then counts as another computer. A
+  server that is not open refuses the request (`not_open`, or `host_not_allowed` for a foreign name).
+- **Not seen**: one that adds no header and writes `localhost` or `127.0.0.1` in `Host`, as nginx does without further settings, and
+  `ssh -L` from another computer. **Its visitors look like you**, also to a server that is not open.
+- So start the server with `--host 127.0.0.1 --allow-remote` when there is one. Then nobody is trusted for the address, you
+  included: everybody needs the key and gets only the opened parts. A script of your Windows account that sends the
+  token of `data\run\server-<port>.json` has everything.
+- `web\relay.py`, which serves the page for old engines, listens on `127.0.0.1` only and refuses requests passed on for another computer.
+
+What this does not cover, besides the missing encryption:
+
+- **The key is the whole identity.** Everybody who has it is the same visitor, and one can cancel the answer of another. The answers
+  of this computer cannot be cancelled from there. To take the key back, start the server with another one.
+- **Behind a proxy, all visitors share one address**, so somebody who tries wrong keys makes you wait too.
+- **The queue is shared.** Anyone with the key can keep the engine busy, and can learn from the reading time whether it already holds
+  a given text.
+- **Images** sent with the key are decoded inside the engine by Windows, like your own.
+- **A tool request from there is recorded here** like yours ([recorded runs](#what-is-stored-on-your-disk)).
+- A page of your own (`--page FILE`) is given to everybody who asks, without the key.
 
 ### Programs run by the model (`run_powershell`, `run_python`)
 
@@ -116,6 +184,10 @@ Each run asks you first and shows the whole script. It then runs through `nc-san
 | writing | nowhere | "Programs may write in a temporary folder": only there, and it is deleted after the run |
 
 - Windows, Program Files and the interpreter's own folder stay readable: programs need them.
+- **Much of the registry stays readable too**, because Windows opens it to every app. Your own part is among it
+  (`HKEY_CURRENT_USER`): user variables set with `setx` or in the Windows settings, a key in such a variable included, and
+  the settings that programs keep there. A script has no network, so it cannot send them, but it can print them, and then
+  the model has them. Keep no key there.
 - The program folder and the data folder of ChonkStream are never opened to a sandboxed program.
 - Time, memory and the number of processes are limited. Everything the script started is stopped at the end.
 - In PowerShell the current location is the drive `scratch:`, the run's own folder. Use relative paths.
@@ -148,11 +220,13 @@ server runs at level 0: no network, nothing writable, no folder of yours.
 A wrong type or an unknown member is an error, and no server starts.
 
 **A server with network access can send out everything it can read**: its own program folder, its variables, the
-arguments of each call, and any folder you give it with `folders_with_network`. The approval card says so.
-ChonkStream gives it a proxy address with a private token (`HTTP_PROXY`, `HTTPS_PROXY`), **but cannot force the server
-to use it**. Today a sandboxed program cannot even reach that proxy, because Windows blocks connections to this computer
-from inside the sandbox. A server that obeys the proxy variables therefore has no network, and one that ignores them
-connects directly, to any public site. Do not read `allowed_hosts` as a restriction.
+arguments of each call, any folder you give it with `folders_with_network`, and [what every sandboxed program can
+read](#programs-run-by-the-model-run_powershell-run_python), much of the registry and your user variables among it.
+The approval card says so. ChonkStream gives it a proxy address with a private token (`HTTP_PROXY`, `HTTPS_PROXY`),
+**but cannot force the server to use it**. Today a sandboxed program cannot even reach that proxy, because Windows
+blocks connections to this computer from inside the sandbox. A server that obeys the proxy variables therefore has no
+network, and one that ignores them connects directly, to any public site. Do not read `allowed_hosts` as a
+restriction.
 
 The folder of the server's program, and of the script named in `args`, is always readable for it: it could not run
 otherwise. For a file inside `node_modules` that is the `node_modules` folder; otherwise it is the nearest folder with a
@@ -250,6 +324,9 @@ description of an MCP tool, a passage of an index, an attached document or image
   addresses are listed on request, and one opens only after you have seen it in full and said yes. Links in the
   model's own answers ask the same way in such a conversation, because an address can carry private text out. Until
   you say yes the browser is not given the address, so it cannot look up the site in advance.
+- **A file you attach** counts as text from outside for the tools: they ask before every call, because someone else may have
+  written it. The model is told so only when *Mark as outside content* was on. Otherwise the page calls it "attached file",
+  and the model gets it like your own text.
 - **Exports.** In the Markdown export of such a conversation, image links and HTML tags are disabled in every message,
   also inside code (`<` before a letter becomes `&lt;`), because the program that opens the file could load them. The
   JSON export is exact, and the HTML export contains no remote image and no tag from the text.
@@ -285,7 +362,8 @@ or text in an image is not flagged, and an ordinary user manual is. The strict a
 What is not covered:
 
 - An attached document, an image and a library document are recorded and make the approvals strict, but they are sent to
-  the model as they always were, without the markers.
+  the model as they always were, without the markers. A Word or Excel file can be sent between the same markers, with the same
+  sentence: "Mark as outside content" in its preview, off by default because it changes the answer.
 - A program that uses `/v1/chat/completions` with its own tools handles their results itself. The markers and approvals
   exist only for the tools of ChonkStream.
 - The markers help the model; they do not force it. It can still follow the text. The approval is the protection.
@@ -301,6 +379,57 @@ that you typed yourself in the chat is not flagged when the model opens exactly 
 
 This is a warning, not a wall. It misses text that was reworded, translated, encrypted, very short or cut in small
 pieces.
+
+### The agent mode
+
+A task of the [agent mode](USAGE.md#agent-mode) edits files and runs programs for minutes without asking. What holds it is
+not a question per step but a place it cannot leave:
+
+- **A private copy.** The model works on a copy of the folder you name, in the data folder. The real folder is read when the
+  copy is made, and its files are compared again in the review. It is written only by your yes to a change at the end.
+- **What is left out of the copy**, and listed for you before and after: what `.gitignore` names, build, package and version
+  control folders, links and junctions, files that are not on this PC, and files that hold secrets, by their name (`.env`,
+  keys, password stores, browser data) or because their text looks like a key. Whole drives, personal folders such as
+  Documents, the application-data folder, Windows and the folders of ChonkStream are refused.
+- **One permission, given with the plan.** It names the task, the copy, the plan, the test command and the limits. Until you
+  give it the model can only read the copy. It covers nothing else: the web, MCP servers and all other tools do not exist in
+  this mode, whatever the tool settings say, and what a file says cannot widen it. It ends with the work.
+- **Programs** run in the sandbox at level 1: no network, no file of yours. Each sees a throwaway copy of the copy. What
+  the test command writes is dropped; regular files that another command wrote go into the copy, never links. Limits of time,
+  memory, processes, output and disk end a program.
+- **The page** shows everything that the model, a file or a program says as plain text, and writes out invisible characters and
+  those that reorder a line (`[U+202E]`). Accepting several changes at once leaves out deletions, scripts, settings, changed
+  tests, files changed in the meantime, and every change that is not shown in full (not text, too large, a very long line):
+  these are decided one by one.
+- **The review.** Every change is shown in parts, and each file is accepted or refused. Accepting writes only when the
+  original is still exactly what was copied, keeps a backup first, and refuses a link, a hard link, a file that another
+  program has open, and a folder that was replaced meanwhile. Undo puts the backup back, unless the file was changed since.
+- **Everything is noted** in the audit log under the number of the task: each call, the permission, each decision.
+- **Old copies go away**: at the end of the review, or 14 days after the last activity. Backups are kept for 30 days. The recorded
+  run of the task holds what the model read; it follows the rules of [recorded runs](USAGE.md#recorded-runs-and-jobs).
+- **Not from other computers.** No `--remote-*` option opens this mode.
+
+What this does not cover:
+
+- **Your yes to a change.** A changed script does what it says once you run it. The review marks files that other programs
+  run by themselves (build files, editor tasks, hooks, scripts), but it cannot judge them. Read them.
+- **Secrets under other names.** The lists of names and forms are signals. Look at the list of what is copied; the model reads
+  it, and it is on your disk until the copy is deleted. It cannot leave the PC from this mode.
+- **What a sandboxed program can always read**: Windows, Program Files, the Python folder, and the parts of the registry that
+  Windows opens to every app. Your own part is among them (`HKEY_CURRENT_USER`): **user variables set with `setx` or in the
+  Windows settings, a key in such a variable included**, and the settings that programs keep there. A program cannot send them,
+  but it can show them to the model or write them into a file that you then accept.
+- **A test result that was made to look good.** The test command runs in the copy, so files of the copy decide what it says: a
+  `python.bat` in the folder takes the place of Python, as it would in that folder itself. It cannot leave the sandbox. The
+  review marks a change of a file that the test command names.
+
+**What an attack on it found.** The project attacked the finished code once with the question: can anything outside the copy be
+read, changed or sent, and can a change slip past the person? Nothing outside the copy was changed or sent. Tried: other
+files, links and junctions, streams, reserved and very long names, every tool of the server, the network by address, by name
+and through services of Windows, the clipboard, the screen, requests of another web site, and files changed after the copy
+was made. Repaired since: changes that were not shown in full had no mark and could be accepted with "Accept the others"; a
+`chcp.cmd` or `powershell.cmd` in the folder ran in place of the test command; keys in UTF-16 files were copied; patterns made
+for it could keep the server busy for ever. The registry (above) remains.
 
 ### Folders, settings and logs
 
@@ -333,11 +462,19 @@ Nothing in the data folder is encrypted. Any program of your Windows account can
 | chats, projects, attachments, books | `workspace\` | on (`--workspace-dir off`) |
 | recorded runs of requests with tools: messages, results, everything the tools read | `runs\` | on, 2 GB (`--record off`) |
 | jobs and their questions | `runs\jobs\` | only when you make jobs |
+| agent tasks: the copy of the folder, the changes, the backups of accepted changes | `agent\` | only when you start a task; copies go after the review or 14 days, backups after 30 days |
 | snapshots | `sessions\` | only when you save one |
 | conversation states | `prompt-cache\` | off |
 | request log: counts, times, hashes, no text | `logs\requests.jsonl` | on (`--request-log off`); text only with `--log-content` |
 | tool calls with their arguments; web requests without query or content | `tools\audit.jsonl`, `tools\egress.jsonl` | on, cannot be turned off; `audit_content` false leaves the arguments out |
 | recordings of the internals API | `internals\` | only when a request asks |
+
+**A backup file** (made in the page, or with `GET /api/backup`) holds all chats, projects and attachments in clear text. Keep it
+like the data folder itself. Only the private routes make or read one. A restore treats the file as untrusted: it is
+collected in the workspace folder (`restore.part`, removed at the end), checked completely (size, checksum, every type,
+id and count) before anything is written, and its contents get new ids, so a file cannot replace or point at what you
+have. The checksum finds damage, not a forger. So a restored chat counts as [text from
+outside](#text-from-outside-untrusted-text), and tools ask before every call in it.
 
 "Forget this", retention rules and incognito conversations are described in
 [USAGE.md](USAGE.md#privacy-incognito-forgetting-retention). **Deleting is not erasing**: an SSD keeps old data for a
@@ -362,8 +499,11 @@ data.
   damaged file, not a false one: the releases are not signed.
 - **A bug in the image decoders of Windows.** An image you attach is decoded inside the engine, not in the sandbox.
   Only usual formats are accepted, and only images you attach yourself.
-- **A server opened to the network** (`--allow-remote`). Use an API key, and prefer the default address with tools
-  turned on.
+- **Tricks inside a Word or Excel file.** The page reads these files itself, in the browser, with limits on their size when
+  unpacked, and refuses damaged or contradictory ones. It runs no macro or formula and opens no link. Text marked as hidden in
+  the file is left out and counted; text hidden by its colour or a tiny size is not detected. The preview shows all that is sent.
+- **The public internet.** [The lock for other computers](#a-server-open-to-other-computers) is a key over plain HTTP. Do not put
+  the server behind an open port of your router.
 
 ## The sandbox in detail
 
@@ -389,10 +529,11 @@ administrator rights and changes no system setting. For every call it:
 
 What the sandbox only reduces:
 
-- A program can read what Windows opens to every packaged app: Windows, Program Files, much of the machine's registry.
-  It can learn which software is installed.
+- A program can read what Windows opens to every packaged app: Windows, Program Files, much of the registry, your user
+  variables and the settings of your programs included. It can learn which software is installed.
 - Windows services that accept such programs can still be reached. The attack surface of Windows is smaller, not gone.
-- Writes in the temporary folder have no size limit.
+- Writes in the temporary folder have a size limit only in the agent mode. It is checked about once per second, so a fast
+  program can write some hundred megabytes more before it is ended.
 
 What it does not do:
 
@@ -440,7 +581,11 @@ What it does not do:
 `t_server` holds the list of the classes against the sources: every route of the server must have a line in the table
 of `src/server/guard.cpp`, every `/api/` route must need the token, and a new route without a line fails the test. It
 also sends requests with a foreign address, a foreign origin, no token, a wrong token and a form body, and requires
-each to be refused, also when the announced body never comes. `t_caps_tools` and `t_caps_mcp` try other names of the
+each to be refused, also when the announced body never comes. `t_remote` has a list of all routes with their class (public, chat,
+private) and the options that open them: a new route that is not in it fails. It asks every route from this computer and from another
+one, with and without the key, with nothing, one part and everything opened, and checks the start without a good key, the headers of
+proxies and the pauses after wrong keys. It uses addresses of the loopback network only; no test was made between two real computers.
+`python tests/test_page_lock.py` opens the page as another computer would. `t_caps_tools` and `t_caps_mcp` try other names of the
 data folder, links, hard links, device names, and paths of a pipe and of a share, and require that nothing connects.
 
 `t_sec` tries each of these and requires it to fail: a program reading outside its folders, the data folder or the
@@ -455,7 +600,15 @@ two starts, or whose description changes while it runs; one that shows other too
 that download their code; a damaged or edited `mcp.lock`; a wrong or used approval number. It also reads the source
 and fails if a network call or a program start appears outside its one place. `t_sandbox` and `t_egress` test the two
 mechanisms themselves; `t_sandbox` is not part of `build.ps1 check`, because it creates and removes sandbox identities
-on the machine. `python tests/test_page_untrusted.py` runs the page in a headless browser and requires hostile text
-(scripts, images, links, forged markers) to stay plain text in messages, in the approval card and in exports.
+on the machine. `t_agent` runs tasks of the agent mode with a scripted model and requires that nothing can be changed before
+the plan is approved, that paths, links and short names cannot leave the copy, that a program reaches neither the network
+nor the home folder, leaves no process and cannot fill the disk, that the folder stays byte for byte the same until a
+change is accepted, that a file changed meanwhile is not overwritten, and that a folder made by a stranger (orders in names and
+texts, forged markers, programs with the names of system programs, streams, reserved names, patterns that take for ever,
+thousands of files) gets nothing more than that. `python tests/test_page_untrusted.py` runs the page in a headless browser and requires
+hostile text (scripts, images, links, forged markers) to stay plain text in messages, in the approval card and in exports;
+`python tests/test_page_agent.py` does the same for the window of the agent mode.
+`python tests/test_page_office.py` gives the page hostile Word and Excel files: archives that unpack to far too much, damaged and
+contradictory ones, forged markers.
 
 These are the project's own tests, on one PC. No outside security review was made.

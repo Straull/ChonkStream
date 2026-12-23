@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,7 +65,7 @@ class Recorder {
     std::string new_run(const std::string& source, const std::string& title, const std::string& job, const std::string& parent = "", int parent_step = 0);
     void pin(const std::string& run, bool keep);                     // the quota does not delete the run of a job that still works
     bool load(const std::string& run, Run& out, bool with_ids);
-    std::string list_json();
+    std::string list_json(const std::set<std::string>& without = {});
     std::vector<RunBrief> briefs();                                  // for "forget this" and retention (jobs.cpp)
     bool remove(const std::string& run);                             // false: no such run, or its file is in use
     int clear();                                                     // runs deleted

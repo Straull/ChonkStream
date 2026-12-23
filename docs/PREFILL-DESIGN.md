@@ -643,7 +643,8 @@ C = 8,192 a call blocks ~25 ms at a time, during which nothing is staged; the en
   compiles everything EXCEPT what only a multi-row or packed run uses: check with a second, timed 2-token run that
   no `compile` happens (print a line whenever `gpu::compile` is entered after the warm-up).
 - **Embedding rows:** BF16 -> fp32, no scaling (dense.cpp 580-590), bit-identical to the engine's by construction
-  (same function). `read_bytes` goes through the OS file cache: cold, 10^4 unique ids are 10^4 random 6 KB reads.
+  (same function). The shards are read unbuffered: `EmbeddingRows` (dense.h) keeps the rows read so far in the pass
+  and reads the new ones of a segment together, about 5,000 for 65,536 tokens of text.
 
 ---------------------------------------------------------------------------------------------------------------------
 ## 6. Interfaces

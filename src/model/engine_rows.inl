@@ -15,6 +15,8 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     const int H = c.dim, E = c.n_experts, L = c.latent, K = c.top_k;
     const f32 eps = c.norm_eps;
     if (rows_n_) die("engine: step_rows: a pass of several rows is still open");
+    pair_close_("step_rows");
+    if (m.mt) die("engine: step_rows with the MTP head in use (it follows single steps and pairs)");
     if (B < 1 || B > opt_.max_rows) die("engine: step_rows: %d rows (at most %d, EngineOptions::max_rows)", B, opt_.max_rows);
     if (!(delta <= 0.0f)) die("engine: step_rows delta = %g must be <= 0", (double)delta);
     if (pos_ + B > opt_.max_ctx) die("engine: context full (%d + %d tokens, max_ctx = %d)", pos_, B, opt_.max_ctx);
@@ -24,7 +26,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     for (int r = 0; r < B; r++) if (toks[r] < 0 || toks[r] >= c.vocab) die("engine: token id %d out of range (vocabulary %d)", toks[r], c.vocab);
     const u64 launches0 = gpu::launch_count();
     logits_state_ = 0;
-    h_row_ = 0;
+    m.hcur = m.hout = m.h;
     auto now = [] { return std::chrono::steady_clock::now(); };
     m.t_last = now();
     auto lap = [&](Phase ph) {
@@ -148,7 +150,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     // does, and do nothing when it gave up.
     auto sums = [&](int b, const u32* mask, const f32 (*w)[32], u32 g) {
         const Blk& k = m.blk[(size_t)b];
-        const dptr yc = at(m.yc_d, k.spec.moe_ord, (size_t)opt_.max_rows * KL);
+        const dptr yc = at(m.yc_d, k.spec.moe_ord, (size_t)m.rows * KL);
         for (int r = 0; r < B; r++) {
             const dptr yg = at(m.yg, r, KL), ycr = at(yc, r, KL), zn = at(m.zn, r, (size_t)L);
             if (!g) { gpu::moe_sum_rmsnorm(yg, ycr, mask[r], w[r], K, k.lnorm, 0, zn, L, eps); continue; }
@@ -212,7 +214,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         }
         prov_->begin_rows(k.spec.moe_ord, m.r_ids.data(), K, B, m.g_slots, m.g_ranks);
         const bool cpu = prov_->has_cpu_work();
-        f32* yrow = m.yc_h + (size_t)k.spec.moe_ord * (size_t)opt_.max_rows * KL;
+        f32* yrow = m.yc_h + (size_t)k.spec.moe_ord * (size_t)m.rows * KL;
         if (cpu) prov_->start_rows(rin, B, yrow);
         stats_.moe_blocks++;
         stats_.ranked_blocks++;
@@ -316,7 +318,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
 const LogitCands* Engine::row_next(f32 delta) {
     if (!rows_n_ || rows_kept_ >= rows_n_) die("engine: row_next: no row left (%d of %d returned)", rows_kept_, rows_n_);
     const u64 launches0 = gpu::launch_count();
-    h_row_ = rows_kept_++;
+    m_->hcur = m_->h + (dptr)((size_t)rows_kept_++ * (size_t)cfg_.dim * sizeof(f32));
     pos_ += 1;
     stats_.row_kept++;
     const LogitCands* cd = row_head_(delta);
@@ -340,12 +342,12 @@ void Engine::rows_end() {
     stats_.tokens++;
 }
 
-// The candidates of row h_row_ (engine.cpp step_impl's candidate mode): the two-pass head, else the full pass.
+// The candidates of the row whose hidden state is m.hcur (engine.cpp step_impl's candidate mode): the two-pass head, else the full pass.
 const LogitCands* Engine::row_head_(f32 delta) {
     Impl& m = *m_;
     const auto t0 = std::chrono::steady_clock::now();
     auto done = [&] { stats_.sec[PH_LOGITS] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
-    const dptr h = m.h + (dptr)((size_t)h_row_ * (size_t)cfg_.dim * sizeof(f32));
+    const dptr h = m.hcur;
     bool two = false;
     if (h2_on_ && h2_skip_ > 0) { h2_skip_--; stats_.h2_skipped++; }
     else if (h2_on_) {

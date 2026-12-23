@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "../gpu/graph.h"
 #include "engine.h"   // route_topk (read-only use)
 
 namespace nc {
@@ -30,6 +31,7 @@ using gpu::Mat;
 static void mtp_flush() {
     typedef int(__stdcall * StreamQuery)(void*);
     static StreamQuery q = (StreamQuery)(void*)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuStreamQuery");
+    gpu::graph_cut();
     if (q) q(gpu::current_stream());
 }
 

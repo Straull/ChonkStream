@@ -433,11 +433,11 @@ bool Recorder::load(const std::string& id, Run& out, bool with_ids) {      // no
     return !out.id.empty();
 }
 
-std::string Recorder::list_json() {
+std::string Recorder::list_json(const std::set<std::string>& without) {
     std::lock_guard<std::mutex> g(mu_);
     std::vector<const Info*> v;
     unsigned long long used = 0;
-    for (auto& [id, r] : runs_) { v.push_back(&r); used += r.bytes; }
+    for (auto& [id, r] : runs_) if (!without.count(id)) { v.push_back(&r); used += r.bytes; }
     std::sort(v.begin(), v.end(), [](const Info* a, const Info* b) { return a->updated > b->updated; });
     std::string o = "{\"recording\":" + std::string(on_ ? "true" : "false") + ",\"quota_bytes\":" + std::to_string(quota_) + ",\"used_bytes\":" + std::to_string(used) + ",\"data\":[";
     for (size_t i = 0; i < v.size(); i++) {

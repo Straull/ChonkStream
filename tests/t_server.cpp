@@ -166,6 +166,11 @@ struct Mock : Generator {
             for (int k = 0; k <= 40; k++) { s.progress(k * 10, 400, k * 30.0); if (k < 40) sleep_ms(30); }
             s.content("read");
             s.finish(FinishReason::Stop, us);
+        } else if (starts("silent")) {       // a long prompt: 700 ms without an event, then an answer or an error
+            sleep_ms(700);
+            if (u == "silent-error") return s.error(400, "prompt too long for the context", "context_length_exceeded");
+            s.content("read");
+            s.finish(FinishReason::Stop, us);
         } else if (starts("toolcall")) {           // A6: white space around the arguments, a call without arguments
             s.content("\n ");
             s.tool_call(0, "get_weather");
@@ -2969,6 +2974,44 @@ static void test_night_sessions() {
               r.body.find("\"content\":\"read\"") != std::string::npos && r.body.find("\"role\":\"assistant\"") != std::string::npos, "progress: %d lines, %s", n, r.body.c_str());
     r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("ingest", true, 3)));
     CHECK(r.status == 200 && r.body.find("progress") == std::string::npos, "no progress by default");
+    // ---- a silent prompt: the headers and comment lines at once, the same events after them
+    {
+        ApiOptions o = test_options();
+        o.stream_open_ms = 100;
+        o.keepalive_ms = 150;
+        Fixture g(o);
+        const int Q = g.port;
+        auto events = [](const std::string& b) {           // the data lines, without what differs between two requests
+            std::string out;
+            for (size_t p = 0, e; p < b.size(); p = e + 1) {
+                e = std::min(b.find('\n', p), b.size());
+                std::string l = b.substr(p, e - p);
+                for (const char* k : {"\"id\":\"", "\"created\":"})
+                    if (size_t a = l.find(k); a != std::string::npos) { a += strlen(k); l.erase(a, l.find_first_of("\",", a) - a); }
+                if (!l.empty() && l[0] != ':') out += l + "\n";
+            }
+            return out;
+        };
+        auto count = [](const std::string& b) { int k = 0; for (size_t p = 0; (p = b.find(": keep-alive\n\n", p)) != std::string::npos; p++) k++; return k; };
+        r = roundtrip(Q, req(Q, "POST", "/v1/chat/completions", chat_body("silent", true, 3, ",\"seed\":1")));
+        const int k = count(r.body);
+        CHECK(r.status == 200 && k >= 2 && k <= 4 && r.body.compare(0, 14, ": keep-alive\n\n") == 0, "keep-alive: %d lines, %s", k, r.body.c_str());
+        Resp plain = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("silent", true, 3, ",\"seed\":1")));      // the default times
+        CHECK(plain.status == 200 && count(plain.body) == 0 && events(plain.body) == events(r.body) && events(r.body).find("data: [DONE]") != std::string::npos,
+              "the same events: %s", events(r.body).c_str());
+        r = roundtrip(Q, req(Q, "POST", "/v1/chat/completions", chat_body("silent-error", true, 3)));
+        CHECK(r.status == 200 && r.body.find("context_length_exceeded") != std::string::npos && r.body.find("data: [DONE]") != std::string::npos, "late error: %d %s", r.status, r.body.c_str());
+        r = roundtrip(Q, req(Q, "POST", "/v1/chat/completions", chat_body("error-early", true, 3)));
+        CHECK(r.status == 400, "an early error keeps its status: %d", r.status);
+        r = roundtrip(Q, req(Q, "POST", "/v1/chat/completions", chat_body("silent", false, 3)));
+        CHECK(r.status == 200 && r.body.compare(0, 1, "{") == 0, "without streaming nothing is sent before the answer: %s", r.body.c_str());
+        Cli c(Q);                                           // the first bytes come long before the answer
+        const auto t = Clock::now();
+        double first = -1;
+        c.send_all(req(Q, "POST", "/v1/chat/completions", chat_body("silent", true, 3)));
+        r = c.read(5000, false, [&](const std::string&) { if (first < 0) first = ms_since(t); return true; });
+        CHECK(r.ok && first > 0 && first < 550, "the first comment after %.0f ms", first);
+    }
 }
 
 // the internals API: the request field, the stream events, the record format, the files and their routes
@@ -3197,17 +3240,36 @@ int main(int argc, char** argv) {
     // the server alone: without the routes, health members and features that the other parts of nc serve register
     std::vector<std::string> hooked;
     for (const hooks::Route& r : hooks::routes()) hooked.push_back(r.prefix);
-    hooks::routes().clear(); hooks::health().clear(); hooks::metrics().clear(); hooks::features().clear();
+    const bool demo = argc >= 4 && std::string(argv[1]) == "--demo";
+    if (!demo) { hooks::routes().clear(); hooks::health().clear(); hooks::metrics().clear(); hooks::features().clear(); }
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
-    if (argc >= 4 && std::string(argv[1]) == "--demo") {
-        // manual check in a browser: srv_t_server.exe --demo PORT SECONDS
+    if (demo) {
+        // manual check in a browser: t_server.exe --demo PORT SECONDS
+        // with a page, a data folder and the families that are open to other computers ("none" = the model only; the key from
+        // NC_API_KEY): t_server.exe --demo PORT SECONDS web\chat.html DATA chats,tools   (tests/test_page_lock.py)
         Mock m;
         m.demo = true;
         ApiOptions o;
         o.http.port = atoi(argv[2]);
         o.log = [](const std::string& s) { printf("%s\n", s.c_str()); };
+        if (argc >= 7) {
+            o.page_html = source_text(argv[4]);
+            caps::set_data_dir(argv[5]);
+            o.workspace_dir = std::string(argv[5]) + "\\workspace";
+            std::map<std::string, std::string> kv = {{"allow-remote", "1"}};
+            for (std::string l = argv[6]; !l.empty();) {
+                const size_t c = std::min(l.find(','), l.size());
+                kv["remote-" + l.substr(0, c)] = "1";
+                l.erase(0, c + 1);
+            }
+            const char* k = getenv("NC_API_KEY");
+            o.api_key = k ? k : "";
+            if (const std::string e = remote::configure(kv, "127.0.0.1", o.api_key, o.door); !e.empty()) { printf("%s\n", e.c_str()); return 1; }
+            o.door.test_network = true;
+            o.allow_hosts = {"desk.test"};
+        }
         ApiServer srv(m, o);
         std::string e = srv.start();
         if (!e.empty()) { printf("cannot start: %s\n", e.c_str()); return 1; }

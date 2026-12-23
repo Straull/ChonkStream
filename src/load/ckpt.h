@@ -7,8 +7,11 @@
 //     the scale-family flags (gdp_fp8, latent_fp8, mtp_latent_fp8, any_qscale) and TensorInfo::numel().
 //   * a Checkpoint is a cheap handle (shared state): copies refer to the same open files.
 //
-// Reads are positional (ReadFile + OVERLAPPED offset on FILE_FLAG_OVERLAPPED handles, buffered by the OS cache) and
-// may be issued from any number of threads at once. Nothing is ever written to the checkpoint directory.
+// Reads are positional and unbuffered (FILE_FLAG_NO_BUFFERING, sector-aligned supersets, ckpt.cpp) and may be issued from
+// any number of threads at once. No shard may be read through the system file cache, here or anywhere else in the process:
+// Windows then serialises the expert reads of the same file. A read costs a request to the disk, however small and however
+// often it is repeated: callers keep what they read again (EmbeddingRows, dense.h). Nothing is ever written to the
+// checkpoint directory.
 #pragma once
 #include <memory>
 

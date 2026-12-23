@@ -5,6 +5,7 @@
 //   t_tier.exe --ckpt <dir>     another checkpoint directory (the tiny synthetic one runs the generic CPU path)
 //   t_tier.exe --no-gpu         no CUDA: the VRAM tier is NOT tested (slab = null everywhere)
 //   t_tier.exe --no-perf        correctness only
+//   t_tier.exe --slab-rows      the VRAM slabs keep W2 in the checkpoint's order (default: by columns where the kernels are canonical)
 //   t_tier.exe --perf-only      measurements only
 //   t_tier.exe --adv-only       only the adversarial review tests X1..X7 (namespace adv, independent reference)
 //   t_tier.exe --no-adv         everything except them
@@ -39,6 +40,7 @@
 #include <memory>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <thread>
 #include <unordered_map>
@@ -46,6 +48,7 @@
 using namespace nc;
 
 static int g_fails = 0;
+static bool g_slab_cols = true;          // the slabs of the canonical sections keep W2 by columns, as in the engine (--slab-rows: not)
 static void report(const char* name, bool ok, const std::string& detail = "") {
     printf("%-66s %s %s\n", name, ok ? "PASS" : "FAIL", detail.c_str());
     fflush(stdout);
@@ -948,6 +951,7 @@ static void test_ranked(Harness& H, const Sizes& S) {
     o.vram_slots = H.slab ? S.vramB : 0;
     o.n_moe = S.n_ord;
     o.verbose = false;
+    o.warm = true;
     Tiers T(H.ck, H.slab, *H.cpu, o);
     T.load_initial();
     Rng g(4242);
@@ -1109,6 +1113,7 @@ static void test_fill_storm(Harness& H) {
     const bool fast = H.cpu->fast();
     const int NS = fast ? 64 : 8, CH = NS / 4;
     gpu::ExpertSlab* slab = gpu::slab_create_dims(c.latent, c.exp_hidden, c.top_k, NS, nullptr, CH);
+    gpu::slab_set_cols(slab, g_slab_cols && gpu::slab_can_cols(c.latent, c.exp_hidden, c.top_k));
     TierOptions o;
     o.ram_bytes = (size_t)(K + 6) * ((H.rec + 63) & ~(size_t)63);
     o.vram_slots = NS;
@@ -1230,6 +1235,7 @@ static void test_rows_refill(Harness& H, int B) {
     if (!H.slab || !H.cpu->fast() || 4 * W > NE) { report("G3: a step of several rows during a refill", true, "(skipped)"); return; }
     const int NS = 64, CH = 16;
     gpu::ExpertSlab* slab = gpu::slab_create_dims(c.latent, c.exp_hidden, c.top_k, NS, nullptr, CH);
+    gpu::slab_set_cols(slab, g_slab_cols && gpu::slab_can_cols(c.latent, c.exp_hidden, c.top_k));
     int started[2] = {}, bad = 0, misses = 0;
     bool ok = true;
     for (int ram = 0; ram < 2; ram++) {
@@ -1274,6 +1280,140 @@ static void test_rows_refill(Harness& H, int B) {
     report(strf("G3: a step of %d rows, all misses, during a refill", B).c_str(), ok && bad == 0 && misses == 2 * W && started[0] > 0 && started[1] > 0,
            strf("(%d misses; %d fills from the SSD, then %d promotions from the RAM under way; %d of %d rows differ)", misses, started[0], started[1], bad, 2 * W));
 }
+
+// refill_plan / refill_step: the refill of all free slots in one go. The hottest experts, at most max_ssd of them from the SSD.
+static void test_refill_plan(Harness& H) {
+    const ModelConfig& c = H.cfg;
+    const int NE = c.n_experts, NS = 64, CH = 16;
+    if (!H.slab || std::min(2, c.n_moe) * NE < 3 * NS) { report("G4: refill in one go", true, "(skipped)"); return; }
+    gpu::ExpertSlab* slab = gpu::slab_create_dims(c.latent, c.exp_hidden, c.top_k, NS, nullptr, CH);
+    gpu::slab_set_cols(slab, g_slab_cols && gpu::slab_can_cols(c.latent, c.exp_hidden, c.top_k));
+    bool ok = true;
+    int bad = 0, ssd_n[3] = {};
+    const int caps[3] = {-1, 10, 0};
+    for (int k = 0; k < 3; k++) {
+        TierOptions o;
+        o.ram_bytes = (size_t)NS * ((H.rec + 63) & ~(size_t)63);
+        o.vram_slots = NS;
+        o.n_moe = std::min(2, c.n_moe);
+        o.verbose = false;
+        Tiers T(H.ck, slab, *H.cpu, o);
+        T.load_initial();
+        T.shrink_vram(CH, true);
+        T.grow_vram(NS);
+        // heat: every second one of the 96 hottest is on the SSD
+        std::vector<u32> counts((size_t)T.n_managed(), 0);
+        int a = 0, b = 0;
+        for (int g = 0; g < T.n_managed(); g++) {
+            if (T.tier_of(g) == Tiers::SSD && a < 48) counts[(size_t)g] = (u32)(1000 - 2 * a++);
+            else if (T.tier_of(g) == Tiers::RAM && b < 48) counts[(size_t)g] = (u32)(999 - 2 * b++);
+        }
+        T.add_counts(counts.data(), 1, false);
+        std::vector<Tiers::Tier> was;
+        for (int g = 0; g < T.n_managed(); g++) was.push_back(T.tier_of(g));
+        Tiers::RefillPlan p = T.refill_plan(caps[k]);
+        const int want = NS - CH, want_ssd = caps[k] < 0 ? want / 2 : caps[k];
+        ok &= (int)(p.ssd.size() + p.ram.size()) == want && (int)p.ssd.size() == want_ssd;
+        for (int g : p.ssd) ok &= was[(size_t)g] == Tiers::SSD && counts[(size_t)g] > (u32)(1000 - 2 * want_ssd - 1);
+        for (int g : p.ram) ok &= was[(size_t)g] == Tiers::RAM && counts[(size_t)g] > (u32)(999 - 2 * (want - want_ssd) - 1);
+        for (int it = 0; it < 1000000; it++) {
+            T.promote_async(0);
+            if (T.refill_step(p) == 0 && T.promote_outstanding() == 0) break;
+            std::this_thread::yield();
+        }
+        gpu::sync();
+        ssd_n[k] = (int)T.stats().fills;
+        int nv = 0;
+        ok &= tables_ok(T, nullptr, &nv) && nv == NS && ssd_n[k] == want_ssd && T.quiescent();
+        std::vector<u8> can(H.rec), dev(H.rec);
+        for (const std::vector<int>* v : {&p.ssd, &p.ram})
+            for (int g : *v) {
+                if (T.tier_of(g) != Tiers::VRAM) { ok = false; continue; }
+                H.read_canonical(g, can.data());
+                gpu::slab_download(slab, T.slot_of(g), dev.data());
+                bad += memcmp(can.data(), dev.data(), H.rec) != 0;
+            }
+    }
+    gpu::slab_free(slab);
+    report("G4: refill in one go, the experts from the SSD capped: the hottest ones, their bytes in the VRAM", ok && bad == 0,
+           strf("(48 slots; %d, %d, %d from the SSD; %d records differ)", ssd_n[0], ssd_n[1], ssd_n[2], bad));
+}
+
+// read_back: experts that promotions threw out of the VRAM come back into the RAM while the conversation drifts; steps that name
+// them at once (their read is in flight) are exact, and the bytes of every resident are those of a read.
+static void test_read_back(Harness& H) {
+    const ModelConfig& c = H.cfg;
+    const int NE = c.n_experts, K = c.top_k, NV = 24, NR = 60;
+    if (!H.slab || c.n_moe < 2 || NE < 100) { report("G5: read_back", true, "(skipped)"); return; }
+    gpu::ExpertSlab* slab = gpu::slab_create(c, NV, 8);
+    gpu::ExpertSlab* saved = H.slab;
+    H.slab = slab;
+    TierOptions o;
+    o.ram_bytes = (size_t)NR * ((H.rec + 63) & ~(size_t)63);
+    o.vram_slots = NV;
+    o.n_moe = 2;
+    o.verbose = false;
+    o.half_life_tokens = 6;
+    o.evict_by_use = true;
+    o.promote_stream = true;
+    o.promote_ratio = 1.0f;
+    o.promote_margin = 0.2f;
+    std::unique_ptr<Tiers> tp(new Tiers(H.ck, slab, *H.cpu, o));
+    Tiers& T = *tp;
+    T.load_initial();
+    Rng rg(41);
+    bool ok = true;
+    double worst = 0;
+    int started = 0, at_once = 0;
+    std::vector<int> prev(2 * (size_t)NE, 0);
+    for (int t = 0; t < 160; t++) {
+        const int base = (t / 8 * 7) % (NE - 40);                     // the topic: a window of 40 experts that moves
+        for (int g = 0; g < 2 * NE; g++) prev[(size_t)g] = T.tier_of(g) == Tiers::VRAM;
+        for (int ord = 0; ord < 2; ord++) {
+            std::vector<int> ids;
+            while ((int)ids.size() < K) { const int e = base + rg.below(rg.below(3) ? 16 : 40); if (std::find(ids.begin(), ids.end(), e) == ids.end()) ids.push_back(e); }
+            worst = std::max(worst, H.step(T, ord, ids, rand_weights(rg, K), t % 3).err);
+        }
+        T.promote_async(2);
+        const int n = T.read_back(2);
+        started += n;
+        if (n > 0 && t % 3 == 0)                                      // a victim of this token, wanted at once
+            for (int g = 0; g < 2 * NE; g++) {
+                if (!prev[(size_t)g] || T.tier_of(g) == Tiers::VRAM) continue;
+                std::vector<int> ids = {g % NE};
+                for (int e = 0; (int)ids.size() < K; e++) if (e != g % NE) ids.push_back(e);
+                worst = std::max(worst, H.step(T, g / NE, ids, rand_weights(rg, K), t % 3).err);
+                at_once++;
+                break;
+            }
+        ok &= tables_ok(T);
+    }
+    T.promote_drain();
+    T.prefetch_wait();
+    gpu::sync();
+    const Tiers::Stats st = T.stats();
+    ok &= T.quiescent() && started > 20 && st.back_reads == (u64)started && st.back_inflight > 0;
+    int bad = 0, nr = 0;
+    std::vector<u8> can(H.rec), rec(H.rec);
+    for (int g = 0; g < T.n_managed(); g++) {
+        if (T.tier_of(g) != Tiers::RAM) continue;
+        H.read_canonical(g, can.data());
+        H.cpu->to_record(can.data(), rec.data(), false);
+        bad += memcmp(rec.data(), T.ram_base() + (size_t)T.slot_of(g) * T.ram_stride(), H.rec) != 0;
+        nr++;
+    }
+    const auto snap = T.snapshot();                                  // the list of victims belongs to the state
+    T.restore(*snap);
+    ok &= T.state_equal(*snap);
+    tp.reset();
+    H.slab = saved;
+    gpu::slab_free(slab);
+    report("G5: read_back: experts thrown out by promotions come back into the RAM", ok && bad == 0 && worst <= 1e-4,
+           strf("(%d read back, %llu routed during the read, %d wanted at once; %d residents, %d differ; max rel err %.2e)", started,
+                (unsigned long long)st.back_inflight, at_once, nr, bad, worst));
+}
+
+#include "t_tier_topics.inl"
 
 // usage file version 2 (conversation counts) is written and read back; a version-1 file still loads
 static void test_usage_v2(Harness& H, const std::string& path) {
@@ -1420,6 +1560,90 @@ static void test_provider(Harness& H, const Sizes& S, bool async = true, bool st
     printf("E: %s\n", line.c_str());
 }
 
+// shrink_vram(drop) followed by retain(): what the ingestion pass does with the experts it dropped and reads again from the SSD.
+// They go into free RAM slots, then over colder residents of the ordinals released by retain_free, never over the others;
+// their records are those of a read; nothing moves before retain_commit().
+static void test_retain(Harness& H) {
+    const ModelConfig& c = H.cfg;
+    const int NE = c.n_experts, NV = 48, KEEP = 16, NR = 40;
+    if (!H.slab || c.n_moe < 2 || 2 * NE < NV + NR + 16 || NE < 60) { report("V6: dropped experts kept (retain)", true, "(skipped)"); return; }
+    gpu::ExpertSlab* slab = gpu::slab_create(c, NV, 8);
+    gpu::ExpertSlab* saved = H.slab;
+    H.slab = slab;
+    bool ok = true;
+    int kept[2] = {}, bytes_bad = 0, taken_b = 0;
+    for (int part = 0; part < 2; part++) {
+        TierOptions o;
+        o.ram_bytes = (size_t)NR * ((H.rec + 63) & ~(size_t)63);
+        o.vram_slots = NV;
+        o.n_moe = 2;
+        o.verbose = false;
+        o.interleave = true;                                // residents of both ordinals in both tiers
+        Tiers T(H.ck, slab, *H.cpu, o);
+        T.load_initial();
+        // heat: the 32 experts to be dropped 100 + slot, the RAM residents 1 .. 40, except 4 of ordinal 0 at 1000
+        std::vector<u32> counts((size_t)T.n_managed(), 0);
+        std::vector<int> drop, ram;
+        int hot = 0;
+        for (int g = 0; g < T.n_managed(); g++) {
+            const int s = T.slot_of(g);
+            if (T.tier_of(g) == Tiers::VRAM && s >= KEEP) { drop.push_back(g); counts[(size_t)g] = (u32)(100 + s); }
+            else if (T.tier_of(g) == Tiers::RAM) { ram.push_back(g); counts[(size_t)g] = g < NE && hot < 4 ? (hot++, 1000u) : (u32)(1 + s); }
+        }
+        T.add_counts(counts.data(), 1, false);
+        T.retain_open();
+        ok &= T.shrink_vram(KEEP, true) == NV - KEEP;
+        for (int g : drop) ok &= T.tier_of(g) == Tiers::SSD && T.retain_wanted(g);
+        for (int g : ram) ok &= !T.retain_wanted(g);
+        T.retain_free(0);                                   // ordinal 1 is still being read
+        if (part) for (int i = 0; i < 6; i++) ok &= !T.retain(ram[(size_t)i], nullptr);     // (not dropped: refused before the record is read)
+        std::vector<std::vector<u8>> can(drop.size(), std::vector<u8>(H.rec));
+        for (size_t i = 0; i < drop.size(); i++) H.read_canonical(drop[i], can[i].data());
+        std::vector<std::thread> th;
+        std::atomic<int> next{0}, n_kept{0};
+        for (int t = 0; t < 4; t++) th.emplace_back([&] { for (int i; (i = next.fetch_add(1)) < (int)drop.size();) n_kept += T.retain(drop[(size_t)i], can[(size_t)i].data()); });
+        for (auto& t : th) t.join();
+        int cold0 = 0;
+        for (int g : ram) { cold0 += g < NE && counts[(size_t)g] < 1000; ok &= T.tier_of(g) == Tiers::RAM; }
+        for (int g : drop) ok &= T.tier_of(g) == Tiers::SSD;                                 // the tables have not moved
+        kept[part] = T.retain_commit();
+        ok &= kept[part] == n_kept.load() && kept[part] == std::min((int)drop.size(), cold0) && T.stats().retained == (u64)kept[part] && tables_ok(T);
+        int in_ram = 0;
+        std::vector<u8> rec(H.rec);
+        for (int g : ram) taken_b += T.tier_of(g) != Tiers::RAM && (g >= NE || counts[(size_t)g] >= 1000);
+        for (size_t i = 0; i < drop.size(); i++) {
+            if (T.tier_of(drop[i]) != Tiers::RAM) continue;
+            in_ram++;
+            H.cpu->to_record(can[i].data(), rec.data(), false);
+            bytes_bad += memcmp(rec.data(), T.ram_base() + (size_t)T.slot_of(drop[i]) * T.ram_stride(), H.rec) != 0;
+        }
+        ok &= in_ram == kept[part] && !T.retain_wanted(drop[0]) && T.quiescent();
+        T.grow_vram(NV);
+        // the manager works on: steps over the kept experts
+        Rng rg(5);
+        double worst = 0;
+        for (int t = 0; t < 4; t++) {
+            std::vector<int> ids;
+            for (int g : drop) if (g / NE == (t & 1) && (int)ids.size() < c.top_k && T.tier_of(g) == Tiers::RAM) ids.push_back(g % NE);
+            for (int e = 0; (int)ids.size() < c.top_k; e++) if (std::find(ids.begin(), ids.end(), e) == ids.end()) ids.push_back(e);
+            worst = std::max(worst, H.step(T, t & 1, ids, rand_weights(rg, c.top_k), t % 3).err);
+        }
+        ok &= worst <= 1e-4;
+        gpu::sync();
+    }
+    H.slab = saved;
+    gpu::slab_free(slab);
+    report("V6: dropped experts written into RAM by 4 threads over colder residents of a released ordinal", ok && bytes_bad == 0 && taken_b == 0 && kept[0] > 0,
+           strf("(%d and %d of 32 kept; %d records differ; %d protected residents lost)", kept[0], kept[1], bytes_bad, taken_b));
+}
+
+// ------------------------------------------------------------------------------------------------ V: VRAM hand-over
+// Tiers::shrink_vram + gpu::slab_shrink, as the engine does it when its attention caches grow (src/model/engine.cpp,
+// Engine::handover). A slab of 48 slots in chunks of 8; the RAM arena is full; some experts of the vacated slots are hot
+// (they must displace cold RAM residents), the others were never routed (they must become SSD experts). The first
+// shrink happens BETWEEN begin() and finish() of a step that has GPU pairs in the vacated slots (kernel queued) and
+// pinned RAM hits: the step's result must still be exact. Then steps + rebalance continue on the smaller slab, and a
+// final shrink to 0 removes the VRAM tier altogether.
 // set_heat after a step whose experts were all in VRAM: no finish() follows it (has_cpu_work() is false), and nothing is pending.
 // This is what the ingestion of a second message meets (TierProvider::ingest_end).
 static void test_set_heat(Harness& H) {
@@ -1453,13 +1677,6 @@ static void test_set_heat(Harness& H) {
     gpu::slab_free(slab);
 }
 
-// ------------------------------------------------------------------------------------------------ V: VRAM hand-over
-// Tiers::shrink_vram + gpu::slab_shrink, as the engine does it when its attention caches grow (src/model/engine.cpp,
-// Engine::handover). A slab of 48 slots in chunks of 8; the RAM arena is full; some experts of the vacated slots are hot
-// (they must displace cold RAM residents), the others were never routed (they must become SSD experts). The first
-// shrink happens BETWEEN begin() and finish() of a step that has GPU pairs in the vacated slots (kernel queued) and
-// pinned RAM hits: the step's result must still be exact. Then steps + rebalance continue on the smaller slab, and a
-// final shrink to 0 removes the VRAM tier altogether.
 static void test_vacate(Harness& H) {
     if (!H.slab) { printf("V: skipped (no GPU)\n"); return; }
     const ModelConfig& c = H.cfg;
@@ -2383,7 +2600,7 @@ static void check_bytes(Harness& H, Tiers& T, gpu::ExpertSlab* slab, SeqOut& o, 
             nr++;
         } else if (t == Tiers::VRAM && slab && (max_each == 0 || nv < max_each)) {
             H.read_canonical(g, can.data());
-            gpu::download(dev.data(), gpu::slab_slot_ptr(slab, T.slot_of(g)), H.rec);
+            gpu::slab_download(slab, T.slot_of(g), dev.data());
             o.vram_bad += memcmp(dev.data(), can.data(), H.rec) != 0;
             o.vram_checked++;
             nv++;
@@ -2402,6 +2619,7 @@ static SeqOut run_seq(Harness& H, TierOptions o, const SeqCfg& sc) {
     gpu::ExpertSlab* slab = nullptr;
     const int CH = std::max(1, sc.nslots / 4);
     if (sc.nslots > 0 && H.slab) slab = gpu::slab_create_dims(c.latent, c.exp_hidden, c.top_k, sc.nslots, nullptr, CH);
+    if (slab) gpu::slab_set_cols(slab, g_slab_cols && gpu::slab_can_cols(c.latent, c.exp_hidden, c.top_k));
     o.ram_bytes = (size_t)sc.ram_records * stride_of(H, xf);
     o.vram_slots = slab ? sc.nslots : 0;
     o.n_moe = n_ord;
@@ -4277,6 +4495,7 @@ int main(int argc, char** argv) {
     std::string dir = env && *env ? env : "<NC_CKPT not set>";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-gpu")) use_gpu = false;
+        else if (!strcmp(argv[i], "--slab-rows")) g_slab_cols = false;
         else if (!strcmp(argv[i], "--no-perf")) do_perf = do_perf_in_A = false;
         else if (!strcmp(argv[i], "--perf-only")) do_corr = do_adv = false;
         else if (!strcmp(argv[i], "--no-adv")) do_adv = false;
@@ -4365,19 +4584,20 @@ int main(int argc, char** argv) {
         test_conv_counts(H, exe_dir() + "/c3_rev_t_tier_usage_u2.bin");
         if (use_gpu) test_grow(H);
         if (use_gpu) test_fill_storm(H);
-        if (use_gpu) for (int B : {1, 2, 4}) test_rows_refill(H, B);
+        if (use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_topics(H); }
         test_provider(H, S, true);
         test_provider(H, S, false);
         test_provider(H, S, true, true);
         test_vacate(H);
+        test_retain(H);
         test_set_heat(H);
         for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd);
         s1::test_expfile(H);
         DeleteFileW(widen(usage).c_str());
         printf("reference: %llu experts read and evaluated by the scalar reference\n", (unsigned long long)H.ref_reads);
     }
-    if (rows_only && use_gpu) for (int B : {1, 2, 4}) test_rows_refill(H, B);
-    if (vac_only) { test_vacate(H); test_set_heat(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
+    if (rows_only && use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_topics(H); }
+    if (vac_only) { test_vacate(H); test_retain(H); test_set_heat(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
     if (c3_only) {
         test_lock_shrink(H);
         test_lock_quota(H);
@@ -4387,7 +4607,7 @@ int main(int argc, char** argv) {
         test_conv_counts(H, exe_dir() + "/c3_rev_t_tier_usage_u2.bin");
         if (use_gpu) test_grow(H);
         if (use_gpu) test_fill_storm(H);
-        if (use_gpu) for (int B : {1, 2, 4}) test_rows_refill(H, B);
+        if (use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_topics(H); }
     }
     if (xf_only && !do_perf) s1::test_expfile(H);
     if (do_pf) {

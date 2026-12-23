@@ -102,6 +102,9 @@ struct SessionSaveOpts {
     long long dbg_fail_after = -1;           // test seam: fail (as a write error) once this many bytes were written
 };
 struct SessionLoadOpts {
+    // the last skip_att attention cores of the file (the MTP head's cache, SessionSaveOpts::aux_att) are verified, not loaded:
+    // the file has that many more cores than the list given to session_load
+    int skip_att = 0;
     bool verify_first = false;               // verify every CRC before touching a core (one more read pass)
     bool unbuffered = true;                  // read without the OS file cache (falls back to buffered if refused)
     int vocab = 0;                           // > 0: refuse token ids outside 0..vocab-1 (a crafted file; the CRCs find damage)

@@ -176,9 +176,9 @@
 // ---------------------------------------------------------------------------------------------------- I/O
 // EXPERT FILE. With TierOptions::expfile_path (nc --expfile, default auto) every read of an expert that is not for the
 // checkpoint identity comes from the derived expert-record file data\experts.ncx (docs/EXPFILE.md) when it is in use: a miss,
-// a speculative prefetch read and a refill_vram fill, and the start-up fill of the RAM arena and (expfile_vram) of the VRAM slab.
+// a speculative prefetch read, and the start-up fill of the RAM arena and (expfile_vram) of the VRAM slab.
 // A record is already in the CPU kernel's layout and sector-aligned: a RAM read is ONE unbuffered read of
-// record_stride bytes straight into its arena slot (no staging buffer, no to_record); a VRAM read (start-up fill, refill)
+// record_stride bytes straight into its arena slot (no staging buffer, no to_record); a VRAM read (start-up fill)
 // lands in the staging buffer and an I/O thread converts it back with CpuExperts::from_record (exact inverse of to_record:
 // every VRAM slot filled from the file is byte-identical to the shard bytes, tests/t_tier S1-1). With the file the arena
 // stride is the record rounded up to a sector (Nano: unchanged, 816 sectors). Results are bit-identical with and without
@@ -211,7 +211,7 @@
 //   unbuffered read of the record's length rounded up to a sector, split as SPLIT READS says), and the I/O thread runs
 //   cx::validate on it (3 us: a compact record holds offsets, so a damaged one could make the kernel read outside its slot)
 //   and checks its header against the table entry; with expfile2_verify also its XXH64. Reads for the VRAM (start-up fill
-//   of the slab, refill_vram) take the version-1 file when it is in use (canonical bytes exactly as before), else the
+//   of the slab) take the version-1 file when it is in use (canonical bytes exactly as before), else the
 //   compact file (cx::expand, then from_record).
 //   Fallbacks, in order: compact file -> version-1 file -> checkpoint shards. A compact file refused at open (missing,
 //   partial, foreign identity, other layout version or encoder, incomplete, truncated, damaged head or spot-checked record,
@@ -322,7 +322,8 @@ struct TierOptions {
     int vram_slots = 0;              // slots [0, vram_slots) of the slab are managed (0 or a null slab: no VRAM tier)
     std::string usage_path;          // persistent usage counts; "" = none
     int n_moe = 0;                   // MoE ordinals managed: 0 = cfg.n_moe (trunk only); cfg.n_moe + 1 adds the MTP block
-    int max_rows = 1;                // most rows of one step (begin_rows); each one above 1 adds top_k read requests with their staging buffers
+    int max_rows = 1;                // most rows (tokens) of one step (begin_rows; begin_pair: 2); each one above 1 adds top_k read requests
+                                     // with their staging buffers (Nano: 17 to 34 MB)
     bool lock_memory = true;         // pin the arena and the staging buffers in physical memory
     bool interleave = false;         // load_initial: ties (no usage file) interleaved across the ordinals instead of
                                      // ascending id (see "Initial placement": measured slower on this model)
@@ -341,6 +342,14 @@ struct TierOptions {
     // true: the one this conversation used least (the same decayed counter without the usage file); among experts it has not
     // used, the last in the order of the initial placement. Promotions always follow the heat. Placement only.
     bool evict_by_use = false;
+    // LIBRARY OF ROUTINGS (topics.h; `nc topics` writes the file). The part of that counter which is not the conversation's own
+    // uses (0 .. 0.5 at its start, by placement rank) is computed again after 20, 40, 60, 100, 200 and 350 tokens, and after an
+    // ingested prompt, from the recorded texts whose use of the experts resembles the conversation's; read_back() then takes any
+    // expert, not only the victims of promotions. Without usage history the library also gives the initial placement.
+    // "" = none; a missing, damaged or foreign file: one line (verbose), and as without. Needs evict_by_use. Placement only.
+    std::string topics_path;
+    bool renew_prior = false;        // without a library: that part goes back to the placement rank at each new conversation
+                                     // (instead of fading for good), and read_back() takes any expert
     bool demote_keep = false;        // promote_async: the displaced VRAM expert is downloaded (async) into the promoted
                                      // expert's old RAM slot (true) or simply dropped to the SSD (false). Measured (
                                      // 4 conversations, 6 and 14 GB arenas): keeping it does not reduce the misses
@@ -368,6 +377,9 @@ struct TierOptions {
     // falls back to the completion port. Same bytes, same checks (nc --miss-io ring|port). The arena is not registered
     // with the ring: with registered buffers the submission call blocked for milliseconds (measured)
     bool miss_ring = false;
+    // the RAM residents among the predicted experts (prefetch) are read ahead into the processor caches by the idle helpers
+    // of the CPU pool (cpu/warmlist.h): while this step waits for the SSD, and until the next call. Time only.
+    bool warm = false;
     // compact arena: slots of up to this many sizes instead of one (nc --ram-classes). A record goes into any slot that is
     // large enough: a miss evicts the coldest resident among those slots. 1 = one size, the global coldest
     int ram_classes = 1;
@@ -401,6 +413,7 @@ struct TierOptions {
     int miss_split = 1;              // a miss that is ALONE (the only miss of its step and no other read in
                                      // flight) is read FROM THE EXPERT FILE as this many concurrent pieces of whole sectors
                                      // (1..16; 1 = one read). Shard reads are not split ("SPLIT READS" above)
+    bool miss_split_all = false;     // split the misses that are not alone too, when they are read from the compact file
     bool miss_split_shards = false;  // tests / measurements only: split a lone miss read from the shards too (measured
                                      // SLOWER: 2.2 ms instead of 0.84 ms per lone miss with 12 pieces)
     // tests only: the n-th read from the file (1-based, counted over all requests) fails: mode 1 = it is issued past the
@@ -466,6 +479,17 @@ class Tiers {
     void begin_rows(int moe_ord, const int* ids, int k, int B, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks);
     void start_rows(const f32* const* r, int B, f32* y);
     void finish_rows(const f32* const* r, int B, f32* y);
+    // ---- two consecutive tokens in one step (TierOptions::max_rows >= 2), of which the second may be taken back.
+    // begin_pair(ids[2 * k]): row 0 = ids[0..k), row 1 = ids[k..2k). As begin_ranked with the positions 0 .. 2k-1: an expert
+    // both rows name is read once (row 0's reads are issued first) and evaluated in one group; in the VRAM it comes back
+    // once per row. start_pair / finish_pair: start_y / finish_y for the inputs r0 and r1, y[2k][latent].
+    // pair_done(keep), once after the steps of the token pair: row 1 becomes a token like any other (keep), or its uses
+    // disappear from the totals, the conversation counts and both decayed counters, bit for bit. Until then only begin_pair
+    // may open a step. Experts that row 1 loaded stay where they are.
+    void begin_pair(int moe_ord, const int* ids, int k, std::vector<int>& gpu_slots, std::vector<int>& gpu_ranks);
+    void start_pair(const f32* r0, const f32* r1, f32* y);
+    void finish_pair(const f32* r0, const f32* r1, f32* y);
+    void pair_done(bool keep);
 
     // Hint: ordinal moe_ord will probably route ids[0..n) soon (most likely first; duplicates and residents are
     // ignored). Never blocks; legal at any time after load_initial(), also between begin() and finish(). See "prefetch".
@@ -477,6 +501,7 @@ class Tiers {
     // TierOptions of the same names, switched between tokens with nothing outstanding (nc abbench)
     void set_prefetch_low_prio(bool on);
     void set_miss_ring(bool on);
+    void set_warm(bool on);
     void set_prefetch_limits(int inflight, int queue);        // TierOptions::prefetch_inflight (at most its value at construction) / prefetch_queue
     void set_promote_stream(bool on);
     void set_evict_by_use(bool on);
@@ -490,6 +515,12 @@ class Tiers {
     // prepared by an earlier call whose preparation is complete, and starts preparing up to `prepare` new ones.
     // Returns the number of promotions whose VRAM writes this call queued. prepare = 0: no new preparation.
     int promote_async(int prepare);
+    // Between tokens, once the last MoE block is done: reads up to `max_reads` experts that promotions threw out of the VRAM back
+    // from the SSD into the RAM, the most used first (the measure of the RAM eviction): into a free slot, or over the least used
+    // resident when that one was used less. At most max_reads are in flight at a time, never more reads than leave the
+    // requests of a step free. An expert routed before its read is complete is waited for like any read in flight.
+    // Placement only. Returns the reads started.
+    int read_back(int max_reads);
     // Waits for every outstanding asynchronous promotion: issued ones complete (V reaches RAM), prepared ones that were
     // not issued are cancelled. Afterwards nothing is outstanding. Called by rebalance() and the destructor.
     void promote_drain();
@@ -513,6 +544,23 @@ class Tiers {
     // it, so the number of experts left on the SSD is the same (for the ingestion pass, which reads every expert once and
     // is followed by a refill). Ignored when every managed expert can be resident (VRAM slots + RAM records >= experts).
     int shrink_vram(int keep, bool drop = false);
+    // ---- keeping the dropped experts (the ingestion pass reads nearly all of them from the SSD anyway). From retain_open(),
+    // which forgets the dropped experts of earlier passes, to retain_commit(), nothing else may move (quiescent()):
+    //   retain_wanted(g): shrink_vram(drop) dropped g since retain_open(). Any thread.
+    //   retain_free(moe_ord): the RAM residents of this ordinal are not read any more before retain_commit(): their slots
+    //     may take dropped experts. Engine thread.
+    //   retain(g, canonical): writes the record of g into a free RAM slot, or over the coldest resident released by
+    //     retain_free that is colder than g; false (nothing done) without such a slot. Several threads at a time; the tables
+    //     do not change, so ram_resident / tier_of answer as before.
+    //   retain_commit(): the tables: the experts written become RAM residents, those overwritten SSD experts. Engine
+    //     thread, every retain() returned. Returns the number of experts kept.
+    // Placement only. With TierOptions::expfile2_verify every record written is checked against its checksum in the compact
+    // file (a difference stops the program).
+    void retain_open();
+    bool retain_wanted(int g) const;
+    void retain_free(int moe_ord);
+    bool retain(int g, const u8* canonical);
+    int  retain_commit();
 
     // Writes the totals (and the conversation counts: file version 2) to usage_path: temporary file, flushed,
     // then an atomic rename (MoveFileEx REPLACE_EXISTING | WRITE_THROUGH), so a crash leaves the old or the new file, never
@@ -533,6 +581,14 @@ class Tiers {
     // routed while its fill is in flight is an ordinary miss (the fill is dropped). Returns the jobs started. Between
     // tokens only (dies between begin() and finish()). Uses the promotion jobs (TierOptions::promote_jobs).
     int refill_vram(int max_prepare);
+    // The same for all free slots at once, called in a loop with promote_async(0) and nothing else in between: refill_plan()
+    // chooses the hottest experts, at most max_ssd of them from the SSD (< 0: no limit; the next hottest RAM residents take
+    // the other slots); refill_step() starts as many of them as the read requests and the promotion jobs allow, SSD and RAM
+    // side by side, and returns their number.
+    struct RefillPlan { std::vector<int> ssd, ram; size_t ssd_next = 0, ram_next = 0; };
+    RefillPlan refill_plan(int max_ssd) const;
+    int refill_step(RefillPlan& p);
+    void refill_done();                                         // after the last one
     // add_counts(counts[n_managed()], tokens, conversation): routing that happened outside begin() (e.g. a batched
     // ingestion of a prompt of `tokens` tokens): the decay clock advances by `tokens` tokens, then every expert's heat and
     // total grow by its count (uses). With `conversation` the counts belong to the CURRENT conversation, exactly like
@@ -554,6 +610,14 @@ class Tiers {
     // `nc bench` (it made every start of the program count one more conversation of 280 experts, so --place-by conv
     // switched on after half the conversations conv_min asks for).
     void conversation_abort();
+    // ---- library of routings (TierOptions::topics_path)
+    // Once per token, between tokens (does nothing inside a two-row token): puts a finished prior in place, and starts the next
+    // one when it is due. ingested: after the add_counts() of an ingested prompt, at once.
+    void topic_step(bool ingested = false);
+    std::string open_topics(const std::string& path);      // "": none; returns one line of status. Between tokens
+    bool topics_active() const;
+    void set_renew_prior(bool on);
+    u64  identity();                     // of the checkpoint, as in the usage file (reads three experts the first time)
     // ---- layer-major ingestion (Engine::ingest; src/tier/tprov.h "ingestion"). Between steps, after
     // promote_drain() and prefetch_wait() (then quiescent() is true and nothing moves until the next begin(),
     // promote_async(), refill_vram(), rebalance() or shrink_vram()):
@@ -624,6 +688,7 @@ class Tiers {
         u64 pf_reads = 0;                              // speculative reads completed or taken over by a step (= reads issued)
         u64 pf_rank_reads[PF_RANKS] = {}, pf_rank_used[PF_RANKS] = {};   // by predicted rank: reads, and those that were used
         u64 pf_used_ready = 0;                         // routed at the predicted step, read complete (also in hits_ram)
+        u64 row1_loads = 0;                            // of the misses and these: for the second row of a step alone
         u64 pf_used_inflight = 0;                      // routed while the read was in flight: finish() waited for the rest
         u64 pf_used_later = 0;                         // stale prefetched expert used by a later step (also in hits_ram),
                                                        // or promoted to VRAM by rebalance()
@@ -642,7 +707,10 @@ class Tiers {
         u64 promo_free = 0;          // issued into a free VRAM slot (no victim)
         u64 demote_ram = 0, demote_ssd = 0;            // victims kept in RAM (downloaded) / dropped to the SSD
         u64 promo_settled = 0;       // a demoting victim routed before its record was ready: begin() waited for it
+        u64 warm_ids = 0, warm_used = 0;               // RAM residents read ahead (TierOptions::warm), and those of them the step routed
         u64 ring_reads = 0;          // misses read through the I/O ring (TierOptions::miss_ring)
+        u64 back_reads = 0;          // read_back: reads completed or taken over by a step
+        u64 back_inflight = 0;       // ... of those, routed while the read was in flight (also in pf_used_inflight)
         double ms_promo = 0;         // engine thread inside promote_async / promote_drain
         double ms_promo_settle = 0;  // engine thread waiting in begin() for demoting victims
         u64 bytes_read = 0;          // bytes requested from the SSD by misses (sector-aligned supersets)
@@ -658,6 +726,7 @@ class Tiers {
         u64 vac_calls = 0, vac_slots = 0;              // calls that vacated something, slots given up
         u64 vac_to_ram = 0, vac_to_ssd = 0;            // experts of the vacated slots that moved to RAM / became SSD experts
         u64 vac_evictions = 0;                         // RAM residents evicted to the SSD to make room for them
+        u64 retained = 0;                              // dropped experts written into the RAM arena while a pass read them
         double ms_vacate = 0;
         // grow_vram / refill_vram
         u64 grow_calls = 0, grow_slots = 0;
@@ -722,8 +791,11 @@ class Tiers {
     std::string expfile2_status() const;
 
   private:
+    int refill_start(int g);         // one expert of a refill: 1 = started, 0 = not possible now, -1 = not a candidate any more
     void begin_impl(int moe_ord, const int* ids, const f32* weights, int k, std::vector<int>& gpu_slots, std::vector<f32>* gpu_weights,
-                    std::vector<int>* gpu_ranks);
+                    std::vector<int>* gpu_ranks, int rows = 1);
+    void start_y_(const f32* r, const f32* r1, f32* y);           // one row (r1 = nullptr) or the two of begin_pair
+    void finish_y_(const f32* r, const f32* r1, f32* y);
     struct Impl;
     Impl* im;
 };

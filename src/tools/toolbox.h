@@ -89,6 +89,9 @@ void add_tool(ToolDef d);
 
 // GET /api/tools body
 std::string tools_list_json();
+// What a tool reaches besides itself, as families of guard.h: F_Mcp for the tool of an MCP server, F_Folders for one that
+// reads or writes the folders of the settings, 0 for the others and for an unknown name.
+unsigned tool_reach(const std::string& name);
 // POST /api/tools/call: the body object of the 200 answer. untrusted: [{"kind","source"}] outside text the client knows of
 // (attachments of a chat that is not in the workspace store); it can only make the call stricter.
 std::string tool_call(const std::string& call_id, const std::string& name, const std::string& arguments,
@@ -114,8 +117,11 @@ std::string approval_decide(const std::string& approval_id, const std::string& d
 std::string approvals_json();
 // A line of the audit log for a decision that is not a tool call (an MCP server that is new, changed, approved, refused).
 void audit_event(const std::string& what, const std::string& risk, const char* decision, const std::string& detail);
-// GET /api/tools/audit body (latest first)
-std::string audit_json(int limit);
+// A line of the audit log for a call that this registry does not know: a step of the agent mode (src/agent).
+void audit_call(const std::string& call_id, const std::string& conversation_id, const std::string& tool, const std::string& risk, const char* decision,
+                const std::string& arguments, size_t result_bytes, bool is_error, double ms);
+// GET /api/tools/audit body (latest first). with_agent false: without the lines of the agent mode, for a visitor from another computer.
+std::string audit_json(int limit, bool with_agent = true);
 // Removes lines of the audit log, all its files ("forget this", retention; privacy.h). dry: only counts.
 JsonlCount audit_remove(const LineTest& drop, bool dry);
 

@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cmath>
 #include <immintrin.h>
+#include "warmlist.h"
 
 namespace ek {
 
@@ -248,11 +249,22 @@ public:
     // call on the pool.
     void evaluate_each_start(const float* x, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs);
     void evaluate_each_join(Stats* stats = nullptr);
+    // evaluate_each_start for two inputs (two consecutive tokens): outs[2 k + i] receives expert k's row for input i, null =
+    // this input does not use it (at least one of the two is given). An expert both inputs use is one group of tasks: its
+    // weights are read from memory once. Joined by evaluate_each_join; the rows are those of two evaluate_each calls.
+    void evaluate_pair_start(const float* x0, const float* x1, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n,
+                             float* const* outs);
     bool started() const;
+    // What the helpers prefetch into the caches while they wait for the next call (warmlist.h). warm() replaces the list and
+    // starts it; every evaluate call stops it; warm_resume() goes on with what is left of it. Caller's thread. Time only.
+    void warm(const WarmRange* r, int n);
+    void warm_resume();
+    void warm_quiesce();             // stops it and waits until no helper reads the memory: before that is freed
 
     Tuning tuning;
 
 private:
+    void start_(const float* x, const float* x1, const uint8_t* const* experts, const uint8_t* alt, const AltKernel* ak, int n, float* const* outs);
     struct Impl;
     Impl* impl_;
 };

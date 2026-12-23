@@ -80,6 +80,14 @@ built on a browser do; it cannot be used today. `host_not_allowed`: the address 
 `127.0.0.1`; add it with `--allow-host`. `invalid_token`: `/api/` routes need the token of the running server
 ([API.md](API.md#access)). `/v1/` routes need none.
 
+**The engine says that it "would be open to other computers" and stops.** `--allow-remote` now needs a good key. Make one with
+`nc.exe newkey` and put it in `NC_API_KEY` ([how](USAGE.md#use-the-engine-from-another-computer)).
+
+**403 `not_open` or `closed_to_remote`, or 429 `too_many_wrong_keys`.** `not_open`: a proxy or tunnel passed on a request of another
+computer, and the server is for this computer only; also a proxy in a container counts as another computer. Start it with
+`--allow-remote` and a key. `closed_to_remote`: that part is not open to other computers; the message names the option.
+`too_many_wrong_keys`: wait the seconds that the message gives.
+
 **A program gets 503 `model_loading`.**
 Since 1.2.0 the port is open while the model loads. Wait until `/health` says `"status":"ok"`.
 
@@ -134,13 +142,13 @@ The file is probably UTF-16 (what `>` writes in Windows PowerShell 5.1). Save it
 **The first tokens are slow.** Expected in four cases: the very first conversations (no usage file yet); the start of
 any conversation on a new topic (more misses until the placement follows it); a long prompt (ingestion time, then a
 few slower tokens while the expert slab fills again); and the first start after installation, or after an update of
-the engine or of the NVIDIA driver. That start compiles the GPU kernels: about 3 s more at start-up and about 8.6 s
-more on the first long prompt (measured at `--ram-gb 17`). The engine keeps them in `kernel-cache\` next to `nc.exe`,
-so later starts, from any folder, are not affected (1.0.1 compiled them again at every first start from a new folder).
-If every start is slow again: check that the folder of `nc.exe` can be written (otherwise the engine uses
-`ChonkStream\kernel-cache` in the local application-data folder of the Windows account), that no `CUDA_CACHE_DISABLE`
-is set in the environment, and that the load log's `kernel cache:` line names the folder you expect. Figures:
-[PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion); how it works:
+the engine or of the NVIDIA driver. That start compiles the GPU kernels: with 1.3.0 it was ready after about 20 s
+instead of 14, and its first 4K prompt took about 19 s instead of 4 (one run, `--ram-gb 17`). The engine keeps them in
+`kernel-cache\` next to `nc.exe`, so later starts, from any folder, are not affected (1.0.1 compiled them again at
+every first start from a new folder). If every start is slow again: check that the folder of `nc.exe` can be written
+(otherwise the engine uses `ChonkStream\kernel-cache` in the local application-data folder of the Windows account),
+that no `CUDA_CACHE_DISABLE` is set in the environment, and that the load log's `kernel cache:` line names the folder
+you expect. Figures: [PERFORMANCE.md](PERFORMANCE.md#prompt-ingestion); how it works:
 [HOW-IT-WORKS.md](HOW-IT-WORKS.md#compiled-kernels-and-the-kernel-cache).
 
 **A long prompt is very slow (minutes instead of seconds), and a line `warning: N prompt tokens fed token by token
@@ -158,6 +166,13 @@ trade-off described in [USAGE.md](USAGE.md#using-all-the-memory)) this is expect
 2.5 GB, refused the pass at the default settings of a 32 GB machine for every prompt of 150 tokens or more, and said
 so only in a log line (`ingest: N tokens NOT ingested by the pass (host memory: ...)`, absent with `--quiet`); 1.0.1
 keeps 1.5 GB.
+
+**The PC runs out of memory while a very long prompt is read.** The engine keeps at least `--ingest-keep-gb` (1.5 GB) of RAM
+available when the pass starts, but other programs can take it meanwhile: with a million tokens, 2.9 GB were
+left at the lowest with `--ram-gb 20` (more than 24 GiB free at the start) and 2.4 GB with `--ram-gb 17` (21.3 GiB free). Close other programs, or give the experts less with `--ram-gb`.
+
+**A line says that generation goes on without `--mtp-spec`.** The [speculative head](USAGE.md#the-speculative-head) did not
+get its VRAM, or a request uses something it does not work with. The answer is the same.
 
 **Generation is very slow and the load log's `cpu experts (...)` line shows many threads.**
 An explicit `--threads N` above the number of logical CPUs the process may use is accepted without a warning and is

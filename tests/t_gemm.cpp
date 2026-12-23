@@ -1646,6 +1646,99 @@ static void wide_case(const char* name, const HostMat& H, bool p12, int M, size_
     for (dptr p : {dX, dY, dS}) release(p);
     mat_release(W);
 }
+// the wide form with decoded weights (gemm_mv_weights) against the plain mat-vec-order kernel: formats, passes of a row (whole
+// warps, 8, 16 and 24 blocks more), row counts, flags, ranges, a matrix that takes the address of another, a full memory;
+// FP8 inputs on both sides of the bounds inside which the block scale may be multiplied into the weights
+static void decoded_case(const char* name, const HostMat& H, bool p12, int M, int xmode = 0) {
+    Mat W = upload_as(H, p12);
+    const int N = H.rows, K = H.cols, ldx = K + 4, ldy = N + 3, Kt = (K + 1023) / 1024 * 1024;
+    const size_t cap = gemm_mv_weights_bytes(W), scr = (size_t)M / 256 * 256 + 256;
+    std::vector<f32> X = rand_vec((size_t)M * ldx, 199 + N + K, 1.0f);
+    const std::vector<f32> Y0 = rand_vec((size_t)M * ldy, 7, 1.0f);
+    Rng r(5);
+    if (xmode) for (size_t i = 0; i < X.size(); i++) {
+        const int c = r.range(0, 9);
+        if (c < 3) X[i] = 0.0f;                                                    // as behind the activation
+        else if (xmode == 2 && c == 3) X[i] = std::ldexp(X[i], -r.range(60, 140));  // underflows once multiplied
+        else if (xmode == 3 && c == 3) X[i] = std::ldexp(X[i], r.range(90, 118));
+        else if (xmode == 1) X[i] *= X[i] * 1e-6f;
+    }
+    const dptr dX = upload_new(X), dY = alloc((size_t)M * ldy * 4), dS = alloc(scr * Kt * 4), dW = alloc(cap);
+    long long bad = 0; int up = 0;
+    for (unsigned f : {0u, (unsigned)GEMM_ACCUM, (unsigned)GEMM_ACT, (unsigned)(GEMM_ACCUM | GEMM_ACT)}) {
+        std::vector<f32> y[2];
+        for (int w = 0; w < 2; w++) {
+            gemm_mv_scratch(w ? dS : 0, w ? scr * Kt * 4 : 0);
+            gemm_mv_weights(w ? dW : 0, w ? cap : 0);
+            for (int again = 0; again < 1 + w; again++) {                          // the second time from the decoded copy
+                upload(dY, Y0.data(), Y0.size() * 4);
+                gemm_ex(W, dX, ldx, dY, ldy, M, GEMM_MV | f, 4.0f);
+            }
+            y[w] = download_vec<f32>(dY, Y0.size());
+            if (w && W.kind == MatKind::FP8) { int v = 0; download(&v, dW + 8, 4); up |= v; }
+        }
+        bad += ndiff(y[0], y[1]);
+    }
+    if (N >= 600) {
+        std::vector<f32> y[2];
+        for (int w = 0; w < 2; w++) {
+            gemm_mv_scratch(w ? dS : 0, w ? scr * Kt * 4 : 0);
+            gemm_mv_weights(w ? dW : 0, w ? cap : 0);
+            upload(dY, Y0.data(), Y0.size() * 4);
+            for (int again = 0; again < 1 + w; again++) {
+                gemm_range(W, 0, 288, dX, ldx, dY, ldy, M, GEMM_MV);
+                gemm_range(W, 288, N - 288, dX, ldx, dY + 288 * 4, ldy, M, GEMM_MV | GEMM_SAME_X);
+            }
+            y[w] = download_vec<f32>(dY, Y0.size());
+        }
+        bad += ndiff(y[0], y[1]);
+    }
+    gemm_mv_scratch(0, 0);
+    gemm_mv_weights(0, 0);
+    const bool want_up = xmode >= 2;
+    printf("  decoded %-14s %-4s %5d x %-5d M=%-4d: %lld outputs differ from the plain kernel; FP8 inputs %s the bounds\n", name, kname(H, p12), N, K, M, bad, up ? "outside" : "inside");
+    if (bad || (up != 0) != want_up) { printf("FAIL decoded %s\n", name); fails++; }
+    for (dptr p : {dX, dY, dS, dW}) release(p);
+    mat_release(W);
+}
+static HostMat narrow_scales(HostMat m) { for (auto& s : m.s) s = (u8)(100 + s % 40); return m; }
+static void decoded_forget() {                                                     // two matrices at one address, one after the other
+    const HostMat A = rand_bf16(256, 512, 821), B = rand_bf16(256, 512, 822);
+    Mat W = upload_as(A, false), V = upload_as(B, false);
+    const std::vector<f32> X = rand_vec((size_t)300 * 512, 823, 1.0f);
+    const dptr dX = upload_new(X), dY = alloc((size_t)300 * 256 * 4), dS = alloc((size_t)512 * 1024 * 4), dW = alloc(gemm_mv_weights_bytes(W));
+    std::vector<f32> y[3];
+    gemm_mv_scratch(dS, (size_t)512 * 1024 * 4);
+    gemm_mv_weights(dW, gemm_mv_weights_bytes(W));
+    gemm_ex(V, dX, 512, dY, 256, 300, GEMM_MV); y[0] = download_vec<f32>(dY, 300 * 256);
+    gemm_ex(W, dX, 512, dY, 256, 300, GEMM_MV); y[1] = download_vec<f32>(dY, 300 * 256);
+    copy(W.w, V.w, (size_t)256 * 512 * 2);
+    gemm_mv_forget_at(W.w);
+    gemm_ex(W, dX, 512, dY, 256, 300, GEMM_MV); y[2] = download_vec<f32>(dY, 300 * 256);
+    const long long same = ndiff(y[0], y[1]), after = ndiff(y[0], y[2]);
+    printf("  decoded, address reused: %lld outputs of the two matrices differ, %lld after gemm_mv_forget_at\n", same, after);
+    if (!same || after) { printf("FAIL decoded address reused\n"); fails++; }
+    gemm_mv_scratch(0, 0); gemm_mv_weights(0, 0);
+    for (dptr p : {dX, dY, dS, dW}) release(p);
+    mat_release(W); mat_release(V);
+}
+static void decoded(bool quick) {
+    printf("[7d] mat-vec order, wide form with decoded weights == plain form\n");
+    decoded_case("fp8", narrow_scales(rand_fp8(300, 512, 811)), false, 700);
+    decoded_case("fp8 activated", narrow_scales(rand_fp8(700, 1024, 812)), false, 300, 1);
+    decoded_case("fp8 tiny x", narrow_scales(rand_fp8(300, 1024, 813)), false, 300, 2);
+    decoded_case("fp8 huge x", narrow_scales(rand_fp8(300, 1024, 814)), false, 300, 3);
+    decoded_case("bf16 40 blk", rand_bf16(700, 1280, 815), false, 1000);
+    decoded_case("p12 24 blk", p12_bf16(1000, 768, 816), true, 300);
+    decoded_case("p12 48 blk", p12_bf16_sig(650, 1536, 817), true, 65);
+    decoded_case("p12 96 blk", p12_bf16_sig(1280, 3072, 818), true, 130);
+    decoded_case("one row", narrow_scales(rand_fp8(256, 256, 819)), false, 1);
+    decoded_forget();
+    if (quick) return;
+    decoded_case("wqkvg", rand_bf16(18432, 3072, 820), true, 300);
+    decoded_case("ffn w2", narrow_scales(rand_fp8(3072, 12288, 824)), false, 300, 1);
+}
+
 static void wide(bool quick) {
     printf("[7w] mat-vec order, wide form == plain form\n");
     wide_case("fp8", rand_fp8(300, 512, 801), false, 700, 700 / 256 * 256 + 256);
@@ -1662,6 +1755,7 @@ static void wide(bool quick) {
 
 static void tests(bool quick) {
     wide(quick);
+    decoded(quick);
     printf("[7] mat-vec order (GEMM_MV): host emulation == gpu::mv bit for bit; GEMM_MV == emulation == gpu::mv\n");
     check_case("tiny wqkvg", rand_bf16(384, 96, 701), false, 37, 400, true);
     check_case("tiny wqkv", rand_fp8(128, 96, 702), false, 37, 400, true);
@@ -1746,14 +1840,16 @@ static void bench(int reps) {
     upload(dX, rand_vec(maxx, 1).data(), maxx * 4);
     const dptr dS = alloc((size_t)2048 * 4096 * 4);          // as the pass lends it for micro-batches of 2,048 rows
     gemm_mv_scratch(dS, (size_t)2048 * 4096 * 4);
+    const size_t cap = (size_t)160 << 20;
+    const dptr dW = alloc(cap);
     double pass[2][3][2] = {};      // [round][M][seq, mv] ms per pass
     double flop[3] = {0, 0, 0};
     double longest = 0;
-    printf("%-14s %5s %5s %4s %5s | %8s %7s | %8s %7s cfg | mv/seq | mv cfg sweep TFLOP/s (c0..c7)\n", "matrix", "rows", "cols", "kind", "M", "seq ms", "TFLOP/s", "mv ms", "TFLOP/s");
+    printf("%-14s %5s %5s %4s %5s | %8s %7s | %8s %7s | with decoded weights | /seq | plain mv kernel\n", "matrix", "rows", "cols", "kind", "M", "seq ms", "TFLOP/s", "mv ms", "TFLOP/s");
     for (int round = 0; round < 2; round++) {
         for (const Shape& s : shapes) {
             if (g_only && !strstr(s.name, g_only)) continue;
-            HostMat h = s.kind == MatKind::FP8 ? rand_fp8(s.rows, s.cols, 3) : p12_bf16(s.rows, s.cols, 3);
+            HostMat h = s.kind == MatKind::FP8 ? narrow_scales(rand_fp8(s.rows, s.cols, 3)) : p12_bf16(s.rows, s.cols, 3);
             Mat W = upload_as(h, s.kind == MatKind::BF16);
             h = HostMat();
             for (int mi = 0; mi < 3; mi++) {
@@ -1762,10 +1858,11 @@ static void bench(int reps) {
                 const double ts = time_ms(reps, [&] { gemm(W, dX, dY, M); });
                 const double tm = time_ms(reps, [&] { gemm_ex(W, dX, s.cols, dY, s.rows, M, GEMM_MV); });
                 longest = std::max(longest, tm);
-                const int cfg = 0;
-                (void)cfg;
-                printf("%-14s %5d %5d %4s %5d | %8.3f %7.2f | %8.3f %7.2f     | %6.3f |", s.name, s.rows, s.cols, s.kind == MatKind::FP8 ? "FP8" : "BF16", M, ts,
-                       fl / ts * 1e-9, tm, fl / tm * 1e-9, tm / ts);
+                gemm_mv_weights(dW, cap);                        // decoded weights: what the pass runs from 8,192 tokens on
+                const double td = time_ms(reps, [&] { gemm_ex(W, dX, s.cols, dY, s.rows, M, GEMM_MV); });
+                gemm_mv_weights(0, 0);
+                printf("%-14s %5d %5d %4s %5d | %8.3f %7.2f | %8.3f %7.2f | decoded %8.3f %7.2f | %6.3f |", s.name, s.rows, s.cols, s.kind == MatKind::FP8 ? "FP8" : "BF16", M, ts,
+                       fl / ts * 1e-9, tm, fl / tm * 1e-9, td, fl / td * 1e-9, td / ts);
                 if (round == 0) {
                     for (int c = 0; c < 1; c++) {
                         gemm_tune.mv_config = c;
@@ -1775,7 +1872,7 @@ static void bench(int reps) {
                 }
                 printf("\n");
                 pass[round][mi][0] += ts * s.per_pass;
-                pass[round][mi][1] += tm * s.per_pass;
+                pass[round][mi][1] += td * s.per_pass;
                 if (round == 0) flop[mi] += fl * s.per_pass;
             }
             mat_release(W);
@@ -1786,7 +1883,8 @@ static void bench(int reps) {
                    flop[mi] / pass[round][mi][1] * 1e-9, pass[round][mi][1] / pass[round][mi][0]);
     }
     printf("longest single GEMM_MV call measured: %.2f ms\n", longest);
-    release(dX); release(dY);
+    gemm_mv_scratch(0, 0);
+    release(dX); release(dY); release(dS); release(dW);
 }
 }  // namespace mvo
 
@@ -1813,6 +1911,7 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "--mv-wide")) {
             init();
             mvo::wide(false);
+            mvo::decoded(false);
             printf(fails ? "ALL: FAIL (%d)\n" : "ALL: PASS\n", fails);
             return fails ? 1 : 0;
         } else if (!strcmp(argv[i], "--mv-real") && i + 1 < argc) {

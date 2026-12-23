@@ -45,5 +45,6 @@ struct Host {                      // what the jobs need from the server (tests 
 void open(const std::string& data_dir, bool record, double record_gb);
 void start(Host h);                // the model is ready: the jobs go on
 void stop();                       // waits for the thread; the step in progress is done again at the next start
+void sweep_now_for_tests();        // agent mode: the hourly clean-up is due
 
 } // namespace nc::runs

@@ -1,4 +1,5 @@
 #include "cuda.h"
+#include "graph.h"
 #include <windows.h>
 #include <immintrin.h>
 #include <type_traits>
@@ -6,6 +7,7 @@
 #include <vector>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
 #include <stdlib.h>
 
 namespace nc::gpu {
@@ -35,6 +37,7 @@ CU_FN(CUresult, cuMemcpyDtoH_v2, void*, dptr, size_t);
 CU_FN(CUresult, cuMemcpyDtoD_v2, dptr, dptr, size_t);
 CU_FN(CUresult, cuMemsetD8_v2, dptr, unsigned char, size_t);
 CU_FN(CUresult, cuLaunchKernel, void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void**, void**);
+CU_FN(CUresult, cuCtxSetCurrent, CUcontext);
 CU_FN(CUresult, cuCtxSynchronize, void);
 CU_FN(CUresult, cuGetErrorString, CUresult, const char**);
 // streams / events / async copies (additive; bound optionally in init(), checked where used)
@@ -75,7 +78,10 @@ struct Module { CUmodule mod; std::string name; };
 static bool g_init = false;
 static char g_name[128] = "";
 static std::string g_arch = "sm_120";
+static int g_cc = 0;
 static size_t g_total = 0;
+static CUcontext g_ctx = nullptr;
+static thread_local bool g_side = false;           // use_context() was called on this thread
 
 template <class T> static void bind(HMODULE h, const char* n, T& fp) {
     fp = (T)(void*)GetProcAddress(h, n);
@@ -123,6 +129,7 @@ static void ck(CUresult r, const char* what) {
     die("CUDA error %d (%s) in %s", r, s ? s : "?", what);
 }
 #define CK(call) ck((call), #call)
+void check(int r, const char* what) { ck(r, what); }
 
 // ---- driver kernel cache (cuda.h, set_kernel_cache)
 static std::vector<std::string> g_kc_cand;   // candidate folders, UTF-8; empty = leave the driver's default
@@ -216,7 +223,7 @@ void init(const char* nvrtc_dll) {
     BIND(cu, cuMemGetInfo_v2); BIND(cu, cuModuleLoadDataEx); BIND(cu, cuModuleGetFunction); BIND(cu, cuMemAlloc_v2);
     BIND(cu, cuMemFree_v2); BIND(cu, cuMemAllocHost_v2); BIND(cu, cuMemFreeHost); BIND(cu, cuMemcpyHtoD_v2);
     BIND(cu, cuMemcpyDtoH_v2); BIND(cu, cuMemcpyDtoD_v2); BIND(cu, cuMemsetD8_v2); BIND(cu, cuLaunchKernel);
-    BIND(cu, cuCtxSynchronize); BIND(cu, cuGetErrorString);
+    BIND(cu, cuCtxSetCurrent); BIND(cu, cuCtxSynchronize); BIND(cu, cuGetErrorString);
     {   // additive, optional: a driver without them only makes the stream API die when it is used
         auto opt = [&](const char* n, auto& fp) { fp = (std::remove_reference_t<decltype(fp)>)(void*)GetProcAddress(cu, n); return fp != nullptr; };
         bool ok = true;
@@ -274,53 +281,102 @@ void init(const char* nvrtc_dll) {
     CK(cuDeviceGetAttribute(&maj, 75 /*COMPUTE_CAPABILITY_MAJOR*/, dev));
     CK(cuDeviceGetAttribute(&min, 76 /*COMPUTE_CAPABILITY_MINOR*/, dev));
     g_arch = strf("sm_%d%d", maj, min);
+    g_cc = maj * 10 + min;
     CUcontext ctx;
     CK(cuCtxCreate_v2(&ctx, 0, dev));
+    g_ctx = ctx;
     size_t fr = 0;
     CK(cuMemGetInfo_v2(&fr, &g_total));
     g_init = true;
 }
 
 bool is_init() { return g_init; }
+void use_context() {
+    NC_CHECK(g_init, "gpu::init() not called");
+    CK(cuCtxSetCurrent(g_ctx));
+    g_side = true;
+}
 const char* device_name() { return g_name; }
+int arch() { return g_cc; }
 size_t mem_free() { size_t f = 0, t = 0; CK(cuMemGetInfo_v2(&f, &t)); return f; }
 size_t mem_total() { return g_total; }
 
-dptr alloc(size_t bytes) {
+std::string pci_bus_id() {
+    int(__stdcall* f)(char*, int, CUdevice) = (decltype(f))(void*)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuDeviceGetPCIBusId");
+    char b[64] = "";
+    return f && f(b, sizeof b, 0) == 0 ? b : "";
+}
+
+// what this process holds (vram.h)
+static std::mutex g_held_mu;
+static std::unordered_map<dptr, size_t> g_held;
+static std::atomic<u64> g_held_bytes{0};
+static std::atomic<double> g_held_ms{0};
+u64 device_bytes() { return g_held_bytes.load(); }
+double device_alloc_ms() { return g_held_ms.load(); }
+static void held_add(size_t bytes) {
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    g_held_bytes += bytes;
+    g_held_ms.store((double)c.QuadPart * (1e3 / (double)f.QuadPart));
+}
+void device_note(long long bytes) { if (bytes >= 0) held_add((size_t)bytes); else g_held_bytes -= (u64)-bytes; }
+
+dptr try_alloc(size_t bytes) {
     dptr p = 0;
     CUresult r = cuMemAlloc_v2(&p, bytes ? bytes : 16);
     if (r && is_device_lost_error(r)) ck(r, "cuMemAlloc_v2");
-    if (r) die("GPU out of memory: wanted %.1f MB, %.1f MB free", bytes / 1e6, mem_free() / 1e6);
+    if (r) return 0;
+    { std::lock_guard<std::mutex> g(g_held_mu); g_held[p] = bytes; }
+    held_add(bytes);
     return p;
 }
-void release(dptr p) { if (p) CK(cuMemFree_v2(p)); }
+dptr alloc(size_t bytes) {
+    const dptr p = try_alloc(bytes);
+    if (!p) die("GPU out of memory: wanted %.1f MB, %.1f MB free", bytes / 1e6, mem_free() / 1e6);
+    return p;
+}
+// (graph_cut: launches held for a graph go to their stream before anything else does, graph.h)
+void release(dptr p) {
+    graph_cut();
+    if (!p) return;
+    CK(cuMemFree_v2(p));
+    std::lock_guard<std::mutex> g(g_held_mu);
+    auto it = g_held.find(p);
+    if (it != g_held.end()) { g_held_bytes -= it->second; g_held.erase(it); }
+}
 // current stream 0: the original driver calls, unchanged; another current stream: the same contract on that stream (cuda.h)
 void upload(dptr dst, const void* src, size_t bytes) {
     if (!bytes) return;
+    graph_cut();
     if (!g_cur) { CK(cuMemcpyHtoD_v2(dst, src, bytes)); return; }
     CK(cuMemcpyHtoDAsync_v2(dst, src, bytes, g_cur));
     CK(cuStreamSynchronize(g_cur));
 }
 void download(void* dst, dptr src, size_t bytes) {
     if (!bytes) return;
+    graph_cut();
     if (!g_cur) { CK(cuMemcpyDtoH_v2(dst, src, bytes)); return; }
     CK(cuMemcpyDtoHAsync_v2(dst, src, bytes, g_cur));
     CK(cuStreamSynchronize(g_cur));
 }
 void copy(dptr dst, dptr src, size_t bytes) {
     if (!bytes) return;
+    graph_cut();
     if (!g_cur) CK(cuMemcpyDtoD_v2(dst, src, bytes));
     else CK(cuMemcpyDtoDAsync_v2(dst, src, bytes, g_cur));
 }
 void fill8(dptr dst, u8 value, size_t bytes) {
     if (!bytes) return;
+    graph_cut();
     if (!g_cur) CK(cuMemsetD8_v2(dst, value, bytes));
     else CK(cuMemsetD8Async(dst, value, bytes, g_cur));
 }
-void sync() { CK(cuCtxSynchronize()); }
+void sync() { graph_cut(); CK(cuCtxSynchronize()); }
 
 void* alloc_pinned(size_t bytes) { void* p = nullptr; CK(cuMemAllocHost_v2(&p, bytes ? bytes : 16)); return p; }
-void free_pinned(void* p) { if (p) CK(cuMemFreeHost(p)); }
+void free_pinned(void* p) { graph_cut(); if (p) CK(cuMemFreeHost(p)); }
 
 // ---- the working directory of an NVRTC compilation
 // NVRTC keeps its own on-disk cache of compiled programs next to the driver's (CUDA_CACHE_PATH), and its key depends on
@@ -381,9 +437,20 @@ static std::mutex g_ksrc_mu;
 static u64 g_ksrc_hash = 0xCBF29CE484222325ull;
 u64 kernel_source_hash() { std::lock_guard<std::mutex> lk(g_ksrc_mu); return g_ksrc_hash; }
 
+static std::atomic<SideRule> g_side_rule{SideRule::cached_only};
+static thread_local double g_side_sec = 0;        // spent here by this thread: about 1 s for all modules of the pass when they are cached
+void set_side_rule(SideRule r) { g_side_rule.store(r); }
+void side_wait() {
+    if (!g_side) return;
+    while (g_side_rule.load() == SideRule::cached_only && g_side_sec > 2.0) Sleep(5);
+    if (g_side_rule.load() == SideRule::stop) throw SideStopped();
+}
+
 Module* compile(const char* name, const char* source, const std::vector<std::string>& defines) {
     NC_CHECK(g_init, "gpu::init() not called");
-    {
+    if (g_side && g_side_rule.load() == SideRule::stop) throw SideStopped();
+    Timer t_all;
+    if (!g_side) {
         std::lock_guard<std::mutex> lk(g_ksrc_mu);
         for (const unsigned char* p = (const unsigned char*)source; *p; p++) g_ksrc_hash = (g_ksrc_hash ^ *p) * 0x100000001B3ull;
     }
@@ -415,6 +482,8 @@ Module* compile(const char* name, const char* source, const std::vector<std::str
     Module* m = new Module;
     m->name = name;
     ck(cuModuleLoadDataEx(&m->mod, ptx.data(), 0, nullptr, nullptr), name);
+    device_note(0);
+    if (g_side) g_side_sec += t_all.sec();
     return m;
 }
 
@@ -476,6 +545,7 @@ static bool kp_on() {
     }
     return g_kp == 1;
 }
+bool kprobe_active() { return kp_on(); }
 static void* kp_event() {
     if (g_kp_free->empty()) { void* e = nullptr; CK(cuEventCreate(&e, 0)); return e; }
     void* e = g_kp_free->back(); g_kp_free->pop_back(); return e;
@@ -498,6 +568,10 @@ u64 launch_count() { return g_launches; }
 
 void launch(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
     g_launches++;
+    if (graph_take(f, gx, gy, gz, bx, by, bz, shared_bytes, args)) return;
+    launch_now(f, gx, gy, gz, bx, by, bz, shared_bytes, args);
+}
+void launch_now(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
     if (g_kp != 0 && kp_on()) {                             // kernel probe (measurement only)
         std::lock_guard<std::mutex> lk(g_kp_mu);
         void* e0 = kp_event();
@@ -599,6 +673,7 @@ void vmm_unreserve(dptr p, size_t bytes) {
 u64 vmm_commit(dptr p, size_t bytes) {
     if (!vmm_available()) die("vmm_commit: CUDA virtual memory management is not available");
     if (bytes == 0 || bytes % g_vmm_gran || p % g_vmm_gran) die("vmm_commit: address / size not a multiple of the granularity %zu", g_vmm_gran);
+    graph_cut();
     CuMemAllocationProp prop = vmm_prop();
     u64 h = 0;
     if (cuMemCreate(&h, bytes, &prop, 0) != 0) return 0;             // out of device memory
@@ -610,13 +685,16 @@ u64 vmm_commit(dptr p, size_t bytes) {
     acc.flags = 3;
     r = cuMemSetAccess(p, bytes, &acc, 1);
     if (r) { cuMemUnmap(p, bytes); cuMemRelease(h); ck(r, "cuMemSetAccess"); }
+    held_add(bytes);
     return h;
 }
 
 void vmm_decommit(dptr p, size_t bytes, u64 handle) {
     if (!handle) return;
+    graph_cut();
     CK(cuMemUnmap(p, bytes));
     CK(cuMemRelease(handle));
+    g_held_bytes -= bytes;
 }
 
 } // namespace nc::gpu
@@ -643,6 +721,7 @@ Stream stream_create(bool non_blocking, int priority) {
 void stream_destroy(Stream s) {
     if (!s) return;
     need_async("stream_destroy");
+    graph_cut();
     if (g_cur == s) g_cur = nullptr;
     CK(cuStreamDestroy_v2(s));
 }
@@ -651,10 +730,11 @@ void stream_priority_range(int* least, int* greatest) {
     CK(cuCtxGetStreamPriorityRange(least, greatest));
 }
 Stream current_stream() { return g_cur; }
-void set_stream(Stream s) { if (s) need_async("set_stream"); g_cur = (CUstream)s; }
-void stream_sync(Stream s) { need_async("stream_sync"); CK(cuStreamSynchronize(s)); }
+void set_stream(Stream s) { if (s) need_async("set_stream"); if (s != g_cur) graph_cut(); g_cur = (CUstream)s; }
+void stream_sync(Stream s) { need_async("stream_sync"); graph_cut(); CK(cuStreamSynchronize(s)); }
 bool stream_done(Stream s) {
     need_async("stream_done");
+    graph_cut();
     CUresult r = cuStreamQuery(s);
     if (r == 600 /*CUDA_ERROR_NOT_READY*/) return false;
     ck(r, "cuStreamQuery");
@@ -671,16 +751,17 @@ Event event_create(bool blocking_sync, bool timing) {
     return e;
 }
 void event_destroy(Event e) { if (e) { need_async("event_destroy"); CK(cuEventDestroy_v2(e)); } }
-void record(Event e, Stream s) { need_async("record"); CK(cuEventRecord(e, s)); }
+void record(Event e, Stream s) { need_async("record"); graph_cut(); CK(cuEventRecord(e, s)); }
 void record(Event e) { record(e, g_cur); }
 bool event_done(Event e) {
     need_async("event_done");
+    graph_cut();
     CUresult r = cuEventQuery(e);
     if (r == 600 /*CUDA_ERROR_NOT_READY*/) return false;
     ck(r, "cuEventQuery");
     return true;
 }
-void event_wait(Event e) { need_async("event_wait"); CK(cuEventSynchronize(e)); }
+void event_wait(Event e) { need_async("event_wait"); graph_cut(); CK(cuEventSynchronize(e)); }
 u64 event_spin(Event e, double timeout_s) {
     need_async("event_spin");
     u64 n = 0;
@@ -692,15 +773,17 @@ u64 event_spin(Event e, double timeout_s) {
         _mm_pause();
     }
 }
-void stream_wait(Stream s, Event e) { need_async("stream_wait"); CK(cuStreamWaitEvent(s, e, 0)); }
+void stream_wait(Stream s, Event e) { need_async("stream_wait"); graph_cut(); CK(cuStreamWaitEvent(s, e, 0)); }
 float event_ms(Event a, Event b) { need_async("event_ms"); float ms = 0; CK(cuEventElapsedTime(&ms, a, b)); return ms; }
 
 void upload_async(dptr dst, const void* src, size_t bytes, Stream s) {
     need_async("upload_async");
+    graph_cut();
     if (bytes) CK(cuMemcpyHtoDAsync_v2(dst, src, bytes, s));
 }
 void download_async(void* dst, dptr src, size_t bytes, Stream s) {
     need_async("download_async");
+    graph_cut();
     if (bytes) CK(cuMemcpyDtoHAsync_v2(dst, src, bytes, s));
 }
 void upload_async(dptr dst, const void* src, size_t bytes) { upload_async(dst, src, bytes, g_cur); }
@@ -728,6 +811,7 @@ void set_run_if(dptr p) { g_run_if = p; }
 dptr run_if() { return g_run_if; }
 
 u64 spin_u32(const volatile u32* p, u32 value, double timeout_s) {
+    graph_cut();
     u64 n = 0;
     Timer t;
     for (;;) {

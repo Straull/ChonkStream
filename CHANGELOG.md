@@ -1,5 +1,96 @@
 # Changes
 
+## 1.3.0 (2026-12-23)
+
+Faster, with the same tokens for the same text request; an agent mode that works on a private copy of a folder; a chat
+page that loses nothing; a lock for other computers. Generation speed at `--ram-gb 20 --vram-reserve-mb 256`:
+105.36 tokens/s (1.2.0: 88.93); at default settings 105.11 (1.2.0: 87.72), with 24.4 GiB or more of RAM free at the start
+([PERFORMANCE.md](docs/PERFORMANCE.md#generation)). [What was tested only
+lightly](docs/CORRECTNESS.md#what-130-tested-only-lightly).
+
+### Before you update to 1.3.0
+
+- **If you start the server with `--allow-remote` and no key, add one.** It does not start without: a key needs at least 20
+  characters, and `nc newkey` makes one ([how](docs/USAGE.md#use-the-engine-from-another-computer)). Other computers now
+  get the model and nothing else; chats, tools and every other part each need an option of their own (`--remote-chats`,
+  `--remote-tools` ...).
+- **The first start compiles the GPU kernels again and is slower**, and so is its first long prompt: once seen, about 20 s
+  instead of 14 until ready, and 19 s instead of 4 for a prompt of 4,000 tokens.
+- **Read library documents and snapshots again.** They fit only the build that wrote them. "Read again" in the page does it
+  from the saved text. Expert files, settings, chats, the usage file and session files stay valid.
+- **Programs that call the routes of the chats** (`/api/projects`, `/api/conversations`, `/api/files`) now get 400 for a field
+  of the wrong type. Before, it could end the server.
+- **Requests that a proxy or a tunnel passes on for another computer are refused** by a server that was not opened.
+- **With `--allow-remote` on a loopback address** (the way for a proxy or tunnel), your own browser counts as a visitor too:
+  it sees the model, not your chats.
+- **Defaults that changed**, none of which changes a token: `--ingest-threads` 3 (was 4), `--miss-split` 16 (was 12),
+  `--emb-cache` 5120 (was 0), `--ingest-ahead` 0.6,8192,150,24,8192 (was 0.85,8192,0,0), the reader of the ingestion pass 16 x
+  48 x 4 (was 8 x 24 x 8; the same memory), and the smaller readers of `--ingest-budget graded`. With a `--vram-reserve-mb`
+  below 1024 the experts now fill the card up to 512 MB of physically free memory (`--vram-floor-mb 0`: as before).
+
+### What you gain
+
+- **Agent mode** ([how](docs/USAGE.md#agent-mode)): a goal, a folder and, if there is one, a test command. The model proposes a
+  plan; once you allow it, it works alone on a private copy, runs the tests and repairs what fails. At the end you accept or
+  refuse every change, and can undo it for 30 days. Programs run without network. It passed ten small trial tasks out of
+  ten, one attempt each. [What it must not be used for](docs/USAGE.md#what-the-agent-mode-must-not-be-used-for).
+- **Nothing gets lost.** Opening another chat no longer stops the answer. One message can wait its turn. Each chat keeps its
+  unsent message and its settings. Two tabs can no longer overwrite each other's chat.
+- **Backup and restore**: all chats, projects and attachments in one file, not encrypted. A restore only adds.
+- **Word and Excel files as text**, shown before anything is attached. Files that cannot be read are refused with a reason.
+- **Formulas are drawn as maths**, without a library. A click copies the source.
+- **A lock for other computers**: a first lock over plain HTTP, not for the public internet
+  ([what it protects](docs/SECURITY-MODEL.md#a-server-open-to-other-computers)).
+- **French is complete**, numbers and dates included.
+
+### Engine
+
+- **Speculative head** (`--mtp-spec on`, **experimental, off by default**): the checkpoint's own prediction block guesses the
+  token after the next one; a sure enough guess runs in the same step, and the normal sampler accepts or refuses it. Same
+  tokens. With 20 GiB for the experts it gives 110.50 tokens/s instead of 105.36; with 17 GiB or less some texts get slower. It
+  takes 586 MB of VRAM ([how](docs/USAGE.md#the-speculative-head)). Its settings: `--mtp-experts`, `--mtp-bits`,
+  `--mtp-window`, `--mtp-gate`, `--mtp-sigma`, `--mtp-policy`, `--mtp-ahead`, `--mtp-fault`. Versions up to 1.2.1 refuse a
+  session file saved with it.
+- **One CUDA graph per block** (`--graphs`) and **the GPU experts beside the end of the mixer** (`--expert-tail`).
+- **Fewer bytes per token**: the second matrix of the VRAM experts by columns (`--slab-cols`), the mixer matrices at 11.4
+  bits per weight, lossless (`--mix11`), the first block's large product from a table (`--mix0-cache`).
+- **More experts in memory**: the slab follows the VRAM that is physically free (`--vram-floor-mb`), experts that promotions
+  push out of VRAM come back into RAM (`--read-back`), and idle CPU threads read ahead (`--warm`).
+- **Faster first token**: the model files are read without the Windows file cache, a new reader and conversion, more
+  read-ahead (`--ingest-ahead`), the kernels of the pass loaded beside the start.
+- **Very long prompts**: position search on the tensor cores, faster attention and dense products, zero activations skipped.
+  A prompt of 1,045,097 tokens was read in one go in 539 s with 20 GiB for the experts (1.2.0: 722 s with 20 GiB, in four
+  processes).
+- **Faster right after a long prompt**: the experts that make room for the pass are kept in RAM (`--ingest-retain`), and the
+  VRAM is filled again in a shorter pause (`--ingest-refill-ssd`).
+- **A library of routings** (`nc topics`, `--topics`, `--renew-prior`), off by default: the RAM keeps the experts that similar
+  recorded texts used.
+- `--miss-split-all`: several misses at once are read in pieces too. `nc abbench` takes prompts as token ids (`.ids`).
+
+### Repaired
+
+- **The search of the segment length before a long prompt could loop for ever** when the longest segment missed the free
+  memory by less than 256 tokens. 1.2.0 and 1.2.1 have this fault.
+- **The speed shown while an answer is written** is the one the engine measures. The page showed about a third of it.
+- **The chat stays in place when an answer starts and ends**: the statistics strip keeps its height. The time the model
+  thought stays above the finished answer, and the closed settings no longer leave a shadow at the right edge.
+- **Older text files keep their accents** (Windows-1252, ISO 8859-15, Mac Roman, DOS 850), cells pasted from Excel are text,
+  pictures show how long their encoding takes, and an `.epub` that unpacks to more than 64 MB is refused.
+- **The search** ignores accents and finds words in any order. **The Tools button** stays when the tools are switched off.
+  **The title of the tab** says what goes on. *Max tokens* says that it counts the reasoning.
+- **A long prompt no longer looks like a dead connection**: a streamed answer sends its headers and a comment line, and `nc
+  mcp` sends progress. The Python package keeps the conversation when `run_tools` fails.
+- **Installer**: a log, downloads that go on after a cut, and the PC stays awake while it works.
+
+### Known limits
+
+- **Programs in the sandbox can read much of the Windows registry**, user variables set with `setx` included. This was so
+  in 1.2.0 too; it is now documented and shown beside the permission.
+- **A very long prompt leaves little RAM free**: 2.9 GB at the lowest while a million tokens were read with 20 GiB for the
+  experts, on a PC with more than 24 GiB free at the start.
+- An answer of the chat page needs its page: closing it stops the answer. *Max tokens* counts the reasoning, so a long thought
+  can use up the answer.
+
 ## 1.2.1 (2026-12-22)
 
 One correction. Nothing else in the engine changed, and the tokens are the same.

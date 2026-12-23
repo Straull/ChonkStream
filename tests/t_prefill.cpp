@@ -1055,10 +1055,14 @@ int main(int argc, char** argv) {
                 m.reset_cores(own);
                 Options o; o.schedule = 1; o.segment = g.seg; o.micro = g.micro; o.bank_sets = g.sets; o.io_buffers = g.bufs; o.io_run_records = g.runrec;
                 if (g.spec >= 1) { o.spec_tokens = 1; o.spec_min_tokens = 1; o.spec_frac = g.frac; }
+                for (int early = g.sets == 1 && g.spec ? 1 : 0; early >= 0; early--) {       // the reads ahead in the order of the early router, then in file order
+                m.reset_cores(own);
+                o.rank_below = early ? 1 << 30 : 0;
                 PassOut q = run_pass(ck, R, o, ids);
                 check(!memcmp(q.h.data(), base.h.data(), q.h.size() * 4) && m.state_bytes(own) == sbase,
-                      "%s: identical (%d set(s), %d job(s) read ahead, %llu records withdrawn, %llu read but not needed, %llu records read)", g.what, q.st.bank_sets, q.st.spec_jobs,
+                      "%s%s: identical (%d set(s), %d job(s) read ahead, %llu records withdrawn, %llu read but not needed, %llu records read)", g.what, early ? ", early router" : "", q.st.bank_sets, q.st.spec_jobs,
                       (unsigned long long)q.st.records_cancelled, (unsigned long long)q.st.records_unneeded, (unsigned long long)q.st.records_read);
+                }
             }
             // balanced segments: 'segment 0' with a tiny VRAM budget is not reachable here; check the arithmetic through plan()
             {
@@ -1109,6 +1113,24 @@ int main(int argc, char** argv) {
                       moe_blk, arr_err(q.h.data(), base.h.data(), q.h.size()));
             }
         }
+
+        // ---- T20 block 0: input products once per distinct token id
+        printf("T20 Options::fold_ids (input products of block 0 once per distinct token id) == one product per row, bit-exact:\n");
+        for (int order = 0; order < 2; order++)
+            for (int few : {3, 9, 40}) {                   // 40: more ids than the shared memory holds slots at some segment lengths
+                const int n = variant ? 70 : 100;
+                std::vector<int> ids = rand_ids(n, few, 2020 + few);
+                PassOut q[2];
+                std::vector<u8> st[2];
+                for (int f = 0; f < 2; f++) {
+                    m.reset_cores(own);
+                    Options o; o.gemm_order = order; o.segment = 41; o.micro = 16; o.fold_ids = f == 1;
+                    q[f] = run_pass(ck, R, o, ids);
+                    st[f] = m.state_bytes(own);
+                }
+                check(!memcmp(q[0].h.data(), q[1].h.data(), q[0].h.size() * 4) && st[0] == st[1] && q[0].st.folded == 0 && (few > 9 || q[1].st.folded > 0),
+                      "gemm order %d, %d ids, segments of 41, micro 16: identical, %lld of %d rows copied", order, few, q[1].st.folded, n);
+            }
 
         // ---- T16 the live engine's fuse_db layout (wdb behind wqkvg in ONE matrix, BlockRef::wdb empty)
         printf("T16 [review B] fuse_db layout (wqkvg | wdb in one matrix, row views) == separate matrices, bit-exact:\n");

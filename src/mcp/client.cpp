@@ -33,7 +33,7 @@
 #include "../common/version.h"
 #endif
 #ifndef NC_VERSION
-#define NC_VERSION "1.2.1"
+#define NC_VERSION "1.3.0"
 #endif
 
 namespace nc::mcp {

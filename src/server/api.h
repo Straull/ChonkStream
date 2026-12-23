@@ -9,7 +9,8 @@
 //                              "queued":n[,"loading":{"phase":...,"progress":p,"elapsed_ms":t[,"error":...]}],"vision":bool,
 //                              "workspace":bool[,"context_length":n],"version":{...},"features":{"tokenize":bool,
 //                              "sessions":bool,<hooks::features()>}[,<hooks::health() members>][,"engine":{...}]}
-//                              "engine": ApiOptions::health_extra, when set and not empty
+//                              "engine": ApiOptions::health_extra, when set and not empty. A server open to other
+//                              computers adds "access" (remote.h); a remote visitor without the key gets only that
 //   GET  /v1/models            {"object":"list","data":[{"id":...,"object":"model","created":...,"owned_by":"nc",
 //                              ...,"system_fingerprint":...}]}
 //   GET  /v1/models/<id>       the model object, 404 for another id
@@ -80,9 +81,11 @@
 //   conversation        "ID" ([A-Za-z0-9_-], at most 64): the client's name of the conversation. It is written next to
 //                       what is saved from it, so that "forget this" finds it (privacy.h). The tokens are the same.
 //   stream_options.include_progress  bool (A4), with stream: ": progress {...}" comment lines while the prompt is read.
+//                       Without it: the headers after 1 s, then a ": keep-alive" comment line every 10 s without output.
 //   accepted only with their neutral value (else 400): n = 1, response_format = {"type":"text"}.
 // Errors are {"error":{"message":...,"type":...,"param":...,"code":...}} with 400 (malformed JSON, invalid UTF-8,
-// wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local),
+// wrong field type or range, conversation refused by Generator::check), 401 (API key), 403 (Host header not local, a route
+// closed to other computers), 429 (too many wrong keys, Retry-After),
 // 404, 405, 413 (body > http.max_body_bytes), 415 (not application/json), 503 (queue full, Retry-After: 1).
 // The JSON body is validated by json_validate() (strict RFC 8259, raw strings must be valid UTF-8, no duplicate
 // keys, depth <= 64, <= 200000 values) BEFORE it is given to nc::Json, whose errors are fatal.
@@ -153,6 +156,7 @@
 
 #include "../tok/chat.h"       // nc::ChatMessage (header only: no link dependency on the tokenizer)
 #include "http.h"
+#include "remote.h"
 
 namespace nc {
 struct SavedConv;                  // sessions.h
@@ -305,7 +309,8 @@ class TokenSink {
         (void)prompt; (void)cached; (void)ingested; (void)generated; (void)reasoning;
     }
     // A4: new prompt tokens fed so far (done, an estimate inside a layer-major pass) of the total to feed. May be called
-    // at any rate: the sink limits what it sends. The first call opens the stream, so errors must come before it.
+    // at any rate: the sink limits what it sends. The first call opens the stream, so errors should come before it (after
+    // it, or after ApiOptions::stream_open_ms, they are an error event of the stream instead of an HTTP status).
     virtual void progress(int done, int total, double elapsed_ms) { (void)done; (void)total; (void)elapsed_ms; }
 };
 
@@ -424,8 +429,11 @@ struct ApiOptions {
     http::Options http;                  // bind (default 127.0.0.1), port, limits, timeouts; io_threads is raised to at
                                          // least max_queue + 4 (each waiting chat request holds an I/O thread)
     std::string api_key;                 // "" = none; else "Authorization: Bearer <key>" on /v1/* (constant-time compare)
+    remote::Options door;                // open to other computers? what is open to them? (remote.h; needs api_key)
     int max_queue = 4;                   // chat requests waiting behind the running one (0 = no waiting: busy -> 503)
     int max_tokens_cap = 0;              // 0 = GeneratorInfo::context_length
+    int stream_open_ms = 1000;           // a streamed answer sends its headers after this time without an event ...
+    int keepalive_ms = 10000;            // ... then ": keep-alive" (an SSE comment) after each such time without output
     bool serve_page = true;              // GET /
     std::string page_html;               // GET / body; "" = the built-in page (chat_page_html()); same headers either way
     std::string workspace_dir;           // "" = disabled; else on-disk store for /api/{projects,conversations,files}

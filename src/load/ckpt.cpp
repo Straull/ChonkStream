@@ -7,6 +7,10 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602                // FILE_STORAGE_INFO
+#endif
 #include <windows.h>
 
 namespace nc {
@@ -25,7 +29,8 @@ struct Checkpoint::Impl {
     std::string dir;
     std::vector<std::string> paths;     // full path per shard
     std::vector<std::string> files;     // file name per shard
-    std::vector<HANDLE> handles;
+    std::vector<HANDLE> handles;        // FILE_FLAG_NO_BUFFERING: no shard is ever read through the system file cache
+    std::vector<u64> aligns;            // alignment of the reads of each shard
     std::vector<u64> sizes;
     std::vector<TensorInfo> tensors;
     std::unordered_map<std::string_view, u32> by_name;   // views into tensors[i].name (the vector is never resized after open)
@@ -38,43 +43,91 @@ struct Checkpoint::Impl {
 
 namespace {
 
-// one manual-reset event per thread for overlapped reads
-struct TlsEvent {
-    HANDLE h = nullptr;
-    ~TlsEvent() { if (h) CloseHandle(h); }
-};
-HANDLE thread_event() {
-    thread_local TlsEvent ev;
-    if (!ev.h) {
-        ev.h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ev.h) die("CreateEvent failed (error %lu)", GetLastError());
+// ---- unbuffered reads (FILE_FLAG_NO_BUFFERING). The shards are never read through the system file cache: once a process
+// has read a file through the cache, Windows serialises the unbuffered reads that the expert readers (src/tier,
+// src/prefill/pf_io.cpp) make of the same file, and their rate falls from 6.4 to about 4 GB/s (docs/DESIGN.md).
+// Such reads need offsets, lengths and buffer addresses that are multiples of the sector size, so every range is read as
+// its aligned superset into a private buffer and copied out; the superset of the end of a file may reach past it (the
+// read then returns the bytes up to the end).
+constexpr u64 kMinAlign = 4096;            // logical and physical sectors of 512 and 4096 bytes
+constexpr size_t kPiece = (size_t)2 << 20; // bytes per request; a long range keeps kSlots requests in flight
+constexpr int kSlots = 2;
+
+// events and buffers of the calling thread: small ranges (scalars, table rows) use a buffer of their own size
+struct TlsReader {
+    HANDLE ev[kSlots] = {};
+    u8* buf[kSlots] = {};
+    size_t cap[kSlots] = {};
+    ~TlsReader() {
+        for (HANDLE h : ev) if (h) CloseHandle(h);
+        for (u8* p : buf) if (p) VirtualFree(p, 0, MEM_RELEASE);
     }
-    return ev.h;
+    HANDLE event(int i) {
+        if (!ev[i]) {
+            ev[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ev[i]) die("CreateEvent failed (error %lu)", GetLastError());
+        }
+        return ev[i];
+    }
+    u8* room(int i, size_t n) {            // page-aligned; at least 64 kB
+        if (cap[i] < n) {
+            if (buf[i]) VirtualFree(buf[i], 0, MEM_RELEASE);
+            cap[i] = (std::max(n, (size_t)65536) + 65535) & ~(size_t)65535;
+            buf[i] = (u8*)VirtualAlloc(nullptr, cap[i], MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!buf[i]) die("checkpoint: out of memory for a read buffer of %zu bytes", cap[i]);
+        }
+        return buf[i];
+    }
+};
+
+// [offset, offset + n) of the file into dst (any address). `align`: a power of two, a multiple of the sector size.
+void pread_all(HANDLE h, const char* path, u64 align, u64 offset, u64 n, void* dst) {
+    if (n == 0) return;
+    thread_local TlsReader tls;
+    struct Req { OVERLAPPED ov{}; u64 at = 0; DWORD len = 0; bool busy = false; } rq[kSlots];
+    const u64 a0 = offset & ~(align - 1), a1 = (offset + n + align - 1) & ~(align - 1);
+    const size_t piece = std::max<size_t>(kPiece, (size_t)align);
+    u64 next = a0, got_to = a0;            // first byte not requested yet; bytes below got_to are delivered
+    auto issue = [&](int i) {
+        Req& r = rq[i];
+        r.at = next;
+        r.len = (DWORD)std::min<u64>(piece, a1 - next);
+        u8* b = tls.room(i, r.len);
+        memset(&r.ov, 0, sizeof r.ov);
+        r.ov.Offset = (DWORD)(r.at & 0xFFFFFFFFu);
+        r.ov.OffsetHigh = (DWORD)(r.at >> 32);
+        r.ov.hEvent = tls.event(i);
+        if (!ReadFile(h, b, r.len, nullptr, &r.ov)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING && err != ERROR_HANDLE_EOF) die("read error in %s at offset %llu (%lu bytes, error %lu)", path, (unsigned long long)r.at, r.len, err);
+            if (err == ERROR_HANDLE_EOF) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)r.at);
+        }
+        r.busy = true;
+        next += r.len;
+    };
+    for (int i = 0; i < kSlots && next < a1; i++) issue(i);
+    for (int i = 0; got_to < a1; i = (i + 1) % kSlots) {      // completions are taken in file order
+        Req& r = rq[i];
+        DWORD got = 0;
+        if (!GetOverlappedResult(h, &r.ov, &got, TRUE)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)r.at);
+            die("read error in %s at offset %llu (%lu bytes, error %lu)", path, (unsigned long long)r.at, r.len, err);
+        }
+        const u64 lo = std::max(r.at, offset), hi = std::min(r.at + r.len, offset + n);
+        if (r.at + got < hi) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)(r.at + got));
+        memcpy((u8*)dst + (lo - offset), tls.buf[i] + (lo - r.at), (size_t)(hi - lo));
+        got_to = r.at + r.len;
+        if (next < a1) issue(i);
+    }
 }
 
-const u64 kReadChunk = (u64)1 << 28;   // 256 MB per ReadFile call (reads larger than 1 GB must be chunked)
-
-void pread_all(HANDLE h, const char* path, u64 offset, u64 n, void* dst) {
-    u8* out = (u8*)dst;
-    HANDLE ev = thread_event();
-    while (n > 0) {
-        DWORD want = (DWORD)std::min<u64>(n, kReadChunk), got = 0;
-        OVERLAPPED ov;
-        memset(&ov, 0, sizeof ov);
-        ov.Offset = (DWORD)(offset & 0xFFFFFFFFu);
-        ov.OffsetHigh = (DWORD)(offset >> 32);
-        ov.hEvent = ev;
-        if (!ReadFile(h, out, want, &got, &ov)) {
-            DWORD err = GetLastError();
-            if (err != ERROR_IO_PENDING) die("read error in %s at offset %llu (%lu bytes, error %lu)", path, (unsigned long long)offset, want, err);
-            if (!GetOverlappedResult(h, &ov, &got, TRUE))
-                die("read error in %s at offset %llu (%lu bytes, error %lu)", path, (unsigned long long)offset, want, GetLastError());
-        }
-        if (got == 0) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)offset);
-        out += got;
-        offset += got;
-        n -= got;
-    }
+// the alignment that the volume of the file asks of unbuffered reads
+u64 sector_align(HANDLE h) {
+    FILE_STORAGE_INFO si;
+    if (!GetFileInformationByHandleEx(h, FileStorageInfo, &si, sizeof si)) return kMinAlign;
+    const u64 a = std::max<u64>({kMinAlign, si.LogicalBytesPerSector, si.PhysicalBytesPerSectorForAtomicity});
+    return (a & (a - 1)) || a > kPiece ? kMinAlign : a;
 }
 
 bool ends_with(std::string_view s, std::string_view suffix) {
@@ -125,23 +178,25 @@ Checkpoint Checkpoint::open(const std::string& dir_in, const std::string& params
     for (size_t s = 0; s < im.files.size(); s++) {
         std::string path = im.dir + "/" + im.files[s];
         HANDLE h = CreateFileW(widen_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
         if (h == INVALID_HANDLE_VALUE) die("checkpoint: cannot open %s (error %lu)", path.c_str(), GetLastError());
         LARGE_INTEGER sz;
         if (!GetFileSizeEx(h, &sz)) die("checkpoint: cannot get the size of %s (error %lu)", path.c_str(), GetLastError());
         im.paths.push_back(path);
         im.handles.push_back(h);
         im.sizes.push_back((u64)sz.QuadPart);
+        const u64 al = sector_align(h);
+        im.aligns.push_back(al);
         u64 fsize = (u64)sz.QuadPart;
         if (fsize < 8) die("checkpoint: %s is too small to be a safetensors file", path.c_str());
         u8 lenb[8];
-        pread_all(h, path.c_str(), 0, 8, lenb);
+        pread_all(h, path.c_str(), al, 0, 8, lenb);
         u64 hlen = 0;
         for (int k = 7; k >= 0; k--) hlen = (hlen << 8) | lenb[k];
         if (hlen < 2 || hlen > ((u64)1 << 30) || 8 + hlen > fsize)
             die("checkpoint: %s has an implausible header length %llu (file size %llu)", path.c_str(), (unsigned long long)hlen, (unsigned long long)fsize);
         std::vector<char> hbuf((size_t)hlen);
-        pread_all(h, path.c_str(), 8, hlen, hbuf.data());
+        pread_all(h, path.c_str(), al, 8, hlen, hbuf.data());
         Json hdr = Json::parse(hbuf.data(), hbuf.size());
         if (!hdr.is_object()) die("checkpoint: the header of %s is not a JSON object", path.c_str());
         u64 data0 = 8 + hlen;
@@ -332,7 +387,7 @@ void Checkpoint::read_bytes(int shard, u64 offset, u64 n, void* dst) const {
         die("checkpoint: read of %llu bytes at offset %llu is outside %s (%llu bytes)", (unsigned long long)n, (unsigned long long)offset,
             impl->paths[(size_t)shard].c_str(), (unsigned long long)fsize);
     if (n == 0) return;
-    pread_all(impl->handles[(size_t)shard], impl->paths[(size_t)shard].c_str(), offset, n, dst);
+    pread_all(impl->handles[(size_t)shard], impl->paths[(size_t)shard].c_str(), impl->aligns[(size_t)shard], offset, n, dst);
 }
 
 void Checkpoint::read(const TensorInfo& t, void* dst) const { read_bytes(t.shard, t.offset, t.nbytes, dst); }

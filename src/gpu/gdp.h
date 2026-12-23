@@ -70,6 +70,11 @@ inline GdpCore* gdp_create(const Cfg& c, const std::vector<f32>& conv, const std
 // Applies conv+SiLU, gates, L2 norms, the R delta-rule updates and the read for B consecutive tokens, in order
 // (spec 03 §4.2-4.6); updates the conv history and the state S. 1 <= B <= NC_MAX_B. Asynchronous (one launch).
 void gdp_step(GdpCore*, dptr qkvg, dptr db, dptr y, int B);
+// Two consecutive tokens like gdp_step(.., 2), of which the second may have to be taken back: rows qkvg[b * qkvg_stride],
+// db[b * db_stride] (floats; so the db values may stand behind the qkvg values of the same row), and the state after the
+// FIRST token is also written to S0 [H][dv][dk] and hist0 [C][W-1]. Copying both back over gdp_S / gdp_hist undoes the
+// second token. Under set_run_if the launch does nothing at all when its word is 0. Same bits as two gdp_step(.., 1).
+void gdp_step_pair(GdpCore*, dptr qkvg, dptr db, dptr y, int qkvg_stride, int db_stride, dptr S0, dptr hist0);
 void gdp_reset(GdpCore*);                                     // zero state and history (asynchronous)
 void gdp_destroy(GdpCore*);
 

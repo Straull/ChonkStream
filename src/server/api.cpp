@@ -13,6 +13,7 @@
 
 #include "../load/json.h"
 #include "../vision/img_decode.h"
+#include "backup.h"
 #include "guard.h"
 #include "freshness.h"
 #include "hooks.h"
@@ -492,6 +493,7 @@ struct Job final : TokenSink {
     bool include_usage = false;
     long long created = 0;
     std::string peer;
+    bool remote = false;                 // asked by a visitor from another computer
     Clock::time_point t_submit = Clock::now(), t_start;
     // GET /v1/requests. kind "chat" runs Generator::chat; any other kind runs `work` on the engine thread (it must end
     // with finish() or error()). state: 0 queued, 1 ingesting, 2 generating, 3 running (not a chat).
@@ -753,7 +755,11 @@ struct ApiServer::Impl {
     GeneratorInfo info;
     std::unique_ptr<http::Server> http;
     std::unique_ptr<WorkspaceStore> store;
+    std::unique_ptr<WorkspaceBackup> backup;             // with the store
     std::string token;                       // X-NC-Token of this start (guard.h)
+    std::string visitor_token;               // the one of the pages of remote visitors: it never makes anybody local
+    remote::Tries tries;                     // their wrong keys
+    struct Who { bool remote = false, key = false; };       // key: a remote visitor gave the right one
 
     std::mutex qm;
     std::condition_variable qcv;
@@ -782,17 +788,18 @@ struct ApiServer::Impl {
     }
 
     void log(const std::string& s) { if (opt.log) opt.log(s); }
-    bool admit(const http::Request& rq, http::Exchange& ex, const hooks::Route*& hook);
+    bool admit(const http::Request& rq, http::Exchange& ex, const hooks::Route*& hook, Who& who);
     void handle(http::Request& rq, http::Exchange& ex);
     void send_error(http::Exchange& ex, int status, const std::string& msg, const std::string& param = "",
                     const std::string& code = "", std::vector<http::Header> extra = {}) {
         ex.respond(status, "application/json", err_body(msg, err_type(status), param, code), extra);
     }
     bool parse_chat(const Json& j, ChatRequest& r, bool& include_usage, BadParam& bad);
-    void chat(http::Request& rq, http::Exchange& ex);
+    void chat(http::Request& rq, http::Exchange& ex, const Who& who);
     void handle_workspace(http::Request& rq, http::Exchange& ex);
-    void handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex);
-    void health(http::Exchange& ex);
+    void handle_backup(http::Request& rq, http::Exchange& ex);
+    void handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex, const Who& who);
+    void health(http::Exchange& ex, const Who& who);
     void metrics(http::Exchange& ex);
     void admin(http::Request& rq, http::Exchange& ex);
     void queue_vram(const std::string& mode, double gb);
@@ -818,7 +825,7 @@ struct ApiServer::Impl {
     void tokenize(http::Request& rq, http::Exchange& ex);
     void detokenize(http::Request& rq, http::Exchange& ex);
     void list_requests(http::Exchange& ex);
-    void cancel_request(const std::string& id, http::Request& rq, http::Exchange& ex);
+    void cancel_request(const std::string& id, http::Request& rq, http::Exchange& ex, const Who& who);
     bool read_json_body(http::Request& rq, http::Exchange& ex, Json& out, bool allow_empty);
     void handle_sessions(http::Request& rq, http::Exchange& ex);
     void run_job(http::Request& rq, http::Exchange& ex, const char* kind, std::function<void(TokenSink&, ApiReply&)> fn);
@@ -845,9 +852,9 @@ static bool prefix_match(const std::string& path, const std::string& prefix) {
            (path.size() == prefix.size() || path[prefix.size()] == '/');
 }
 
-// The checks of guard.h, before any route: from the head of the request alone, so that the HTTP layer also runs them before it
-// reads a body. false: refused, answered here. hook: the hook route of the path, if it is one.
-bool ApiServer::Impl::admit(const http::Request& rq, http::Exchange& ex, const hooks::Route*& hook) {
+// The checks of guard.h and remote.h, before any route: from the head of the request alone, so that the HTTP layer also runs them
+// before it reads a body. false: refused, answered here. hook: the hook route of the path, if it is one.
+bool ApiServer::Impl::admit(const http::Request& rq, http::Exchange& ex, const hooks::Route*& hook, Who& who) {
     const std::string& path = rq.path;
     const guard::RouteRule* rule = guard::find_route(path);
     auto refuse = [&](int status, const std::string& msg, const char* code, std::vector<http::Header> extra = {}) {
@@ -860,6 +867,11 @@ bool ApiServer::Impl::admit(const http::Request& rq, http::Exchange& ex, const h
         if (h && !guard::host_allowed(*h, opt.http.bind, opt.allow_hosts))
             return refuse(403, "the Host header must name this machine (localhost), or a name given with --allow-host", "host_not_allowed");
     }
+    const remote::Visitor visitor = remote::visitor(rq, opt.http.bind, opt.door, token);
+    if (visitor == remote::Visitor::PassedOn)
+        return refuse(403, "a proxy or a tunnel passed this request on for another computer, and this server is for this computer only. To open it, start it with "
+                           "--allow-remote and a key (docs/SECURITY-MODEL.md)", "not_open");
+    who.remote = visitor == remote::Visitor::Remote;
     const bool page = rule && rule->access == guard::Access::Page;
     if (page ? !guard::page_request_ok(rq) : guard::foreign_origin(rq))
         return refuse(403, "requests from a web page of another origin are refused", "foreign_origin");
@@ -880,19 +892,34 @@ bool ApiServer::Impl::admit(const http::Request& rq, http::Exchange& ex, const h
                      (allow.find("DELETE") != std::string::npos && rq.method == "DELETE");
     if (!ok_method) return refuse(405, "method " + rq.method + " not allowed on " + path, "method_not_allowed", {{"Allow", allow}});
     const guard::Access access = rule ? rule->access : guard::Access::Private;       // a hook without a line in the table
-    if (access != guard::Access::Page && access != guard::Access::Status && !opt.api_key.empty()) {
-        const std::string* a = rq.header("authorization");
-        bool ok = false;
-        if (a && a->size() > 7 && http::iequals(std::string_view(*a).substr(0, 7), "bearer ")) {
-            std::string k = a->substr(7);
-            while (!k.empty() && k.front() == ' ') k.erase(0, 1);
-            ok = guard::equal_secret(k, opt.api_key);
+    std::string key;
+    if (const std::string* a = rq.header("authorization"); a && a->size() > 7 && http::iequals(std::string_view(*a).substr(0, 7), "bearer ")) {
+        key = a->substr(7);
+        while (!key.empty() && key.front() == ' ') key.erase(0, 1);
+    }
+    if (who.remote && !key.empty()) {            // on every route: also the page and /health look different with the key
+        const int wait = tries.pause(rq.peer);
+        if (wait) return refuse(429, "too many wrong keys from this address: try again in " + std::to_string(wait) + " s", "too_many_wrong_keys", {{"Retry-After", std::to_string(wait)}});
+        who.key = !opt.api_key.empty() && guard::equal_secret(key, opt.api_key);
+        if (!who.key) {
+            const int n = tries.wrong(rq.peer, key), pause = tries.pause(rq.peer);
+            if (n) log(remote::Tries::address(rq.peer) + strf(": wrong API key (%d)", n) + (pause ? strf(", next try in %d s", pause) : std::string()));
+            return refuse(401, "wrong API key", "invalid_api_key", {{"WWW-Authenticate", "Bearer"}});
         }
+    }
+    if (access != guard::Access::Page && access != guard::Access::Status && (who.remote || !opt.api_key.empty())) {
+        const bool ok = who.remote ? who.key : guard::equal_secret(key, opt.api_key);
         if (!ok) return refuse(401, "missing or invalid API key (Authorization: Bearer <key>)", "invalid_api_key", {{"WWW-Authenticate", "Bearer"}});
     }
     if (access == guard::Access::Private) {
+        const unsigned need = (rule ? rule->needs() : (unsigned)guard::F_Never) & opt.door.closed(who.remote) & ~guard::F_Any;
+        if (need) {
+            const std::string n = remote::names(need);
+            return refuse(403, "closed to other computers: " + (n.empty() ? path + " is only for the computer the engine runs on" : n + ". It is opened there, at the start of the server, with --remote-" +
+                               (n.find(',') == std::string::npos ? n : "NAME for each")), "closed_to_remote");
+        }
         const std::string* t = rq.header("x-nc-token");
-        if (!t || !guard::equal_secret(*t, token))
+        if (!t || !guard::equal_secret(*t, who.remote ? visitor_token : token))
             return refuse(403, "this route needs the X-NC-Token of the running server: reload the chat page; a script finds it in "
                                "run\\server-<port>.json of the data folder", "invalid_token");
     }
@@ -901,24 +928,27 @@ bool ApiServer::Impl::admit(const http::Request& rq, http::Exchange& ex, const h
 
 void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     const hooks::Route* hook = nullptr;
-    if (!admit(rq, ex, hook)) return;
+    Who who;
+    if (!admit(rq, ex, hook, who)) return;
     const std::string& path = rq.path;
     const guard::RouteRule* rule = guard::find_route(path);
     const guard::Access access = rule ? rule->access : guard::Access::Private;
     const bool page = access == guard::Access::Page, get = rq.method == "GET" || rq.method == "HEAD", ready = is_ready();
     if (page) {
         const std::string nonce = guard::random_secret(16);
+        // a remote visitor gets a token only with the key: the page asks for it, then reads itself again (renewToken in chat.html)
         ex.respond(200, "text/html; charset=utf-8",
-                   guard::render_page(opt.page_html.empty() ? std::string_view(kPage) : std::string_view(opt.page_html), nonce, token),
+                   guard::render_page(opt.page_html.empty() ? std::string_view(kPage) : std::string_view(opt.page_html), nonce,
+                                      !who.remote ? token : who.key ? visitor_token : std::string()),
                    {{"Cache-Control", "no-store"}, {"Cross-Origin-Opener-Policy", "same-origin"}, {"Content-Security-Policy", guard::page_policy(nonce)}});
         return;
     }
-    if (path == "/health") return health(ex);
+    if (path == "/health") return health(ex, who);
     if (path == "/metrics") return metrics(ex);
     // ---- while the model loads: the engine routes wait (the chat route answers with its request id)
     if (!ready && path != "/v1/chat/completions" && (starts_with(path, "/v1/") || (prefix_match(path, "/api/sessions") && !get) || prefix_match(path, "/api/admin")))
         return send_error(ex, 503, "the model is still loading; retry in a few seconds", "", "model_loading", {{"Retry-After", "2"}});
-    if (hook) return handle_hook(*hook, rq, ex);
+    if (hook) return handle_hook(*hook, rq, ex, who);
     if (rule->part == guard::Part::Workspace) return handle_workspace(rq, ex);
     if (prefix_match(path, "/api/admin")) return admin(rq, ex);
     if (access == guard::Access::Private) return handle_sessions(rq, ex);
@@ -934,8 +964,8 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
     if (path == "/v1/tokenize") return tokenize(rq, ex);
     if (path == "/v1/detokenize") return detokenize(rq, ex);
     if (path == "/v1/requests") return list_requests(ex);
-    if (prefix_match(path, "/v1/requests")) return cancel_request(path.substr(13, path.size() - 20), rq, ex);      // "/v1/requests/<id>/cancel"
-    chat(rq, ex);
+    if (prefix_match(path, "/v1/requests")) return cancel_request(path.substr(13, path.size() - 20), rq, ex, who);      // "/v1/requests/<id>/cancel"
+    chat(rq, ex, who);
 }
 
 // A POST / PUT body: application/json and valid JSON. allow_empty: no body at all is accepted as {} (any type).
@@ -949,12 +979,13 @@ bool ApiServer::Impl::read_json_body(http::Request& rq, http::Exchange& ex, Json
 }
 
 // ---- hook routes (hooks.h): after the Host and key checks; the body of a POST / PUT is checked JSON ("{}" if empty)
-void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex) {
+void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex, const Who& who) {
     hooks::HttpCall c;
     c.method = rq.method;
     c.path = rq.path;
     c.query = rq.query;
     c.engine_ready = is_ready();
+    c.closed = opt.door.closed(who.remote);
     if (rq.method == "POST" || rq.method == "PUT") {
         if (rq.body.empty()) c.body = "{}";
         else {
@@ -980,8 +1011,13 @@ void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, htt
 }
 
 // ---- GET /health (A17); while loading: the load state of hooks::load_state()
-void ApiServer::Impl::health(http::Exchange& ex) {
+void ApiServer::Impl::health(http::Exchange& ex, const Who& who) {
     const bool ready = is_ready();
+    const unsigned closed = opt.door.closed(who.remote);
+    if (who.remote && !who.key) {               // enough for the page to ask for the key
+        ex.respond(200, "application/json", std::string("{\"status\":\"") + (ready ? "ok" : "loading") + "\",\"access\":{\"remote\":true,\"key_needed\":true}}", {{"Cache-Control", "no-store"}});
+        return;
+    }
     bool busy;
     size_t q;
     {
@@ -1009,24 +1045,25 @@ void ApiServer::Impl::health(http::Exchange& ex) {
         hb += "}";
     }
     hb += std::string(",\"vision\":") + (ready && info.vision ? "true" : "false");
-    hb += std::string(",\"workspace\":") + (store ? "true" : "false");
+    hb += std::string(",\"workspace\":") + (store && !(closed & guard::F_Chats) ? "true" : "false");
     if (ready) hb += ",\"context_length\":" + std::to_string(info.context_length);
     hb += ",\"version\":" + (ready ? version_final : opt.version_json);
-    hb += std::string(",\"features\":{\"tokenize\":") + (gen.can_tokenize() ? "true" : "false") + ",\"sessions\":" + (gen.can_sessions() ? "true" : "false") +
-          ",\"prompt_cache\":" + (gen.can_prompt_cache() ? "true" : "false");
+    hb += std::string(",\"features\":{\"tokenize\":") + (gen.can_tokenize() ? "true" : "false") + ",\"sessions\":" + (gen.can_sessions() && remote::feature_open("sessions", closed) ? "true" : "false") +
+          ",\"prompt_cache\":" + (gen.can_prompt_cache() && remote::feature_open("prompt_cache", closed) ? "true" : "false");
     for (const auto& f : hooks::features()) {
         if (f.first == "tokenize" || f.first == "sessions" || f.first == "prompt_cache") continue;
         hb += ",";
         json_quote(hb, f.first);
-        hb += f.second && f.second() ? ":true" : ":false";
+        hb += remote::feature_open(f.first, closed) && f.second && f.second() ? ":true" : ":false";
     }
     hb += "}";
     for (const auto& h : hooks::health()) {
         std::string m = h ? h() : std::string();
-        if (!m.empty()) hb += "," + m;
+        if (!m.empty() && remote::health_member_open(m.substr(1, m.find('"', 1) - 1), closed)) hb += "," + m;
     }
     std::string extra = opt.health_extra ? opt.health_extra() : std::string();
     if (!extra.empty()) hb += ",\"engine\":" + extra;
+    if (opt.door.open) hb += ",\"access\":" + remote::access_json(opt.door, who.remote);
     hb += "}";
     ex.respond(200, "application/json", hb, {{"Cache-Control", "no-store"}});
 }
@@ -1327,13 +1364,16 @@ void ApiServer::Impl::list_requests(http::Exchange& ex) {
 }
 
 // ---- POST /v1/requests/<id>/cancel (A3)
-void ApiServer::Impl::cancel_request(const std::string& id, http::Request& rq, http::Exchange& ex) {
+void ApiServer::Impl::cancel_request(const std::string& id, http::Request& rq, http::Exchange& ex, const Who& who) {
     Json body;
     if (!read_json_body(rq, ex, body, true)) return;
     std::shared_ptr<Job> hit;
     {
         std::lock_guard<std::mutex> g(qm);
-        if (current && current->req.id == id && !current->cancel && !current->is_closed()) hit = current;
+        const bool foreign = who.remote && ((current && current->req.id == id && !current->remote) ||
+                                            std::any_of(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return j->req.id == id && !j->remote; }));
+        if (foreign) {}
+        else if (current && current->req.id == id && !current->cancel && !current->is_closed()) hit = current;
         else {
             auto it = std::find_if(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return j->req.id == id; });
             if (it != queue.end()) { hit = *it; queue.erase(it); }
@@ -1735,7 +1775,7 @@ static std::string recipe_json(const ChatRequest& r, const Usage& u, const std::
     return o;
 }
 
-void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
+void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex, const Who& who) {
     n_chat++;
     // every response of a chat request, errors included, carries its id (A3)
     const std::string rid = new_id();
@@ -1764,14 +1804,17 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
     BadParam bad;
     if (!parse_chat(root, job->req, job->include_usage, bad)) return refuse(400, bad.msg, bad.param, bad.code);
     parsed = true;
-    if (job->req.internals.any() && !peer_is_local(rq.peer))
+    if (job->req.internals.any() && (who.remote || !peer_is_local(rq.peer)))
         return refuse(403, "'internals' is only for programs on this machine", "internals", "local_only");
+    if ((!job->req.session.empty() || job->req.save_prompt_state) && (opt.door.closed(who.remote) & guard::F_Snapshots))
+        return refuse(403, "closed to other computers: snapshots", job->req.session.empty() ? "save_prompt_state" : "session", "closed_to_remote");
     root = Json();                  // release the DOM (the prompt is now held once, in job->req)
     std::string why = gen.check(job->req);
     if (!why.empty()) return refuse(400, why, "messages", "invalid_conversation");
     job->req.id = rid;
     job->created = (long long)std::time(nullptr);
     job->peer = rq.peer;
+    job->remote = who.remote;
     // the flight recorder keeps the requests with tools, never an incognito one
     const bool rec = opt.on_step && !job->req.incognito && ((!job->req.tools_json.empty() && !job->req.tool_choice_none) ||
                                      std::any_of(job->req.messages.begin(), job->req.messages.end(), [](const ChatMessage& m) { return m.role == "tool"; }));
@@ -1833,6 +1876,15 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
         opt.on_step(s);
     };
     std::deque<Ev> evs;
+    // A long prompt (or a wait in the queue) gives no event for minutes, and many clients give up without a byte: the
+    // headers go out after opt.stream_open_ms, then a comment line after every opt.keepalive_ms without output. An error
+    // found before the headers keeps its HTTP status; later ones are an error event of the stream.
+    const auto t_wait = Clock::now();
+    auto t_sent = t_wait;
+    auto begin = [&]() {
+        t_sent = Clock::now();
+        return ex.begin_stream(200, "text/event-stream; charset=utf-8", {{"Cache-Control", "no-cache"}, {"X-Accel-Buffering", "no"}, {"X-Request-Id", rid}});
+    };
     auto last_probe = Clock::now();
     while (!ended) {
         {
@@ -1869,6 +1921,11 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
             ex.end_stream();
             return;
         }
+        if (r.stream && !ex.streaming() && evs.empty() && Clock::now() - t_wait >= std::chrono::milliseconds(opt.stream_open_ms) && !begin()) { client_left = true; break; }
+        if (ex.streaming() && Clock::now() - t_sent >= std::chrono::milliseconds(opt.keepalive_ms)) {
+            t_sent = Clock::now();
+            if (!ex.send_chunk(": keep-alive\n\n")) { client_left = true; break; }
+        }
         if (evs.empty()) continue;
         std::string out;     // SSE bytes of this batch
         while (!evs.empty()) {
@@ -1890,7 +1947,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
                 break;
             }
             if (r.stream && !ex.streaming()) {
-                if (!ex.begin_stream(200, "text/event-stream; charset=utf-8", {{"Cache-Control", "no-cache"}, {"X-Accel-Buffering", "no"}, {"X-Request-Id", rid}})) {
+                if (!begin()) {
                     client_left = true;
                     break;
                 }
@@ -1978,6 +2035,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex) {
         }
         if (client_left) break;
         if (r.stream && !out.empty()) {
+            t_sent = Clock::now();
             if (!ex.send_chunk(out)) { client_left = true; break; }
         }
         if (ended && r.stream) ex.end_stream();
@@ -2224,8 +2282,42 @@ void ApiServer::Impl::handle_sessions(http::Request& rq, http::Exchange& ex) {
     run_job(rq, ex, "session_save", [this, q](TokenSink& s, ApiReply& r) { gen.session_save(*q, s, r); });
 }
 
+// GET /api/backup: the file (backup.h). POST /api/backup/restore {"bytes":N} -> {"id","part_bytes"}, then
+// PUT /api/backup/restore/<id>?offset=K with application/octet-stream, in order, then POST /api/backup/restore/<id>:
+// everything is checked, then written. DELETE gives up.
+void ApiServer::Impl::handle_backup(http::Request& rq, http::Exchange& ex) {
+    static const std::string kBase = "/api/backup/restore";
+    if (rq.path == "/api/backup") {
+        const std::vector<http::Header> hd = {{"Cache-Control", "no-store"}, {"Content-Disposition", "attachment; filename=\"chonkstream-backup.jsonl\""}};
+        if (ex.is_head()) { ex.respond(200, "application/x-ndjson", "", hd); return; }
+        // a failure or a client that leaves ends the stream without the last line, and the file then counts as incomplete
+        if (!ex.begin_stream(200, "application/x-ndjson", hd)) return;
+        backup->write([&](std::string_view s) {
+            for (; !s.empty(); s.remove_prefix(std::min(s.size(), (size_t)1 << 20)))
+                if (ex.stopping() || !ex.send_chunk(s.substr(0, (size_t)1 << 20))) return false;
+            return true;
+        });
+        ex.end_stream();
+        return;
+    }
+    auto finish = [&](const StoreResult& r) { ex.respond(r.status, r.content_type, r.body, {{"Cache-Control", "no-store"}}); };
+    const std::string id = rq.path.size() > kBase.size() ? rq.path.substr(kBase.size() + 1) : "";
+    if (rq.method == "PUT") {
+        const std::string* ct = rq.header("content-type");
+        if (!ct || http::to_lower(ct->substr(0, ct->find(';'))) != "application/octet-stream") return send_error(ex, 415, "Content-Type must be application/octet-stream");
+        const std::string o = query_param(rq.query, "offset");
+        if (o.empty() || o.size() > 15 || o.find_first_not_of("0123456789") != std::string::npos) return send_error(ex, 400, "'offset' must be a whole number", "offset");
+        return finish(backup->part(id, strtoull(o.c_str(), nullptr, 10), rq.body));
+    }
+    if (rq.method == "DELETE") return finish(backup->drop(id));
+    Json body;
+    if (!read_json_body(rq, ex, body, !id.empty())) return;
+    finish(id.empty() ? backup->begin(body) : backup->finish(id));
+}
+
 void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
     const std::string& path = rq.path;
+    if (prefix_match(path, "/api/backup")) return handle_backup(rq, ex);
     const bool is_get = rq.method == "GET" || rq.method == "HEAD";
     if (!is_get) {
         if (rq.method != "DELETE") {
@@ -2239,6 +2331,7 @@ void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
         std::string verr = json_validate(rq.body);
         if (!verr.empty()) { send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json"); return false; }
         out = Json::parse(rq.body.data(), rq.body.size());
+        if (const std::string e = workspace_body_error(path, out); !e.empty()) { send_error(ex, 400, e); return false; }
         return true;
     };
     auto finish = [&](const StoreResult& sr) {
@@ -2301,7 +2394,10 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
     m_->version_final = opt.version_json;
     m_->fp_final = opt.system_fingerprint;
     m_->ready_.store(!opt.start_loading, std::memory_order_release);
-    if (!opt.workspace_dir.empty()) m_->store.reset(new WorkspaceStore(opt.workspace_dir));
+    if (!opt.workspace_dir.empty()) {
+        m_->store.reset(new WorkspaceStore(opt.workspace_dir));
+        m_->backup.reset(new WorkspaceBackup(*m_->store));
+    }
     hooks::workspace() = m_->store.get();
     // first use of the hook containers here, on the constructing thread: a function-local static with a destructor
     // registers it with atexit, which blocks while exit() runs, and nc serve answers /health during a fatal load error
@@ -2322,6 +2418,7 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
         return w->p ? w->p->drop_state(m) : std::string();
     };
     m_->token = opt.token.empty() ? guard::random_secret() : opt.token;
+    m_->visitor_token = guard::random_secret();
     // every running or queued chat request holds an I/O thread while it waits: keep 3 more for /health, 503s, etc.
     http::Options ho = opt.http;
     // on every answer: no type guessing, no use by pages of another origin, nothing in it runs or is framed
@@ -2329,7 +2426,11 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
                   {"Cross-Origin-Resource-Policy", "same-origin"}, {"Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"}};
     ho.io_threads = std::max(ho.io_threads, std::max(opt.max_queue, 0) + 4);
     m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) { m_->handle(rq, ex); },
-                                  [this](const http::Request& rq, http::Exchange& ex) { const hooks::Route* hook = nullptr; return m_->admit(rq, ex, hook); }));
+                                  [this](const http::Request& rq, http::Exchange& ex) {
+                                      const hooks::Route* hook = nullptr;
+                                      Impl::Who who;
+                                      return m_->admit(rq, ex, hook, who);
+                                  }));
 }
 
 ApiServer::~ApiServer() {

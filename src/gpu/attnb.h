@@ -72,6 +72,7 @@ void attn_prefill(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, int M, int pos0
 size_t attnb_scratch_bytes(const AttCore*, const AttbOpts& opts = {});
 // The score budget in effect for this core with these options (AttbOpts::score_bytes, or the automatic value for 0).
 size_t attnb_score_budget(const AttCore*, const AttbOpts& opts = {});
+void attnb_load(AttCore*);        // compiles and loads the kernels now (any thread, gpu::use_context)
 void attnb_release_scratch();     // frees the scratch of every shape (waits for queued kernels)
 
 // Profiling (benchmarks): while set, attn_prefill records GPU timing events around its phases, synchronises at its end

@@ -9,6 +9,7 @@
 # NC_CKPT / NC_EXPFILE / NC_EXPFILE2 / NC_TC, then from the default places of the project. Every line is OK, WARNING or MISSING,
 # with the reason and the fix. The last line is the single command to run next.
 # -Quick: only the checks start.ps1 needs before a start, and only the lines that are not OK (used by start.ps1).
+# -Installing: used by install.ps1, whose plan already lists the files still to come: they are not reported as missing.
 param(
     [string]$ModelDir = '',
     [string]$ExpertFile = '',
@@ -16,6 +17,7 @@ param(
     [string]$ToolchainDir = '',
     [string]$EnginePath = '',
     [switch]$Quick,
+    [switch]$Installing,
     [switch]$Report
 )
 if ($Report) { & (Join-Path $PSScriptRoot 'tools\bugreport.ps1'); exit $LASTEXITCODE }   # -Report: a bug report folder (tools\bugreport.ps1)
@@ -398,6 +400,7 @@ $colors = @{ 'OK' = 'Green'; 'WARNING' = 'Yellow'; 'MISSING' = 'Red' }
 if (-not $Quick) { Write-Host ''; Write-Host 'ChonkStream doctor: can this PC run Mistral 5 Nano?' ; Write-Host '' }
 foreach ($r in $results) {
     if ($Quick -and $r.Status -eq 'OK') { continue }
+    if ($Installing -and $r.Step -ge 2) { continue }
     Write-Host ('  {0,-8}' -f $r.Status) -ForegroundColor $colors[$r.Status] -NoNewline
     Write-Host (' {0}: {1}' -f $r.Item, $r.Detail)
     if ($r.Fix) {
@@ -415,6 +418,10 @@ if ($cannot.Count -gt 0) {
     Write-Host ('This PC cannot run ChonkStream: ' + (($cannot | ForEach-Object { $_.Item }) -join ', ') + '.') -ForegroundColor Red
     Write-Host 'Next step: none on this PC (see the MISSING lines above).'
     exit 2
+}
+if ($Installing) {
+    Write-Host 'Files that are not there yet are part of the plan above.'
+    exit 0
 }
 $firstStep = 99
 foreach ($r in $results) { if ($r.Status -eq 'MISSING' -and $r.Step -gt 0 -and $r.Step -lt $firstStep) { $firstStep = $r.Step } }

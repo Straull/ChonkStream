@@ -94,6 +94,7 @@ static std::vector<u8> state_bytes(const Engine& e) {
 // ------------------------------------------------------------------------------------------------ rigs
 struct Mode { bool kv8, iq8; const char* name; };
 
+static bool g_interleave = false;        // residents of every MoE block in every tier (TierOptions::interleave)
 struct Rig {
     Checkpoint ck;
     std::unique_ptr<Engine> eng;
@@ -127,6 +128,7 @@ struct Rig {
         to.vram_slots = eng->slab_slots();
         to.verbose = false;
         to.half_life_tokens = 20;
+        to.interleave = g_interleave;
         tiers.reset(new Tiers(ck, eng->slab(), *cpu, to));
         tiers->load_initial();
         TierProviderOptions po;
@@ -186,6 +188,17 @@ struct WrongHost : ExpertProvider {
     }
     int ingest_recent_tokens() const override { return t.ingest_recent_tokens(); }
     void ingest_end(const u32* a, int na, const u32* b, int nb) override { t.ingest_end(a, na, b, nb); }
+};
+
+// the tier provider with half of its VRAM slots given up for the pass, as when the slab has to shrink for it
+struct Shrinking : WrongHost {
+    int keep;
+    Shrinking(TierProvider& tp, int n_experts, int k) : WrongHost(tp, n_experts), keep(k) {}
+    void ingest_begin() override { t.ingest_begin(); t.vacate_vram(keep); }
+    void ingest_host_fill(int mo, int e, u8* dst) const override { t.ingest_host_fill(mo, e, dst); }
+    bool ingest_retain_wanted(int mo, int e) const override { return t.ingest_retain_wanted(mo, e); }
+    void ingest_retain(int mo, int e, const u8* rec) override { t.ingest_retain(mo, e, rec); }
+    void ingest_consumed(int mo) override { t.ingest_consumed(mo); }
 };
 
 int main(int argc, char** argv) {
@@ -511,13 +524,23 @@ int main(int argc, char** argv) {
             const int n = variant ? 60 : 100;
             std::vector<int> ids = rand_ids(n + K_CONT, V, 8008);
             const int nv = std::max(4, n_exp / 3 / 4 * 4), nr = std::max(c.top_k + 2, n_exp / 3);
-            const int lv[4][3] = {{8, 24, 8}, {8, 16, 8}, {8, 12, 4}, {4, 8, 2}};
+            const int lv[4][3] = {{16, 48, 4}, {16, 32, 4}, {8, 12, 4}, {4, 8, 2}};
             const double GiB = 1073741824.0, keep = 1.5;
             // one engine per run: ingest(n) with the options, then the continuation
+            u64 retained = 0;
+            bool shrink = false;
             auto run = [&](const IngestOptions& io, IngestStats* st, std::vector<std::vector<f32>>* cont, std::vector<u8>* state) {
                 Rig t(dir, F32, true, nv, nr);
                 const int slab0 = t.eng->slab_slots();
+                Shrinking sh(*t.tp, c.n_experts, nv / 2);
+                if (shrink) {                      // the VRAM residents are the experts used so far
+                    std::vector<u32> used((size_t)t.tiers->n_managed(), 0);
+                    for (int g = 0; g < t.tiers->n_managed(); g++) used[(size_t)g] = t.tiers->tier_of(g) == Tiers::VRAM ? 5 : 0;
+                    t.tiers->add_counts(used.data(), 1, false);
+                    t.eng->set_provider(&sh);
+                }
                 const int got = t.eng->ingest(ids.data(), n, io, st);
+                retained = t.tiers->stats().retained;
                 if (state) *state = state_bytes(*t.eng);
                 *cont = t.steps(ids, got == n ? (size_t)n : 0, n);
                 return got == n ? 1 : (got == 0 && t.eng->slab_slots() == slab0) ? 0 : -1;
@@ -539,6 +562,33 @@ int main(int argc, char** argv) {
             }
             const bool mono = planned[0] > planned[1] && planned[1] > planned[2] && planned[2] > planned[3];
             check(all && mono, "readers fixed by the caller: state bytes and continuation identical, host plan decreasing:%s", detail.c_str());
+            detail.clear();
+            all = true;
+            for (int k = 0; k < 4; k++) {          // reads ahead of the routing: none, whole banks, RAM residents, RAM residents and SSD records
+                IngestOptions io;
+                io.ahead_share = k == 1 ? 0.0 : 9.0; io.ahead_first = k == 1 ? 1 : 1 << 30; io.ahead_ram = k >= 2 ? 1 : 0; io.ahead_hot = k == 3 ? 5 : 0;
+                IngestStats st;
+                const bool ok = run(io, &st, &cc, &ss) == 1 && ss == s_ref && cc == c_ref;
+                all = all && ok;
+                detail += strf(" %llu from RAM, %llu from the SSD%s;", (unsigned long long)st.rec_ram, (unsigned long long)st.rec_ssd, ok ? "" : " [FAILED]");
+            }
+            check(all, "reads ahead of the routing (none, whole banks, RAM residents, those and 5 SSD records): state bytes and continuation identical:%s", detail.c_str());
+            detail.clear();
+            all = true;
+            u64 kept[3] = {};
+            shrink = g_interleave = true;
+            for (int k = 0; k < 3; k++) {          // experts dropped for the pass: left on the SSD, or kept in RAM as it reads them
+                IngestOptions io;
+                io.retain_tokens = k ? 1 : 0;
+                io.segment = k == 2 ? 20 : 0;
+                IngestStats st;
+                const bool ok = run(io, &st, &cc, &ss) == 1 && ss == s_ref && cc == c_ref;
+                kept[k] = retained;
+                all = all && ok;
+                detail += strf(" %llu kept%s;", (unsigned long long)kept[k], ok ? "" : " [FAILED]");
+            }
+            shrink = g_interleave = false;
+            check(all && !kept[0] && kept[1] && kept[2], "dropped experts kept in RAM by the pass (off, on, on with several segments): state bytes and continuation identical:%s", detail.c_str());
             // graded: available RAM just above (+1 KB) / just below (-1 KB) what level l needs beside the keep
             detail.clear();
             all = true;
@@ -573,7 +623,7 @@ int main(int argc, char** argv) {
                     c_steps = t.steps(ids, 0, n);
                 }
                 check(r == 0 && st.note.find("the slab was not touched") != std::string::npos && cc == c_steps,
-                      "fixed budget with RAM for 8x16x8 only: refused before the slab shrink (%s), the prompt fed by steps: logits %s", st.note.c_str(),
+                      "fixed budget with RAM for 16x32x4 only: refused before the slab shrink (%s), the prompt fed by steps: logits %s", st.note.c_str(),
                       cc == c_steps ? "identical to token steps" : "DIFFER");
             }
         }

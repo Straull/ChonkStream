@@ -49,6 +49,11 @@ TEST = r"""
     check("a tool message without the field is marked", untrustedOf({ role: "tool", name: "t", content: "" }).length === 1);
     check("an empty list from the engine is not", untrustedOf({ role: "tool", name: "calculator", content: "5", untrusted: [] }).length === 0);
     inert("untrustedMark", show(untrustedMark(src)));
+    // an attached file is text from outside for the model only when the person said so; the tools ask in both cases
+    const files = [{ kind: "document", source: "own.txt" }, { kind: "document", source: "marked.txt" }, { kind: "import", source: "chat.json" }];
+    const marks = Array.from(show(untrustedMark(files, [{ name: "own.txt" }, { name: "marked.txt", outside: "0a1b2c3d" }])).querySelectorAll(".ut-mark"), m => m.textContent);
+    check("an attached file is called what it is", JSON.stringify(marks) === JSON.stringify(["Attached file \u00b7 own.txt", "Text from outside \u00b7 attached document \u00b7 marked.txt", "Text from outside \u00b7 imported chat \u00b7 chat.json"]), JSON.stringify(marks));
+    check("the question of a tool names attached files", show(untrustedCardEl({ sources: files.slice(0, 2) })).textContent.includes("holds attached files, which someone else may have written") && show(untrustedCardEl({ sources: files })).textContent.includes("holds text from outside"));
     const card = show(untrustedCardEl({ sources: src, passages: [{ text: EVIL, why: EVIL, source: EVIL }, null], more_sources: "<b class=x>", note: "" }));
     inert("untrustedCardEl", card);
     check("the card always has the note", card.textContent.includes("signals, not guarantees"));

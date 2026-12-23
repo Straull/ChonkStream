@@ -32,6 +32,7 @@ void set_kernel_cache(const std::vector<std::string>& candidates, u64 max_bytes)
 std::string kernel_cache_dir();     // after init(): the folder chosen by set_kernel_cache, "" = the driver's default
 std::string kernel_cache_desc();    // after init(): one line, e.g. "C:\x\kernel-cache (engine folder, limit 512 MB)"
 const char* device_name();
+int arch();                       // compute capability of the card, major * 10 + minor (12 x 10 = 120 for sm_120)
 
 // Device loss. A sticky CUDA error (launch failure, illegal address, device removed or reset, ...) leaves the context
 // unusable: every later call fails too. is_device_lost_error() names those codes. When a handler is installed (nc serve),
@@ -43,8 +44,13 @@ void set_device_lost_handler(DeviceLostFn f);
 
 size_t mem_free();
 size_t mem_total();
+std::string pci_bus_id();           // of the CUDA device, "" = unknown
+u64 device_bytes();                 // device memory this process holds through alloc() and vmm_commit()
+void device_note(long long bytes);   // memory the driver takes for this process beside those two (graphs, kernel code: 0 = size not known): counted there too
+double device_alloc_ms();           // when it last allocated some (QueryPerformanceCounter, ms)
 
 dptr alloc(size_t bytes);           // dies on OOM; returned memory is NOT zeroed
+dptr try_alloc(size_t bytes);       // the same, 0 on OOM
 void release(dptr p);
 void upload(dptr dst, const void* src, size_t bytes);     // synchronous host -> device
 void download(void* dst, dptr src, size_t bytes);         // synchronous device -> host (waits for queued kernels)
@@ -66,7 +72,19 @@ Module* compile(const char* name, const char* source, const std::vector<std::str
 // FNV-1a 64 over every source string given to compile() so far, in compile order (the defines are not part of it):
 // identifies the kernel sources of this build once the model is loaded. 0xcbf29ce484222325 before any compile.
 #define NC_HAVE_KERNEL_HASH 1
+// (compilations of a thread that called use_context() are left out: how far a start-up thread got must not change it)
 u64 kernel_source_hash();
+// A second thread may compile kernels: it calls use_context() first, which makes the context of init() its own.
+void use_context();
+// How far such a thread goes. With an empty kernel cache (the first start after an update) a module takes a second or
+// more, and the threads would wait for each other: cached_only (the initial rule) stops after 2 s of compilations until
+// the rule changes; all; stop: side_wait() and compile() throw SideStopped, and whoever needs the kernel next compiles it.
+enum class SideRule { cached_only, all, stop };
+struct SideStopped {};
+void set_side_rule(SideRule r);
+// The place where it stops. A function that keeps a kernel under a lock (or in a static) calls it BEFORE it takes the lock: the
+// thread that starts the engine may need that lock, and the rule changes only once it has started. Nothing on other threads.
+void side_wait();
 Fn function(Module* m, const char* entry);                // extern "C" __global__ entry point
 
 // Queue one kernel launch. `args` is an array of pointers to the argument values, in declaration order

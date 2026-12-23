@@ -101,7 +101,7 @@ inline AttCore* attn_create(const Cfg& c, const std::vector<f32>& qn_w, const st
 }
 
 // ---- progressive reservation (cores created with AttOpts::grow) ------------------------------------------------------
-// Process-wide allocation hook. Before a growth step that does not fit in the free VRAM (gpu::mem_free() <
+// Process-wide allocation hook. Before a growth step that does not fit in the free VRAM (gpu::vram_free() <
 // bytes_needed, where bytes_needed = the step + the headroom below), `hook(bytes_needed, user)` is called: it should
 // free at least that much device memory (e.g. evict routed experts) and return true = "retry", or return false. It is
 // called again as long as the step still does not fit and it keeps returning true (at most 64 times). The module
@@ -118,6 +118,7 @@ const AttOpts& attn_opts(const AttCore*);
 
 // True LayerNorm, row by row: y[b][i] = (x[b][i] - mean_b) / sqrt(var_b + eps) * w[i] + b[i], biased variance.
 // x == y (in place) is allowed. One launch, any B >= 1, any n >= 1.
+void layernorm_load();                  // compiles and loads its kernel now (any thread, gpu::use_context)
 void layernorm(dptr x, dptr w, dptr b, dptr y, int B, int n, f32 eps);
 dptr attn_qn_w(AttCore*);  dptr attn_qn_b(AttCore*);                      // device copies of the indexer query norm
 
@@ -127,7 +128,10 @@ dptr attn_qn_w(AttCore*);  dptr attn_qn_b(AttCore*);                      // dev
 // Appends the B rows at positions pos0..pos0+B-1 (K, V and the k_norm'ed indexer key), then row i attends causally over
 // its context of L = pos0 + i + 1 rows: all of them if L <= idx_topk, else the idx_topk rows with the highest indexer
 // score sum_g ikw[idx_dim+g]/sqrt(idx_dim*idx_heads) * relu(iq_g . IK_j)  (spec 04). 1 <= B <= NC_MAX_B.
+// Row i of a batch has the bits of the one-row step at its position: the context is split as for that row's own length.
 void attn_step(AttCore*, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0);
+// Only the first half of attn_step: appends M >= 1 rows (any number) at pos0, nothing is attended. q in qkv is not read.
+void attn_append_rows(AttCore*, dptr qkv, dptr ikw, int M, int pos0);
 // Empty caches. With AttOpts::grow: releases every chunk but the first of each array (this waits for the queued
 // kernels, i.e. it syncs, when there is something to release).
 void attn_reset(AttCore*);
@@ -150,7 +154,7 @@ dptr attn_KV8(AttCore*);
 dptr attn_IK8(AttCore*);
 int  attn_kv8_stride(const AttCore*);
 int  attn_ik8_stride(const AttCore*);
-// Test seam: replaces gpu::mem_free() in the "does the growth step fit" test (0 = the real one).
+// Test seam: replaces gpu::vram_free() in the "does the growth step fit" test (0 = the real one).
 void attn_dbg_set_mem_free(size_t (*fn)(void* user), void* user);
 // Test seam: declares the first `len` rows as cached WITHOUT writing them (their content is whatever the cache memory
 // holds, e.g. rows uploaded through attn_K / attn_KV8 ...); commits the memory they need. 0 <= len <= max_ctx.

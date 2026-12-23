@@ -2,13 +2,13 @@
 """mock_server.py - a stand-in for `nc serve` to develop and check the chat page without the model or a GPU.
 
     python web/dev/mock_server.py [--port 8090] [--page web/chat.html] [--load-seconds 0] [--load-error]
-                                  [--tps 40] [--ctx 262144] [--no-vision] [--no-workspace] [--key K]
+                                  [--tps 40] [--ctx 262144] [--no-vision] [--no-workspace] [--key K] [--network FAMILIES]
 
 Python standard library only. Everything is kept in memory and lost when the mock stops. It binds to 127.0.0.1.
 It answers the routes of the 1.2 API contract with canned data and the same shapes: /, /health (with the loading
 phases when --load-seconds is given), /v1/models, /v1/chat/completions (stream or not, recipe, system_fingerprint,
 progress comments with stream_options.include_progress), /v1/tokenize, /v1/detokenize, /v1/requests and cancel,
-/api/projects, /api/conversations, /api/files, /api/prompts, /api/presets, /api/search, /api/sessions (empty) and
+/api/projects, /api/conversations, /api/files, /api/backup, /api/prompts, /api/presets, /api/search, /api/sessions (empty) and
 /api/prompt-cache. Later stages of the interface lane extend it (tools, MCP, retrieval, admin).
 
 Tokens are a toy tokenizer (words, spaces and punctuation), so counts are plausible, not the model's.
@@ -32,6 +32,9 @@ Stage 4 (tools, library, engine status, PDF):
   logprobs / top_logprobs give made-up probabilities. /api/tools*, /api/mcp/servers, /api/sessions (in memory,
   the "session" chat field is checked as a prefix), /api/pdf/render (grey PNG pages), /api/admin/vram and the
   /health gpu, vram, power and config objects are simulated. --no-tools, --no-pdf and --no-game hide them.
+
+--network "tools,runs" (or "none") with --key: the rules of a server that is open to other computers (src/server/remote.h). The mock
+still binds to 127.0.0.1; a visitor counts as another computer when the address of the page is not localhost or 127.0.0.1.
 """
 import argparse
 import base64
@@ -45,8 +48,11 @@ import random
 import re
 import threading
 import time
+import unicodedata
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import mock_agent           # the agent mode: /api/agent, POST /mock/agent
 
 ARGS = None
 T_START = time.time()
@@ -57,6 +63,7 @@ STATE = {
     "cancelled": set(),
     "tokens_generated": 0,
     "lookups": 0,
+    "wrong": 0, "wrong_last": "", "wrong_until": 0,      # wrong keys of visitors (--network)
     "last_finish": "", "last_seed": None, "last_body": None,
     "projects": {}, "conversations": {}, "files": {}, "prompts": {}, "presets": {},
     "sessions": {}, "indexes": {}, "last_msgs": None, "approvals": {}, "audit": [], "vram_mode": "normal", "vram_gb": 2,
@@ -89,8 +96,16 @@ CSP = ("default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; style-s
        "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
        "require-trusted-types-for 'script'; trusted-types 'none'")
 TOKEN = "%064x" % random.SystemRandom().getrandbits(256)      # X-NC-Token, as the engine: new at each start
-VERSION = {"version": "1.2.1", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
-           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.2.1-0000000-5e6f7a8b-fp8"}
+VISITOR_TOKEN = "%064x" % random.SystemRandom().getrandbits(256)      # of the pages of other computers
+FAMILIES = ["chats", "tools", "mcp", "folders", "jobs", "runs", "snapshots", "backup", "settings"]
+# as the table of src/server/guard.cpp, the longest start first
+NEEDS = sorted({"/api/admin/vram": "settings", "/api/admin/shutdown": "never", "/api/sessions": "snapshots", "/api/prompt-cache": "snapshots", "/api/internals": "never",
+                "/api/backup": "backup", "/api/context": "folders", "/api/privacy/forget": "chats jobs runs snapshots", "/api/privacy/release": "", "/api/privacy/retention": "settings",
+                "/api/tools/settings": "settings", "/api/tools": "tools", "/api/mcp": "mcp", "/api/retrieval": "folders", "/api/pdf": "tools", "/api/runs": "runs", "/api/replay": "runs",
+                "/api/jobs": "jobs", "/api/agent": "never", "/api": "chats"}.items(), key=lambda x: -len(x[0]))
+FEATURE_NEEDS = {"tokenize": "", "sessions": "snapshots", "prompt_cache": "snapshots", "tools": "tools", "tools_switch": "tools", "mcp": "tools mcp", "retrieval": "folders", "game_mode": "settings", "backup": "backup", "pdf": "tools", "agent": "never", "runs": "runs"}
+VERSION = {"version": "1.3.0", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
+           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.3.0-0000000-5e6f7a8b-fp8"}
 
 
 def now_ms():
@@ -388,15 +403,50 @@ class H(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.route("DELETE")
 
+    # -- a visitor from another computer (--network): False = answered here
+    def visitor(self, path):
+        self.remote = ARGS.network is not None and (self.headers.get("Host") or "").rsplit(":", 1)[0].lower() not in ("localhost", "127.0.0.1")
+        self.has_key = False
+        if not self.remote:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Bearer "):
+            left = STATE["wrong_until"] - time.time()
+            if left > 0:
+                self.err(429, "too many wrong keys from this address: try again in %d s" % (left + 1), "too_many_wrong_keys", headers={"Retry-After": str(int(left) + 1)})
+                return False
+            if auth[7:] != ARGS.key:
+                if auth[7:] != STATE["wrong_last"]:
+                    STATE["wrong"] += 1
+                    STATE["wrong_last"] = auth[7:]
+                    if STATE["wrong"] > 5:
+                        STATE["wrong_until"] = time.time() + min(60, 2 ** (STATE["wrong"] - 6))
+                self.err(401, "wrong API key", "invalid_api_key", headers={"WWW-Authenticate": "Bearer"})
+                return False
+            self.has_key = True
+        if path not in ("/", "/health", "/mock/last") and not self.has_key:
+            self.err(401, "missing or invalid API key (Authorization: Bearer <key>)", "invalid_api_key", headers={"WWW-Authenticate": "Bearer"})
+            return False
+        if path.startswith("/api/"):
+            need = next(v for k, v in NEEDS if path == k or path.startswith(k + "/"))
+            shut = [x for x in need.split() if x not in ARGS.network]
+            if shut:
+                self.err(403, "closed to other computers: " + ", ".join(shut), "closed_to_remote")
+                return False
+        return True
+
     # -- dispatch
     def route(self, method):
         u = urllib.parse.urlsplit(self.path)
         path, query = u.path, urllib.parse.parse_qs(u.query)
+        if not self.visitor(path):
+            return
+        token = TOKEN if not self.remote else VISITOR_TOKEN if self.has_key else ""
         if path == "/" and method == "GET":
             with open(ARGS.page, "rb") as f:
                 page = f.read()
             nonce = "%032x" % random.SystemRandom().getrandbits(128)
-            page = page.replace(b"__NC_NONCE__", nonce.encode()).replace(b"__NC_TOKEN__", TOKEN.encode())
+            page = page.replace(b"__NC_NONCE__", nonce.encode()).replace(b"__NC_TOKEN__", token.encode())
             return self.send(200, page, "text/html; charset=utf-8",
                              {"Content-Security-Policy": CSP % (nonce, nonce), "X-Content-Type-Options": "nosniff",
                               "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"})
@@ -409,11 +459,15 @@ class H(BaseHTTPRequestHandler):
             return self.err(404, "unknown route " + path, "not_found")     # 1.1.0 has no other route
         if not self.authed():
             return
-        if path.startswith("/api/") and not ARGS.legacy and self.headers.get("X-NC-Token") != TOKEN:
+        if path.startswith("/api/") and not ARGS.legacy and self.headers.get("X-NC-Token") != token:
             return self.err(403, "this route needs the X-NC-Token of the running server", "invalid_token")
+        if path.startswith("/api/backup") and not ARGS.legacy and not ARGS.no_workspace:
+            return self.backup(method, path, query)
         body = self.body_json() if method in ("POST", "PUT") else {}
         if body is None:
             return
+        if path == "/mock/agent":
+            return mock_agent.folder(self, method, body)
         load = loading_state()
         engine_route = path.startswith("/v1/") or path.startswith("/api/sessions") or path.startswith("/api/admin")
         if load and engine_route:
@@ -450,6 +504,8 @@ class H(BaseHTTPRequestHandler):
     # -- /health
     def health(self):
         load = loading_state()
+        if self.remote and not self.has_key:
+            return self.send(200, {"status": "loading" if load else "ok", "access": {"remote": True, "key_needed": True}})
         h = {"status": "ok", "model": "mistral-5-nano", "busy": STATE["busy"] is not None, "queued": 0,
              "context_length": ARGS.ctx, "version": dict(VERSION)}
         if not ARGS.no_vision:
@@ -466,8 +522,15 @@ class H(BaseHTTPRequestHandler):
             h["version"]["kernel_hash"] = "pending"
             h["version"]["checkpoint_id"] = "pending"
             return self.send(200, h)
-        h["features"] = {"tokenize": True, "sessions": True, "prompt_cache": bool(ARGS.prompt_cache), "tools": not ARGS.no_tools,
-                         "mcp": not ARGS.no_tools, "retrieval": not ARGS.no_tools, "game_mode": not ARGS.no_game}
+        h["features"] = {"tokenize": True, "sessions": True, "prompt_cache": bool(ARGS.prompt_cache),
+                         "tools": not ARGS.no_tools and STATE["tool_settings"].get("enabled", True),
+                         "mcp": not ARGS.no_tools and not ARGS.no_mcp,
+                         "retrieval": not ARGS.no_tools and STATE["tool_settings"].get("enabled", True), "game_mode": not ARGS.no_game,
+                         "backup": not ARGS.no_workspace, "pdf": not ARGS.no_pdf,
+                         "agent": not ARGS.no_tools, "runs": not ARGS.no_tools}
+        if not ARGS.no_tools:
+            h["features"]["tools_switch"] = True
+        h["agent"] = mock_agent.health()
         h["queued"] = 0
         h["config"] = {"file": "nc.toml", "profile": "daily"}
         h["gpu"] = {"name": "NVIDIA GeForce RTX 5070 Ti", "temperature_c": 55 + (12 if STATE["busy"] else 0) + random.randint(0, 3),
@@ -487,6 +550,13 @@ class H(BaseHTTPRequestHandler):
                        "experts_in_vram": 2210, "experts_in_ram": 5100, "experts_total": 8192,
                        "vram_used_bytes": 14_800_000_000, "vram_total_bytes": 17_100_000_000,
                        "ram_experts_bytes": 17_000_000_000}
+        if ARGS.network is not None:
+            h["access"] = {"remote": self.remote, "opened": [x for x in FAMILIES if x in ARGS.network]}
+        if self.remote:
+            h["workspace"] = "chats" in ARGS.network and not ARGS.no_workspace
+            h["features"] = {k: v and all(x in ARGS.network for x in FEATURE_NEEDS[k].split()) for k, v in h["features"].items()}
+            h.pop("config")
+            h.pop("agent")
         if ARGS.legacy:
             h = {k: h[k] for k in ("status", "model", "busy", "queued", "vision", "workspace", "engine") if k in h}
         return self.send(200, h)
@@ -539,6 +609,8 @@ class H(BaseHTTPRequestHandler):
             sc = STATE["sessions"].get(b["session"])
             if not sc:
                 return self.err(404, "no snapshot named " + b["session"], "not_found")
+            if sc["build"] != VERSION:
+                return self.err(409, "the snapshot was made by another build, checkpoint or --kv mode", "session_incompatible", param="session")
             sids, _ = render(sc["messages"], sc["effort"])
             rids, _ = render(msgs, b.get("reasoning_effort", "high"), bool(b.get("continue")))
             if rids[:len(sids)] != sids:
@@ -753,6 +825,62 @@ class H(BaseHTTPRequestHandler):
                                          "finish_reason": finish, "reasoning_truncated": truncated}], "usage": usage},
                       headers={"X-Request-Id": cid})
 
+    # -- /api/backup (src/server/backup.h): the same file, with fewer checks
+    def backup(self, method, path, query):
+        ref = lambda o: [a["id"] for k in ("messages", "nodes") for m in o.get(k) or [] for a in m.get("attachments") or []] + (o.get("file_ids") or [])
+        if path == "/api/backup" and method == "GET":
+            line = lambda o: json.dumps(o, separators=(",", ":")) + "\n"
+            ps, cs = list(STATE["projects"].values()), list(STATE["conversations"].values())
+            fs = [f for f in dict.fromkeys(i for o in ps + cs for i in ref(o)) if f in STATE["files"]]
+            t = line({"format": "chonkstream-backup", "version": 1, "created_at": now_ms()})
+            t += "".join(line({"kind": "project", "data": o}) for o in ps) + "".join(line({"kind": "conversation", "data": o}) for o in cs)
+            t += "".join(line({"kind": "file", "data": STATE["files"][f]["meta"], "base64": base64.b64encode(STATE["files"][f]["data"]).decode()}) for f in fs)
+            t += line({"kind": "end", "projects": len(ps), "conversations": len(cs), "files": len(fs), "left_out": STATE.get("left_out", []),
+                       "sha256": hashlib.sha256(t.encode()).hexdigest()})
+            return self.send(200, t, "application/x-ndjson")
+        rs, rid_ = STATE.setdefault("restore", {}), path[len("/api/backup/restore/"):]
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if path == "/api/backup/restore" and method == "POST":
+            rs.clear()
+            rs.update(id=rid("r"), bytes=json.loads(raw)["bytes"], data=b"")
+            return self.send(201, {"id": rs["id"], "part_bytes": 1000})
+        if not rs or rid_ != rs["id"]:
+            return self.err(404, "no such restore", "not_found")
+        if method == "DELETE":
+            rs.clear()
+            return self.send(200, {"dropped": True})
+        if method == "PUT":
+            if int(query["offset"][0]) != len(rs["data"]):
+                return self.err(400, "wrong part", "bad_part")
+            rs["data"] += raw
+            return self.send(200, {"bytes": len(rs["data"])})
+        data, want = rs["data"], rs["bytes"]
+        rs.clear()
+        lines = data.split(b"\n")
+        try:
+            objs = [json.loads(x) for x in lines[:-1]]
+            assert objs[0]["format"] == "chonkstream-backup"
+        except Exception:
+            return self.err(400, "nothing was restored: this is not a backup of ChonkStream", "bad_backup")
+        if len(data) != want or lines[-1] or objs[-1].get("kind") != "end":
+            return self.err(400, "nothing was restored: the file is incomplete", "bad_backup")
+        if objs[-1]["sha256"] != hashlib.sha256(b"\n".join(lines[:-2]) + b"\n").hexdigest():
+            return self.err(400, "nothing was restored: its checksum is wrong: the file was changed or damaged", "bad_backup")
+        new = {o["data"]["id"]: rid({"project": "proj", "conversation": "conv", "file": "file"}[o["kind"]]) for o in objs[1:-1]}
+        text = json.dumps(objs[1:-1])
+        for a, b in new.items():
+            text = text.replace('"%s"' % a, '"%s"' % b)
+        for o in json.loads(text):
+            d = o["data"]
+            if o["kind"] == "file":
+                STATE["files"][d["id"]] = {"meta": d, "data": base64.b64decode(o["base64"])}
+            elif o["kind"] == "project":
+                STATE["projects"][d["id"]] = d
+            else:
+                d["rev"], d["untrusted"] = 1, (d.get("untrusted") or []) + [{"kind": "import", "source": "backup file"}]
+                STATE["conversations"][d["id"]] = d
+        return self.send(200, {k: objs[-1][k] for k in ("projects", "conversations", "files")})
+
     # -- /api/retrieval (B6): canned indexes that become ready 3 s after their creation
     def retrieval(self, method, parts, body):
         def view(x):
@@ -802,6 +930,10 @@ class H(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p][1:]     # after "api"
         coll = parts[0] if parts else ""
         oid = parts[1] if len(parts) > 1 else None
+        if coll == "agent" and not ARGS.no_tools:
+            return mock_agent.route(self, method, parts[1:], body)
+        if coll == "jobs" and method == "GET" and not oid:
+            return self.send(200, {"data": [] if self.remote else mock_agent.jobs()})     # only the tasks of the agent mode, which the page leaves out
         if coll == "sessions":
             return self.sessions(method, parts, body)
         if coll == "tools":
@@ -892,6 +1024,7 @@ class H(BaseHTTPRequestHandler):
                     o.setdefault("title", "New chat")
                     o.setdefault("messages", [])
                     o.setdefault("project_id", "")
+                    o["rev"] = 1
                     if len(json.dumps(o)) > (64 << 20):
                         return self.err(413, "conversation exceeds 64 MB limit")
                 store[o["id"]] = o
@@ -903,6 +1036,19 @@ class H(BaseHTTPRequestHandler):
         if method == "GET":
             return self.send(200, o)
         if method == "PUT":
+            if coll == "conversations":
+                with LOCK:                      # as update_conversation() of src/server/store.cpp
+                    rev = o.get("rev", 0)
+                    if body.get("rev") is not None and body["rev"] != rev:
+                        return self.err(409, "this conversation was changed elsewhere", "revision_conflict")
+                    o.update(body)
+                    o["id"] = oid
+                    if set(body) - {"title", "pinned", "project_id"}:
+                        rev += 1
+                    if rev:
+                        o["rev"] = rev
+                    o[key_u] = now_ms()
+                    return self.send(200, o)
             o.update(body)
             o["id"] = oid
             o[key_u] = now_ms()
@@ -926,7 +1072,7 @@ class H(BaseHTTPRequestHandler):
         side = lambda s: {k: v for k, v in s.items() if k != "messages"}
         if not name:
             if method == "GET":
-                data = [dict(side(s), compatible=True) for s in ss.values()]
+                data = [dict(side(s), compatible=s["build"] == VERSION) for s in ss.values()]
                 return self.send(200, {"object": "list", "data": data, "quota_bytes": 64 << 30,
                                        "used_bytes": sum(s["bytes"] for s in ss.values())})
             if method != "POST":
@@ -955,6 +1101,8 @@ class H(BaseHTTPRequestHandler):
         if not s:
             return self.err(404, "no snapshot named " + name, "not_found")
         if len(parts) > 2 and parts[2] == "load" and method == "POST":
+            if s["build"] != VERSION:
+                return self.err(409, "the snapshot was made by another build, checkpoint or --kv mode", "session_incompatible", param="name")
             ids, _ = render(s["messages"], s["effort"])
             with LOCK:
                 STATE["held"] = ids
@@ -1128,25 +1276,43 @@ class H(BaseHTTPRequestHandler):
         q = (query.get("q") or [""])[0]
         if not q:
             return self.err(400, "'q' is required", param="q")
-        ql = q.lower()
         out = []
 
-        def snip(t, p):
+        def fold(s):        # as the engine: no letter case, no accents; and where each character comes from
+            f, at = "", []
+            for i, ch in enumerate(s):
+                x = "".join(c for c in unicodedata.normalize("NFD", ch.lower()) if not unicodedata.combining(c))
+                x = {"\u0153": "oe", "\u00e6": "ae", "\u2019": "'"}.get(x, x)
+                f += x
+                at += [i] * len(x)
+            return f, at + [len(s)]
+        words = fold(q)[0].split()
+
+        def snip(t):
+            f, at = fold(t)
+            if not words or not all(w in f for w in words):
+                return None
+            p = at[f.find(max(words, key=len))]
             a, b = max(0, p - 60), min(len(t), p + len(q) + 80)
-            esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", " ")
-            return ("..." if a else "") + esc(t[a:p]) + "<mark>" + esc(t[p:p + len(q)]) + "</mark>" + esc(t[p + len(q):b]) + \
-                   ("..." if b < len(t) else "")
+            f, at = fold(t[a:b])
+            on = [False] * (b - a)
+            for w in words:
+                for m in re.finditer(re.escape(w), f):
+                    for i in range(at[m.start()], max(at[m.end()], at[m.end() - 1] + 1)):
+                        on[i] = True
+            s = "".join(("<mark>" if o and not (i and on[i - 1]) else "</mark>" if not o and i and on[i - 1] else "") +
+                        {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\n": " "}.get(c, c) for i, (c, o) in enumerate(zip(t[a:b], on)))
+            return ("..." if a else "") + s + ("</mark>" if on and on[-1] else "") + ("..." if b < len(t) else "")
         for c in STATE["conversations"].values():
             hit = None
-            t = c.get("title") or ""
-            if ql in t.lower():
-                hit = (None, snip(t, t.lower().find(ql)))
+            sn = snip(c.get("title") or "")
+            if sn is not None:
+                hit = (None, sn)
             for m in ([] if hit else (c.get("messages") or []) + (c.get("nodes") or [])):
                 for f in ("content", "reasoning"):
-                    t = m.get(f) or ""
-                    p = t.lower().find(ql)
-                    if p >= 0:
-                        hit = (m.get("id"), snip(t, p))
+                    sn = snip(m.get(f) or "")
+                    if sn is not None:
+                        hit = (m.get("id"), sn)
                         break
                 if hit:
                     break
@@ -1157,11 +1323,9 @@ class H(BaseHTTPRequestHandler):
             meta = f["meta"]
             if not meta.get("is_text"):
                 continue
-            t = f["data"].decode("utf-8", "replace")
-            p = meta.get("name", "").lower().find(ql)
-            sn = snip(meta.get("name", ""), p) if p >= 0 else None
-            if sn is None and t.lower().find(ql) >= 0:
-                sn = snip(t, t.lower().find(ql))
+            sn = snip(meta.get("name", ""))
+            if sn is None:
+                sn = snip(f["data"].decode("utf-8", "replace"))
             if sn is not None:
                 out.append({"kind": "file", "id": fid, "node": None, "title": meta.get("name", ""), "snippet": sn,
                             "updated": meta.get("created_at", 0)})
@@ -1190,13 +1354,27 @@ def main():
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--no-workspace", action="store_true")
     ap.add_argument("--key", default="")
+    ap.add_argument("--network", default=None, metavar="FAMILIES", help="the rules for other computers; what is open to them, or none (needs --key)")
     ap.add_argument("--prompt-cache", action="store_true", help="announce features.prompt_cache")
     ap.add_argument("--no-tools", action="store_true", help="no /api/tools or /api/mcp (features.tools false)")
+    ap.add_argument("--no-mcp", action="store_true", help="features.mcp false, as nc serve without --mcp on")
+    ap.add_argument("--old-document", action="store_true", help="the library has a document read by another version")
     ap.add_argument("--no-pdf", action="store_true", help="/api/pdf/render answers 501")
     ap.add_argument("--no-game", action="store_true", help="no game mode (features.game_mode false, /api/admin/vram 501)")
     ap.add_argument("--legacy", action="store_true", help="behave as 1.1.0: only its routes and /health fields, no extensions")
     ap.add_argument("--verbose", action="store_true")
     ARGS = ap.parse_args()
+    if ARGS.old_document:
+        msgs = [{"role": "system", "content": "Manual of the pump. " * 400}, {"role": "user", "content": "What is it?"}]
+        STATE["sessions"]["old-manual"] = {
+            "name": "old-manual", "title": "Old manual", "created": int(time.time()) - 864000, "tokens": len(render(msgs, "high")[0]), "bytes": 50_000_000,
+            "effort": "high", "tools_hash": "0" * 16, "ids_hash": "0" * 16, "build": dict(VERSION, version="1.1.9"), "messages": msgs,
+            "sources_json": "[]", "last": {"content": "A manual.", "reasoning": "Easy.", "tool_calls": [], "eos": True}}
+    if ARGS.network is not None:
+        ARGS.network = [x for x in ARGS.network.split(",") if x != "none"]
+        if not ARGS.key or [x for x in ARGS.network if x not in FAMILIES]:
+            ap.error("--network needs --key, and takes some of: none, " + ", ".join(FAMILIES))
+    ThreadingHTTPServer.request_queue_size = 64        # the default of 5 refuses a page that asks for several things at once
     srv = ThreadingHTTPServer(("127.0.0.1", ARGS.port), H)
     srv.daemon_threads = True
     print("mock nc serve on http://127.0.0.1:%d/ (page %s)" % (ARGS.port, os.path.normpath(ARGS.page)), flush=True)

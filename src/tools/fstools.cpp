@@ -320,6 +320,27 @@ ToolOut fs_read(const Settings& s, const tj::Value& args) {
 }
 
 // ------------------------------------------------------------------------------------------------ fs_search
+// A character of a line for std::regex that ends the search when the time is over: "(a+)+b" can take for ever on one line.
+struct TimedChar {
+    using iterator_category = std::bidirectional_iterator_tag;
+    using value_type = char;
+    using difference_type = ptrdiff_t;
+    using pointer = const char*;
+    using reference = const char&;
+    struct Clock { std::chrono::steady_clock::time_point end; unsigned n = 0; };
+    const char* p = nullptr;
+    Clock* c = nullptr;
+    reference operator*() const {
+        if (c && (++c->n & 4095) == 0 && std::chrono::steady_clock::now() > c->end) throw std::regex_error(std::regex_constants::error_complexity);
+        return *p;
+    }
+    TimedChar& operator++() { ++p; return *this; }
+    TimedChar operator++(int) { TimedChar t = *this; ++p; return t; }
+    TimedChar& operator--() { --p; return *this; }
+    TimedChar operator--(int) { TimedChar t = *this; --p; return t; }
+    bool operator==(const TimedChar& o) const { return p == o.p; }
+    bool operator!=(const TimedChar& o) const { return p != o.p; }
+};
 ToolOut fs_search(const Settings& s, const tj::Value& args) {
     std::string query = args.str_or("query", "");
     if (query.empty() || query.size() > 1000) return ToolOut::error("\"query\" must be 1..1000 characters");
@@ -351,6 +372,7 @@ ToolOut fs_search(const Settings& s, const tj::Value& args) {
         if (roots.empty()) return ToolOut::error("no folder is allowed", "path_not_allowed");
     }
     auto t0 = std::chrono::steady_clock::now();
+    TimedChar::Clock re_clock{t0 + std::chrono::seconds(15)};
     const unsigned long long kMaxFile = 8ull << 20, kMaxTotal = 512ull << 20;
     const size_t kMaxFiles = 50000;
     unsigned long long scanned = 0;
@@ -374,7 +396,8 @@ ToolOut fs_search(const Settings& s, const tj::Value& args) {
             bool hit;
             if (use_regex) {
                 std::string_view m = l.substr(0, std::min<size_t>(l.size(), 4000));
-                hit = std::regex_search(m.begin(), m.end(), re);
+                try { hit = std::regex_search(TimedChar{m.data(), &re_clock}, TimedChar{m.data() + m.size(), &re_clock}, re); }
+                catch (const std::regex_error&) { stop = "this regular expression takes too long, use a simpler one"; return; }
             } else {
                 hit = lower_ascii(std::string(l)).find(q) != std::string::npos;
             }

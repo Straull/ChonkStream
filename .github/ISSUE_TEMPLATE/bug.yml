@@ -12,7 +12,7 @@ body:
     attributes:
       label: Version
       description: Name of the release zip, or the commit of your own build (git rev-parse HEAD).
-      placeholder: ChonkStream-v1.1.0-win-x64.zip
+      placeholder: ChonkStream-v1.3.0-win-x64.zip
     validations:
       required: true
   - type: textarea
@@ -37,8 +37,12 @@ body:
       description: The last lines printed by the engine (or the installer), including any "fatal:" line. Remove anything private.
       render: text
   - type: textarea
-    id: doctor
+    id: report
     attributes:
-      label: doctor.ps1 -Quick
-      description: Output of "powershell -ExecutionPolicy Bypass -File doctor.ps1 -Quick" (processor, GPU, driver, RAM).
-      render: text
+      label: Report of tools\bugreport.ps1
+      description: >-
+        In the ChonkStream folder, run "powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1 -Zip". It shows
+        every line, asks, then writes one zip on your PC and sends nothing. Read it, then drag the zip here
+        (or paste versions.txt, doctor.txt and logs.txt). It has the processor, the GPU, its driver, the RAM, the state of
+        the files, and the last status lines of the engine and of the installer; no prompt and no answer. If the script
+        itself fails, paste the output of doctor.ps1.

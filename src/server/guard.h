@@ -9,6 +9,8 @@
 //   3. the route and its methods, from the table below                                                  -> 404, 405
 //   4. every class except Page and Status: the API key, when one is set                                 -> 401
 //   5. class Private: the token of this server start, in the header X-NC-Token                          -> 403
+// A visitor from another computer (remote.h) also needs, for a route of class Private, that every family of the route was
+// opened with its --remote-* option -> 403.
 // A new route needs a line in the table (guard.cpp). t_server fails when a route in the sources has none; a route
 // registered through hooks.h without a line is treated as Private.
 #pragma once
@@ -26,6 +28,12 @@ enum class Access {
     Program,   // the OpenAI-compatible routes: local programs without the token; not for pages of another origin
     Private,   // changes something or shows local data: needs the token
 };
+// What a route of class Private touches (bits): each family is closed to other computers until its own option opens it.
+enum : unsigned {
+    F_Chats = 1, F_Tools = 2, F_Mcp = 4, F_Folders = 8, F_Jobs = 16, F_Runs = 32, F_Snapshots = 64, F_Backup = 128, F_Settings = 256,
+    F_Any = 1u << 30,        // nothing private in it: any visitor with the key and a token
+    F_Never = 1u << 31,      // no option opens it
+};
 enum class Part { Server, Workspace, Hook };      // who answers: api.cpp, the workspace store, a route of hooks.h
 
 struct RouteRule {
@@ -33,6 +41,8 @@ struct RouteRule {
     const char* methods;     // for Part::Hook the route answers 405 itself: informative
     Access access;
     Part part;
+    unsigned family = 0;     // Private: the families that must all be open to a remote visitor; 0 (forgotten) = closed
+    unsigned needs() const { return family ? family : (unsigned)F_Never; }
 };
 const std::vector<RouteRule>& route_table();
 const RouteRule* find_route(std::string_view path);      // nullptr: no such route
