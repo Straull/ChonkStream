@@ -143,7 +143,9 @@ jobs:
             $a = @($c | Select-Object -Skip 1)
             Write-Host "=== $($c -join ' ')"
             Push-Location $scratch
-            try { & $exe @a; $code = $LASTEXITCODE } finally { Pop-Location }
+            try { & $exe @a | Tee-Object -Variable out; $code = $LASTEXITCODE } finally { Pop-Location }
+            # the failed checks on the page of the run too: its log can only be read after signing in
+            if ($code -ne 0) { Write-Host "::error title=$($c[0]) ($code)::$((@($out) -match 'FAIL' | Select-Object -First 10) -join '%0A')" }
             if ($c[0] -eq 't_npzw' -and $code -eq 0) { python -I tests\t_npzw.py $scratch; $code = $LASTEXITCODE }
             if ($code -ne 0) { $failed += "$($c -join ' ') ($code)" }
           }
@@ -161,7 +163,7 @@ jobs:
           $env:NC_CKPT = $null
           if ($out -notmatch 'not the Nano geometry') { $failed += "a model folder with an accent: $out" }
 
-          if ($failed.Count) { throw "failed: $($failed -join ', ')" }
+          if ($failed.Count) { Write-Host "::error::failed: $(($failed -join ', ') -replace '\r?\n', '%0A')"; throw "failed: $($failed -join ', ')" }
           Write-Host 'every CPU-only test passed'
 
       - name: Reference model selftest and tiny synthetic checkpoint

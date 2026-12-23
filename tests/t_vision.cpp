@@ -91,7 +91,8 @@ static void test_orientation() {
             b[f.at] = (u8)o;
             RgbImage m;
             if (!decode_image_bytes(b.data(), b.size(), m, &err)) {
-                if (err.find("decoder is installed") != std::string::npos) { printf("  %s: %s, not tested\n", f.name, err.c_str()); break; }
+                // WebP comes with an extension from the Microsoft Store, which a Windows Server does not have
+                if (o == 0 && !strcmp(f.name, "WebP")) { printf("  %s: %s, not tested\n", f.name, err.c_str()); break; }
                 CHECK(false, "%s %d: %s", f.name, o, err.c_str());
                 continue;
             }
