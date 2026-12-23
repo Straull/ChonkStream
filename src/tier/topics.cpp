@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "topics.h"
+#include "../load/json.h"      // widen_path
 
 #include <algorithm>
 #include <numeric>
@@ -16,12 +17,7 @@ struct Header {
 };
 static_assert(sizeof(Header) == 48, "library file header");
 
-std::wstring widen(const std::string& s) {
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    return w;
-}
+std::wstring widen(const std::string& s) { return widen_path(s); }
 u64 mix(u64 h, const u8* p, size_t n) {
     size_t i = 0;
     for (; i + 8 <= n; i += 8) { u64 v; memcpy(&v, p + i, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; }

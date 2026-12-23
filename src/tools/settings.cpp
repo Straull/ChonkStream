@@ -295,7 +295,20 @@ void load_locked() {
     g_load_error.clear();
     std::string path = settings_path_locked();
     std::wstring wp = widen(path);
-    HANDLE h = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h;
+    DWORD e = 0;
+    for (int k = 0; k < 10; k++) {              // a backup or a scan may hold the file for a moment
+        h = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        e = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        if (e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) break;
+        Sleep(30);
+    }
+    if (e && e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+        g_settings.enabled = false;             // never the defaults over settings that are only out of reach; asked again at the next use
+        g_load_error = "cannot open tools.json (error " + std::to_string(e) + "): another program may hold it";
+        g_loaded = false;
+        return;
+    }
     if (h == INVALID_HANDLE_VALUE) {
         // first use: write the defaults
         std::string dir = path.substr(0, path.find_last_of('\\'));
@@ -313,6 +326,7 @@ void load_locked() {
     CloseHandle(h);
     tj::Value j;
     std::string err;
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);        // saved by an editor as "UTF-8 with BOM"
     if (!ok) err = "cannot read tools.json";
     else if (!tj::parse(text, j, err)) err = "tools.json is not valid JSON: " + err;
     else if (!settings_from_json(j, g_settings, err, false)) err = "tools.json: " + err;

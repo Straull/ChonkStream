@@ -40,6 +40,7 @@ param(
     [string]$HfToken = ''
 )
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Root         = $PSScriptRoot
@@ -104,7 +105,10 @@ function Load-State {
     $map = @{}
     $j = Read-JsonFile $StateFile
     if ($j -and $j.verified) {
-        foreach ($p in $j.verified.PSObject.Properties) { $map[$p.Name] = $p.Value }
+        foreach ($p in $j.verified.PSObject.Properties) {
+            if ($p.Value.mtime -is [datetime]) { $p.Value.mtime = $p.Value.mtime.ToUniversalTime().ToString('o') }      # PowerShell 7 reads dates as dates
+            $map[$p.Name] = $p.Value
+        }
     }
     return $map
 }
@@ -296,6 +300,9 @@ function Invoke-ResumableDownload([string]$Url, [string]$PartPath, [long]$Expect
                 throw "HTTP $([int]$r.StatusCode) accessing $Url. If the repository requires authentication, pass -HfToken or set `$env:HF_TOKEN."
             }
             if ($r -and [int]$r.StatusCode -ge 400 -and [int]$r.StatusCode -lt 500 -and @(408, 416, 429) -notcontains [int]$r.StatusCode) { throw }
+        } catch [IO.DirectoryNotFoundException], [UnauthorizedAccessException] {
+            Write-Host ''
+            throw "cannot write $PartPath ($($_.Exception.GetBaseException().Message))"          # the disk, not the connection
         } catch {
             Write-Host ''
             $why = $_.Exception.Message
@@ -317,6 +324,9 @@ $ModelDir     = Select-First @($ModelDir, $(if ($saved) { $saved.ModelDir }), $e
 $ToolchainDir = Select-First @($ToolchainDir, $(if ($saved) { $saved.ToolchainDir }), $env:NC_TC, 'C:\nc-tc')
 $ExpertFile   = Select-First @($ExpertFile, $(if ($saved) { $saved.ExpertFile }), $(if ($env:NC_EXPFILE -and $env:NC_EXPFILE -ne 'off') { $env:NC_EXPFILE }), (Join-Path $Root 'data\experts.ncx'))
 $ExpertFile2  = Select-First @($ExpertFile2, $(if ($saved) { $saved.ExpertFile2 }), $(if ($env:NC_EXPFILE2 -and $env:NC_EXPFILE2 -ne 'off') { $env:NC_EXPFILE2 }), (Join-Path $Root 'data\experts2.ncx'))
+# full paths: the .NET calls below do not know the current folder of PowerShell (cd)
+function Get-FullPath([string]$p) { try { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) } catch { return $p } }
+$ModelDir = Get-FullPath $ModelDir; $ToolchainDir = Get-FullPath $ToolchainDir; $ExpertFile = Get-FullPath $ExpertFile; $ExpertFile2 = Get-FullPath $ExpertFile2
 # -SkipExpertFile2 is remembered in start.settings.json; giving -ExpertFile2 on the command line asks for the file again
 $SkipFromSaved = $false
 $SkipAsked2 = [bool]$SkipExpertFile2
@@ -329,6 +339,7 @@ $Skip2Why = if ($SkipExpertFile) { '-SkipExpertFile: it is built from the first 
 if (-not $HfToken -and $env:HF_TOKEN) { $HfToken = $env:HF_TOKEN }
 
 # ---------------------------------------------------------------------------------------------- inspect current state
+if ((-not (Test-Path -LiteralPath (Join-Path $DistDir 'nc.exe') -PathType Leaf)) -and $Root -match '[\[\]]') { throw "the engine cannot be built in a folder whose path has a square bracket: rename or move $Root, then run install.ps1 again" }
 $verified = Load-State
 $distNc   = Join-Path $DistDir 'nc.exe'
 $buildNc  = Join-Path $BuildDir 'nc.exe'
@@ -378,7 +389,7 @@ foreach ($mf in $ModelFiles) {
         } elseif ($item.Length -eq $mf.Size) {
             $st = 'VERIFY SHA-256'; $rem = 0
         } else {
-            $st = 'RE-DOWNLOAD (size mismatch)'; $rem = [double]$mf.Size
+            $st = 'DOWNLOAD (yours has another size: kept as .old)'; $rem = [double]$mf.Size
         }
     } elseif (Test-Path -LiteralPath $part -PathType Leaf) {
         $plen = (Get-Item -LiteralPath $part).Length
@@ -584,6 +595,17 @@ Set-KeepAwake $true
 Write-Host ''
 Write-Host 'The PC stays awake until the installer ends (the screen may switch off). Log: logs\install.log' -ForegroundColor DarkGray
 
+# The folders are remembered now, not only at the end: after a stop, install.ps1 without options, start.bat and
+# uninstall.ps1 find the same ones. Step 6 writes the final settings.
+$early = [ordered]@{ ModelDir = ''; ExpertFile = ''; ExpertFile2 = ''; SkipExpertFile2 = $false; ToolchainDir = '' }
+if ($saved) { foreach ($p in $saved.PSObject.Properties) { $early[$p.Name] = $p.Value } }
+$early.ModelDir = $ModelDir
+if ($PSBoundParameters.ContainsKey('ExpertFile')) { $early.ExpertFile = $ExpertFile }
+if ($Exp2Explicit) { $early.ExpertFile2 = $ExpertFile2 }
+if ($PSBoundParameters.ContainsKey('ToolchainDir')) { $early.ToolchainDir = $ToolchainDir }
+$early.SkipExpertFile2 = [bool]($SkipFromSaved -or $SkipAsked2)
+($early | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
+
 # ---------------------------------------------------------------------------------------------- step 1: model files
 Write-Host ''
 Write-Host '=== Step 1: Model files ===' -ForegroundColor Cyan
@@ -611,7 +633,9 @@ foreach ($mp in $modelPlan) {
             Write-Host ' MISMATCH (will re-download)' -ForegroundColor Yellow
             Remove-Item -LiteralPath $dst -Force
         } else {
-            Remove-Item -LiteralPath $dst -Force
+            # maybe the file of another model kept in this folder: params.json and tekken.json are common names
+            Move-Item -LiteralPath $dst -Destination "$dst.old" -Force
+            Write-Host ("  {0} has another size: it is kept as {0}.old" -f $mf.Name) -ForegroundColor Yellow
         }
     }
     $url = "$HfBase/$($mf.Name)"
@@ -703,6 +727,16 @@ if (-not $needBuildNc -and -not $needBuildXf -and -not $needBuildXf2) {
         foreach ($d in $NvrtcDlls) { Copy-Item -LiteralPath (Join-Path $DistDir $d) -Destination $BuildDir -Force }
     }
     Write-Host ("  assembled {0}" -f $distNc) -ForegroundColor Green
+}
+
+# nc.exe starts scripts and local MCP servers only through nc-sandbox.exe in its own folder. (Installations made from the
+# sources before 1.3.1 lack it: this also repairs them.)
+$buildSbx = Join-Path $BuildDir 'nc-sandbox.exe'; $distSbx = Join-Path $DistDir 'nc-sandbox.exe'
+if ((Test-Path -LiteralPath $buildSbx -PathType Leaf) -and (-not $haveNc -or -not (Test-Path -LiteralPath $distSbx -PathType Leaf))) {
+    Copy-Item -LiteralPath $buildSbx -Destination $distSbx -Force
+    Write-Host ("  copied {0} to {1}" -f $buildSbx, $distSbx) -ForegroundColor Green
+} elseif (-not (Test-Path -LiteralPath $distSbx -PathType Leaf)) {
+    Write-Host '  warning: nc-sandbox.exe is missing next to nc.exe: scripts, local MCP servers and programs of the agent will be refused.' -ForegroundColor Yellow
 }
 
 # ---------------------------------------------------------------------------------------------- step 4: expert file
@@ -825,7 +859,7 @@ Write-Log ('complete (second expert file: {0})' -f $(if ($exp2Used) { 'in use' }
 } catch {
     Write-Log "failed: $($_.Exception.Message)"
     Write-Host ''
-    Write-Host 'The installation stopped (the reason is below). Run install.ps1 again to go on where it stopped; what is complete is kept.' -ForegroundColor Yellow
+    Write-Host 'The installation stopped (the reason is below). Run install.ps1 again with the same options to go on where it stopped; what is complete is kept.' -ForegroundColor Yellow
     Write-Host 'The log is logs\install.log. For a problem report: powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1' -ForegroundColor Yellow
     throw
 } finally {

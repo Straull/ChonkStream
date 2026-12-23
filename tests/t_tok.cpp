@@ -951,6 +951,11 @@ static void test_chat(const Tekken& t) {
     EXPECT(!chat_error({{"assistant", "x"}}, "high").empty());
     EXPECT(!chat_error({{"system", "s"}, {"assistant", "x"}}, "high").empty());
     EXPECT(!chat_error({{"user", "x"}, {"assistant", ""}}, "high").empty());
+    // an answer that ended while thinking, sent back by a client that does not know reasoning_content
+    EXPECT(chat_error({{"user", "x"}, {"assistant", ""}, {"user", "go on"}}, "high").empty());
+    EXPECT(!chat_error({{"user", "x"}, {"assistant", ""}, {"assistant", "y"}}, "high").empty());
+    EXPECT(t.decode(build_prompt(t, {{"user", "x"}, {"assistant", ""}, {"user", "go on"}}, "low"), true) ==
+           "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]x[/INST]</s>[INST]go on[/INST]");
     EXPECT(!chat_error({{"user", "x"}, {"developer", "y"}}, "high").empty());
     EXPECT(!chat_error({{"user", "x"}, {"assistant", "y"}, {"assistant", "z"}}, "high").empty());
     EXPECT(chat_error({{"user", "x"}, {"assistant", "y"}, {"user", "z"}}, "max").empty());

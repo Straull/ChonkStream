@@ -141,6 +141,67 @@ TEST = r"""
     check("HTML export: links keep their address", !saved.includes("data-href") && !new DOMParser().parseFromString(saved, "text/html").querySelector("img"), saved.slice(-500));
     const imp = normalizeImport([{ role: "user", content: "hi" }, { role: "assistant", content: "a" }], "chat.json");
     check("an imported chat is outside text", untrustedSources(imp).some(u => u.kind === "import" && u.source === "chat.json"), JSON.stringify(imp).slice(0, 300));
+    const back = normalizeImport({ messages: [{ role: "user", content: "q" }, { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "fs_read", arguments: "{\"path\":\"a\"}" } }, { function: { name: 5 } }, null] },
+      { role: "tool", tool_call_id: "c1", name: "fs_read", content: EVIL, untrusted: [{ kind: "file", source: "a" }] }, { role: "assistant", content: "a" }] }, "chat.json");
+    check("an imported chat keeps the calls and results of its tools, as outside text", back.messages.length === 4 && back.messages[1].tool_calls.length === 1 && back.messages[2].tool_call_id === "c1" && back.messages[2].content === EVIL && untrustedOf(back.messages[2]).map(u => u.kind).join() === "import,file", JSON.stringify(back.messages.slice(1)).slice(0, 380));
+
+    const twice = normalizeImport([{ id: "x", role: "user", content: "q" }, { id: "x", role: "assistant", content: "a" }], "chat.json").messages.map(m => m.id);
+    check("an imported chat: no id twice", twice[0] === "x" && twice[1] !== "x", twice.join());
+
+    // an old text file and an old book
+    const cp = (...b) => decodeText(Uint8Array.from(b.flatMap(x => typeof x === "string" ? Array.from(x, c => c.charCodeAt(0)) : [x])).buffer);
+    check("a price list saved by Excel", cp("Vis;12,50 ", 0x80).text === "Vis;12,50 \u20ac" && cp("I don", 0x92, "t").text === "I don\u2019t" && cp("I don", 0x92, "t").enc === "Windows-1252", cp("Vis;12,50 ", 0x80).text);
+    check("the names of the letters in a book", LATIN1.length === 96 && xhtmlText("<p>L&rsquo;&eacute;t&eacute; &agrave; No&euml;l &yuml;&toString;</p>") === "L\u2019\u00e9t\u00e9 \u00e0 No\u00ebl \u00ff&toString;", xhtmlText("&eacute;&yuml;"));
+
+    // characters that hide or reorder text are written out where something is approved, and the page says so
+    const RLO = "\u202e", bat = "Write 3 bytes to notes/photo" + RLO + "gpj.bat (create)", raw = '{"path":"notes/photo' + RLO + 'gpj.bat"}';
+    const p5 = askApproval({ approval_id: "a", risk: "write", summary: bat, tier: "normal", untrusted: null }, { function: { name: "fs_write", arguments: raw } }, new AbortController().signal, "");
+    check("approval card: direction characters", $("apr-summary").textContent.includes("photo[U+202E]gpj.bat") && $("apr-args").textContent.includes("[U+202E]") && !$("apr-modal").textContent.includes(RLO) && !$("apr-warn").hidden && /cannot be seen/.test($("apr-warn").textContent), $("apr-modal").textContent.slice(0, 300));
+    state.aprResolve("deny");
+    await p5;
+    const jq = show(rnQuestion({ id: "j", question: { tool: "fs_write", risk: "write", summary: bat, arguments: raw, warnings: [] } }));
+    check("the question of a job: the same", jq.querySelector(".apr-summary").textContent.includes("[U+202E]") && !jq.textContent.includes(RLO) && /cannot be seen/.test(jq.textContent), jq.textContent);
+    check("the call in the chat: the same", show(toolCallsEl([{ function: { name: "fs_write", arguments: raw } }])).textContent.includes("[U+202E]"));
+    // the review of the agent: two bytes that are not UTF-8 look the same
+    const latin = w => agRisk({ state: "open", kind: "changed", path: "latin.py", warnings: w, hunks: [{ lines: [[" ", "\ufffd"], ["-", "caf\ufffd"], ["+", "caf\ufffd"]] }] });
+    check("a change that cannot be shown exactly is marked, once", latin([]).length === 1 && /not UTF-8/.test(latin([])[0]) && latin(["This line holds bytes that are not UTF-8"]).length === 1 &&
+      agRisk({ state: "open", kind: "changed", path: "a.py", warnings: [], hunks: [{ lines: [[" ", "\ufffd"], ["+", "x"]] }] }).length === 0, JSON.stringify(latin([])));
+
+    // the order of the messages: every short chat is taken by the engine after the repair, and one that it took before is not touched
+    const call = (...ids) => ({ role: "assistant", content: null, tool_calls: ids.map(id => ({ id, type: "function", function: { name: "f", arguments: "{" } })) });
+    const KIND = { u: () => ({ role: "user", content: "q" }), a: () => ({ role: "assistant", content: "x" }), e: () => ({ role: "assistant", content: "" }), c: () => call("1"), d: () => call("1", "2"), t: () => ({ role: "tool", tool_call_id: "1", name: "f", content: "r" }) };
+    const engineTakes = l => {                   // chat_error() of src/tok/chat.cpp and the tool rule of parse_chat(), written a second time
+      let n = 0;
+      for (let i = 0; i < l.length; i++) {
+        const m = l[i], calls = (m.tool_calls || []).length;
+        if (m.role === "system") continue;
+        if (m.role === "tool") { if (!i || !(l[i - 1].role === "tool" || (l[i - 1].tool_calls || []).length)) return false; continue; }
+        if (m.role === "assistant" && !m.content && !calls) return false;
+        if (calls) continue;
+        if ((m.role === "user") !== (n % 2 === 0)) return false;
+        n++;
+      }
+      return true;
+    };
+    let seqs = [""], bad = [], repaired = 0;
+    for (let n = 0; n < 6; n++) {
+      seqs = seqs.flatMap(s => Object.keys(KIND).filter(k => !(k === "u" && s.endsWith("u"))).map(k => s + k));       // two questions in a row are one message
+      for (const s of seqs) {
+        const l = [{ role: "system", content: "s" }].concat(Array.from(s, k => KIND[k]())), r = inOrder(l);
+        if (engineTakes(l) ? r !== l : (repaired++, !engineTakes(r) || !l.every(m => !m.content || r.some(x => x.content === m.content)) || JSON.stringify(inOrder(r)) !== JSON.stringify(r))) bad.push(s);
+      }
+    }
+    check("the order of the messages: repaired when the engine refuses it, untouched when not", !bad.length && repaired > 1000, repaired + " " + bad.slice(0, 20).join());
+    const said = inOrder(["u", "d", "t", "u"].map(k => KIND[k]()));
+    check("a call without a result gets one, and the new question is a message of its own", said.map(m => m.role).join() === "user,assistant,tool,tool,assistant,user" && said[3].tool_call_id === "2" && said[3].content === "This call was not run.", JSON.stringify(said));
+
+    // the probabilities of the Uncertainty view are one value of a saved chat, not twenty per token
+    const lps = Array.from({ length: 500 }, (_, i) => ({ t: "w" + i, lp: -0.1, b: [119, 49], top: [["a", -1], ["b", -2]] })), chat = { messages: [], nodes: [{ id: "n1", role: "user", content: "q", parent: null }, { id: "n2", role: "assistant", content: "x", parent: "n1", logprobs: lps }] };
+    ensureTree(chat);
+    const packed = JSON.parse(JSON.stringify(packConv(chat)));
+    check("they are stored once, as one text in a list of objects, as the server wants it", packed.nodes[1].logprobs.length === 1 && typeof packed.nodes[1].logprobs[0].json === "string" && !packed.messages[1].logprobs && chat.nodes[1].logprobs === lps);
+    ensureTree(packed);
+    check("and come back as they were", JSON.stringify(packed.messages[1].logprobs) === JSON.stringify(lps));
     await new Promise(r => setTimeout(r, 300));
     check("no code of the text ran", window.PWNED === undefined, window.PWNED);
   } catch (e) { check("the test ran to the end", false, e && e.stack); }

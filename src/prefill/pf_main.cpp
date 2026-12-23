@@ -574,6 +574,7 @@ int main(int argc, char** argv) {
             };
         Stats st;
         pf.run(rq, &st);
+        if (!st.no_room.empty()) die("%s", st.no_room.c_str());
         if (!quiet) {
             fprintf(stderr, "  per segment:");
             for (const Stats::Seg& sg : st.seg)

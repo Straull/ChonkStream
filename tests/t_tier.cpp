@@ -790,6 +790,31 @@ static void test_lock_shrink(Harness& H) {
                 (unsigned long long)T.stats().arena_reduced, worst));
 }
 
+// D5: Windows refuses the arena itself (no page file, or a small one: error 1455): a smaller arena, same results.
+static void test_commit_limit(Harness& H) {
+    const ModelConfig& c = H.cfg;
+    const int K = c.top_k, NE = c.n_experts;
+    const size_t stride = (H.rec + 63) & ~(size_t)63;
+    TierOptions o;
+    o.ram_bytes = (size_t)NE * stride;
+    o.n_moe = 1;
+    o.verbose = false;
+    o.lock_memory = false;
+    o.debug_commit_limit = std::max((size_t)(K + 2) * stride, o.ram_bytes * 6 / 10);
+    Tiers T(H.ck, nullptr, *H.cpu, o);
+    Rng g(80);
+    double worst = 0;
+    bool ok = true;
+    for (int s = 0; s < 6; s++) {
+        Harness::Out r = H.step(T, 0, pick_distinct(g, NE, K), rand_weights(g, K), s % 3);
+        worst = std::max(worst, r.err);
+        ok &= tables_ok(T);
+    }
+    const int n = T.n_ram_slots();
+    report("D5: the arena is refused (no page file) -> smaller arena", ok && worst <= 1e-4 && n >= K && (size_t)n * stride <= o.debug_commit_limit && n < NE,
+           strf("(%d of %d records, max rel err %.2e)", n, NE, worst));
+}
+
 // The failure that comes FIRST when physical memory is short is a refused working-set quota, not a
 // VirtualLock inside the arena (what D2 emulates). D3: the quota is "refused" above a limit -> the request is stepped down,
 // VirtualLock really stops at the granted quota, and the pinned prefix is the arena (no pageable arena, no page touching).
@@ -933,6 +958,42 @@ static void test_conv_counts(Harness& H, const std::string& path) {
         Tiers T2(H.ck, nullptr, *H.cpu, o);
         reread = T2.usage_loaded() && T2.conversations() == 2;
         for (int e : a) reread &= T2.conv_of(e) == T.conv_of(e) && T2.total_of(e) == T.total_of(e);
+    }
+    // U3: two processes at work on one file: whoever saves last keeps what the other has added. A file that somebody holds at the start
+    // is waited for; held for longer, the run starts without it and leaves it alone
+    {
+        bool both = true, waited = false, left = false;
+        std::vector<u64> t0;
+        {
+            Tiers A(H.ck, nullptr, *H.cpu, o), B(H.ck, nullptr, *H.cpu, o);
+            for (int e = 0; e < NE; e++) t0.push_back(A.total_of(e));
+            std::vector<u32> x((size_t)A.n_managed(), 0);
+            x[0] = 7; x[1] = 1;
+            A.add_counts(x.data(), 1, true);
+            x[0] = 2; x[1] = 0;
+            B.add_counts(x.data(), 1, true);
+            both = A.save_usage(false) && B.save_usage(false) && B.save_usage(false);
+            A.add_counts(x.data(), 1, false);
+            both &= A.save_usage(false);
+        }
+        HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        std::thread go([&] { Sleep(200); CloseHandle(h); });
+        {
+            Tiers C(H.ck, nullptr, *H.cpu, o);
+            waited = C.usage_loaded();
+            both &= C.conversations() == 4 && C.total_of(0) == t0[0] + 11 && C.total_of(1) == t0[1] + 1 && C.total_of(2) == t0[2];
+        }
+        go.join();
+        h = CreateFileW(widen(path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        {
+            Tiers C(H.ck, nullptr, *H.cpu, o);
+            CloseHandle(h);
+            left = !C.usage_loaded() && C.save_usage(false);
+        }
+        Tiers E(H.ck, nullptr, *H.cpu, o);
+        left &= E.usage_loaded() && E.conversations() == 4;
+        report("U3: the usage file of two processes; one that is held at the start", both && waited && left,
+               strf("(both kept %d, waited for %d, left alone %d)", (int)both, (int)waited, (int)left));
     }
     report("U2: add_counts joins the current conversation; conversation_abort; non-fatal save", ok && refused && saved && reread,
            strf("(counts %d, blocked save refused %d, next save %d, file re-read %d)", (int)ok, (int)refused, (int)saved, (int)reread));
@@ -4577,6 +4638,7 @@ int main(int argc, char** argv) {
         test_interleave(H, S);
         test_lock_failure(H);
         test_lock_shrink(H);
+        test_commit_limit(H);
         test_lock_quota(H);
         test_lock_die(dir);
         if (use_gpu) test_ranked(H, S);
@@ -4600,6 +4662,7 @@ int main(int argc, char** argv) {
     if (vac_only) { test_vacate(H); test_retain(H); test_set_heat(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
     if (c3_only) {
         test_lock_shrink(H);
+        test_commit_limit(H);
         test_lock_quota(H);
         test_lock_die(dir);
         if (use_gpu) test_ranked(H, S);

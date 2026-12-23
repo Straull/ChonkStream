@@ -255,7 +255,7 @@ class Conn {
     }
     // reads one request; returns false if the connection must be closed (an error response was already sent if due)
     bool read_request(Request& rq);
-    bool read_body(Request& rq, bool chunked, size_t length, Clock::time_point deadline);
+    bool read_body(Request& rq, bool chunked, size_t length);
 
   public:
     Server::Impl* m_;
@@ -390,17 +390,29 @@ bool Conn::read_request(Request& rq) {
             static const char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
             if (!send_all(k100, sizeof k100 - 1)) return false;
         }
-        auto body_deadline = Clock::now() + std::chrono::milliseconds(o.body_timeout_ms);
-        if (!read_body(rq, chunked, (size_t)length, body_deadline)) return false;
+        if (!read_body(rq, chunked, (size_t)length)) return false;
     }
     return true;
 }
 
-bool Conn::read_body(Request& rq, bool chunked, size_t length, Clock::time_point deadline) {
+bool Conn::read_body(Request& rq, bool chunked, size_t length) {
     const Options& o = m_->self->options();
+    // A slow link may take minutes for a photo or a part of a backup: the time grows with what has arrived. A client that stops
+    // sending, or that keeps the thread with a few bytes at a time, is cut as before.
+    const auto wait = std::chrono::milliseconds(o.body_timeout_ms);
+    const Clock::time_point t0 = Clock::now();
+    Clock::time_point last = t0;
+    uint64_t got = 0;
+    auto more = [&] {
+        const size_t had = in_.size();
+        const auto earned = std::chrono::milliseconds(o.body_min_rate > 0 ? (long long)(got * 1000 / (uint64_t)o.body_min_rate) : 0);
+        const Rd r = fill(std::min(last + wait, t0 + wait + earned));
+        if (in_.size() > had) { got += in_.size() - had; last = Clock::now(); }
+        return r;
+    };
     auto need = [&](size_t n) -> bool {           // at least n bytes available after pos_
         while (in_.size() - pos_ < n) {
-            Rd r = fill(deadline);
+            Rd r = more();
             if (r == RD_TIMEOUT) { fail(408, "request body not received in time"); return false; }
             if (r != RD_OK) return false;
         }
@@ -418,7 +430,7 @@ bool Conn::read_body(Request& rq, bool chunked, size_t length, Clock::time_point
                 return true;
             }
             if (in_.size() - pos_ > 4096) { fail(400, "chunk line too long"); return false; }
-            Rd r = fill(deadline);
+            Rd r = more();
             if (r == RD_TIMEOUT) { fail(408, "request body not received in time"); return false; }
             if (r != RD_OK) return false;
         }

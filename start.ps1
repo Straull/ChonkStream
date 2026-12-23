@@ -49,6 +49,7 @@ $RelayFile = Join-Path $Root 'web\relay.py'
 $Install = 'docs\INSTALL.md'
 
 $ErrorActionPreference = 'Continue'      # every failure is checked and explained below
+if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 $Host.UI.RawUI.WindowTitle = 'ChonkStream - Mistral 5 Nano'
 
 function Write-Say([string]$Text, [string]$Color = 'Gray') { Write-Host $Text -ForegroundColor $Color }
@@ -79,6 +80,8 @@ function Save-Settings {
                      Port = $Port }      # the last port used: read by the tray (tools\tray\nc_tray.cpp), not by this script
     try { ($o | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { Write-Say "warning: cannot write $SettingsFile ($($_.Exception.Message))" 'Yellow' }
 }
+
+if (Test-Path -LiteralPath (Join-Path $Root 'data\update-in-progress.json')) { Write-Say 'warning: the last update did not finish, so this folder may hold files of two versions. Run update.ps1 with the same ZIP again, or  .\update.ps1 -Rollback' 'Yellow' }
 
 # ---------------------------------------------------------------------------------------------- model folder
 function Test-ModelDir([string]$d) {
@@ -137,6 +140,13 @@ if (($Rebuild -or -not $engine) -and -not $EnginePath) {
     else {
         $what = if ($Rebuild) { 'Rebuilding' } else { 'The engine is not built yet. Building' }
         Write-Say "$what it now with the toolchain in $tc (about 30 s on the development machine; the compiler output follows)." 'Cyan'
+        # a program that runs cannot be replaced: say so before the build, not after it
+        foreach ($x in @('dist\nc.exe', 'dist\nc-sandbox.exe', 'build\nc.exe', 'build\nc-sandbox.exe')) {
+            $xf = Join-Path $Root $x
+            if (-not (Test-Path -LiteralPath $xf -PathType Leaf)) { continue }
+            try { (New-Object IO.FileStream($xf, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)).Dispose() }
+            catch { Stop-WithHint "$x cannot be replaced: $($_.Exception.GetBaseException().Message)" 'If ChonkStream is running, stop it first (Ctrl+C in its window), then run this again.' }
+        }
         $env:NC_TC = $tc
         $flagsBefore = $env:NC_CXXFLAGS
         if ($env:NC_MARCH) {
@@ -154,8 +164,11 @@ if (($Rebuild -or -not $engine) -and -not $EnginePath) {
         $env:NC_CXXFLAGS = $flagsBefore
         if ($buildCode -ne 0) { Stop-WithHint 'The build failed (see the messages above).' "Check the toolchain with .\doctor.ps1, then see $Install, step 4 and the troubleshooting table." }
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'tools\make_dist.ps1') | Out-Null
+        $distCode = $LASTEXITCODE
         $engine = Find-Engine
-        if ($LASTEXITCODE -ne 0) { Write-Say 'warning: tools\make_dist.ps1 failed; using build\nc.exe with the toolchain''s NVRTC.' 'Yellow'; $engine = Join-Path $Root 'build\nc.exe' }
+        # an engine of before in dist\ would be used at every later start without a word: do not go on beside it
+        if ($distCode -ne 0 -and (Test-Path -LiteralPath (Join-Path $Root 'dist\nc.exe'))) { Stop-WithHint 'The new engine was built, but tools\make_dist.ps1 could not put it into dist\: dist\ may still hold the engine of before.' 'Stop every ChonkStream window, then run  .\start.bat -Rebuild  again. The reason:  powershell -ExecutionPolicy Bypass -File .\tools\make_dist.ps1' }
+        if ($distCode -ne 0) { Write-Say 'warning: tools\make_dist.ps1 failed; using build\nc.exe with the toolchain''s NVRTC.' 'Yellow'; $engine = Join-Path $Root 'build\nc.exe' }
         if (-not $engine) { Stop-WithHint 'The build ended without producing nc.exe.' "See $Install, step 4." }
         Write-Say "ChonkStream engine built: $engine" 'Green'
     }
@@ -244,12 +257,13 @@ function Test-PortFree([int]$p) {
     catch { return $false }
     finally { if ($l) { $l.Stop() } }
 }
-function Invoke-Local([string]$Url, [int]$TimeoutMs = 2000, [string]$Token = '') {
+function Invoke-Local([string]$Url, [int]$TimeoutMs = 2000, [string]$Token = '', [string]$Key = '') {
     # GET on 127.0.0.1 without any proxy; returns @{ Status; Body } (Status 0 = no answer)
     try {
         $rq = [Net.HttpWebRequest]::Create($Url)
         $rq.Proxy = $null; $rq.Timeout = $TimeoutMs; $rq.ReadWriteTimeout = $TimeoutMs
         if ($Token) { $rq.Headers.Add('X-NC-Token', $Token) }
+        if ($Key) { $rq.Headers.Add('Authorization', "Bearer $Key") }
         $rs = $rq.GetResponse()
         try { $sr = New-Object IO.StreamReader($rs.GetResponseStream()); return @{ Status = [int]$rs.StatusCode; Body = $sr.ReadToEnd() } }
         finally { $rs.Close() }
@@ -446,6 +460,7 @@ function Get-FailureHint([string[]]$lines, [int]$code) {
     if ($code -eq -1073741795) { return "The engine was built for another CPU. Rebuild it with the default portable target (`$env:NC_MARCH = 'x86-64-v3') or for this CPU (`$env:NC_MARCH = 'native'), then run  .\start.ps1 -Rebuild  ($Install, step 4)." }
     if ($t -match 'GPU out of memory') { return 'Not enough free VRAM. Close games, video or AI programs that use the GPU (see .\doctor.ps1), then start again.' }
     if ($t -match 'cannot pin the RAM arena') { return 'Not enough free RAM. Close large programs, or start with less RAM for the experts, for example:  .\start.ps1 -RamGB 8' }
+    if ($t -match 'cannot allocate the RAM arena') { return 'Windows cannot give the engine enough memory: the page file is off or too small. Let Windows manage its size (or set at least 16 GB), or start with less RAM for the experts, for example:  .\start.ps1 -RamGB 8' }
     if ($t -match 'NVRTC not found|cannot load NVRTC') { return "The NVRTC library was not found: run tools\make_dist.ps1 or give -ToolchainDir ($Install, step 4)." }
     if ($t -match 'nvcuda\.dll not found') { return 'No NVIDIA driver found: install the current driver from nvidia.com.' }
     if ($t -match 'CUDA error|NVRTC compile failed|nvrtc') { return 'The GPU driver refused the engine''s kernels: update the NVIDIA driver, then restart the PC if it persists.' }
@@ -461,6 +476,8 @@ function Get-FailureHint([string[]]$lines, [int]$code) {
 # the engine must be idle again quickly. Returns 0 (pass) or 1.
 function Invoke-SelfTest([string]$Base) {
     $fail = 0
+    # with a key set, the engine asks for it on this computer too (the option wins over the variable, as in nc serve)
+    $key = if ($EngineArgs -match '(^|\s)--api-key\s+(\S+)') { $Matches[2] } elseif ($env:NC_API_KEY) { $env:NC_API_KEY } else { '' }
     function Send-Chat([string]$Text, [int]$MaxTokens, [int]$AbortAfter) {
         $body = @{ messages = @(@{ role = 'user'; content = $Text }); stream = $true; stream_options = @{ include_usage = $true }
                    max_tokens = $MaxTokens; reasoning_effort = 'low'; temperature = 0.3 } | ConvertTo-Json -Depth 5 -Compress
@@ -468,6 +485,7 @@ function Invoke-SelfTest([string]$Base) {
         $rq = [Net.HttpWebRequest]::Create("${Base}v1/chat/completions")
         $rq.Method = 'POST'; $rq.ContentType = 'application/json'; $rq.Proxy = $null
         $rq.Timeout = 180000; $rq.ReadWriteTimeout = 180000; $rq.ContentLength = $bytes.Length
+        if ($key) { $rq.Headers.Add('Authorization', "Bearer $key") }
         $t0 = Get-Date
         $s = $rq.GetRequestStream(); $s.Write($bytes, 0, $bytes.Length); $s.Close()
         $r = @{ Deltas = 0; Content = ''; Finish = ''; Usage = $null; Done = $false; FirstS = -1; TotalS = 0; Aborted = $false; Error = '' }
@@ -521,8 +539,8 @@ function Invoke-SelfTest([string]$Base) {
 
     if ($helpText -match '--allow-host') {
         Write-Say 'Self-test 3: the tools and files of the server need its token...' 'Cyan'
-        $no = Invoke-Local "${Base}api/tools"
-        $yes = Invoke-Local "${Base}api/tools" 2000 (Get-ServerToken $enginePort)
+        $no = Invoke-Local "${Base}api/tools" 2000 '' $key
+        $yes = Invoke-Local "${Base}api/tools" 2000 (Get-ServerToken $enginePort) $key
         $okC = $no.Status -eq 403 -and $yes.Status -eq 200
         Write-Say ('  {0}: HTTP {1} without the token, {2} with the one of data\run' -f $(if ($okC) { 'PASS' } else { 'FAIL' }), $no.Status, $yes.Status) $(if ($okC) { 'Green' } else { 'Red' })
         if (-not $okC) { $fail++ }

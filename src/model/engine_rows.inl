@@ -36,6 +36,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
     };
     auto at = [](dptr p, int row, size_t floats) { return p + (dptr)((size_t)row * floats * sizeof(f32)); };
     const size_t EL = (size_t)E + (size_t)L, KL = (size_t)K * (size_t)L;
+    if (opt_.vram_floor) keep_floor();
     if (opt_.kv_grow) kv_commit(pos_ + B);
     const bool la_on = lookahead_active() && prov_->wants_prefetch();
     if (la_on) { m.stamp++; stats_.la_tokens++; }

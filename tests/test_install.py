@@ -6,7 +6,8 @@
 A copy of install.ps1 in a temporary folder is pointed at files of a few hundred KB on 127.0.0.1: no weights, no network, no
 engine, and the pauses between two attempts are only counted. Checked: a download survives more cuts than there are attempts
 as long as it advances, a dead or refusing server ends it, the log has what a problem report needs and nothing private, and
-the request to keep the PC awake is there during the work and gone after it, also after a failure."""
+the request to keep the PC awake is there during the work and gone after it, also after a failure. Then an installation from
+the sources with a build.ps1 that builds nothing: folders, and which programs end up in dist\\."""
 import hashlib
 import os
 import re
@@ -117,8 +118,16 @@ def main():
         out = powershell(run % "-Yes", **env)
         check("a refusal (404) is final at once", srv.hits["big.safetensors"] == 1 and "ERROR" in out, (srv.hits, out))
 
+        out = powershell("& '%s' -SkipExpertFile -DryRun" % script)
+        check("after a stop, the same folder is found without -ModelDir", "Model folder : " + model in out, out)
+
+        # a file of another model with the same name
+        with open(os.path.join(model, "params.json"), "w") as f:
+            f.write("mine, another model")
         srv.refuse, srv.hits = set(), {}
         out = powershell(run % "-Yes", **env)
+        with open(os.path.join(model, "params.json.old")) as f:
+            check("a file of another size is kept as .old", f.read() == "mine, another model" and "kept as params.json.old" in out, out)
         state = re.search(r"STATE slept=(\d+) awake=(\w*) after=(\w+)", out)
         with open(os.path.join(model, "big.safetensors"), "rb") as f:
             got = f.read()
@@ -131,6 +140,26 @@ def main():
         check("the log tells what happened", all(w in text for w in ("started:", "interrupted at 20000 of 1048576 bytes", "failed:", "SHA-256 verified", "complete (")), text)
         private = [tmp, "private-folder", env["HF_TOKEN"], os.environ.get("USERPROFILE"), os.environ.get("USERNAME"), os.environ.get("COMPUTERNAME")]
         check("the log has no folder, account, PC name or token", not any(p and len(p) >= 3 and re.search(r"(?i)(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(p), text) for p in private), text)
+
+        # from the sources, with a relative model folder after cd (the .NET calls do not know the folder of PowerShell)
+        src2, home = os.path.join(tmp, "from source"), os.path.join(tmp, "home")
+        tc = os.path.join(src2, "tc", "llvm-mingw", "bin")
+        for d in (os.path.join(src2, "dist"), tc, home):
+            os.makedirs(d)
+        for f in (os.path.join(tc, "clang++.exe"), os.path.join(src2, "dist", "nvrtc64_120_0.dll"), os.path.join(src2, "dist", "nvrtc-builtins64_129.dll")):
+            open(f, "wb").close()
+        shutil.copyfile(script, os.path.join(src2, "install.ps1"))
+        with open(os.path.join(src2, "build.ps1"), "w") as f:
+            f.write("New-Item -ItemType Directory -Force \"$PSScriptRoot\\build\" | Out-Null; foreach ($n in 'nc', 'nc-sandbox') { 'x' | Set-Content \"$PSScriptRoot\\build\\$n.exe\" }; exit 0")
+        srv.hits = {}
+        cmd = "[Environment]::CurrentDirectory = '%s'; Set-Location '%s'; .\\install.ps1 -ModelDir models\\rel -ToolchainDir tc -SkipExpertFile -NoStart -Yes" % (home, src2)
+        out = powershell(cmd)
+        check("a relative -ModelDir is meant from the folder of PowerShell", os.path.exists(os.path.join(src2, "models", "rel", "big.safetensors")) and not os.listdir(home), (srv.hits, out))
+        sandbox = os.path.join(src2, "dist", "nc-sandbox.exe")
+        check("from the sources, nc-sandbox.exe goes next to nc.exe", "Installation complete" in out and os.path.exists(sandbox), out)
+        os.remove(sandbox)
+        out = powershell(cmd)
+        check("and a second run puts it back", "Installation complete" in out and os.path.exists(sandbox), out)
 
         # the same loop in tools/get_nvrtc.ps1, taken out of the script
         srv.hits = {}

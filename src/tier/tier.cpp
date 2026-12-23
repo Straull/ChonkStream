@@ -19,6 +19,7 @@
 #include "../cpu/compact_avx512.h"
 #include "../expfile/expfile.h"
 #include "../expfile/expfile2.h"
+#include "../load/json.h"      // widen_path
 
 #include <immintrin.h>
 
@@ -49,16 +50,7 @@ i64 qpc() { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }
 double qpc_freq() { static const double f = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return (double)q.QuadPart; }(); return f; }
 double ticks_ms(i64 dt) { return (double)dt * 1e3 / qpc_freq(); }
 
-std::wstring widen(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    for (auto& c : w) if (c == L'/') c = L'\\';
-    // long absolute drive paths need the \\?\ prefix
-    if (w.size() >= 240 && w.size() > 2 && w[1] == L':' && w.compare(0, 4, L"\\\\?\\") != 0) w = L"\\\\?\\" + w;
-    return w;
-}
+std::wstring widen(const std::string& s) { return widen_path(s); }
 
 // Every read is issued as 1..MAX_SPLIT pieces; the completion port hands back the piece, and the I/O thread that
 // receives the LAST piece of a request processes it (io_complete). A piece's OVERLAPPED is its first member.
@@ -330,6 +322,7 @@ struct Tiers::Impl {
     u64 ident = 0;
     u32 usage_version = 0;               // version of the usage file read (0: none)
     bool conv_placed = false;            // load_initial ranked by conversations
+    struct { std::vector<u64> t, cv; u64 ncv = 0; } base;     // the counts at the last load or save: what this run has added since is written on top of the file
     bool save_warned = false;            // a non-fatal save_usage failure was reported
     Stats st;
 
@@ -1100,15 +1093,27 @@ struct Tiers::Impl {
         }
         st.ms_wait = 0;
     }
-    void load_usage() {
-        if (opt.usage_path.empty()) return;
-        HANDLE h = CreateFileW(widen(opt.usage_path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;                       // no file yet: start from zero
+    struct UsageCounts { std::vector<u64> t, cv; u64 ncv = 0; u32 version = 0; };
+    enum UsageFile { U_NONE, U_OK, U_OTHER, U_BUSY };      // no file, read, not for this checkpoint or damaged (*why), it cannot be opened (*why)
+    // Another program (a backup, a virus scanner, another nc) may hold the file for a moment: asked again, 20 times in a second.
+    UsageFile read_usage(UsageCounts& u, std::string* why_not, int tries = 20) {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int k = 0; k < tries; k++) {
+            if (k) Sleep(50);
+            h = CreateFileW(widen(opt.usage_path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) break;
+            const DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return U_NONE;
+            *why_not = strf("it cannot be opened (error %lu)", e);
+        }
+        if (h == INVALID_HANDLE_VALUE) return U_BUSY;
         UsageHeader hd;
         DWORD got = 0;
         const size_t want = total.size() * sizeof(u64);
-        std::vector<u64> t(total.size()), cv(total.size(), 0);
-        u64 ncv = 0;
+        std::vector<u64>&t = u.t, &cv = u.cv;
+        t.assign(total.size(), 0);
+        cv.assign(total.size(), 0);
+        u64& ncv = u.ncv;
         const char* why = nullptr;
         LARGE_INTEGER sz;
         if (!GetFileSizeEx(h, &sz)) why = "cannot query the file size";
@@ -1121,14 +1126,28 @@ struct Tiers::Impl {
         else if (hd.version == 2 && ((!ReadFile(h, cv.data(), (DWORD)want, &got, nullptr) || got != want) ||
                                      (!ReadFile(h, &ncv, 8, &got, nullptr) || got != 8))) why = "cannot read the conversation counts";
         CloseHandle(h);
-        if (why) {
-            if (opt.verbose) fprintf(stderr, "tiers: usage file %s ignored: %s\n", opt.usage_path.c_str(), why);
-            return;
+        u.version = hd.version;
+        if (why) *why_not = why;
+        return why ? U_OTHER : U_OK;
+    }
+    void load_usage() {
+        if (opt.usage_path.empty()) return;
+        UsageCounts u;
+        std::string why;
+        const UsageFile r = read_usage(u, &why);
+        if (r == U_BUSY) {
+            fprintf(stderr, "warning: the usage history %s could not be read: %s; this run starts without it and leaves the file alone\n", opt.usage_path.c_str(), why.c_str());
+            opt.usage_path.clear();
         }
-        total.swap(t);
-        conv.swap(cv);
-        n_conv = ncv;
-        usage_version = hd.version;
+        if (r == U_OTHER && opt.verbose) fprintf(stderr, "tiers: usage file %s ignored: %s\n", opt.usage_path.c_str(), why.c_str());
+        if (r != U_OK) return;
+        total.swap(u.t);
+        conv.swap(u.cv);
+        n_conv = u.ncv;
+        base.t = total;
+        base.cv = conv;
+        base.ncv = n_conv;
+        usage_version = u.version;
         usage_ok = true;
         heat_prior();
     }
@@ -1660,25 +1679,48 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     I.growth = std::pow(2.0, 1.0 / (opt.half_life_tokens * (double)I.n_ord));
 
     // ---- RAM arena
-    I.n_ram = (int)std::min<size_t>(opt.ram_bytes / I.stride, (size_t)I.n);
+    size_t ram = opt.ram_bytes;
+    I.n_ram = (int)std::min<size_t>(ram / I.stride, (size_t)I.n);
     if (I.n_ram < I.step_k)
         die("Tiers: ram_bytes = %zu holds %d record(s) of %zu bytes; at least top_k * rows = %d are required (a step may consist of misses only)",
             opt.ram_bytes, I.n_ram, I.stride, I.step_k);
     I.arena_bytes = (size_t)I.n_ram * I.stride;
     if (opt.ram_classes < 1 || opt.ram_classes > 8) die("Tiers: ram_classes = %d out of range [1, 8]", opt.ram_classes);
     if (opt.promote_jobs < 1 || opt.promote_jobs > 256) die("Tiers: promote_jobs = %d out of range [1, 256]", opt.promote_jobs);
-    {
+    for (int tries = 0;; tries++) {
         const int one = I.n_ram;
-        I.make_classes(opt.ram_classes, opt.ram_bytes);
+        I.make_classes(opt.ram_classes, ram);
         if (opt.verbose && !I.gcls.empty()) {
             std::string l;
             for (size_t k = 0; k < I.csize.size(); k++)
                 l += strf("%s%d of %zu", k ? ", " : "", (int)std::count(I.scls.begin(), I.scls.end(), (u8)k), I.csize[k]);
             fprintf(stderr, "tiers: RAM arena in %zu slot sizes: %d records instead of %d (%s bytes)\n", I.csize.size(), I.n_ram, one, l.c_str());
         }
+        DWORD e = ERROR_COMMITMENT_LIMIT;
+        if (!opt.debug_commit_limit || I.arena_bytes <= opt.debug_commit_limit) {
+            I.arena = (u8*)VirtualAlloc(nullptr, I.arena_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            e = GetLastError();
+        }
+        if (I.arena) {
+            if (tries) fprintf(stderr, "warning: Windows gives this program less memory than there is free RAM: %.1f GB for the experts in RAM instead of %.1f GB, answers are slower. The page file "
+                                       "is off or too small: let Windows manage its size, or set at least 16 GB\n", (double)I.arena_bytes / 1073741824.0, (double)opt.ram_bytes / 1073741824.0);
+            break;
+        }
+        // RAM + page file, less what every program has reserved (this one's VRAM counts too), may be less than the free RAM:
+        // 4 GB of it are left for the rest of the engine, then an eighth less each time
+        MEMORYSTATUSEX ms;
+        ms.dwLength = sizeof ms;
+        const u64 left = GlobalMemoryStatusEx(&ms) ? ms.ullAvailPageFile : 0, keep = 4ull << 30;
+        size_t next = I.arena_bytes / 8 * 7;
+        if (!opt.debug_commit_limit && left > keep) next = std::min<size_t>(next, (size_t)(left - keep));
+        if ((e != ERROR_COMMITMENT_LIMIT && e != ERROR_NOT_ENOUGH_MEMORY) || next / I.stride < (size_t)I.step_k || (!opt.debug_commit_limit && left <= keep))
+            die("Tiers: cannot allocate the RAM arena (%.2f GB, error %lu): Windows can give all programs together only %.1f GB more. Turn the page file on "
+                "(at least 16 GB), close programs, or give a smaller --ram-gb", (double)I.arena_bytes / 1073741824.0, e, (double)left / 1073741824.0);
+        ram = next;
+        I.csize.clear(); I.gcls.clear(); I.scls.clear(); I.soff.clear();
+        I.n_ram = (int)(ram / I.stride);
+        I.arena_bytes = (size_t)I.n_ram * I.stride;
     }
-    I.arena = (u8*)VirtualAlloc(nullptr, I.arena_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!I.arena) die("Tiers: cannot allocate the RAM arena (%.2f GB, error %lu)", (double)I.arena_bytes / 1073741824.0, GetLastError());
     I.ram_owner.assign((size_t)I.n_ram, -1);
     I.ram_pin.assign((size_t)I.n_ram, 0);
     I.ram_pf.assign((size_t)I.n_ram, 0);
@@ -2991,6 +3033,7 @@ void Tiers::topic_step(bool ingested) {
 
 u64 Tiers::conv_of(int g) const { return im->conv[(size_t)g]; }
 u64 Tiers::conversations() const { return im->n_conv; }
+const std::string& Tiers::usage_path() const { return im->opt.usage_path; }
 
 int Tiers::read_back(int max_reads) {
     Impl& I = *im;
@@ -3239,7 +3282,7 @@ bool Tiers::save_usage(bool fatal) {
     auto fail = [&](const char* what, const std::string& path, DWORD e) {
         if (fatal) die("Tiers::save_usage: %s %s (error %lu)", what, path.c_str(), e);
         if (I.opt.verbose && !I.save_warned)
-            fprintf(stderr, "tiers: warning: the periodic save of the usage file failed (%s %s, error %lu); the generation goes on, the file is "
+            fprintf(stderr, "tiers: warning: the usage file was not saved (%s %s, error %lu); the generation goes on, the file is "
                     "written again at the next save point and at exit\n", what, path.c_str(), e);
         I.save_warned = true;
         return false;
@@ -3252,12 +3295,36 @@ bool Tiers::save_usage(bool fatal) {
     hd.reserved = 0;
     hd.ident = I.ident;
     const std::string tmp = I.opt.usage_path + ".tmp";
-    HANDLE h = CreateFileW(widen(tmp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const int tries = fatal ? 20 : 4;                      // a generation waits 0.15 s at most
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int k = 0; k < tries && h == INVALID_HANDLE_VALUE; k++) {      // (another nc saves at this moment)
+        if (k) Sleep(50);
+        h = CreateFileW(widen(tmp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_SHARING_VIOLATION) break;
+    }
     if (h == INVALID_HANDLE_VALUE) return fail("cannot create", tmp, GetLastError());
+    // while tmp is open nobody else saves: what the file holds now (another nc may have added to it) + what this run has added.
+    // No file, or one of another checkpoint: this run's own counts, as they are
+    Impl::UsageCounts now;
+    std::string why;
+    const Impl::UsageFile r = I.read_usage(now, &why, tries);
+    if (r == Impl::U_BUSY) {
+        CloseHandle(h);
+        DeleteFileW(widen(tmp).c_str());
+        return fail("cannot read", I.opt.usage_path, ERROR_SHARING_VIOLATION);
+    }
+    if (r == Impl::U_OK && I.base.t.empty()) { I.base.t.assign(I.total.size(), 0); I.base.cv = I.base.t; }       // written by another nc since this one started
+    const bool merge = r == Impl::U_OK;
+    std::vector<u64> ot = I.total, oc = I.conv;
+    u64 on = I.n_conv;
+    if (merge) {
+        for (size_t i = 0; i < ot.size(); i++) { ot[i] = now.t[i] + (ot[i] - I.base.t[i]); oc[i] = now.cv[i] + (oc[i] - I.base.cv[i]); }
+        on = now.ncv + (on - I.base.ncv);
+    }
     DWORD put = 0;
-    const DWORD nb = (DWORD)(I.total.size() * sizeof(u64));
-    if (!WriteFile(h, &hd, sizeof hd, &put, nullptr) || put != sizeof hd || !WriteFile(h, I.total.data(), nb, &put, nullptr) || put != nb ||
-        !WriteFile(h, I.conv.data(), nb, &put, nullptr) || put != nb || !WriteFile(h, &I.n_conv, 8, &put, nullptr) || put != 8) {
+    const DWORD nb = (DWORD)(ot.size() * sizeof(u64));
+    if (!WriteFile(h, &hd, sizeof hd, &put, nullptr) || put != sizeof hd || !WriteFile(h, ot.data(), nb, &put, nullptr) || put != nb ||
+        !WriteFile(h, oc.data(), nb, &put, nullptr) || put != nb || !WriteFile(h, &on, 8, &put, nullptr) || put != 8) {
         const DWORD e = GetLastError();
         CloseHandle(h);
         return fail("write error in", tmp, e);
@@ -3270,6 +3337,9 @@ bool Tiers::save_usage(bool fatal) {
     CloseHandle(h);
     if (!MoveFileExW(widen(tmp).c_str(), widen(I.opt.usage_path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return fail("cannot rename the temporary file to", I.opt.usage_path, GetLastError());
+    I.base.t = I.total;
+    I.base.cv = I.conv;
+    I.base.ncv = I.n_conv;
     return true;
 }
 

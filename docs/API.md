@@ -46,7 +46,10 @@ third-party chat client was tried.
   `/v1/` needs no token.
 - A request that a browser marks as coming from another web site gets 403 `foreign_origin`, on every route. A `Host`
   header that does not name this machine gets 403 `host_not_allowed` (`--allow-host NAME` adds a name).
-- The body of a POST or PUT must be `application/json`, in UTF-8.
+- The body of a POST or PUT must be `application/json`, in UTF-8, with at most 64 MB and 200,000 JSON values. A conversation
+  (`/api/conversations`) may hold 4,000,000 values; a larger one is refused with 413 `too_large`, and the stored file stays as it was.
+- On a slow link a body may take as long as it needs while it goes on arriving at 16 KB/s or more on average. After a pause of
+  60 s, or below that rate, the request ends with 408.
 - **A server for this computer only** answers 403 `not_open` to a request that a proxy passed on for another computer.
 
 **From another computer** ([`--allow-remote`](SECURITY-MODEL.md#a-server-open-to-other-computers), a first lock over plain HTTP, not
@@ -109,10 +112,10 @@ model is ready.
 
 | Field | Accepted |
 |---|---|
-| `messages` | required; roles `system` (or `developer`), `user`, `assistant`, `tool`. `content` is a string, null, or an array of text and [image](#images) parts. An assistant message may carry `reasoning_content` and `tool_calls` |
+| `messages` | required; roles `system` (or `developer`), `user`, `assistant`, `tool`. `content` is a string, null, or an array of text and [image](#images) parts. An assistant message may carry `reasoning_content` and `tool_calls`. An empty one is accepted, except as the last message: an answer that reached `max_tokens` while thinking has no text |
 | `max_tokens`, `max_completion_tokens` | integer >= 1; capped by the context |
 | `temperature`, `top_p`, `min_p`, `top_k` | 0 to 2 (default 1.0); above 0 up to 1 (1.0); `min_p` (0.005) and `top_k` (0 = off) are extensions |
-| `seed` | integer. Without it the server draws one and reports it in the [recipe](#the-recipe) |
+| `seed` | integer (64 bits). Without it the server draws one and reports it in the [recipe](#the-recipe) |
 | `stream`, `stream_options.include_usage` | booleans |
 | `reasoning_effort` | `low`, `high` (default), `max` |
 | `n`, `response_format` | only their neutral value; otherwise 400 |
@@ -195,6 +198,7 @@ are accepted: nothing is fetched from the network.
 
 - PNG, JPEG, GIF, BMP and WebP, recognised by their first bytes and decoded by Windows. At most 24 MB per image and 16
   images per request.
+- A JPEG or WebP that says how the camera was held (EXIF orientation) is turned upright first, as a browser shows it.
 - An image is resized to at most 1540 pixels a side. It costs 272 tokens at 448 pixels and 3,080 at 1540 pixels.
 - Encoding takes about 1 to 2 s at 448 pixels and about 45 s at 1540 pixels on the test machine, plus the reading of the
   tokens. The encoder borrows its VRAM from the experts and holds none between requests; when it cannot get any, the
@@ -253,6 +257,9 @@ received, and `"continue": true`. The response holds only the new text. `usage.e
 
 An answer that stopped at a stop string or inside a tool call cannot use the state. A partial answer with tool calls
 gives 400 `not_supported`.
+
+An answer also ends with `length` when the context has to grow and other programs hold the VRAM; `usage.engine.stopped_by`
+is then `vram`. A prompt that finds no room gets 503 `context_vram_unavailable`. The server goes on in both cases.
 
 ## The recipe
 
@@ -371,7 +378,8 @@ next token or the next block of an ingestion. A cancelled ingestion resets the c
   the engine is idle or reads a prompt.
 
 `usage.engine` of an answer has `prompt_ms`, `generation_ms`, `tokens_per_second` (completion tokens minus one,
-divided by the generation time), `ingest` (`pass`, `token_steps` or `not_run`, the last with `ingest_note`), the
+divided by the generation time), `ingest` (`pass`, `token_steps` or `not_run`, the last with `ingest_note`),
+`stopped_by` `vram` when other programs left no VRAM for a longer context (`finish_reason` is then `length`), the
 expert counters of this generation and the sizes of the tiers. Depending on the request it also has `session`,
 `prompt_cache`, `prompt_state`, `continue`, `vision_ms` and `vision_images`. With
 [`--mtp-spec on`](USAGE.md#the-speculative-head) it has `mtp`: `guesses`, `right`, `steps_two` (steps of two tokens), `kept`
@@ -397,7 +405,8 @@ text.** `--log-content` adds the messages and answers in clear text, and the ser
 - `POST /api/admin/vram` `{"mode":"reduced","vram_gb":4}`, `{"mode":"freed"}` or `{"mode":"normal"}`: [game
   mode](USAGE.md#game-mode). The change waits for the running answer.
 - `POST /api/admin/shutdown` `{}`: cancels the running answer, saves the usage statistics and ends the server. Only
-  from this machine, also with `--allow-remote`.
+  from this machine, also with `--allow-remote`. With `--host` set to the address of a network card, a script of this machine
+  needs the token of the file for that, like for everything else.
 - **When the GPU is lost** (a driver reset, for example) `/health` says `device_lost`, requests fail with 503
   `device_lost`, and after 2 s the server ends with exit code 3. `start.ps1` then starts it again. The usage
   statistics of that run are not saved.
@@ -481,7 +490,7 @@ with a member `agent`, and its recorded run has the `source` `agent`. These rout
 | `GET`, `POST /api/agent/tasks`; `GET`, `DELETE /api/agent/tasks/<id>` | the tasks; a new one; one with its messages; deletes it with its copy and backups |
 | `POST .../<id>/approve` | `{"plan":"<plan_id>","text"?,"note"?,"test"?,"programs"?,"limits"?}`: the permission; `text` is the plan as the person changed it, only that version then counts; 409 `plan_changed` for another plan |
 | `POST .../<id>/message` `{"text"}` | a word to the model: corrects the plan, or is read after the step in progress |
-| `POST .../<id>/pause`, `/stop`, `/resume` | `resume` takes new limits `{"steps"?,"minutes"?}` |
+| `POST .../<id>/pause`, `/stop`, `/resume` | `resume` takes new limits `{"steps"?,"minutes"?}`. After a stop while a plan waited, `resume` asks for that plan again, and a message leads to a new one |
 | `GET .../<id>/changes` | the changes, each with `id`, `path`, `kind`, `state`, `after` and its `hunks` |
 | `POST .../<id>/accept` | `{"changes":[{"id","after","hunks"?:[1,3]}]}`: writes them into the real folder; one result per change |
 | `POST .../<id>/refuse`, `/undo` | `{"changes":[{"id"}]}`; `undo` puts the backup back |
@@ -502,13 +511,15 @@ Only `goal` and `folder` are needed; the sampling fields and `window` of a job a
 
 | Request | What it does |
 |---|---|
-| `POST /api/privacy/forget` `{"conversation":ID}` | lists everything made from the conversation; with `"delete":true` deletes it. `skip` and `also` are lists of item keys |
+| `POST /api/privacy/forget` `{"conversation":ID}` | lists everything made from the conversation; with `"delete":true` deletes it. `skip` and `also` are lists of item keys. A `delete`, `skip`, `also` or `dry_run` of another type is refused with 400 |
 | `POST /api/privacy/release` `{}` | the engine drops an incognito conversation now |
 | `GET`, `PUT /api/privacy/retention`, `POST /api/privacy/retention/run` | the retention rules; `{"dry_run":true}` deletes nothing. `job` leaves tasks of the agent mode alone until their review has ended, and 30 days longer while an accepted change can be undone |
 | `/api/books`, `/api/books/<id>`, `/api/books/<id>/text?from=&to=` | books, the reader's position, the text up to it (403 `after_position` beyond) |
 | `POST /api/context/locate`, `check`, `read` | loaded files compared with the folders of the tool settings |
 
-`DELETE /api/conversations/<id>` deletes only the conversation and its attachments. A `POST` or `PUT` to `/api/projects`,
+`DELETE /api/conversations/<id>` deletes only the conversation and those of its attachments that no other conversation or project
+uses. While the file of a conversation or project cannot be read (damaged, or held by another program) nobody knows what it uses:
+no attachment is deleted then. A file that another program holds gives 503 `file_busy`; 404 means that it is not there. A `POST` or `PUT` to `/api/projects`,
 `/api/conversations` or `/api/files` with a known field of the wrong type is refused with 400, and nothing is written (new in
 1.3.0; before, it could end the server).
 
@@ -525,7 +536,7 @@ and does not change it.
 `GET /api/backup` sends one file with every conversation, project and attachment of the workspace. It is text, one JSON object
 per line: a first line with `format` (`chonkstream-backup`) and `version` (1), then `project`, `conversation` and `file`
 entries (attachments in base64), then an `end` line with the counts, the objects that were `left_out` because their files are
-damaged, and the SHA-256 of everything before it. A file without that last line is incomplete.
+damaged or held by another program, and the SHA-256 of everything before it. A file without that last line is incomplete.
 
 To restore: `POST /api/backup/restore` `{"bytes":N}` answers `{"id","part_bytes"}`; send the file in order with
 `PUT /api/backup/restore/<id>?offset=K` (`application/octet-stream`, at most `part_bytes` each); then

@@ -456,6 +456,28 @@ int main(int argc, char** argv) {
             auto cc = r.steps(ids, 0, n);
             check(cc == cr, "the tokens fed by steps afterwards: logits identical to a fresh engine: %s", cc == cr ? "yes" : "NO");
         }
+        {   // another program takes the VRAM between the plan and the pass: not run either, wherever the memory runs out
+            const int n = 40;
+            std::vector<int> ids = rand_ids(n + K_CONT, V, 6007);
+            Rig ref(dir, F32, false);
+            auto cr = ref.steps(ids, 0, n);
+            int refused = 0, ran = 0;
+            bool ok = true;
+            for (int k = 0; k <= 12; k++) {
+                const size_t fr = gpu::mem_free();
+                Rig r(dir, F32, false);
+                r.steps(std::vector<int>(ids.begin(), ids.begin() + 5), 0, 1 << 30);
+                const std::vector<u8> s0 = state_bytes(*r.eng);
+                IngestOptions io;
+                IngestStats st;
+                io.debug_vram_taken = fr > ((size_t)1 << 30) ? fr - ((size_t)1 << 30) - ((size_t)k << 23) : 0;      // 0 to 96 MB above the reserve of 1 GB
+                const int got = r.eng->ingest(ids.data() + 5, n - 5, io, &st);
+                if (got == 0) { refused++; ok = ok && st.status == 0 && st.note.rfind("free VRAM", 0) == 0 && r.eng->pos() == 5 && state_bytes(*r.eng) == s0; }
+                else ran++;
+                if (got == 0) ok = ok && r.steps(ids, 5, n) == cr;
+            }
+            check(ok && refused > 0, "VRAM taken after the plan: %d passes not run and the state untouched, %d run: %s", refused, ran, ok ? "yes" : "NO");
+        }
 
         // ---------------------------------------------------------------- I7 route hook
         printf("I7 route hook:\n");

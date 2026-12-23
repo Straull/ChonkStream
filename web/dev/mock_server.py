@@ -20,6 +20,7 @@ The answer depends on the LAST user message (for tests):
   "!slow"    -> a slow ingestion with progress comments      "!table" -> markdown with a table and code
   "!rich"    -> every Markdown construct the page renders
   anything else -> a short reasoning part and an answer that quotes the message
+The order of the messages is checked as in the engine (400 invalid_conversation).
 With a temperature above 0 the answer ends with a few words drawn from the seed, so two seeds give two answers.
 "continue": true resumes the canned answer after the partial one (usage.engine.continue "state" when the previous
 request ended with "length", else "rendered"); max_reasoning_tokens cuts the reasoning and sets reasoning_truncated.
@@ -104,8 +105,8 @@ NEEDS = sorted({"/api/admin/vram": "settings", "/api/admin/shutdown": "never", "
                 "/api/tools/settings": "settings", "/api/tools": "tools", "/api/mcp": "mcp", "/api/retrieval": "folders", "/api/pdf": "tools", "/api/runs": "runs", "/api/replay": "runs",
                 "/api/jobs": "jobs", "/api/agent": "never", "/api": "chats"}.items(), key=lambda x: -len(x[0]))
 FEATURE_NEEDS = {"tokenize": "", "sessions": "snapshots", "prompt_cache": "snapshots", "tools": "tools", "tools_switch": "tools", "mcp": "tools mcp", "retrieval": "folders", "game_mode": "settings", "backup": "backup", "pdf": "tools", "agent": "never", "runs": "runs"}
-VERSION = {"version": "1.3.0", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
-           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.3.0-0000000-5e6f7a8b-fp8"}
+VERSION = {"version": "1.3.1", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
+           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.3.1-0000000-5e6f7a8b-fp8"}
 
 
 def now_ms():
@@ -176,6 +177,26 @@ def fnv(ids):
             h ^= (x >> (8 * k)) & 0xFF
             h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return "%016x" % h
+
+
+def order_error(msgs):
+    """The rule of the engine for the order of the messages: chat_error() in src/tok/chat.cpp, and the tool messages of parse_chat() in
+    src/server/api.cpp. Stricter in one point: an empty answer is refused everywhere, not only as the last message (the page sends none)."""
+    turns = 0
+    for i, m in enumerate(msgs):
+        role, calls = m.get("role"), m.get("tool_calls") or []
+        if role == "tool":
+            if not i or not (msgs[i - 1].get("role") == "tool" or msgs[i - 1].get("tool_calls")):
+                return "messages[%d]: a tool message must follow an assistant message with tool_calls or another tool message" % i
+        if role == "assistant" and not (part_text(m.get("content"))[0] or m.get("reasoning_content") or m.get("reasoning") or calls):
+            return "message %d: an assistant message needs content or tool calls" % i
+        if any(not ((c.get("function") or {}).get("name") or "").strip() for c in calls):
+            return "messages[%d].tool_calls: function.name must be a non-empty string" % i
+        if role == "user" or (role == "assistant" and not calls):
+            if (role == "user") != (turns % 2 == 0):
+                return "message %d: after the optional system message, roles must alternate user and assistant (tool calls and tool results excepted)" % i
+            turns += 1
+    return ""
 
 
 def loading_state():
@@ -598,6 +619,10 @@ class H(BaseHTTPRequestHandler):
             b["stream_options"] = {k: v for k, v in (b.get("stream_options") or {}).items() if k != "include_progress"}
         if b.get("continue") and msgs[-1].get("role") != "assistant":
             return self.err(400, "'continue' needs an assistant message last", param="messages")
+        if b.get("continue") and msgs[-1].get("tool_calls"):
+            return self.err(400, "'continue' of an answer with tool calls is not supported", "not_supported", param="continue")
+        if order_error(msgs):
+            return self.err(400, order_error(msgs), "invalid_conversation", param="messages")
         last_user = ""
         for m in msgs:
             if m.get("role") == "user":

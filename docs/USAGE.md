@@ -550,7 +550,8 @@ The picture shows version 1.3.0 with default settings (21.2 GiB of RAM for the e
 - They are saved on the disk by the server, in [the data folder](#the-data-folder). The chat that the page of 1.1.0
   kept in the browser is imported once.
 - A conversation is a tree. **Edit** a question or **Regenerate** an answer and the old version stays; `< 2 / 3 >`
-  switches between them. **Fork** copies the path up to a message into a new conversation. After a change to an
+  switches between them. A deleted question, or a tool call that was stopped, does not end a chat: the prompt then holds
+  a short note in its place. **Fork** copies the path up to a message into a new conversation. After a change to an
   earlier branch the engine reads the conversation again, except for what the [prompt
   cache](API.md#the-prompt-cache-on-the-disk) holds.
 - Projects hold instructions, used as the system prompt, and files.
@@ -559,7 +560,8 @@ The picture shows version 1.3.0 with default settings (21.2 GiB of RAM for the e
   chat or in another one: **Send next** puts it in line and **Take back** returns it to the message field. It is held back
   when the engine stops or when the answer before it failed. The browser asks before it closes a page that is writing an
   answer, holds a waiting message or has something unsaved. An answer needs its page: closing it stops the answer.
-- **Each chat keeps its unsent message**, with its attachments: open another chat, come back, and it is there. The list marks
+- **Each chat keeps its unsent message**, with its attachments: open another chat, come back, and it is there, and so is a
+  question you were rewriting with Edit. A file that is still being read goes to the chat it was chosen for. The list marks
   such a chat with "Draft". Like the waiting message it stays in the page only, so the browser asks before it closes a page
   that holds one. In an incognito chat it is dropped with the chat.
 - **Each chat keeps its settings**: effort, temperature, top-p, min-p, top-k, a locked seed, the length limit and the thinking
@@ -575,7 +577,8 @@ The picture shows version 1.3.0 with default settings (21.2 GiB of RAM for the e
   the agent mode and settings are not in it. In restored chats, tools ask before every call, because the page cannot know who made the
   file. Retention rules count from the dates the chats had. "Forget this" does not reach backup files you saved.
 - **Search all** looks through every conversation, its reasoning and the text files. A chat can be exported as
-  Markdown, HTML or JSON, printed, and imported from JSON.
+  Markdown, HTML or JSON, printed, and imported from JSON, with the calls and results of its tools. Attachments
+  come back only when their files are still on this server.
 
 **Writing and reading**
 
@@ -588,14 +591,14 @@ The picture shows version 1.3.0 with default settings (21.2 GiB of RAM for the e
 - Settings hold the sampler values, presets, a thinking budget, a locked seed, the text size, the line width, a
   high-contrast theme and screen-reader announcements.
 - **Compare** shows two answers side by side, with two seeds or two settings, and says whether their tokens are the
-  same.
+  same. Tools that the model calls in a comparison are not run.
 - The **Exact** badge of an answer opens its recipe: seed, options, hashes, build. "Regenerate identically" repeats
   the answer and compares the hashes; when they differ, it says why, as far as the two recipes tell. "Copy as nc.exe
   command" gives the `nc run` line for a chat of one question; add your model options to it.
 - **Uncertainty** (off by default) colours every token by its probability and lists the alternatives. Picking one
   starts a new version from there. Answers are slower while it is on.
 - **Check** asks the model to review its own answer. **Compact** makes a new conversation without old reasoning, or
-  with a summary of the older turns.
+  with a summary of the older turns. `Esc` stops the summary; what was written so far can be used.
 - Code is highlighted, and [formulas are drawn](#formulas). Diagrams are shown as code. Images in an answer become
   links: the page loads no remote content.
 
@@ -781,7 +784,8 @@ The model works on a private copy of the folder and you decide at the end what g
    covers the copy, nothing else.
 3. **The work.** It edits, runs the test command and small programs, and repairs what fails. You see the step in progress, what
    it read, changed and ran, and the steps and time left. You can write to it (it reads your message after the step in
-   progress), pause it or stop it. It stops by itself at its limits (60 steps, 60 minutes) and when it repeats itself. It goes
+   progress), pause it or stop it. A plan that you stop before you allow it gives no permission: the model can still only
+   read, and the plan can be read and allowed later. It stops by itself at its limits (60 steps, 60 minutes) and when it repeats itself. It goes
    on when the page is closed and after a restart of the server; a mark above the chat leads back to it.
 4. **The review.** The report of the model stands beside what was measured: whether the tests passed, and with which state of
    the files. You see each change in parts and accept or refuse a file or some of its parts. Only then is your folder written.
@@ -789,7 +793,7 @@ The model works on a private copy of the folder and you decide at the end what g
 
 **A passed test does not prove that a change is right.** It only shows that these tests found nothing; a weak test, or a test
 that the model changed, passes too. Read the changes. Deletions, scripts, settings, changed tests, texts with invisible
-characters and changes that are not shown in full are marked, and "Accept the others" leaves them out.
+characters or bytes that are not UTF-8, and changes that are not shown in full are marked, and "Accept the others" leaves them out.
 
 Good to know:
 
@@ -902,7 +906,8 @@ Windows may ask whether the program may be reached from your network; ChonkStrea
 computer open `http://<address of this PC>:8080/` and type the key. The page keeps it in that browser. The browser of this PC asks
 for the key once too.
 
-- **Other computers get the model and nothing else.** Chats made there stay in that browser. To give more, add options such as
+- **Other computers get the model and nothing else.** Chats made there stay in that browser, with their text files but
+  without their pictures: after a reload the page says which ones the model no longer gets. To give more, add options such as
   `--remote-chats` or `--remote-snapshots`. Think twice before `--remote-tools`: whoever has the key can then answer the
   questions of the tools, and so allow a program to run on your PC.
 - [Agent mode](#agent-mode) and stopping the server are never open to them.
@@ -980,7 +985,8 @@ costs: [API.md](API.md#internals).
 ## Game mode
 
 The server can hand most of its VRAM to a game and take it back later. The model stays loaded and still answers, more
-slowly, with the same tokens.
+slowly, with the same tokens. A conversation needs VRAM as it grows (about 20 MB per 4,000 tokens). When the game has taken
+the whole card, a long answer ends early with a message, and Continue goes on once there is room.
 
 | Mode | What stays on the GPU |
 |---|---|

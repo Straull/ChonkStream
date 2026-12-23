@@ -31,6 +31,7 @@ param(
     [string]$Root = ''
 )
 $ErrorActionPreference = 'Continue'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 if (-not $Root) { $Root = Split-Path $PSScriptRoot }
 $Root = [IO.Path]::GetFullPath($Root)
 
@@ -244,7 +245,7 @@ if ($r.Verdict -ne 'cannot work' -and $ramFree -ge 0) { $r2 = Get-Fit $vramClass
 Write-Host ("  Verdict: {0}" -f $r.Verdict) -ForegroundColor $(if ($r.Verdict -eq 'cannot work') { 'Red' } elseif ($r.Measured) { 'Green' } else { 'Yellow' })
 foreach ($l in $r.Lines) { Write-Host "  - $l" }
 if ($r.Verdict -eq 'cannot work') { exit 1 }
-if ($r2 -and $r2.RamGb -and $r2.RamGb -lt $r.RamGb) {
+if ($r2 -and $r2.RamGb -and [double]$r2.RamGb -lt [double]$r.RamGb) {
     Write-Host ("  - Now, with {0:N1} GiB available, the same rule gives --ram-gb {1}: close programs for the figure above, or let the engine choose (default)." -f $ramFree, $r2.RamGb) -ForegroundColor Yellow
 }
 if ($cpu -and $cpu.NumberOfCores -lt 4) { Write-Host "  - $($cpu.NumberOfCores) cores: the compact records of the second expert file need at least 3 CPU expert threads; thread placement was measured on 8 cores only." -ForegroundColor Yellow }

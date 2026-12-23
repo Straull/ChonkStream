@@ -127,10 +127,47 @@ const GUID* sniff_container(const u8* d, size_t n, const char** name) {
     if (n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) { *name = "WebP"; return &kFmtWebp; }
     return nullptr;
 }
-// A PNG must end with its IEND chunk (a truncated upload is refused instead of being decoded with a grey tail).
+// A PNG must hold its IEND chunk (a truncated upload is refused instead of being decoded with a grey tail). What some programs
+// leave behind it is no part of the picture.
 bool png_complete(const u8* d, size_t n) {
-    static const u8 iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
-    return n >= 8 + 12 && memcmp(d + n - 12, iend, 12) == 0;
+    for (size_t p = 8; p + 12 <= n;) {                       // length, type, data, checksum
+        const size_t len = (size_t)d[p] << 24 | (size_t)d[p + 1] << 16 | (size_t)d[p + 2] << 8 | d[p + 3];
+        if (memcmp(d + p + 4, "IEND", 4) == 0) return len == 0;
+        if (len > n - p - 12) return false;
+        p += 12 + len;
+    }
+    return false;
+}
+// How a camera was held: the EXIF orientation of a JPEG or WebP picture (1 = upright, or nothing is said). Browsers show the
+// picture turned that way, WIC does not turn it.
+int orientation_of(IWICBitmapFrameDecode* frame) {
+    ComPtr<IWICMetadataQueryReader> q;
+    if (FAILED(frame->GetMetadataQueryReader(q.put())) || !q) return 1;
+    int o = 1;
+    for (const wchar_t* name : {L"/app1/ifd/{ushort=274}", L"/ifd/{ushort=274}"}) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        const bool found = SUCCEEDED(q->GetMetadataByName(name, &v)) && v.vt == VT_UI2;
+        if (found) o = v.uiVal;
+        PropVariantClear(&v);
+        if (found) break;
+    }
+    return o >= 1 && o <= 8 ? o : 1;
+}
+// Turns the picture so that it is seen upright.
+void turn_upright(RgbImage& m, int o) {
+    if (o < 2) return;
+    const int w = m.width, h = m.height, W = o >= 5 ? h : w, H = o >= 5 ? w : h;
+    std::vector<u8> t(m.rgb.size());
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const int a = o >= 5 ? y : x, b = o >= 5 ? x : y;
+            const int sx = o == 2 || o == 3 || o == 7 || o == 8 ? w - 1 - a : a, sy = o == 3 || o == 4 || o == 6 || o == 7 ? h - 1 - b : b;
+            memcpy(&t[((size_t)y * W + x) * 3], &m.rgb[((size_t)sy * w + sx) * 3], 3);
+        }
+    m.rgb.swap(t);
+    m.width = W;
+    m.height = H;
 }
 } // namespace
 
@@ -141,7 +178,7 @@ bool image_container_ok(const u8* data, size_t len, std::string* err) {
         return false;
     }
     if (name && strcmp(name, "PNG") == 0 && !png_complete(data, len)) {
-        if (err) *err = "truncated PNG image (no IEND chunk at the end)";
+        if (err) *err = "truncated PNG image (no IEND chunk)";
         return false;
     }
     return true;
@@ -221,6 +258,7 @@ bool decode_image_bytes(const u8* data, size_t len, RgbImage& out, std::string* 
             out.rgb[(size_t)(i * 3 + 2)] = (u8)((b * a + 255 * inv + 127) / 255);
         }
     }
+    if (container == &kFmtJpeg || container == &kFmtWebp) turn_upright(out, orientation_of(frame.p));
     return true;
 }
 #else

@@ -239,6 +239,21 @@ try:
     ok("the list of jobs leaves the tasks out", js("(async () => { openRuns('jobs'); for (let i = 0; i < 50 && !$('rn-body').textContent; i++) await new Promise(r => setTimeout(r, 50)); const s = $('rn-body').textContent; closeModal('runs-modal'); return s; })()"),
        "No job yet. A job is a task that runs without this page.")
 
+    # ---- a plan that is stopped before it is approved gives no permission
+    start("!stopped plan")
+    stage("approve")
+    click("Stop")
+    stage("stopped")
+    ok("no permission is claimed", ("same permission" in text("#ag-task"), "changes nothing before you allow it" in text("#ag-task")), (False, True))
+    click("Read the plan", "document.getElementById('ag-task')")
+    ok("the plan can still be approved", stage("approve") and js("$('ag-plan').value"), mock_agent.PLAN)
+    click("Stop")
+    stage("stopped")
+    js("document.querySelectorAll('#ag-task details').forEach(d => { d.open = true; })")
+    fill("ag-msg", "Not like this.")
+    js("$('ag-msg').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))")
+    ok("other words: another plan that waits", stage("approve", "state.ag.t.plans === 2") and js("state.ag.t.grant"), None)
+
     # ---- text that attacks the page
     start("hostile " + mock_agent.EVIL, "D:/hostile")
     inert = "[...document.querySelectorAll('#ag-modal *')].filter(e => /^(IMG|SCRIPT|IFRAME|A|SVG|OBJECT)$/i.test(e.tagName) || e.className === 'x' || [...e.attributes].some(a => /^on|^href$|^src$/.test(a.name))).length"

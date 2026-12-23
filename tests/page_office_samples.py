@@ -80,7 +80,8 @@ def build():
         ("word/comments.xml", H + "<w:comments %s><w:comment w:id='0'>%s</w:comment><w:comment w:id='1'>%s</w:comment></w:comments>" % (W, p("why?"), p("because")))],
         [("s", "styles", "styles.xml", 0), ("h", "header", "header1.xml", 0), ("co", "comments", "comments.xml", 0), ("h1", "hyperlink", "http://127.0.0.1:9/link", 1), ("ext1", "image", "http://127.0.0.1:9/tracker.png", 1)], "docm")))
     # ---- workbooks
-    fm = ['', 'yyyy\\-mm\\-dd', 'dd/mm/yyyy hh:mm', '[h]:mm', '0.0%', '#,##0.00\\ "\u20ac"', '[$$-409]#,##0.00', '00000', '0" kg"', '#,##0,"k"', '"Yes";;"No"', ';;;', '[Red]#,##0;(#,##0)', 'hh:mm', '_-* #,##0 "€"_-;-* #,##0 "€"_-;_-* "-"?? "€"_-', '0;-0;"-"']
+    fm = ['', 'yyyy\\-mm\\-dd', 'dd/mm/yyyy hh:mm', '[h]:mm', '0.0%', '#,##0.00\\ "\u20ac"', '[$$-409]#,##0.00', '00000', '0" kg"', '#,##0,"k"', '"Yes";;"No"', ';;;', '[Red]#,##0;(#,##0)', 'hh:mm', '_-* #,##0 "€"_-;-* #,##0 "€"_-;_-* "-"?? "€"_-', '0;-0;"-"',
+          'yyyy\\-mm\\-dd', '0"h"00', '000\\-00\\-0000', '0#" "##" "##" "##" "##', '(###) ###\\-####', '0.0" m "0', '#,##0" pcs"', '# ##0" \u20ac"', '000 000']
     styles = H + "<styleSheet %s><numFmts>%s</numFmts><cellStyleXfs><xf numFmtId='14'/></cellStyleXfs><cellXfs>%s</cellXfs></styleSheet>" % (S, "".join('<numFmt numFmtId="%d" formatCode="%s"/>' % (163 + i, x.replace("&", "&amp;").replace('"', "&quot;")) for i, x in enumerate(fm) if i),
         '<xf numFmtId="0"/>' + "".join('<xf numFmtId="%d"/>' % (163 + i) for i in range(1, len(fm))) + '<xf numFmtId="14"/>')
     def book(sheets, extra=(), wbpr="", shared=None, more="", kind="xlsx"):
@@ -97,6 +98,9 @@ def build():
         '<row r="7"><c r="A7"><f t="shared" ref="A7:A8" si="0">B7*2</f></c></row><row r="8"><c r="A8"><f t="shared" si="0"/></c><c><v>8</v></c><c r="XFD8" s="16"><v>1</v></c></row>'
     save("values.xlsx", pack(book([("Prices", "", "<sheetData>%s</sheetData><mergeCells count='1'><mergeCell ref='B1:C1'/></mergeCells>" % data)], shared=ss, more='<calcPr fullCalcOnLoad="1"/>',
         extra=[("xl/drawings/drawing1.xml", H + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:pic/><xdr:pic/><xdr:sp/></xdr:wsDr>'), ("xl/charts/chart1.xml", "<x/>"), ("xl/comments1.xml", H + "<comments %s><commentList><comment ref='A1'/></commentList></comments>" % S), ("xl/externalLinks/externalLink1.xml", "<x/>")])))
+    save("shapes.xlsx", pack([(n, x.replace("</cellXfs>", '</cellXfs><dxfs><dxf><numFmt numFmtId="170" formatCode="&quot;never&quot;"/></dxf></dxfs>') if n == "xl/styles.xml" else x) for n, x in book([("S", "", "<sheetData>%s</sheetData>" % (
+        row(1, c("A1", 1430, 17), c("B1", 123456789, 18), c("C1", 612345678, 19), c("D1", 5551234567, 20), c("E1", "1.5", 21), c("F1", 1234567, 22), c("G1", 1234567, 23), c("H1", 1234, 24)) +
+        row(2, c("A2", 5, 17), c("B2", 7, 18), c("C2", 0, 17), c("D2", "14.5", 17), c("E2", -1430, 17), c("F2", 1234, 7))))])]))
     save("mac1904.xlsx", pack(book([("D", "", "<sheetData>%s</sheetData>" % row(1, c("A1", 0, 1), c("B1", "43904.25", 2), c("C1", 0, 14), c("D1", -5, 14), c("E1", 0, 15)))], wbpr='<workbookPr date1904="1"/>')))
     hid = "<cols><col min='2' max='2' hidden='1'/><col min='6' max='16384' width='0'/></cols><sheetData>" + row(1, c("A1", 1), c("B1", 2), c("C1", 3)) + row(2, c("A2", 4), a='hidden="1"') + row(3, c("A3", 5), a='hidden="1"') + row(4, a='hidden="1"') + row(5, c("A5", 6)) + "</sheetData>"
     one = lambda v: "<sheetData>%s</sheetData>" % row(1, c("A1", v))
@@ -137,6 +141,9 @@ def build():
         return b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 504 + b"\0" * 512 + ent.ljust(1024, b"\0")
     save("locked.docx", ole("EncryptionInfo", "EncryptedPackage")); save("old.doc", ole("1Table", "WordDocument")); save("old.xls", ole("Workbook")); save("mail.msg", ole("__properties_version1.0"))
     save("binary.xlsb", pack([("[Content_Types].xml", types(CT["xlsb"], "xl/workbook.bin"))])); save("slides.pptx", pack([("[Content_Types].xml", types(CT["pptx"], "ppt/presentation.xml"))]))
+    long = '<package><metadata><dc:title>L&rsquo;&eacute;t&eacute;</dc:title></metadata><manifest><item id="a" href="c%200.xhtml"/><item id="b" href="../Text/./c1.xhtml#top"/><item id="c" href="gone.xhtml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="d"/></spine></package>'
+    save("parts.epub", pack([("META-INF/container.xml", '<container><rootfiles><rootfile full-path="OEBPS/c.opf"/></rootfiles></container>'), ("OEBPS/c.opf", long),
+        ("OEBPS/c 0.xhtml", "<p>&Agrave; No&euml;l, &ccedil;a va&nbsp;: &OElig;uvre &copy; 1900 &frac12; &yuml; &constructor; &#233;&#xE8;</p>"), ("Text/c1.xhtml", "<h1>Two</h1>")]))
     epub = lambda body: pack([("mimetype", "application/epub+zip"), ("META-INF/container.xml", '<container><rootfiles><rootfile full-path="b/c.opf"/></rootfiles></container>'),
         ("b/c.opf", '<package><dc:title>A small book</dc:title><manifest><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>'), ("b/a.xhtml", body)])
     save("small.epub", epub("<html><body><h1>One</h1><p>Caf\u00e9.</p></body></html>")); save("bomb.epub", epub("<p>" + " " * (300 << 20)))

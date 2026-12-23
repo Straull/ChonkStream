@@ -23,7 +23,7 @@ static std::string g_mode = "normal";
 static std::atomic<bool> g_attached{false}, g_auto{false};
 static std::atomic<int> g_state{0};            // 0 steady, 1 shrinking, 2 growing
 static std::atomic<unsigned long long> g_slab_bytes{0}, g_target_bytes{0};
-static std::atomic<bool> g_auto_pending{false}, g_auto_owned{false};
+static AutoOwner g_owner;
 static Engine* g_eng = nullptr;                // engine thread only
 
 static long long now_ms() {
@@ -76,7 +76,7 @@ std::string set_vram_mode(Engine& eng, Tiers* tiers, const std::string& mode, do
         std::lock_guard<std::mutex> g(g_mu);
         g_mode = mode;
     }
-    g_auto_owned.store(g_auto_pending.exchange(false) && mode == "reduced");
+    g_owner.ran(mode == "reduced");
     g_target_bytes.store((unsigned long long)(limit < 0 ? full : limit) * stride);
     g_slab_bytes.store(gpu::slab_bytes(slab));
     g_state.store(0);
@@ -120,7 +120,7 @@ static void auto_loop(bool auto_mode, double gb, size_t floor) {
         if (low < 0) low++;
         else if (floor > 0 && g_slab_bytes.load() > 0 && gpu::vram_phys_poll(&fr) && fr < floor) low++;
         else low = 0;
-        if (low >= 2 && !g_auto_pending.load() && hooks::request_vram()) {
+        if (low >= 2 && !g_owner.waits.load() && hooks::request_vram()) {      // (it would replace the waiting request)
             hooks::request_vram()("floor", 0.0);
             low = -5;
             continue;
@@ -134,7 +134,7 @@ static void auto_loop(bool auto_mode, double gb, size_t floor) {
             std::lock_guard<std::mutex> g(g_mu);
             normal = g_mode == "normal";
         }
-        const std::string want = auto_decide(st, full, now_ms(), normal, g_auto_owned.load());
+        const std::string want = auto_decide(st, full, now_ms(), normal, g_owner.mine());
         if (want.empty()) continue;
         auto& rq = hooks::request_vram();
         if (!rq) {
@@ -143,7 +143,7 @@ static void auto_loop(bool auto_mode, double gb, size_t floor) {
             st = AutoState();
             continue;
         }
-        if (want == "reduced") g_auto_pending.store(true);
+        g_owner.asked(want == "reduced");
         fprintf(stderr, "game mode: auto: %s\n", want == "reduced" ? "a full-screen application runs: asking for the reduced mode"
                                                                      : "no full-screen application for 30 s: asking for the normal mode");
         rq(want, want == "reduced" ? gb : 0.0);

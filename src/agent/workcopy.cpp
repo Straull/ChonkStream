@@ -479,7 +479,7 @@ Value Work::change_value(const Change& c, bool with_hunks) {
         o.set("why", S(c.base.empty() ? "a file of this name exists in the folder now" : h.empty() ? "the file is no longer in the folder" : "the file in the folder was changed since the copy was made"));
     }
     size_t added = 0, removed = 0, lines = 0;
-    bool cut = false, long_line = false, hidden_break = false, whole = bin || large || c.base.empty() || c.now.empty();
+    bool cut = false, long_line = false, hidden_break = false, inexact = false, line_ends = false, whole = bin || large || c.base.empty() || c.now.empty();
     auto line = [](const char* mark, const std::string& t) { Value p = Value::array(); p.push(S(mark)); p.push(S(t)); return p; };
     if (have && !bin && !large) {
         const Diff d = diff_lines(a, b);
@@ -489,18 +489,24 @@ Value Work::change_value(const Change& c, bool with_hunks) {
         for (size_t k = 0; k < d.hunks.size() && !cut; k++) {
             const Hunk& u = d.hunks[k];
             Value x = Value::object(), ls = Value::array();
+            size_t gone[2] = {0, 0}, come[2] = {0, 0};             // lines that end with LF, with CR LF
             for (const DiffLine& l : u.lines) {
                 if (++lines > 2000) { cut = true; break; }
                 std::string_view t = l.text;
                 const bool nl = !t.empty() && t.back() == '\n';
                 if (nl) t.remove_suffix(1);
-                if (!t.empty() && t.back() == '\r') t.remove_suffix(1);
+                const bool cr = !t.empty() && t.back() == '\r';
+                if (cr) t.remove_suffix(1);
+                if (nl && l.mark != ' ') (l.mark == '-' ? gone : come)[cr]++;
                 const std::string_view shown = t.substr(0, tj::utf8_prefix(t, 2000));
                 if (l.mark != ' ') { long_line |= shown.size() < t.size(); hidden_break |= t.find('\r') != std::string_view::npos; }
                 const char mark[2] = {l.mark, 0};
-                ls.push(line(mark, tj::utf8_sanitize(shown) + (shown.size() < t.size() ? " [...]" : "")));
+                const std::string text = tj::utf8_sanitize(shown);
+                inexact |= l.mark != ' ' && text != shown;
+                ls.push(line(mark, text + (shown.size() < t.size() ? " [...]" : "")));
                 if (!nl) ls.push(line("\\", "no line end at the end of the file"));
             }
+            line_ends |= (gone[0] && !gone[1] && come[1]) || (gone[1] && !gone[0] && come[0]);
             x.set("n", I(k + 1));
             x.set("old_start", I(u.old_start + (u.old_lines ? 1 : 0)));
             x.set("old_lines", I(u.old_lines));
@@ -511,6 +517,8 @@ Value Work::change_value(const Change& c, bool with_hunks) {
         }
     }
     if (long_line) w.push(S("A line is longer than 2,000 characters: its end is not shown. Accepting takes all of it."));
+    if (inexact) w.push(S("A line holds bytes that are not UTF-8 text: they cannot be shown exactly, and two lines that look the same can differ."));
+    if (line_ends) w.push(S("The ends of some lines change (LF or CR LF): this cannot be seen in the lines."));
     if (hidden_break) w.push(S("A line holds a line break that most programs do not show: what follows it is a line of its own."));
     o.set("binary", Value::boolean(bin));
     o.set("bytes_before", I(a.size()));

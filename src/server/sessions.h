@@ -66,7 +66,7 @@ u64 disk_free_bytes(const std::string& dir);
 
 class SnapshotStore {
   public:
-    void open(const std::string& dir, u64 quota) { dir_ = dir; quota_ = quota; }    // creates nothing
+    void open(const std::string& dir, u64 quota);              // creates nothing; deletes what an interrupted save has left
     bool enabled() const { return quota_ > 0 && !dir_.empty(); }
     u64 quota() const { return quota_; }
     const std::string& dir() const { return dir_; }

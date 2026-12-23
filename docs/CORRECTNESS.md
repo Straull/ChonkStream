@@ -33,6 +33,10 @@ vendor's implementation.
   zero and stores the scale bytes as palettes; it is verified record by record against the first file, by bytes where
   no unit is dropped and by the outputs of the canonical arithmetic otherwise
   ([why that is exact](HOW-IT-WORKS.md#compact-expert-records)).
+- **What 1.3.1 changes.** Nothing in the tokens of a text request: only corrections, none in the arithmetic, the sampler or the
+  GPU kernels. Prompts change where their content was read wrongly before: pictures that the camera marked as turned, and some
+  attached files. Checked on the real model against the hashes of the four 500-token reference conversations below (speculative
+  head off; one of them also with it on) and of an answer after 4K tokens.
 - **What 1.3.0 changes.** Nothing in the tokens of a text request with the default options, and nothing with
   `--mtp-spec on` either. The graphs, the experts beside the mixer, the columns of the second matrix, the table of the
   first block and the mixers at 11.4 bits run the same operations in the same order on the same values; the VRAM floor
@@ -183,6 +187,11 @@ table.
 | Need the real model and the expert files | `t_expfile [FILE]`, `t_xfadv <scratch folder> [--xf FILE]`, `t_compact` (also real records of the first file), `t_cxadv` (compact records as the RAM arena uses them, each record between inaccessible pages; CPU only), `t_cxtier <scratch folder>` (the tier manager with a compact arena: every read path and the fallbacks after injected failures), `t_tsnap` and `t_abadv` (the tier state snapshot behind `nc abbench`, for the compact arena, the full arena and the checkpoint); `t_s2read <model folder> <FILE>` is a read-speed measurement, not a pass/fail test |
 | Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_ingadv` (the heat weighting after the pass against a closed form, and the graded reader), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
 | Draft head and GPU chain (1.2.0) | `t_head2` part S5 (the bound for four states on every row, candidates against the one-state pass, checkpoint copy); `nc run --draft-fault MODE[:N]` disturbs every N-th proposal on the real model and the ids must not change; `t_chain <model folder>` (all read-ahead variants bit for bit on real weights); `t_gemm --mv-wide` (the dense products of the ingestion pass) |
+
+**On the sources of 1.3.1** these passed once: the tests that CI runs, `t_egress`, `t_caps_tools`, `t_caps_retrieval`,
+`t_context`, `t_runs`, `t_agent`, `t_sec`, `t_engine`, `t_prefill`, the seven page tests, `test_install.py` and the new
+`python tests\test_scripts.py` (uninstall, update, storage and start on invented folders). The other tests of the table were not
+run again on the joined sources.
 
 **On the final sources of 1.3.0** these passed once: `t_agent`, `t_server`, `t_remote`, `t_workspace`, `t_runs`, `t_sec`,
 `t_caps_tools`, `t_tier --no-perf`, the seven page tests, the tests of the Python package and the relay test. On the joined

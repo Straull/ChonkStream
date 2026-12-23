@@ -10,7 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "../load/json.h"            // read_file, file_exists, widen_path
+#include "../load/json.h"            // file_exists, widen_path
 #include "../server/sessions.h"      // messages_json, write_file_atomic, make_dirs, fnv64
 #include "../tools/settings.h"       // random_id, hex64
 
@@ -50,8 +50,13 @@ bool Recorder::valid_id(const std::string& id) {
 
 // ------------------------------------------------------------------------------------------------ files
 bool Recorder::append(Info& r, const std::string& lines) {
-    HANDLE h = CreateFileW(widen_path(path(r.id)).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    HANDLE h;
+    for (int k = 0;; k++) {                                  // another program (a backup, a scan) may hold the file for a moment
+        h = CreateFileW(widen_path(path(r.id)).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        if (k >= 10 || GetLastError() != ERROR_SHARING_VIOLATION) return false;
+        Sleep(20);
+    }
     bool ok = true;
     for (size_t at = 0; at < lines.size() && ok;) {
         DWORD n = 0;
@@ -79,11 +84,17 @@ void Recorder::save_index() {
     write_file_atomic(dir_ + "\\index.json", o + "]}\n");
 }
 
+// Shares everything: a step can be appended while the file is read, and a run that is read can be read while it is written.
 static bool read_text(const std::string& p, std::string& out) {
-    std::vector<char> b;
-    if (!file_exists(p) || !read_file(p, b)) return false;
-    out.assign(b.data(), b.size());
-    return true;
+    HANDLE h = CreateFileW(widen_path(p).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    out.clear();
+    std::vector<char> b((size_t)1 << 20);
+    DWORD n = 0;
+    bool ok;
+    while ((ok = ReadFile(h, b.data(), (DWORD)b.size(), &n, nullptr) != 0) && n) out.append(b.data(), n);
+    CloseHandle(h);
+    return ok;
 }
 
 void Recorder::open(const std::string& data_dir, bool on, double quota_gb) {

@@ -101,6 +101,41 @@ static f32 unit(u64 r) { return (f32)((r >> 11) & 0xFFFFFF) / 8388608.0f - 1.0f;
 // ====================================================================================================== part 1: JSON
 static Json J(const std::string& s) { return Json::parse(s.data(), s.size()); }
 
+// Relative paths and names with accents. A side thread that compiles GPU kernels moves the current directory of the process: a
+// relative path must still mean the folder the process was started in.
+static void test_start_dir(const std::string& tmp_dir) {
+    wchar_t old[2048];
+    const DWORD n = GetCurrentDirectoryW(2048, old);
+    EXPECT(n > 0 && n < 2048);
+    const std::string a = tmp_dir + "/tl_start \xC3\xA9", b = tmp_dir + "/tl_elsewhere", f = "r\xC3\xA9sum\xC3\xA9.txt";
+    make_dir(a);
+    make_dir(b);
+    write_file(a + "/" + f, "abc", 3);
+    EXPECT(SetCurrentDirectoryW(widen_path(a).c_str()));
+    pin_start_dir();
+    EXPECT(SetCurrentDirectoryW(widen_path(b).c_str()));           // what the compilation does
+    std::vector<char> t;
+    EXPECT(file_exists(f) && read_file(f, t) && t.size() == 3 && read_file("./" + f, t) && read_file("..\\tl_elsewhere\\../tl_start \xC3\xA9/" + f, t));
+    write_file("new.txt", "x", 1);
+    EXPECT(file_exists(a + "/new.txt") && !file_exists(b + "/new.txt"));
+    const std::string full = full_path(f);
+    EXPECT(full.size() > f.size() + 3 && full[1] == ':' && file_exists(full) && full_path(full) == full && full_path("").empty());
+    EXPECT(widen_path("NUL") == L"NUL" && widen_path("C:\\x") == L"C:\\x" && widen_path("\\x").substr(1) == L":\\x" && widen_path("//s/x") == L"\\\\s\\x");
+    if (FILE* g = _wfopen(widen_path(f).c_str(), L"rb")) fclose(g); else EXPECT(!"_wfopen");
+    SetEnvironmentVariableW(L"NC_TL_PATH", widen_path(a).c_str());  // getenv() gives it in the code page of the system
+    EXPECT(file_exists(env_utf8("NC_TL_PATH") + "/" + f) && env_utf8("NC_TL_NOT_SET").empty());
+    SetEnvironmentVariableW(L"NC_TL_PATH", std::wstring(600, L'\u00E9').c_str());
+    EXPECT(env_utf8("NC_TL_PATH").size() == 1200);
+    SetEnvironmentVariableW(L"NC_TL_PATH", nullptr);
+    pin_start_dir(false);
+    EXPECT(!file_exists(f));                                         // the live directory again
+    SetCurrentDirectoryW(old);
+    remove_file(a + "/new.txt");
+    remove_file(a + "/" + f);
+    RemoveDirectoryW(widen_path(a).c_str());
+    RemoveDirectoryW(widen_path(b).c_str());
+}
+
 static void test_json(const std::string& tmp_dir) {
     section("part 1: JSON");
     // scalars
@@ -3328,6 +3363,7 @@ int main(int argc, char** argv) {
     }
 
     test_json(root);
+    test_start_dir(root);
     test_fp8();
     test_tiny(root);
     test_fatal(exe, root);

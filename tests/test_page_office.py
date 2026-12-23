@@ -139,6 +139,8 @@ Merged cells: B1:C1
     ok("values text", (r.get("text") or "").split("]\n\n", 1)[-1], V); ok("values head", "may be out of date" in (r.get("text") or ""))
     ok("values left", left(r), {"pictures": 2, "charts": 1, "drawings": 1, "comments": 1, "linked": 1, "phonetic": 1})
     ok("values notes", {x["k"]: x.get("n") for x in r["notes"]}, {"n_formulas": 3, "n_novalue": 3, "n_masked": 2, "n_stale": None})
+    ok("a text between the digits of a number, and a format of a conditional style", (read("shapes.xlsx").get("text") or "").split("\n\n")[-1],
+       "1 | A: 14h30 | B: 123-45-6789 | C: 06 12 34 56 78 | D: (555) 123-4567 | E: 1.5 | F: 1234567 pcs | G: 1234567 \u20ac | H: 001234\n2 | A: 0h05 | B: 000-00-0007 | C: 0h00 | D: 14.5 | E: -14h30 | F: 01234\n")
     ok("1904 dates", (read("mac1904.xlsx").get("text") or "").split("\n\n")[-1], "1 | A: 1904-01-01 | B: 2024-03-15 06:00 | C: 0 € | D: -5 € | E: 0\n")
     r = read("hidden.xlsx")
     ok("hidden left out", (r.get("text") or "").split("]\n\n", 1)[-1], '## Sheet "Shown"\n\n1 | A: 1 | C: 3\n5 | A: 6\nHidden in Excel, left out here: rows 2-3; columns B.\n\n## Sheet "Empty"\n\n(no filled cell)\n')
@@ -229,6 +231,8 @@ Merged cells: B1:C1
     ok("the keyboard is back in the project", P.js("document.activeElement.id"), "pm-add-file"); P.js("closeProjectModal()")
     # the reader of books has a limit too
     book = lambda x: P.js("epubText(%s).then(r => [r.title, r.text], e => e.message)" % (LOAD % (json.dumps(data(x)), json.dumps(x))))
+    ok("letters written as names, a chapter in another folder, chapters that are not there", P.js("epubText(%s).then(r => [r.title, r.text, r.missing])" % (LOAD % (json.dumps(data("parts.epub")), '"p.epub"'))),
+       ["L\u2019\u00e9t\u00e9", "\u00c0 No\u00ebl, \u00e7a va : \u0152uvre \u00a9 1900 \u00bd \u00ff &constructor; \u00e9\u00e8\n\n# Two", 2])
     ok("a small book", book("small.epub"), ["A small book", "# One\n\nCaf\u00e9."]); ok("a bomb in a book", book("bomb.epub"), "it unpacks to more than 64.0 MB")
     ok("without the token counter: an estimate that says so", P.js("(async () => { state.features.tokenize = false; const p = officeDialog(new File([await (%s).arrayBuffer()], 'v.xlsx'), true); while (!$('of-name').textContent.startsWith('v.xlsx') || $('of-attach').disabled || !/tokens/.test($('of-size').textContent)) await new Promise(r => setTimeout(r, 20)); const s = $('of-size').textContent; $('of-cancel').click(); await p; state.features.tokenize = true; return / · ≈ [\\d,]+ tokens$/.test(s); })()" % (LOAD % (json.dumps(data("values.xlsx")), '"v.xlsx"'))))
     ok("page errors", [x for x in P.errors() if "404" not in x], [])

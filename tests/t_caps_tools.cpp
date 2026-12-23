@@ -149,6 +149,20 @@ int main(int argc, char** argv) {
 
     printf("--- settings\n");
     {
+        tools::make_dirs(scratch + "\\bom");
+        write_file(scratch + "\\bom\\tools.json", "\xEF\xBB\xBF{\"version\":1,\"enabled\":true,\"folders\":[]}");
+        tools::set_data_dir(scratch + "\\bom");
+        auto r = route("GET", "/api/tools/settings");
+        CHECK(r.status == 200 && J(r.body).bool_or("enabled", false), "tools.json saved with a byte order mark: %d %s", r.status, r.body.c_str());
+        // held by another program at the start: not replaced by the defaults, and read when it is free again
+        tools::set_data_dir(scratch + "\\bom");
+        HANDLE held = CreateFileW(tools::widen(scratch + "\\bom\\tools.json").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE && !tools::settings_get().enabled && tools::load_error().find("cannot open") != std::string::npos, "held: %s", tools::load_error().c_str());
+        CloseHandle(held);
+        CHECK(tools::settings_get().enabled && tools::load_error().empty(), "free again: %s", tools::load_error().c_str());
+        tools::set_data_dir(scratch + "\\data");
+    }
+    {
         auto r = route("GET", "/api/tools/settings");
         CHECK(r.status == 200, "%d %s", r.status, r.body.c_str());
         tj::Value s = J(r.body);
@@ -252,6 +266,17 @@ int main(int argc, char** argv) {
         r = call("fs_write", R"({"path":"out/new.txt","content":"second\n","mode":"append"})");
         d = decide(r.str_or("approval_id", ""), "allow_once", &st);
         CHECK(read_file_s(out + "\\new.txt") == "first\nsecond\n", "%s", d.dump().c_str());
+        // characters that change the order of the text: not in a name, and named on the card
+        tj::Value odd = call("fs_write", R"({"path":"out/photo\u202egpj.bat","content":"x"})");
+        CHECK(odd.str_or("status", "") == "done" && odd.dump().find("direction of the text") != std::string::npos, "a name that reads differently: %s", odd.dump().c_str());
+        odd = call("fs_write", R"({"path":"out/a\u200fb.txt","content":"x"})");
+        CHECK(odd.str_or("status", "") == "needs_approval" && odd.get("warnings")->a.size() == 1, "a name with a mark that some languages use: %s", odd.dump().c_str());
+        odd = call("fs_write", R"({"path":"out/odd.txt","content":"a \u202e b"})");
+        CHECK(odd.str_or("status", "") == "needs_approval" && odd.get("warnings")->dump().find("read differently") != std::string::npos, "a text that reads differently: %s", odd.dump().c_str());
+        odd = call("fs_write", R"({"path":"out/odd.ps1","content":"# harmless\rexit"})");
+        CHECK(odd.str_or("status", "") == "needs_approval" && odd.get("warnings")->a.size() == 1, "a line break that is not shown: %s", odd.dump().c_str());
+        odd = call("fs_write", R"({"path":"out/\u2764\ufe0f \ud83d\udc68\u200d\ud83d\udcbb.txt","content":"\u00e9 \u2764\ufe0f\r\n"})");
+        CHECK(odd.str_or("status", "") == "needs_approval" && odd.get("warnings")->a.empty(), "an emoji is not one of them: %s", odd.dump().c_str());
         r = call("fs_write", R"({"path":"out/new.txt","content":"x"})");
         d = decide(r.str_or("approval_id", ""), "deny", &st);
         CHECK(st == 200 && d.str_or("status", "") == "denied", "%s", d.dump().c_str());

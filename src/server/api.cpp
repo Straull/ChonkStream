@@ -801,7 +801,8 @@ struct ApiServer::Impl {
     void handle_hook(const hooks::Route& rt, http::Request& rq, http::Exchange& ex, const Who& who);
     void health(http::Exchange& ex, const Who& who);
     void metrics(http::Exchange& ex);
-    void admin(http::Request& rq, http::Exchange& ex);
+    void admin(http::Request& rq, http::Exchange& ex, const Who& who);
+    bool on_this_machine(const http::Request& rq, const Who& who) const;
     void queue_vram(const std::string& mode, double gb);
     std::string drop_state(Generator::StateMatch match);
     // qm held: no room for one more client job (the jobs of request_vram() and local_chat() do not count)
@@ -950,7 +951,7 @@ void ApiServer::Impl::handle(http::Request& rq, http::Exchange& ex) {
         return send_error(ex, 503, "the model is still loading; retry in a few seconds", "", "model_loading", {{"Retry-After", "2"}});
     if (hook) return handle_hook(*hook, rq, ex, who);
     if (rule->part == guard::Part::Workspace) return handle_workspace(rq, ex);
-    if (prefix_match(path, "/api/admin")) return admin(rq, ex);
+    if (prefix_match(path, "/api/admin")) return admin(rq, ex, who);
     if (access == guard::Access::Private) return handle_sessions(rq, ex);
     if (path == "/v1/models") {
         ex.respond(200, "application/json", "{\"object\":\"list\",\"data\":[" + model_json() + "]}");
@@ -1164,13 +1165,19 @@ void ApiServer::Impl::record(const std::string& id, const char* kind, const char
     opt.request_log(o + "}");
 }
 
+// Who is on this computer was decided by remote::visitor(): with --host set to the address of a network card, a script of this
+// computer that has the token comes from that address, not from a loopback one.
+bool ApiServer::Impl::on_this_machine(const http::Request& rq, const Who& who) const {
+    return !who.remote && (opt.door.open || peer_is_local(rq.peer));
+}
+
 // ---- /api/admin/* (A16)
-void ApiServer::Impl::admin(http::Request& rq, http::Exchange& ex) {
+void ApiServer::Impl::admin(http::Request& rq, http::Exchange& ex, const Who& who) {
     Json b;
     if (!read_json_body(rq, ex, b, false)) return;
     if (!b.is_object()) return send_error(ex, 400, "the request body must be a JSON object");
     if (rq.path == "/api/admin/shutdown") {
-        if (!peer_is_local(rq.peer)) return send_error(ex, 403, "only a client on this machine can stop the server", "", "forbidden");
+        if (!on_this_machine(rq, who)) return send_error(ex, 403, "only a client on this machine can stop the server", "", "forbidden");
         if (!opt.on_shutdown) return send_error(ex, 501, "this server cannot be stopped through the API", "", "not_implemented");
         log(rq.peer + " POST /api/admin/shutdown: stopping");
         ex.close_after();
@@ -1804,7 +1811,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex, const Who& who
     BadParam bad;
     if (!parse_chat(root, job->req, job->include_usage, bad)) return refuse(400, bad.msg, bad.param, bad.code);
     parsed = true;
-    if (job->req.internals.any() && (who.remote || !peer_is_local(rq.peer)))
+    if (job->req.internals.any() && !on_this_machine(rq, who))
         return refuse(403, "'internals' is only for programs on this machine", "internals", "local_only");
     if ((!job->req.session.empty() || job->req.save_prompt_state) && (opt.door.closed(who.remote) & guard::F_Snapshots))
         return refuse(403, "closed to other computers: snapshots", job->req.session.empty() ? "save_prompt_state" : "session", "closed_to_remote");
@@ -2328,7 +2335,13 @@ void ApiServer::Impl::handle_workspace(http::Request& rq, http::Exchange& ex) {
         }
     }
     auto parse_body = [&](Json& out) -> bool {
-        std::string verr = json_validate(rq.body);
+        // a chat with the Uncertainty view on holds about 50 values for each token of its answers
+        const bool chat = prefix_match(path, "/api/conversations");
+        std::string verr = chat ? json_validate(rq.body, 64, WorkspaceStore::kBodyValues) : json_validate(rq.body);
+        if (chat && verr.compare(0, 20, "too many JSON values") == 0) {
+            send_error(ex, 413, strf("this chat is too large to be saved: it holds more than %zu values. The details of the Uncertainty view take the most room", WorkspaceStore::kBodyValues), "", "too_large");
+            return false;
+        }
         if (!verr.empty()) { send_error(ex, 400, "malformed JSON body: " + verr, "", "invalid_json"); return false; }
         out = Json::parse(rq.body.data(), rq.body.size());
         if (const std::string e = workspace_body_error(path, out); !e.empty()) { send_error(ex, 400, e); return false; }

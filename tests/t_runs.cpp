@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <functional>
 #include <string>
+#include <thread>
 
 #include "load/json.h"
 #include "runs/jobs.h"
@@ -180,6 +181,25 @@ int main(int argc, char** argv) {
         const std::string p = D + "\\runs\\" + r1.str_or("id", "") + ".jsonl";
         put(p, get(p) + "{\"t\":\"step\",\"n\":4,\"mess");
         CHECK(runs::recorder().load(r1.str_or("id", ""), run, true) && run.steps.size() == 3, "cut line");
+    }
+
+    {   // whole numbers of 64 bits stay exact: a client may send any seed
+        tj::Value v;
+        std::string e;
+        for (const char* n : {"1234567890123456789", "9223372036854775807", "-9223372036854775808", "0", "-1"})
+            CHECK(tj::parse(n, v, e) && v.is_int && v.dump() == n && std::to_string(v.i) == n, "%s became %s", n, v.dump().c_str());
+        CHECK(tj::parse("9223372036854775808", v, e) && !v.is_int && tj::parse("[1.0,1e3]", v, e) && !v.a[0].is_int, "numbers that do not fit");
+    }
+    {   // a step can be recorded while somebody reads the run, and a run can be read while it is written
+        const std::string p = D + "\\runs\\" + r2.str_or("id", "") + ".jsonl";
+        HANDLE h = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);       // as a scan does, for a moment
+        std::thread t([&] { Sleep(60); CloseHandle(h); });
+        ask({u1, a1, {"tool", "other", "", {}, {}}, {"assistant", "D", "", {}, {}}, u2}, "E", "");
+        t.join();
+        CHECK(runs::recorder().load(r2.str_or("id", ""), run, false) && run.steps.size() == 2, "the step is there: %zu", run.steps.size());
+        h = CreateFileA(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE && runs::recorder().load(r2.str_or("id", ""), run, false) && run.steps.size() == 2, "read while it is written");
+        CloseHandle(h);
     }
 
     printf("[3] a job reads what was allowed, asks for the rest, survives a restart\n");

@@ -26,8 +26,8 @@ namespace {
 const char kFormat[] = "chonkstream-backup";
 const int kVersion = 1;
 const size_t kPart = (size_t)16 << 20;
-const int kDepth = 70;                      // a stored object has at most 64 levels and 200,000 values, plus the line around it
-const size_t kValues = 201000;
+const int kDepth = 70;                      // a stored object has at most 64 levels and kStoredValues values, plus the line around it
+const size_t kValues = WorkspaceStore::kStoredValues + 1000;
 
 struct Sha256 {
     BCRYPT_ALG_HANDLE a = nullptr;
@@ -251,9 +251,13 @@ bool WorkspaceBackup::write(const std::function<bool(std::string_view)>& sink) {
             std::string raw, why;
             {
                 std::lock_guard<std::mutex> g(st_.mu_);
-                if (!st_.read_all(st_.root_ + "/" + kinds[k].sub + "/" + id + ".json", raw)) continue;       // deleted meanwhile
+                int waits = 10;
+                const auto got = st_.get(st_.root_ + "/" + kinds[k].sub + "/" + id + ".json", raw, waits);
+                if (got == WorkspaceStore::Got::Missing) continue;                                            // deleted meanwhile
+                if (got == WorkspaceStore::Got::Busy) why = "another program holds the file";
             }
-            if (!json_validate(raw).empty()) { leave(kinds[k].kind, id, "the file is damaged"); continue; }
+            if (!why.empty()) { leave(kinds[k].kind, id, why); continue; }
+            if (!json_validate(raw, 64, WorkspaceStore::kStoredValues).empty()) { leave(kinds[k].kind, id, "the file is damaged"); continue; }
             const Json j = Json::parse(raw.data(), raw.size());
             if (!j.is_object() || !j.find("id") || !j.find("id")->is_string() || j.find("id")->as_string() != id) why = "the file is damaged";
             else why = kinds[k].check(j);
@@ -270,8 +274,11 @@ bool WorkspaceBackup::write(const std::function<bool(std::string_view)>& sink) {
         std::string meta, bin, why;
         {
             std::lock_guard<std::mutex> g(st_.mu_);
-            if (!st_.read_all(st_.file_meta_path(id), meta)) continue;                                       // deleted before
-            if (!st_.read_all(st_.file_bin_path(id), bin)) why = "the contents are missing";
+            int waits = 10;
+            const auto got = st_.get(st_.file_meta_path(id), meta, waits);
+            if (got == WorkspaceStore::Got::Missing) continue;                                               // deleted before
+            const auto data = got == WorkspaceStore::Got::Ok ? st_.get(st_.file_bin_path(id), bin, waits) : got;
+            if (data != WorkspaceStore::Got::Ok) why = data == WorkspaceStore::Got::Busy ? "another program holds the file" : "the contents are missing";
         }
         if (why.empty() && !json_validate(meta).empty()) why = "the description is damaged";
         if (why.empty()) {

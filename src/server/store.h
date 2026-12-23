@@ -33,6 +33,9 @@ class WorkspaceStore {
     static bool valid_id(std::string_view id);
     static std::string json_text(const Json& j);                 // back to compact JSON
     static constexpr size_t kFileLimit = (size_t)32 << 20;       // one attachment
+    // JSON values of one conversation: in the body of a save, and in a stored file. The server adds the "untrusted" lists between
+    // the two, so what it wrote can always be read again (checked before every write).
+    static constexpr size_t kBodyValues = 4000000, kStoredValues = 5000000;
 
     // Projects
     StoreResult list_projects();
@@ -71,7 +74,8 @@ class WorkspaceStore {
     std::vector<ConvCopy> conversation_copies(std::string_view id, const std::set<std::string>& nodes);
     int conversations_naming(const std::string& text, std::string_view except);      // how many hold "text" as a JSON string
     std::vector<ConvCopy> old_conversations(i64 before_ms, bool keep_pinned);         // not changed since
-    std::vector<ConvFile> unused_files(i64 before_ms);                               // uploaded before, used by nothing
+    // uploaded before, used by nothing. all false: a conversation or a project could not be read, and the list is empty
+    std::vector<ConvFile> unused_files(i64 before_ms, bool& all);
     bool file_exists(std::string_view id);
 
   private:
@@ -87,7 +91,12 @@ class WorkspaceStore {
     std::string file_meta_path(std::string_view id) const;
     std::string file_bin_path(std::string_view id) const;
     bool atomic_write(const std::string& path, const void* data, size_t len);
-    bool read_all(const std::string& path, std::string& out);
+    // Busy: the file is there, but another program holds it. waits: pauses of 30 ms that are left for such files.
+    enum class Got { Ok, Missing, Busy };
+    Got get(const std::string& path, std::string& out, int& waits);
+    bool read_all(const std::string& path, std::string& out) { int none = 0; return get(path, out, none) == Got::Ok; }
+    // reads one object for its caller: "" or the answer that says why not
+    bool read_one(const std::string& path, std::string& out, const char* what, StoreResult& no);
     std::vector<std::string> list_json_ids(const std::string& subdir, const char* suffix = ".json");
     std::string item_path(const std::string& kind, std::string_view id) const;
     // text from outside in a conversation being saved (see mark_conversation in store.cpp); caller holds mu_
@@ -108,9 +117,11 @@ class WorkspaceStore {
     bool id_in_use(const std::string& id) const;
     // file ids that a conversation or project names (attachments of messages and nodes, file_ids)
     static void file_refs_of(const Json& j, std::vector<std::string>& out);
-    // file ids referenced by any conversation (messages, nodes, file_ids) or project; caller holds mu_
-    void collect_file_refs(std::vector<std::string>& out);
-    // deletes the given files that nothing references any more; caller holds mu_. Returns the number deleted.
+    // file ids referenced by any conversation (messages, nodes, file_ids) or project; caller holds mu_. false: one of them could
+    // not be read, so nobody knows which files it needs. except: a conversation that is left out; its own go to mine.
+    bool collect_file_refs(std::vector<std::string>& out, std::string_view except = {}, std::vector<std::string>* mine = nullptr);
+    // deletes the given files that nothing references any more; caller holds mu_. Returns the number deleted. Nothing is deleted
+    // while a conversation or a project cannot be read.
     int delete_orphan_files(const std::vector<std::string>& candidates);
 };
 

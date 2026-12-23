@@ -504,6 +504,12 @@ std::string tool_call_(const std::string& call_id0, const std::string& name, con
         if (ck.summary.empty()) ck.summary = "Run " + d.name + " (" + d.risk + ") with these arguments:\n" + cut_summary(args.dump(), 4000, ck.hidden);
     }
     if (!ck.ask) return run_and_audit(d, s, args, c, arguments, "policy");
+    {
+        std::string shown = ck.summary + "\n";
+        args_text(args, shown);
+        if (net::misleading_chars(shown))
+            ck.warnings.insert(ck.warnings.begin(), "The text of this call holds characters that cannot be seen or that change the order of the text: it may read differently from what is really done.");
+    }
     Pending p;
     p.name = d.name;
     p.risk = d.risk;

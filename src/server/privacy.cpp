@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -74,7 +75,7 @@ void note(Expired& e, const std::string& name) { if (e.names.size() < 20) e.name
 bool age_ok(long long t, long long before) { return t > 0 && t < before; }
 
 // ------------------------------------------------------------------------------------------------ one conversation
-struct Conv { Trace t; std::string session, book, index; std::vector<std::string> written; std::set<std::string> nodes; bool ok = false; };
+struct Conv { Trace t; std::string session, book, index; std::vector<std::string> written; std::set<std::string> nodes; bool ok = false, busy = false; };
 Conv read_conv(const std::string& id) {
     Conv c;
     c.t.id = id;
@@ -83,6 +84,7 @@ Conv read_conv(const std::string& id) {
     const StoreResult r = st->get_conversation(id);
     tj::Value j;
     std::string err;
+    c.busy = r.status == 503;
     if (r.status != 200 || !tj::parse(r.body, j, err) || !j.is_obj()) return c;
     c.ok = true;
     c.t.title = j.str_or("title", "");
@@ -312,13 +314,16 @@ Keeper unused_file_keeper() {
     k.kind = "unused_file";
     k.expire = [](long long before, bool dry) {
         Expired e;
-        if (WorkspaceStore* st = hooks::workspace())
-            for (const ConvFile& f : st->unused_files(before)) {
+        if (WorkspaceStore* st = hooks::workspace()) {
+            bool all = true;
+            for (const ConvFile& f : st->unused_files(before, all)) {
                 if (!dry && st->delete_file(f.id).status != 200) { e.failed++; continue; }
                 e.count++;
                 e.bytes += f.bytes;
                 note(e, f.name);
             }
+            if (!all) e.failed++;                  // a chat could not be read: nobody knows which files it needs
+        }
         return e;
     };
     return k;
@@ -496,6 +501,14 @@ std::set<std::string> keys(const tj::Value& j, const char* k) {
     if (const tj::Value* v = j.get(k); v && v->is_arr()) for (const tj::Value& x : v->a) if (x.is_str()) s.insert(x.s);
     return s;
 }
+// What deletes for good must not guess: a member of another type (null too) is a mistake, not an absent one. "" or the answer.
+std::string wrong_type(const tj::Value& j, std::initializer_list<const char*> flags, std::initializer_list<const char*> lists) {
+    for (const char* k : flags) if (const tj::Value* v = j.get(k); v && !v->is_bool()) return std::string("'") + k + "' must be true or false";
+    for (const char* k : lists)
+        if (const tj::Value* v = j.get(k); v && (!v->is_arr() || !std::all_of(v->a.begin(), v->a.end(), [](const tj::Value& x) { return x.is_str(); })))
+            return std::string("'") + k + "' must be a list of strings";
+    return "";
+}
 bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
     const std::string what = c.path.size() > 13 ? c.path.substr(13) : "";       // after "/api/privacy/"
     const bool get = c.method == "GET" || c.method == "HEAD";
@@ -527,6 +540,7 @@ bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
     }
     if (what == "retention/run") {
         if (c.method != "POST") return not_allowed("POST");
+        if (const std::string e = wrong_type(j, {"dry_run"}, {}); !e.empty()) return bad(e);
         const bool dry = j.bool_or("dry_run", false);
         Rules n = rules();
         if (dry) { if (const std::string e = rules_from(j, n); !e.empty()) return bad(e); }
@@ -537,11 +551,12 @@ bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
     }
     if (what != "forget") return false;
     if (c.method != "POST") return not_allowed("POST");
+    if (const std::string e = wrong_type(j, {"delete"}, {"skip", "also"}); !e.empty()) return bad(e);
     const std::string id = j.str_or("conversation", "");
     if (!hooks::workspace()) { r = hooks::error_reply(404, "the workspace store is off (--workspace-dir off)", "not_found"); return true; }
     if (!WorkspaceStore::valid_id(id)) return bad("'conversation' must be the id of a conversation");
     const Conv v = read_conv(id);
-    if (!v.ok) { r = hooks::error_reply(404, "conversation not found", "not_found"); return true; }
+    if (!v.ok) { r = v.busy ? hooks::error_reply(503, "another program holds the file of this conversation: try again in a moment", "file_busy") : hooks::error_reply(404, "conversation not found", "not_found"); return true; }
     const std::string head = "{\"conversation\":{\"id\":" + tj::quoted(id) + ",\"title\":" + tj::quoted(v.t.title) + "},", stays = stays_json(v);
     std::string o;
     if (!j.bool_or("delete", false)) {

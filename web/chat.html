@@ -1097,9 +1097,9 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
 #cmp-chip { background: var(--acc-soft); }
 #branch-warn { background: rgba(217, 119, 6, 0.13); }
 #run-note, #queue-note, #img-note { background: var(--acc-soft); }
-#save-note { background: rgba(217, 119, 6, 0.13); border: 1px solid var(--warn); }
-#run-note, #queue-note, #save-note, #img-note { flex-wrap: wrap; }
-#run-note span, #queue-note span, #save-note span, #img-note span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+#save-note, #gone-note { background: rgba(217, 119, 6, 0.13); border: 1px solid var(--warn); }
+#run-note, #queue-note, #save-note, #img-note, #gone-note { flex-wrap: wrap; }
+#run-note span, #queue-note span, #save-note span, #img-note span, #gone-note span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 .conv-state { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; color: var(--acc); white-space: nowrap; }
 .conv-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .conv-state.run::before { animation: pulse 1.2s infinite; }
@@ -1555,6 +1555,7 @@ body.incognito .composer { border-style: dashed; border-color: var(--fg); }
         <div class="comp-note no-i18n" id="stale-note" role="status" hidden><span id="stale-text"></span><button class="btn" id="stale-show"></button><button id="stale-x" aria-label="Dismiss">&times;</button></div>
         <div class="comp-note no-i18n" id="save-note" role="status" hidden></div>
         <div class="comp-note no-i18n" id="img-note" role="status" hidden></div>
+        <div class="comp-note no-i18n" id="gone-note" role="status" hidden></div>
         <div class="comp-note no-i18n" id="run-note" role="status" hidden></div>
         <div class="comp-note no-i18n" id="queue-note" role="status" hidden></div>
         <div class="comp-note" id="cmp-chip" hidden><span id="cmp-chip-text"></span><button id="cmp-chip-x" aria-label="Cancel the comparison">&times;</button></div>
@@ -2531,6 +2532,8 @@ const state = {
   activeConvId: "",
   activeConv: null,
   pendingAtts: [],
+  preparing: [],             // the chats an attachment is being read, shrunk or uploaded for
+  gone: [],                  // files of the open chat whose content is no longer here: the model does not get them
   ctl: null,                 // AbortController of the running answer
   gen: null,                 // live figures of the running answer
   note: null,                // {convId, text, bad}: a turn that produced no message
@@ -2556,6 +2559,7 @@ const state = {
   dragDepth: 0,
   recipeNode: null,          // the assistant node whose recipe is open
   editingNode: "",           // the user node being edited in place
+  edits: new Map(),          // id of a user node -> {text, conv}: a rewritten question that was not sent
   engineHeld: null,          // {conv, ids}: the path of the last request (what the engine holds)
   cmpArm: null,              // {a:{s,label}, b:{s,label}}: the next message is answered twice
   cmpRunning: null,          // {group, parent}: a comparison is running
@@ -2661,9 +2665,11 @@ function clipWrite(text) {
 function copyText(text, button, done) {
   clipWrite(text).then(() => {
     if (!button) return;
-    const old = button.textContent;
+    const old = button._label === undefined ? button.textContent : button._label;      // clicked again while it says "Copied"
+    clearTimeout(button._back);
+    button._label = old;
     button.textContent = t(done || "Copied");
-    setTimeout(() => { button.textContent = old; }, 1200);
+    button._back = setTimeout(() => { button.textContent = old; delete button._label; }, 1200);
   }).catch(() => { if (button) button.textContent = t("Copy failed"); });
 }
 function blobToDataUrl(blob) {
@@ -2916,7 +2922,24 @@ async function storeGetConversation(id) {
   if (state.workspaceApi) return apiReq("GET", "/api/conversations/" + encodeURIComponent(id));
   return lsRead("cs_convs", []).find(c => c.id === id) || null;
 }
+// The probabilities of the Uncertainty view are some 24 JSON values per token, and a chat was sent with two copies of them: after a few long
+// answers the server refused to save it. They are stored as one text per answer, once, in "nodes" (the server wants a list of
+// objects there: [{json}]). ensureTree() reads them back.
+function packConv(c) {
+  const pack = m => m && Array.isArray(m.logprobs) && !(m.logprobs[0] && m.logprobs[0].json) ? Object.assign({}, m, { logprobs: [{ json: JSON.stringify(m.logprobs) }] }) : m, out = Object.assign({}, c);
+  const drop = m => { if (!m || !m.logprobs) return m; const r = Object.assign({}, m); delete r.logprobs; return r; }, tree = Array.isArray(c.nodes) && c.nodes.length > 0;
+  if (tree) out.nodes = c.nodes.map(pack);
+  if (Array.isArray(c.messages)) out.messages = c.messages.map(tree ? drop : pack);
+  return out;
+}
+function unpackNodes(list) {
+  for (const n of list || []) if (n && Array.isArray(n.logprobs) && n.logprobs[0] && typeof n.logprobs[0].json === "string") {
+    try { n.logprobs = JSON.parse(n.logprobs[0].json); } catch (_) { n.logprobs = null; }
+    if (!Array.isArray(n.logprobs)) delete n.logprobs;
+  }
+}
 async function storeCreateConversation(c) {
+  c = packConv(c);
   if (state.workspaceApi) return apiReq("POST", "/api/conversations", c);
   const item = Object.assign({ title: "New chat", project_id: "", system_prompt: "", messages: [], file_ids: [], settings: {} }, c,
     { id: uid("conv"), rev: 1, created_at: Date.now(), updated_at: Date.now() });
@@ -2926,6 +2949,7 @@ async function storeCreateConversation(c) {
   return item;
 }
 async function storeUpdateConversation(id, c) {
+  c = packConv(c);
   if (state.workspaceApi) return apiReq("PUT", "/api/conversations/" + encodeURIComponent(id), c);
   const list = lsRead("cs_convs", []);
   const idx = list.findIndex(x => x.id === id);
@@ -2938,11 +2962,19 @@ async function storeUpdateConversation(id, c) {
   lsWriteChecked("cs_convs", list);
   return updated;
 }
+// the attachments of a stored chat, in all its branches
+function attachmentIds(c) { return (c.messages || []).concat(c.nodes || []).flatMap(m => (m && m.attachments) || []).map(a => a.id); }
+// removes these texts from the browser, except those that a chat or a project left there still uses (a fork shares its files)
+function dropBrowserFiles(ids) {
+  const used = new Set(lsRead("cs_convs", []).flatMap(attachmentIds).concat(lsRead("cs_projects", []).flatMap(p => p.file_ids || []))), gone = new Set(ids.filter(id => !used.has(id)));
+  for (const id of gone) localStorage.removeItem("cs_ftxt_" + id);
+  if (gone.size) lsWrite("cs_files", lsRead("cs_files", []).filter(f => !gone.has(f.id)));
+}
 async function storeDeleteConversation(id) {
   if (state.workspaceApi) return apiReq("DELETE", "/api/conversations/" + encodeURIComponent(id));
   const conv = lsRead("cs_convs", []).find(x => x.id === id);
   lsWrite("cs_convs", lsRead("cs_convs", []).filter(x => x.id !== id));
-  if (conv) for (const m of conv.messages || []) for (const a of m.attachments || []) localStorage.removeItem("cs_ftxt_" + a.id);
+  if (conv) dropBrowserFiles(attachmentIds(conv));
 }
 async function storeListFiles() {
   if (state.workspaceApi) return (await apiReq("GET", "/api/files")).files || [];
@@ -2982,8 +3014,9 @@ async function shrinkImage(file, maxSide) {
 }
 
 // toDisk: also from an incognito conversation (the files of a project). Else its attachments stay in this page.
-async function storeUploadBrowserFile(file, maxSide, toDisk) {
-  const mem = !toDisk && isIncognito(state.activeConv);
+// conv: the chat it is for, when it may not be the open one any more.
+async function storeUploadBrowserFile(file, maxSide, toDisk, conv) {
+  const mem = !toDisk && isIncognito(conv || state.activeConv);
   if (isImageFile(file)) {
     const img = await shrinkImage(file, maxSide);
     const dataUrl = await blobToDataUrl(img.blob);
@@ -3027,7 +3060,10 @@ async function getFileText(id) {
     const r = await fetch("/api/files/" + encodeURIComponent(id), { headers: authHeaders(false) });
     if (!r.ok) return "";
     t = await r.text();
-  } else t = lsRead("cs_ftxt_" + id, "");
+  } else {
+    t = lsRead("cs_ftxt_" + id, null);
+    if (typeof t !== "string") return "";                      // no longer in this browser
+  }
   state.fileTextCache.set(id, t);
   return t;
 }
@@ -3077,17 +3113,23 @@ async function migrateOldChats() {
   if (state.workspaceApi) {
     const local = lsRead("cs_convs", []);
     if (local.length) {
-      const left = [];
+      const left = [], moved = new Map();        // id of a file in this browser -> its record on the disk
       for (const c of local) {
         try {
-          const copy = Object.assign({}, c);
+          const copy = JSON.parse(JSON.stringify(c));
           delete copy.id;
-          (copy.messages || []).forEach(m => { m.attachments = []; });
+          for (const m of (copy.messages || []).concat(copy.nodes || [])) for (const a of m.attachments || []) {
+            const text = moved.has(a.id) ? null : lsRead("cs_ftxt_" + a.id, null);
+            if (typeof text === "string") moved.set(a.id, await apiReq("POST", "/api/files", { name: a.name || "file.txt", mime_type: a.mime_type || "text/plain", text }));
+            const f = moved.get(a.id);       // none: a picture. Its name stays, and the page says that it is not sent
+            if (f) { a.id = f.id; state.filesMeta.set(f.id, f); }
+          }
           await storeCreateConversation(copy);
           made++;
         } catch (_) { left.push(c); }
       }
       lsWrite("cs_convs", left);
+      dropBrowserFiles(Array.from(moved.keys()));
     }
   }
   return made;
@@ -4724,6 +4766,8 @@ function addNode(c, n, parentId) {
 }
 function ensureTree(c) {
   if (!Array.isArray(c.messages)) c.messages = [];
+  unpackNodes(c.nodes);
+  unpackNodes(c.messages);
   if (Array.isArray(c.nodes) && c.nodes.length) {
     const ids = new Set(c.nodes.map(n => n.id));
     for (const n of c.nodes) if (n.parent && !ids.has(n.parent)) n.parent = null;
@@ -4756,8 +4800,8 @@ async function switchBranch(target) {
   const c = state.activeConv;
   if (!c || runningIn(c) || !target) return;
   clearNote(c);
-  state.editingNode = "";
   setLeaf(c, deepestFrom(c, target).id);
+  state.editingNode = editIn(c);
   renderChat();
   warnBranch(c);
   scheduleCount(0);
@@ -4807,11 +4851,12 @@ function branchSwitcher(c, msg) {
 function editBox(msg) {
   const box = el("div", "edit-box");
   const ta = el("textarea");
-  ta.value = msg.content || "";
+  ta.value = (editOf(state.activeConv, msg.id) || { text: msg.content || "" }).text;
+  ta.oninput = () => { if (ta.value === (msg.content || "")) state.edits.delete(msg.id); else state.edits.set(msg.id, { text: ta.value, conv: state.activeConv }); };
   ta.setAttribute("aria-label", "Edit this message");
   const row = el("div", "edit-row");
   row.appendChild(el("span", "hint-txt", "Ctrl+Enter sends · Esc cancels · the old version stays as a branch"));
-  const cancel = () => { state.editingNode = ""; renderChat(); };
+  const cancel = () => { state.editingNode = ""; state.edits.delete(msg.id); renderChat(); };
   const go = () => submitEdit(msg, ta.value);
   row.appendChild(btn("Cancel", cancel, "Keep the message as it is", "btn"));
   row.appendChild(btn("Send", go, "Send the edited message as a new branch", "primary"));
@@ -4918,7 +4963,7 @@ function buildMessageEl(msg, opts) {
     const rg = btn("Regenerate", () => regenerateNode(msg), "Write this answer again; the current one stays as a branch");
     rg.disabled = !state.ready;
     foot.appendChild(rg);
-    if (opts.isLast && msg.finish === "length" && state.api12 !== false) {
+    if (opts.isLast && msg.finish === "length" && !hasCalls(msg) && state.api12 !== false) {
       const ct = btn("Continue", () => continueAnswer(msg), "Go on from where the length limit cut this answer", "cont");
       ct.disabled = !state.ready;
       foot.appendChild(ct);
@@ -4978,7 +5023,7 @@ function renderChat(opts) {
     row.appendChild(el("div", "msg-note" + (note && note.bad ? " bad" : ""), note ? note.text : "This message has no answer yet."));
     const kids = childrenOf(conv, last.id);
     if (kids.length) row.appendChild(btn("Back to the earlier answer", () => switchBranch(kids[kids.length - 1]), "Show the answer this message had before", "btn"));
-    const g = btn(note ? "Retry" : "Generate answer", () => regenerateLast(), "Ask the model to answer the last message", "btn");
+    const g = btn(note && last.role === "user" ? "Retry" : "Generate answer", () => regenerateLast(), "Ask the model to answer the last message", "btn");
     g.disabled = !state.ready || isBusy();
     row.appendChild(g);
     l.appendChild(row);
@@ -5833,8 +5878,8 @@ const OFFICE = (() => {
   const pad = (n, w) => String(n).padStart(w || 2, "0");
   // one section of a number format: what it does to the meaning of the number
   function section(code) {
-    const f = { pre: "", suf: "", red: "", day: false, time: false, elapsed: false, cond: false };
-    let digit = false;
+    const f = { pre: "", suf: "", red: "", day: false, time: false, elapsed: false, cond: false, mask: [] };
+    let digit = false, words = false;
     const lit = t => { if (digit) f.suf += t; else f.pre += t; };
     for (let i = 0; i < code.length; i++) {
       const c = code[i];
@@ -5850,14 +5895,18 @@ const OFFICE = (() => {
       }
       else if (/^am\/pm/i.test(code.slice(i, i + 5))) { f.time = true; i += 4; }
       else if (/^general/i.test(code.slice(i, i + 7))) { f.red += "G"; digit = true; i += 6; }
-      else if (/[0#?]/.test(c)) { digit = true; f.red += c; }
+      else if (/[0#?]/.test(c)) {
+        if (digit && f.suf) { f.mask.push(f.suf); words = words || /\S/.test(f.suf); f.suf = ""; }              // a text between two digits: 0"h"00
+        digit = true; f.red += c; f.mask.push(c === "0" ? 0 : 1);
+      }
       else if (/[ymdhsegb]/i.test(c) && !(/e/i.test(c) && /[+-]/.test(code[i + 1] || ""))) { f.red += c.toLowerCase(); if (/[hs]/i.test(c)) f.time = true; else if (/[ydgeb]/i.test(c)) f.day = true; }
       else if (/[.,%@\/eE]/.test(c)) { f.red += c; if (c === "%") f.pct = true; }
       else lit(c);
     }
     if (/m/.test(f.red) && !f.time) f.day = true;                                    // month, or minutes beside hours or seconds
     f.date = f.day || f.time || f.elapsed;
-    f.odd = /[eE\/]|,+(\.|$)|,[^0#?]/.test(f.red) && !f.date;                        // fractions, powers, "in thousands": the literals would lie
+    f.fill = /^[0#?]+$/.test(f.red) && f.mask.length > f.red.length && (words || /^0.*[#?]/.test(f.red));    // 14h30, 123-45-6789, 06 12 34 56 78
+    f.odd = (/[eE\/]|,+(\.|$)|,[^0#?]/.test(f.red) || words && !f.fill) && !f.date;   // fractions, powers, "in thousands": the literals would lie
     f.zeros = /^0{2,}$/.test(f.red) ? f.red.length : 0;
     f.blank = !f.date && !/[0#?G@]/.test(f.red);
     return f;
@@ -5892,6 +5941,16 @@ const OFFICE = (() => {
     else { const u = new Date(Date.UTC(d1904 ? 1904 : 1899, d1904 ? 0 : 11, d1904 ? 1 : day < 60 ? 31 : 30) + day * 86400000); d = pad(u.getUTCFullYear(), 4) + "-" + pad(u.getUTCMonth() + 1) + "-" + pad(u.getUTCDate()); }
     return d + (sec || f.time ? " " + clock : "");
   }
+  // the digits of a whole number put into the places of its format, from the right; what is left over goes to the first place
+  function filled(n, mask) {
+    let s = plain(n), out = "";
+    for (let i = mask.length - 1; i >= 0; i--) {
+      if (typeof mask[i] === "string") { out = mask[i] + out; continue; }
+      out = ((i ? s.slice(-1) : s) || (mask[i] === 0 ? "0" : "")) + out;
+      s = s.slice(0, -1);
+    }
+    return out;
+  }
   function numberText(v, secs, d1904, T) {
     const n = Number(v);
     if (!/^[-+]?(\d|\.\d)/.test(v) || !Number.isFinite(n)) return v;
@@ -5900,10 +5959,10 @@ const OFFICE = (() => {
     if (!f) return plain(n);
     if (f.date) { const d = dateText(n, f, d1904); return d === null ? plain(n) : d; }
     if (f.blank) { const t = (f.pre + f.suf).trim(); if (n === 0 && /^-+$/.test(t)) return "0"; T.add("masked"); return plain(n) + (t ? " (shown as \"" + t + "\")" : " (not shown in Excel)"); }
-    if (f.odd) return plain(n);
-    if (f.zeros && Number.isInteger(n) && n >= 0) return f.pre + plain(n).padStart(f.zeros, "0") + f.suf;
+    if (f.odd || f.fill && !Number.isSafeInteger(n)) return plain(n);
+    if (f.zeros && !f.fill && Number.isInteger(n) && n >= 0) return f.pre + plain(n).padStart(f.zeros, "0") + f.suf;
     const drop = t => neg || n === 0 ? t.replace(/[()\-+]/g, "") : t, abs = Math.abs(n);
-    return ((n < 0 ? "-" : "") + drop(f.pre).trimStart() + plain(f.pct ? abs * 100 : abs) + (f.pct ? "%" : "") + drop(f.suf)).trimEnd();
+    return ((n < 0 ? "-" : "") + drop(f.pre).trimStart() + (f.fill ? filled(abs, f.mask) : plain(f.pct ? abs * 100 : abs)) + (f.pct ? "%" : "") + drop(f.suf)).trimEnd();
   }
   const colName = c => { let s = ""; for (; c > 0; c = Math.floor((c - 1) / 26)) s = String.fromCharCode(65 + (c - 1) % 26) + s; return s; };
   const colNum = s => { let c = 0; for (let i = 0; i < s.length; i++) c = c * 26 + s.charCodeAt(i) - 64; return c; };
@@ -5938,9 +5997,10 @@ const OFFICE = (() => {
     const sty = ofType(rl, "styles")[0] && await zip.text(ofType(rl, "styles")[0]);
     if (sty) {
       x = Xml(sty);
-      for (let e, on = false; (e = x.next());) {
+      for (let e, on = false, own = false; (e = x.next());) {
         if (x.name === "s:cellXfs") on = e === START;
-        else if (e === START && x.name === "s:numFmt") { const a = x.attrs(); fmts.set(a.get("numFmtId"), a.get("formatCode") || ""); }
+        else if (x.name === "s:numFmts") own = e === START;                          // a conditional style (dxf) has a numFmt of its own
+        else if (e === START && own && x.name === "s:numFmt") { const a = x.attrs(); fmts.set(a.get("numFmtId"), a.get("formatCode") || ""); }
         else if (e === START && on && x.name === "s:xf") xfs.push(x.attr("numFmtId") || "0");
         if (pace.due()) await pace.pause();
       }
@@ -6285,8 +6345,8 @@ function decodeText(buf) {
       const c = at(i), p = at(i - 1), q = at(i + 1), inWord = word.test(p) && word.test(q);
       if (/[àâäéèêëîïôöùûüÿçœæñáíóúìòãõåøß]/.test(c)) score += word.test(p) || word.test(q) || c === "à" ? 2 : -1;
       else if (/[ÀÂÄÉÈÊËÎÏÔÖÙÛÜŸÇŒÆÑÁÍÓÚÌÒÃÕÅØ]/.test(c)) score += small.test(p) ? -2 : 2;
-      else if (/[’‘]/.test(c)) score += word.test(p) || word.test(q) ? 1 : 0;
-      else if (/[«»“”„–—…€£§°²³µ·•©®™\u00A0]/.test(c)) score += inWord ? -2 : 1;
+      else if (/[’‘]/.test(c)) score += word.test(p) || word.test(q) ? 2 : 0;
+      else if (/[«»“”„–—…€£§°²³µ·•©®™\u00A0]/.test(c)) score += inWord ? -2 : 2;
       else score -= 2;
     }
     if (!best || score > best.score) best = { score, enc, table, high };
@@ -6315,7 +6375,23 @@ async function intakeFile(f, bad, canMark) {
   return { file: f };
 }
 
-async function attachFiles(fileList) {
+// An attachment belongs to the chat it was begun in, also when another one is opened before it is ready. Until then that chat sends nothing.
+function sameChat(a, b) { return a === b || (!!a && !!b && !isIncognito(a) && !isIncognito(b) && draftKey(a) === draftKey(b)); }
+async function preparing(fn) {
+  const c = state.activeConv;
+  state.preparing.push(c);
+  try { return await fn(c); } finally { state.preparing.splice(state.preparing.indexOf(c), 1); }
+}
+function addPending(c, meta) {
+  if (sameChat(state.activeConv, c)) { state.pendingAtts.push(meta); return; }
+  if (!c || dropped.has(c)) { storeDeleteFile(meta.id); return; }
+  const k = draftKey(c), d = state.drafts.get(k) || { text: "", atts: [] };
+  d.atts.push(meta);
+  state.drafts.set(k, d);
+  renderConversations();
+}
+function attachFiles(fileList) { return preparing(c => attachTo(c, fileList)); }
+async function attachTo(home, fileList) {
   if (!fileList || !fileList.length) return;
   const srcId = uid("src");
   const bad = [];
@@ -6326,7 +6402,7 @@ async function attachFiles(fileList) {
       if (!got) continue;
       if (got.pdf) { await pdfOpen(f); continue; }
       $("comp-status").textContent = "Uploading the attachment...";
-      const meta = await storeUploadBrowserFile(got.file);
+      const meta = await storeUploadBrowserFile(got.file, undefined, false, home);
       if (got.outside) meta.outside = got.outside;
       if (got.enc) meta.enc = got.enc;
       if (meta.is_image) { meta._src = got.file; meta._orig = got.file; }
@@ -6334,7 +6410,7 @@ async function attachFiles(fileList) {
         const sha = await sha256Hex(await f.arrayBuffer()), n = ((await getFileText(meta.id)) || "").length;
         if (sha) meta.src = { id: srcId, root: "", files: [[f.name, sha, f.size, 0, n]] };
       }
-      state.pendingAtts.push(meta);
+      addPending(home, meta);
     }
     catch (e) { alert("Could not attach " + f.name + ": " + e.message); }
   }
@@ -6393,6 +6469,7 @@ async function startNewChat() {
   $("branch-warn").hidden = true;
   state.activeConvId = "";
   state.activeConv = blankConv();
+  state.gone = [];
   bringDraft(state.activeConv);
   showSettings(state.activeConv);
   $("s-sys").value = "";
@@ -6422,16 +6499,20 @@ async function openConversation(id) {
     alert("Could not load the conversation: " + e.message);
   }
 }
+// the rewritten text of a question that was not sent, or null (a fork has the same message ids: the chat counts too)
+function editOf(c, id) { const e = state.edits.get(id); return e && (e.conv === c || c.id && e.conv.id === c.id) ? e : null; }
+function editIn(c) { const m = c.messages.find(x => editOf(c, x.id)); return m ? m.id : ""; }
 // Shows a conversation object of this page. false: the user stays in the incognito conversation that is open.
 function showLive(full) {
   const old = state.activeConv, other = full !== old && !(old && old.id && old.id === full.id);      // the same chat, read again: its message stays
   if (full !== old && !leaveIncognito()) return false;
   if (other) keepDraft(state.activeConv);
   state.openSeq++;
-  state.editingNode = "";
+  state.editingNode = editIn(full);
   $("branch-warn").hidden = true;
   state.activeConvId = full.id;
   state.activeConv = full;
+  if (other) state.gone = [];
   if (other) bringDraft(full);
   state.ended.delete(full.id);
   $("s-sys").value = full.system_prompt || "";
@@ -6525,7 +6606,7 @@ function convMark(c) {
   if (state.queued && is(state.queued.conv)) return ["wait", state.queued.paused ? "Message not sent" : "Message waiting"];
   const e = state.ended.get(c.id);
   if (e) return e === "ok" ? ["ok", "New answer"] : ["bad", "Answer failed"];
-  return c.id && state.drafts.has(c.id) || c.live && state.drafts.has(c.live) ? ["wait", "Draft"] : null;
+  return c.id && state.drafts.has(c.id) || c.live && state.drafts.has(c.live) || Array.from(state.edits.values()).some(e => is(e.conv)) ? ["wait", "Draft"] : null;
 }
 // The chats with these ids were deleted by the user: what this page still holds of them goes too.
 function forgetLive(ids) {
@@ -6535,6 +6616,7 @@ function forgetLive(ids) {
     if (state.queued && state.queued.conv === c) Object.assign(state.queued, { conv: null, paused: "deleted" });
   }
   for (const id of ids) { state.ended.delete(id); dropDraft(id); }
+  for (const [k, e] of state.edits) if (dropped.has(e.conv) || ids.includes(e.conv.id)) state.edits.delete(k);
   syncComposer();
 }
 // a name, star or project that was just stored for a chat: also in the objects this page holds
@@ -6599,6 +6681,7 @@ async function deleteNode(node) {
   const par = node.parent || null;
   for (const ch of childrenOf(c, node.id)) ch.parent = par;
   c.nodes = c.nodes.filter(n => n !== node);
+  state.edits.delete(node.id);
   let leaf = c.active_leaf;
   if (leaf === node.id) {
     const kids = childrenOf(c, par);
@@ -6715,8 +6798,62 @@ function imageNote() {
   composerNote("img-note", over <= 0 ? "" : L2("The model gets the last " + MAX_IMAGES + " pictures of a chat, and this makes " + all.length + ". Left out if you send: ", "Le modèle reçoit les " + MAX_IMAGES + " dernières images d'une discussion, et celle-ci en aurait " + all.length + ". Laissées de côté à l'envoi : ") +
     names + L2(". The chat is then read again from there.", ". La discussion est alors relue à partir de là."), []);
 }
-async function buildApiMessages(conv) {
+// What the model does not get although the chat names it, and what it will not get later
+function goneNote() {
+  const names = state.gone, lose = !state.workspaceApi && !isIncognito(state.activeConv) && state.pendingAtts.some(a => a.is_image);
+  composerNote("gone-note", names.length ? L2("Not sent to the model, because the content is no longer here: ", "Pas envoyé au modèle, car le contenu n'est plus ici : ") + names.slice(0, 5).join(", ") + (names.length > 5 ? "..." : "") +
+      L2(". Attach it again if it is needed.", ". Joignez-le de nouveau si besoin.")
+    : lose ? L2("This chat is kept in this browser only, and pictures are not kept with it: after a reload the model no longer gets them.",
+                "Cette discussion reste dans ce navigateur seulement, et les images n'y sont pas gardées : après un rechargement, le modèle ne les reçoit plus.") : "", []);
+}
+// The engine wants the roles user and assistant in turn, the calls and results of tools excepted, and no empty last answer (chat_error in
+// src/tok/chat.cpp, parse_chat in src/server/api.cpp). A chat can break this rule: a tool call that was stopped, a deleted question, an
+// import. It is repaired here, for the request only. A chat that 1.3.0 took is sent as it is, token for token (an empty answer, which
+// the engine takes since 1.3.1, still gets a short note).
+const NOT_RUN = "This call was not run.", NO_ANSWER = "(No answer was written here.)", NO_QUESTION = "(The question that was here was deleted.)";
+const hasCalls = m => !!(m && m.role === "assistant" && m.tool_calls && m.tool_calls.length);
+const isEmptyAnswer = m => m.role === "assistant" && !m.content && !m.reasoning_content && !hasCalls(m);
+function orderRefused(msgs) {
+  let turns = 0;
+  return msgs.some((m, i) => {
+    if (m.role === "tool") return !hasCalls(msgs[i - 1]) && !(i && msgs[i - 1].role === "tool");
+    if (isEmptyAnswer(m) || (hasCalls(m) && m.tool_calls.some(c => !c.function.name.trim()))) return true;
+    return (m.role === "user" || (m.role === "assistant" && !hasCalls(m))) && (m.role === "user") !== (turns++ % 2 === 0);
+  });
+}
+function inOrder(msgs) {
+  if (!orderRefused(msgs)) return msgs;
   const out = [];
+  let due = "user", open = [];                 // whose turn it is; the calls that have no result yet
+  for (let m of msgs) {
+    if (m.role === "tool") {
+      if (!hasCalls(out[out.length - 1]) && !(out.length && out[out.length - 1].role === "tool")) {      // the answer that asked for it was deleted
+        if (due === "user") out.push({ role: "user", content: NO_QUESTION });
+        due = "assistant";
+        out.push({ role: "assistant", content: null, tool_calls: [{ id: m.tool_call_id, type: "function", function: { name: (m.name || "").trim() || "tool", arguments: "{}" } }] });
+      }
+      open = open.filter(c => c.id !== m.tool_call_id);
+    } else if (m.role === "user") {
+      if (due !== "user") {
+        for (const c of open) out.push({ role: "tool", tool_call_id: c.id, name: c.function.name, content: NOT_RUN });
+        out.push({ role: "assistant", content: NO_ANSWER });
+      }
+      due = "assistant";
+      open = [];
+    } else if (m.role === "assistant") {
+      if (due === "user") out.push({ role: "user", content: NO_QUESTION });
+      if (isEmptyAnswer(m)) m = Object.assign({}, m, { content: NO_ANSWER });
+      if (hasCalls(m)) m = Object.assign({}, m, { tool_calls: m.tool_calls.map(c => c.function.name.trim() ? c : Object.assign({}, c, { function: Object.assign({}, c.function, { name: "tool" }) })) });
+      open = hasCalls(m) ? m.tool_calls.slice() : [];
+      due = hasCalls(m) ? "assistant" : "user";
+    }
+    out.push(m);
+  }
+  return out;
+}
+// gone: gets the names of the files and pictures of the chat whose content is no longer here
+async function buildApiMessages(conv, gone) {
+  const out = [], lost = name => { if (gone && !gone.includes(name)) gone.push(name); };
   const proj = conv.project_id && !conv.session ? findProject(conv.project_id) : null;
   const sysParts = [];
   const projImages = [];
@@ -6742,6 +6879,7 @@ async function buildApiMessages(conv) {
       else {
         const txt = await getFileText(fid);
         if (txt) sysParts.push("<file name=\"" + (meta ? meta.name : fid) + "\">\n" + txt + "\n</file>");
+        else if (!state.fileTextCache.has(fid)) lost(meta ? meta.name : fid);
       }
     }
   }
@@ -6783,6 +6921,7 @@ async function buildApiMessages(conv) {
       if (!keep.has(a)) { textBlocks.push("[image " + (a.name || "") + " omitted: at most " + MAX_IMAGES + " images per request]"); return; }
       const url = await getFileDataUrl(a.id);
       if (url) imgParts.push({ type: "image_url", image_url: { url } });
+      else { textBlocks.push("[image " + (a.name || "") + " is no longer available]"); lost(a.name || "image"); }
     };
     if (firstUser && state.vision) for (const im of projImages) await addImg(im);
     firstUser = false;
@@ -6793,6 +6932,7 @@ async function buildApiMessages(conv) {
       else {
         const txt = await getFileText(att.id);
         if (txt) textBlocks.push(OFFICE.fileBlock(att, txt));
+        else if (!state.fileTextCache.has(att.id)) { textBlocks.push("[file " + att.name + " is no longer available]"); lost(att.name); }
       }
     }
     if (m.content) textBlocks.push(m.content);
@@ -6812,7 +6952,7 @@ async function buildApiMessages(conv) {
     if (imgParts.length) out.push({ role: "user", content: imgParts.concat([{ type: "text", text: fullText || "Describe this image." }]) });
     else out.push({ role: "user", content: fullText });
   }
-  return out;
+  return inOrder(out);
 }
 
 function requestBody(apiMsgs, s) {
@@ -6875,7 +7015,7 @@ function isBusy() { return !!(state.ctl || state.turn); }
 function runningIn(c) { return isBusy() && (!state.turn || state.turn.conv === c); }
 function clearNote(c) { if (state.note && state.note.convId === (c.id || "")) state.note = null; }
 // work that a closed page would lose
-function holdsWork() { return !!(state.turn || state.queued || state.unsaved.size || state.drafts.size || state.transfer || (typeof agHolds === "function" && agHolds())); }
+function holdsWork() { return !!(state.turn || state.queued || state.unsaved.size || state.drafts.size || state.edits.size || state.transfer || (typeof agHolds === "function" && agHolds())); }
 window.addEventListener("beforeunload", e => { if (holdsWork()) { e.preventDefault(); e.returnValue = ""; } });
 
 async function withTurn(conv, fn) {
@@ -6940,6 +7080,10 @@ async function send() {
   if (!text && !state.pendingAtts.length) return;
   if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
   if (!state.vision && state.pendingAtts.some(a => a.is_image)) { $("vision-warn").classList.add("show"); return; }
+  if (state.preparing.some(c => sameChat(c, state.activeConv))) {
+    $("comp-status").textContent = L2("The attachment is not ready yet. Send again in a moment.", "La pièce jointe n'est pas encore prête. Renvoyez dans un instant.");
+    return;
+  }
   const wait = isBusy();
   if (wait && state.queued) { $("comp-status").textContent = "One message already waits. Take it back to change it."; return; }
   if (!state.activeConv) state.activeConv = blankConv();
@@ -7001,6 +7145,7 @@ function syncComposer() {
       (q.paused && q.conv && !run ? [[L2("Send now", "Envoyer maintenant"), sendQueued]] : []).concat([[L2("Take back", "Reprendre"), takeBack, L2("Put it back in the message field", "Le remettre dans le champ du message")]]));
   } else composerNote("queue-note", "");
   imageNote();
+  goneNote();
   const u = c && state.unsaved.get(c), copy = [L2("Save this version as a copy", "Enregistrer cette version comme copie"), saveAsCopy];
   if (!u) composerNote("save-note", "");
   else if (u.kind === "conflict")
@@ -7010,7 +7155,7 @@ function syncComposer() {
   else if (u.kind === "deleted")
     composerNote("save-note", L2("This chat was deleted elsewhere. Only this page still holds it.", "Cette discussion a été supprimée ailleurs. Seule cette page la contient encore."), [copy,
       [L2("Let it go", "L'abandonner"), async () => { await stopTurn(c); forgetLive([c.id]); await startNewChat(); }]]);
-  else composerNote("save-note", L2("This chat is not saved: ", "Cette discussion n'est pas enregistrée : ") + (u.msg || L2("the engine does not answer. It is saved when the engine is back; until then keep this page open.",
+  else composerNote("save-note", L2("This chat is not saved: ", "Cette discussion n'est pas enregistrée : ") + (t(u.msg) || L2("the engine does not answer. It is saved when the engine is back; until then keep this page open.",
       "le moteur ne répond pas. Elle sera enregistrée à son retour ; d'ici là, gardez cette page ouverte.")), [[L2("Try again", "Réessayer"), () => persistConv(state.activeConv)]]);
 }
 
@@ -7100,11 +7245,13 @@ async function submitEdit(old, text) {
   if (!text && !(old.attachments || []).length) return;
   if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
   state.editingNode = "";
+  state.edits.delete(old.id);
   $("branch-warn").hidden = true;
-  addNode(c, Object.assign({ id: uid("n"), role: "user", content: text, attachments: (old.attachments || []).map(a => Object.assign({}, a)), created: Date.now() },
+  const un = addNode(c, Object.assign({ id: uid("n"), role: "user", content: text, attachments: (old.attachments || []).map(a => Object.assign({}, a)), created: Date.now() },
           old.book ? { book: old.book } : {}), old.parent);
   await withTurn(c, async () => {
-    renderChat({ bottom: true });
+    if (text && !c.session && !bookOf(c)) await retrAttach(un, text);       // the sources of the new wording, as sendMessage()
+    if (state.activeConv === c) renderChat({ bottom: true });
     const saved = await persistConv(c);
     return saved === "conflict" || saved === "deleted" ? { held: true } : runAssistantTurn(c, {});
   });
@@ -7247,6 +7394,7 @@ async function runAssistantTurn(conv, opts) {
     s = Object.assign({}, opts.sampler || (cont.recipe ? samplerFromRecipe(cont.recipe) : samplerFromFields()),
                       { max_tokens: samplerFromFields().max_tokens });
   }
+  const s0 = s;                               // for the answer after a tool call: the budget below is for this request only
   if (opts.budget) s = Object.assign({}, s, { max_reasoning_tokens: opts.budget });
   const base = cont ? (cont.content || "") : "", rbase = cont ? (cont.reasoning || "") : "";
   let content = "", reasoning = "", usage = null, fin = "", recipe = null, fp = "", sawEnd = false, errMsg = "", aborted = false;
@@ -7430,6 +7578,8 @@ async function runAssistantTurn(conv, opts) {
   else if (!sawEnd && !fin) {
     note = "The answer was cut off: the connection to the engine ended before the answer was complete. Is the engine still running?";
     noteBad = lost = true;
+  } else if (eng && eng.stopped_by === "vram") {
+    note = "Other programs use the VRAM: there was no room for a longer conversation, so the answer stops here. Close them, then Continue goes on.";
   } else if (fin === "length") {
     note = (base || content) ? "The answer reached the length limit (Max tokens in Settings). This number counts the reasoning too. Continue goes on from here. A higher Max tokens leaves more room for the next answers."
                              : "The model used the whole length limit (Max tokens in Settings) for thinking and wrote no answer. This number counts the reasoning too. Continue lets it go on, or raise Max tokens, then Regenerate.";
@@ -7439,6 +7589,7 @@ async function runAssistantTurn(conv, opts) {
     note = (eng.continue === "state" ? "Continued from the engine's state: the same tokens as one uncut answer. "
                                      : "Continued from the text (rendered): not identical to one uncut answer. ") + note;
   }
+  if (opts.compare && calls.length && !noteBad) note = "Tool calls are not run in a comparison. " + note;
   if (opts.early && !noteBad) note = "Thinking was stopped early and the answer was made to start (changes the output). " + note;
   if (recipe && opts.expectHash !== undefined && !aborted && !errMsg) {
     note = (note ? note + " " : "") + (recipe.output_ids_hash && recipe.output_ids_hash === opts.expectHash
@@ -7452,7 +7603,8 @@ async function runAssistantTurn(conv, opts) {
   let node = null;
   if (cont) {
     node = cont;
-    if (content || reasoning) {
+    if (content || reasoning || calls.length) {
+      if (calls.length) node.tool_calls = calls.filter(Boolean);
       node.content = base + content;
       node.reasoning = rbase + reasoning;
       node.finish = fin || (early ? "early_stop" : "");
@@ -7495,10 +7647,10 @@ async function runAssistantTurn(conv, opts) {
   setGenerating(false);
   if (early && node) {
     // the stream was cancelled at the user's request: answer now, with a budget of one more thinking token
-    return runAssistantTurn(conv, { cont: node, budget: 1, retryBusy: true, early: true, sampler: s });
+    return runAssistantTurn(conv, { cont: node, budget: 1, retryBusy: true, early: true, sampler: s, toolDepth: opts.toolDepth });
   }
-  if (node && !cont && !opts.compare && fin === "tool_calls" && node.tool_calls && node.tool_calls.length && !aborted && !errMsg) {
-    return runToolCalls(conv, node, Object.assign({}, opts, { sampler: s }));
+  if (node && !opts.compare && !state.cmpRunning && fin === "tool_calls" && calls.length && !aborted && !errMsg) {
+    return runToolCalls(conv, node, Object.assign({}, opts, { sampler: s0 }));
   }
   if (inView()) announceAnswer(node, errMsg, aborted);
   return { node, aborted: aborted && !early, error: errMsg || (lost ? note : ""), lost };
@@ -7629,7 +7781,11 @@ async function updateCount() {
   if (draft.trim() || state.pendingAtts.length || bookPart) msgs.push(Object.assign({ role: "user", content: draft, attachments: state.pendingAtts }, bookPart ? { book: bookPart } : {}));
   const tmp = Object.assign({}, conv, { messages: msgs });
   let apiMsgs;
-  try { apiMsgs = await buildApiMessages(tmp); } catch (_) { return; }
+  const gone = [], here = () => !state.activeConv || state.activeConv === conv;
+  try { apiMsgs = await buildApiMessages(tmp, gone); } catch (_) { return; }
+  if (!here()) return;                          // another chat was opened meanwhile: it has its own count
+  state.gone = gone;
+  goneNote();
   if (!apiMsgs.length) { state.count = { key: "", res: { count: 0, context_length: state.ctx }, approx: false }; renderMeter(state.count); return; }
   const body = await decorateRequest({ messages: apiMsgs, reasoning_effort: $("effort").value }, conv, { noLogprobs: true });
   delete body.session;
@@ -7640,6 +7796,7 @@ async function updateCount() {
       const r = await fetch("/v1/tokenize", { method: "POST", headers: authHeaders(true), body: key });
       if (r.ok) {
         const j = await r.json();
+        if (!here()) return;
         state.count = { key, res: j, approx: false };
         renderMeter(state.count);
         return;
@@ -7975,7 +8132,8 @@ async function pollHealth() {
   }
   if (!isBusy()) {
     setStatus(j.busy ? "busy" : (state.ready ? "ok" : "err"));
-    if ($("comp-status").textContent.startsWith("The engine does not answer")) $("comp-status").textContent = STATUS_IDLE;
+    const s = $("comp-status").textContent, gone = "The engine does not answer. Is nc serve still running?";
+    if (s === gone || s === t(gone)) $("comp-status").textContent = STATUS_IDLE;
   }
   const e = j.engine;
   const now = performance.now();
@@ -8095,7 +8253,7 @@ function normalizeImport(j, name) {
   let msgs = Array.isArray(j) ? j : (j && Array.isArray(j.messages) ? j.messages : null);
   if (!msgs) throw new Error("no 'messages' array in this file");
   let sys = (j && typeof j.system_prompt === "string") ? j.system_prompt : "";
-  const out = [];
+  const out = [], ids = new Set();
   for (const m of msgs) {
     if (!m || typeof m !== "object") continue;
     let content = m.content;
@@ -8103,16 +8261,23 @@ function normalizeImport(j, name) {
     if (content === null || content === undefined) content = "";
     if (typeof content !== "string") continue;
     if (m.role === "system") { if (!sys) sys = content; continue; }
-    if (m.role !== "user" && m.role !== "assistant") continue;
+    if (m.role !== "user" && m.role !== "assistant" && m.role !== "tool") continue;
     if (m.failed) continue;
-    const n = { id: (typeof m.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(m.id)) ? m.id : uid("n"), role: m.role, content,
+    const n = { id: (typeof m.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(m.id) && !ids.has(m.id)) ? m.id : uid("n"), role: m.role, content,
                 created: Number(m.created) || Date.now() };
+    ids.add(n.id);
     const rs = m.reasoning || m.reasoning_content;
     if (typeof rs === "string" && rs) n.reasoning = rs;
     if (typeof m.stats === "string") n.stats = m.stats;
     if (m.recipe && typeof m.recipe === "object") n.recipe = m.recipe;
     if (typeof m.fingerprint === "string") n.fingerprint = m.fingerprint;
     n.untrusted = [{ kind: "import", source: String(name || "a file").slice(0, 200) }];
+    const str = v => typeof v === "string" ? v : "";
+    if (m.role === "tool") Object.assign(n, { tool_call_id: str(m.tool_call_id), name: str(m.name), is_error: !!m.is_error, untrusted: n.untrusted.concat(untrustedClean(m.untrusted)) });
+    if (m.role === "assistant" && Array.isArray(m.tool_calls)) {         // shown, and part of the prompt; an import never runs them
+      const calls = m.tool_calls.filter(c => c && c.function && str(c.function.name)).map(c => ({ id: str(c.id), type: "function", function: { name: c.function.name, arguments: str(c.function.arguments) } }));
+      if (calls.length) n.tool_calls = calls;
+    }
     n.attachments = (Array.isArray(m.attachments) ? m.attachments : []).filter(a => a && state.filesMeta.has(a.id));
     out.push(n);
   }
@@ -8163,6 +8328,9 @@ const I18N = { fr: {
   "Is the engine still running?": "Le moteur tourne-t-il encore ?",
   "The answer reached the length limit (Max tokens in Settings).": "La réponse a atteint la limite de longueur (Jetons max dans les Réglages).",
   "Continue goes on from here.": "Continuer reprend à partir d'ici.",
+  "Other programs use the VRAM: there was no room for a longer conversation, so the answer stops here.": "D'autres programmes utilisent la VRAM : il n'y avait plus de place pour une conversation plus longue, la réponse s'arrête ici.",
+  "Close them, then Continue goes on.": "Fermez-les, puis Continuer reprend la réponse.",
+  "Close the program that uses the graphics card, or start a new conversation, then try again.": "Fermez le programme qui utilise la carte graphique, ou commencez une nouvelle conversation, puis réessayez.",
   "This number counts the reasoning too.": "Ce nombre compte aussi le raisonnement.",
   "A higher Max tokens leaves more room for the next answers.": "Un nombre plus grand laisse plus de place aux réponses suivantes.",
   "The longest answer, its reasoning included": "La plus longue réponse possible, raisonnement compris",
@@ -8175,6 +8343,7 @@ const I18N = { fr: {
   "Thinking was stopped early and the answer was made to start (changes the output).": "La réflexion a été arrêtée tôt et la réponse lancée (cela change la sortie).",
   "The engine returned an empty answer.": "Le moteur a renvoyé une réponse vide.",
   "Stopped during the tool calls.": "Arrêté pendant les appels d'outils.",
+  "Tool calls are not run in a comparison.": "Les appels d'outils ne sont pas lancés dans une comparaison.",
   "This server does not list its requests.": "Ce serveur ne liste pas ses requêtes.",
   "This nc serve cannot render PDF pages (it needs version 1.2 or later).": "Ce nc serve ne sait pas rendre les pages PDF (il faut la version 1.2 ou plus).",
   // stage 4
@@ -8596,11 +8765,18 @@ const I18N = { fr: {
   "Image. Drag to select a region; arrow keys move it, Shift and arrows resize it.": "Image. Faites glisser pour choisir une zone ; les flèches la déplacent, Maj et les flèches changent sa taille.", "width": "largeur",
   "height": "hauteur", "Alternatives for this token": "Autres choix pour ce jeton", "256 KB": "256 Ko", "1 MB": "1 Mo", "4 MB": "4 Mo", "unless_allowed": "sauf site autorisé", "Remove this folder": "Retirer ce dossier", "writable": "écriture permise", "name": "nom", "high": "élevé", "low": "faible", "write": "écriture", "exec": "exécution", "network": "réseau", "never": "jamais",
   "always": "toujours",
+  "The text of this call holds characters that cannot be seen or that change the order of the text: it may read differently from what is really done.": "Le texte de cet appel contient des caractères invisibles ou qui changent l'ordre du texte : il peut se lire autrement que ce qui est vraiment fait.",
   "The arguments may carry private data (text from your files or this conversation), and they leave this computer.": "Les arguments contiennent peut-être des données privées (du texte de vos fichiers ou de cette discussion), et ils quittent cet ordinateur.",
   "Could not save the preset: ": "Impossible d'enregistrer le préréglage : ", "Could not delete the preset: ": "Impossible de supprimer le préréglage : ", "Could not fork: ": "Impossible de copier la discussion : ",
   "Could not load the conversation: ": "Impossible d'ouvrir la discussion : ", "Could not delete: ": "Suppression impossible : ", "Could not save the project: ": "Impossible d'enregistrer le projet : ",
   "Could not get the token ids: ": "Impossible d'obtenir les ids des jetons : ", "Could not import this file: ": "Impossible d'importer ce fichier : ", "Could not attach: ": "Impossible de joindre : ",
   "Could not update the image: ": "Impossible de modifier l'image : ", "Could not upload the PDF: ": "Impossible d'envoyer le PDF : ", "Could not create the conversation: ": "Impossible de créer la discussion : ",
+  "conversation exceeds 64 MB limit": "la discussion dépasse la limite de 64 Mo",
+  "this conversation cannot be saved: it holds too many JSON values, or they are nested too deep": "cette discussion ne peut pas être enregistrée : elle contient trop de valeurs JSON, ou elles sont trop imbriquées",
+  "another program holds the file of this conversation: try again in a moment": "un autre programme utilise le fichier de cette discussion : réessayez dans un instant",
+  "another program holds the file of this project: try again in a moment": "un autre programme utilise le fichier de ce projet : réessayez dans un instant",
+  "another program holds the file of this file: try again in a moment": "un autre programme utilise ce fichier : réessayez dans un instant",
+  "another program holds the file of this entry: try again in a moment": "un autre programme utilise ce fichier : réessayez dans un instant",
   "The summary failed: ": "Échec du résumé : ", "Not rendered: ": "Rendu impossible : ", "Not cancelled: ": "Non annulée : ", "Not applied: ": "Non appliqué : ", "Not saved: ": "Non enregistré : ",
   "Not loaded: ": "Non chargé : ", "Not deleted: ": "Non supprimé : ", "Not built: ": "Non construit : ", "The library could not be read: ": "La bibliothèque n'a pas pu être lue : ",
   "The document could not be read: ": "Le document n'a pas pu être lu : ", "The audit log could not be read: ": "Le journal d'audit n'a pas pu être lu : ", "The indexes could not be read: ": "Les index n'ont pas pu être lus : ",
@@ -8617,7 +8793,8 @@ const I18N_RX = { fr: [
   // figures
   [/^([≈≥] )?([\d.,\u202f ]+) tokens$/, (_, a, n) => (a || "") + frNum(n) + " jetons"], [/^([\d.,]+) (?:tok|tokens)\/s(?: \((now|last answer)\))?$/, (_, n, w) => frNum(n) + " jetons/s" + (w ? w === "now" ? " (actuel)" : " (dernière réponse)" : "")],
   [/^([\d,\u202f ]+) prompt(?: \(([\d,\u202f ]+) reused\))?$/, (_, n, r) => "prompt " + frNum(n) + (r ? " (" + frNum(r) + " réutilisés)" : "")], [/^([\d,\u202f ]+) generated$/, (_, n) => frNum(n) + " générés"],
-  [/^prompt read in (.+)$/, "prompt lu en $1"], [/^vision ([\d.]+) s$/, (_, n) => "vision " + frNum(n) + " s"], [/^VRAM (\d+)% \/ RAM (\d+)%$/, "VRAM $1 % / RAM $2 %"], [/^(\d+)%$/, "$1 %"],
+  [/^this chat is too large to be saved: it holds more than (\d+) values\. The details of the Uncertainty view take the most room$/, (_, n) => "cette discussion est trop grande pour être enregistrée : elle contient plus de " + fmtInt(n) + " valeurs. Les détails de la vue d'incertitude prennent le plus de place"],
+  [/^prompt read in (.+)$/, "prompt lu en $1"], [/^Other programs use the VRAM: there is no room for a context of (\d+) tokens \((\d+) MB more would be needed\)\.$/, "D'autres programmes utilisent la VRAM : il n'y a pas de place pour un contexte de $1 jetons (il faudrait $2 Mo de plus)."], [/^vision ([\d.]+) s$/, (_, n) => "vision " + frNum(n) + " s"], [/^VRAM (\d+)% \/ RAM (\d+)%$/, "VRAM $1 % / RAM $2 %"], [/^(\d+)%$/, "$1 %"],
   [/^([\d\u202f ]+) reasoning tokens$/, "$1 jetons de raisonnement"], [/^thought for (.+)$/, "a réfléchi $1"], [/^([\d\u202f ]+) characters$/, "$1 caractères"], [/^([\d\u202f ]+) files$/, "$1 fichiers"], [/^([\d\u202f ]+) chunks$/, "$1 passages"],
   [/^([\d\u202f ]+)(?: \(([\d\u202f ]+) reasoning\))?(?: \(([\d\u202f ]+) image\))?$/, (_, n, r, i) => n + (r ? " (" + r + " de raisonnement)" : "") + (i ? " (" + i + " d'image)" : "")], [/^#(\d+) (user|assistant|system|tool)$/, (_, n, r) => "#" + n + " " + frWord(r)],
   [/^Context: (.+) of (.+) tokens( \(estimate\))?\. Show the breakdown\.$/, (_, a, b, e) => "Contexte : " + a + " jetons sur " + b + (e ? " (estimation)" : "") + ". Afficher le détail."],
@@ -9217,6 +9394,10 @@ window.addEventListener("drop", e => {
   e.preventDefault();
   state.dragDepth = 0;
   $("drop-overlay").classList.remove("show");
+  if ($("ag-modal").classList.contains("show")) {           // not into the chat behind the agent
+    agErr("The agent works with the files of its folder: nothing was attached.");
+    return;
+  }
   const ents = flEntriesOf(e.dataTransfer);
   if (ents.some(x => x.isDirectory) || $("fl-modal").classList.contains("show")) {
     if (!$("fl-modal").classList.contains("show")) openFolderLoader("attach");
@@ -9542,8 +9723,8 @@ function toolCallsEl(calls) {
   for (const c of calls) {
     if (!c) continue;
     const row = el("div", "tool-call");
-    row.appendChild(el("b", "", t("Tool call: ") + ((c.function && c.function.name) || "?")));
-    row.appendChild(el("pre", "tool-args", (c.function && c.function.arguments) || ""));
+    row.appendChild(el("b", "", t("Tool call: ") + agVisible((c.function && c.function.name) || "?")));
+    row.appendChild(el("pre", "tool-args", agVisible((c.function && c.function.arguments) || "")));
     box.appendChild(row);
   }
   return box;
@@ -9568,16 +9749,19 @@ function toolNodeEl(msg) {
   wrap.appendChild(foot);
   return wrap;
 }
+// what the page itself says about a text to approve; the characters stand in it as [U+...] (agVisible)
+function hiddenNote(s, said) { return String(s).search(AG_HIDDEN) >= 0 && !(said || []).some(w => /cannot be seen/.test(w)) ? ["It holds characters that cannot be seen; they are shown here as [U+...]."] : []; }
 // The approval dialog. Resolves with allow_once | allow_always | deny | expired, or null when the turn is stopped.
 function askApproval(j, call, signal, projectId, conv) {
   return new Promise(resolve => {
     const away = !!conv && conv !== state.activeConv;        // the answer runs in a chat that is not open: name it
     $("apr-chat-t").hidden = $("apr-chat").hidden = !away;
     $("apr-chat").textContent = away ? conv.title || "New chat" : "";
-    $("apr-tool").textContent = (call.function && call.function.name) || "?";
+    const args = (call.function && call.function.arguments) || "", sum = tSummary(String(j.summary || ""));
+    $("apr-tool").textContent = agVisible((call.function && call.function.name) || "?");
     $("apr-risk").textContent = j.risk || "";
-    $("apr-summary").textContent = tSummary(String(j.summary || ""));
-    $("apr-args").textContent = (call.function && call.function.arguments) || "";
+    $("apr-summary").textContent = agVisible(sum);
+    $("apr-args").textContent = agVisible(args);
     // nothing is approved unseen: when the summary leaves something out, the full arguments are open
     const hiddenChars = Number(j.summary_hidden) || 0;
     $("apr-full").open = hiddenChars > 0;
@@ -9592,7 +9776,7 @@ function askApproval(j, call, signal, projectId, conv) {
     $("apr-once").className = strict ? "btn" : "primary";
     const warn = $("apr-warn");
     warn.textContent = "";
-    for (const w of (Array.isArray(j.warnings) ? j.warnings : [])) warn.appendChild(el("div", "", String(w)));
+    for (const w of (Array.isArray(j.warnings) ? j.warnings : []).concat(hiddenNote(sum + args, j.warnings))) warn.appendChild(el("div", "", agVisible(w)));
     warn.hidden = !warn.childNodes.length;
     let left = j.expires_in || 300;
     const tick = () => { $("apr-exp").textContent = "Without an answer the request expires in " + fmtSec(left) + "."; };
@@ -9609,7 +9793,7 @@ function askApproval(j, call, signal, projectId, conv) {
     signal.addEventListener("abort", onAbort);
     state.aprResolve = done;
     openModalEl("apr-modal", "apr-deny");
-    announce(t("A tool needs your approval: ") + tSummary(String(j.summary || "")));
+    announce(t("A tool needs your approval: ") + agVisible(sum));
   });
 }
 async function toolCall(call, conv, ctl) {
@@ -9662,6 +9846,7 @@ async function runToolCalls(conv, anode, opts) {
     parent = tn.id;
     if (state.activeConv === conv) renderChat({ bottom: true });
   }
+  if (stopped && parent === anode.id) anode.note = "Stopped during the tool calls.";      // no result follows that could show it
   await persistConv(conv);
   state.ctl = null;
   setGenerating(false);
@@ -10139,12 +10324,14 @@ async function flLoad(list, root, handle) {
   state.fl.handle = handle || null;
   state.fl.root = root || "";
   state.fl.items = [];
+  const run = state.fl.run = (state.fl.run || 0) + 1, items = [];        // a later choice of folder or option ends this one
   const o = flOpts();
   const rules = [];
   const gis = list.filter(x => x.file && baseName(x.path) === ".gitignore").sort((a, b) => a.path.split("/").length - b.path.split("/").length);
   for (const g of gis) { try { rules.push(...giCompile(await g.file.text(), dirName(g.path))); } catch (_) {} }
   let total = 0, n = 0;
   for (const x of list) {
+    if (run !== state.fl.run) return;
     const it = { path: x.path, size: x.file ? x.file.size : 0, text: null, tokens: null, approx: false, skip: x.skip || "", checked: false };
     if (!it.skip) it.skip = flSkipReason(x.path, rules, o);
     if (!it.skip && it.size > o.maxBytes) it.skip = "larger than " + fmtBytes(o.maxBytes);
@@ -10162,12 +10349,15 @@ async function flLoad(list, root, handle) {
         }
       } catch (e) { it.skip = "could not be read"; }
     }
-    state.fl.items.push(it);
+    if (run !== state.fl.run) return;
+    items.push(it);
     if (++n % 200 === 0) flStatus("Reading " + fmtInt(n) + " of " + fmtInt(list.length) + " files...");
   }
-  state.fl.items.sort((a, b) => a.path.localeCompare(b.path));
+  if (run !== state.fl.run) return;
+  state.fl.items = items.sort((a, b) => a.path.localeCompare(b.path));
   flStatus("Counting tokens...");
   await flCount();
+  if (run !== state.fl.run) return;
   if (!$("fl-budget").value || state.fl.autoBudget) {
     const used = state.count.res ? state.count.res.count || 0 : 0;
     $("fl-budget").value = Math.max(0, (state.ctx || 262144) - used - (samplerFromFields().max_tokens || 2048) - 1024);
@@ -10179,7 +10369,8 @@ async function flLoad(list, root, handle) {
 async function flCount() {
   const todo = state.fl.items.filter(x => x.text !== null);
   let i = 0;
-  while (i < todo.length) {
+  const run = state.fl.run;
+  while (i < todo.length && run === state.fl.run) {
     const batch = [];
     let chars = 0;
     while (i < todo.length && batch.length < 4096 && (chars < 2000000 || !batch.length)) { batch.push(todo[i]); chars += todo[i].text.length; i++; }
@@ -10195,7 +10386,7 @@ async function flCount() {
       if (counts && typeof counts[k] === "number") { x.tokens = counts[k]; x.approx = false; }
       else { x.tokens = Math.ceil(x.text.length / 3.5); x.approx = true; }
     });
-    flStatus("Counted " + fmtInt(i) + " of " + fmtInt(todo.length) + " files...");
+    if (run === state.fl.run) flStatus("Counted " + fmtInt(i) + " of " + fmtInt(todo.length) + " files...");
   }
 }
 function flRenderTree() {
@@ -10303,16 +10494,17 @@ function flFill() {
   flSync();
   flStatus(items.length ? "Filled up to the budget: documentation first, then the files nearest the top, smallest first." : "");
 }
-async function flAttach() {
+function flAttach() { return preparing(flAttachTo); }
+async function flAttachTo(home) {
   const sel = flSelected();
   if (!sel.length) return;
   const name = (state.fl.root || "files") + " (" + sel.length + " files).txt";
   try {
-    const b = flBundle(sel), meta = await storeUploadBrowserFile(new File([b.text], name, { type: "text/plain" }));
+    const b = flBundle(sel), meta = await storeUploadBrowserFile(new File([b.text], name, { type: "text/plain" }), undefined, false, home);
     meta.bundle = true;
     const src = await flSource(b.files);
     if (src) meta.src = src;
-    state.pendingAtts.push(meta);
+    addPending(home, meta);
     renderPendingAtts();
     scheduleCount(0);
     closeModal("fl-modal");
@@ -10354,7 +10546,7 @@ function flEntriesOf(dt) {
   return Array.from((dt && dt.items) || []).map(it => it.webkitGetAsEntry ? it.webkitGetAsEntry() : null).filter(Boolean);
 }
 async function flFromEntries(entries) {
-  const out = [];
+  const out = [], run = state.fl.run = (state.fl.run || 0) + 1;
   const o = flOpts();
   const walk = async (entry, prefix) => {
     if (out.length >= FL_MAX_FILES) return;
@@ -10380,6 +10572,7 @@ async function flFromEntries(entries) {
     for (const x of out) x.path = x.path.slice(root.length + 1);
   }
   const h = root && await state.fl.dropped;
+  if (run !== state.fl.run) return;
   flLoad(out.filter(x => x.path), root, h && h.kind === "directory" ? h : null);
 }
 
@@ -10479,14 +10672,21 @@ async function forkAlternative(node, i, alt) {
 }
 
 // ================================================================== Compaction and self-review (contract B9)
+// The dialog belongs to one chat. A summary that runs is stopped when the dialog is closed, and never lands in the dialog of another chat.
+function closeCompact() {
+  if (state.cp.running) stopAnswer();
+  closeModal("cmpct-modal");
+}
 function openCompact() {
   const c = state.activeConv;
   if (!c || !c.messages.length) { $("comp-status").textContent = "Nothing to compact: the conversation is empty."; return; }
+  state.cp = { conv: c, running: false };
   const n = state.count.res ? state.count.res.count : 0;
   $("cp-intro").textContent = "Both actions make a NEW conversation and leave this one as it is. The engine then reads the new one from the start" +
     (n ? " (this one is " + fmtInt(n) + " tokens now)." : ".");
   $("cp-text").hidden = true;
   $("cp-text").value = "";
+  $("cp-text").readOnly = false;
   $("cp-start").hidden = true;
   $("cp-status").textContent = "";
   openModalEl("cmpct-modal", "cp-drop");
@@ -10500,14 +10700,14 @@ async function compactDropReasoning() {
   let dropped = 0;
   for (const m of path) {
     delete m.note; delete m.noteBad; delete m.logprobs; delete m.review;
-    if (m.role === "assistant" && !keep.has(m.id) && m.reasoning) { dropped++; m.reasoning = ""; }
+    if (m.role === "assistant" && !keep.has(m.id) && m.reasoning && (m.content || hasCalls(m))) { dropped++; m.reasoning = ""; }      // an answer that is only reasoning keeps it
   }
   await compactCreate(c, { title: "Compact: " + (c.title || "chat"), messages: path });
   announce("New conversation without the reasoning of " + dropped + " older answers.");
 }
 async function compactSummarise() {
   const c = state.activeConv;
-  if (!c || !state.ready) return;
+  if (!c || !state.ready || state.cp.conv !== c) return;
   if (isBusy()) { $("cp-status").textContent = "Wait for the running answer first."; return; }
   await withTurn(c, () => summariseInto(c));
 }
@@ -10519,28 +10719,33 @@ async function summariseInto(c) {
     if (typeof last.content === "string") last.content += "\n\n" + SUMMARY_PROMPT;
     else last.content.push({ type: "text", text: SUMMARY_PROMPT });
   } else msgs.push({ role: "user", content: SUMMARY_PROMPT });
+  msgs = inOrder(msgs);
   const s = Object.assign(samplerFromFields(), { reasoning_effort: "low", max_tokens: 2048, max_reasoning_tokens: null });
-  const ta = $("cp-text");
+  const ta = $("cp-text"), cp = state.cp, here = () => cp === state.cp;
+  if (cp.conv !== c || !$("cmpct-modal").classList.contains("show")) return;
+  cp.running = true;
   ta.hidden = false;
   ta.readOnly = true;
   ta.value = "";
   $("cp-status").textContent = "Writing the summary (low effort, at most 2048 tokens)... Esc stops.";
   try {
-    const r = await sideRequest(privacyFields(requestBody(msgs, s), c), txt => { ta.value = txt; });
+    const r = await sideRequest(privacyFields(requestBody(msgs, s), c), txt => { if (here()) ta.value = txt; });
+    if (!here()) return;
     ta.value = r.content.trim();
     $("cp-status").textContent = (r.finish === "length" ? "The summary reached 2048 tokens and is cut. " : "") + "Edit the summary, then start the new conversation.";
     $("cp-start").hidden = !ta.value;
   } catch (e) {
+    if (!here()) return;
     $("cp-status").textContent = e.name === "AbortError" ? "Stopped." : "The summary failed: " + e.message;
     $("cp-start").hidden = !ta.value.trim();
-  }
+  } finally { cp.running = false; }
   ta.readOnly = false;
   ta.focus();
 }
 async function compactStartSummary() {
   const c = state.activeConv;
   const sum = $("cp-text").value.trim();
-  if (!c || !sum) return;
+  if (!c || !sum || state.cp.conv !== c || state.cp.running) return;
   const lead = "Summary of the earlier conversation:\n" + sum;
   if (c.session) {
     // a library conversation keeps its document; the summary becomes the first message
@@ -10579,6 +10784,7 @@ async function checkInto(c, node) {
   try { msgs = await buildApiMessages(Object.assign({}, c, { messages: pathTo(c, node.id) })); }
   catch (e) { $("comp-status").textContent = e.message; return; }
   msgs.push({ role: "user", content: REVIEW_PROMPT });
+  msgs = inOrder(msgs);
   const body = await decorateRequest(requestBody(msgs, samplerFromFields()), c, { noTools: true, noLogprobs: true });
   node.review = { content: "", running: true, created: Date.now() };
   if (state.activeConv === c) renderChat();
@@ -10807,14 +11013,17 @@ function cropDialog(blob) {
     openModalEl("crop-modal", "cr-use");
   });
 }
-async function reprocessImage(a, src, maxSide) {
-  const idx = state.pendingAtts.indexOf(a);
-  if (idx < 0) return;
+function reprocessImage(a, src, maxSide) { return preparing(c => reprocessFor(c, a, src, maxSide)); }
+async function reprocessFor(home, a, src, maxSide) {
+  if (!state.pendingAtts.includes(a)) return;
   try {
-    const meta = await storeUploadBrowserFile(src, maxSide);
+    const meta = await storeUploadBrowserFile(src, maxSide, false, home);
     meta._src = src; meta._orig = a._orig || a._src; meta.max_side = maxSide;
+    // the old picture goes only when the new one takes its place: in the message field, or in the draft of a chat that was left
+    const l = [state.pendingAtts].concat(Array.from(state.drafts.values(), d => d.atts)).find(v => v.includes(a));
+    if (!l) { storeDeleteFile(meta.id); return; }
+    l[l.indexOf(a)] = meta;
     storeDeleteFile(a.id);
-    state.pendingAtts[state.pendingAtts.indexOf(a)] = meta;
     renderPendingAtts();
     scheduleCount(0);
   } catch (e) { alert("Could not update the image: " + e.message); }
@@ -10861,7 +11070,8 @@ async function pdfOpen(file) {
   } catch (e) { alert("Could not upload the PDF: " + e.message); }
   finally { $("comp-status").textContent = STATUS_IDLE; }
 }
-async function pdfRender() {
+function pdfRender() { return preparing(pdfRenderTo); }
+async function pdfRenderTo(home) {
   const p = state.pdf;
   if (!p) return;
   $("pdf-render").disabled = true;
@@ -10880,9 +11090,9 @@ async function pdfRender() {
       const u8 = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
       const f = new File([u8], p.meta.name.replace(/\.pdf$/i, "") + "-p" + pg.page + ".png", { type: pg.mime_type || "image/png" });
-      const meta = await storeUploadBrowserFile(f);
+      const meta = await storeUploadBrowserFile(f, undefined, false, home);
       meta._src = f; meta._orig = f;
-      state.pendingAtts.push(meta);
+      addPending(home, meta);
       n++;
     }
     renderPendingAtts();
@@ -10903,6 +11113,7 @@ state.toolsOn = lsRead("nc.tools.on", false);
 state.uncOn = lsRead("nc.unc", false);
 state.uncNodes = new Set();
 state.sessCache = new Map();
+state.cp = { conv: null, running: false };
 state.fl = { items: [], list: [], root: "", target: "attach", dirs: [], tokens: 0, autoBudget: true };
 $("s-unc").checked = !!state.uncOn;
 $("s-unc").onchange = () => { state.uncOn = $("s-unc").checked; lsWrite("nc.unc", state.uncOn); };
@@ -10951,8 +11162,7 @@ $("fl-libsave").onclick = flLibrarySave;
   clickable(dz, () => $("fl-dir-input").click(), "Choose a folder");
 }
 $("btn-compact").onclick = openCompact;
-$("cp-close").onclick = () => closeModal("cmpct-modal");
-$("cp-cancel").onclick = () => closeModal("cmpct-modal");
+$("cp-close").onclick = $("cp-cancel").onclick = closeCompact;
 $("cp-drop").onclick = compactDropReasoning;
 $("cp-sum").onclick = compactSummarise;
 $("cp-start").onclick = compactStartSummary;
@@ -10976,7 +11186,7 @@ $("pdf-cancel").onclick = pdfClose;
     else if (e.key === "ArrowUp" && bs.length) { e.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); }
   });
 }
-for (const id of ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "runs-modal"]) $(id).addEventListener("click", e => { if (e.target === $(id)) closeModal(id); });
+for (const id of ["tools-modal", "shelf-modal", "fl-modal", "cmpct-modal", "eng-modal", "runs-modal"]) $(id).addEventListener("click", e => { if (e.target === $(id)) { if (id === "cmpct-modal") closeCompact(); else closeModal(id); } });
 SLASH_BUILTINS.push(
   { cmd: "folder", desc: "Load a folder or files with a token budget", run: () => openFolderLoader("attach") },
   { cmd: "library", desc: "Open the library of read documents", run: () => openShelf() },
@@ -11169,17 +11379,17 @@ function rnJobButtons(row, j) {
 function rnQuestion(j) {
   const q = j.question, box = el("div", "rn-q"), row = el("div", "rn-top");
   box.appendChild(el("b", "", "The job waits for your answer"));
-  box.appendChild(el("span", "no-i18n", (q.tool || "?") + " · " + (q.risk || "")));
-  for (const w of q.warnings || []) box.appendChild(el("div", "msg-note bad no-i18n", t(String(w))));
+  box.appendChild(el("span", "no-i18n", agVisible(q.tool || "?") + " · " + (q.risk || "")));
+  for (const w of (q.warnings || []).concat(hiddenNote((q.summary || "") + (q.arguments || ""), q.warnings))) box.appendChild(el("div", "msg-note bad no-i18n", agVisible(t(String(w)))));
   if (q.untrusted) box.appendChild(untrustedCardEl(q.untrusted));
-  box.appendChild(el("pre", "apr-summary", q.summary || ""));
+  box.appendChild(el("pre", "apr-summary", agVisible(q.summary)));
   // nothing is approved unseen: when the summary leaves something out, the full arguments are open
   const hiddenChars = Number(q.summary_hidden) || 0, full = el("details");
   if (hiddenChars) box.appendChild(el("div", "msg-note bad no-i18n", t("This summary is cut. Read the full arguments below. Characters left out:") + " " + fmtInt(hiddenChars)));
   full.dataset.k = "q" + j.id;
   full.open = hiddenChars > 0;
   full.appendChild(el("summary", "", "Arguments as the model wrote them"));
-  full.appendChild(el("pre", "tool-args no-i18n", q.arguments || ""));
+  full.appendChild(el("pre", "tool-args no-i18n", agVisible(q.arguments)));
   box.appendChild(full);
   const ans = d => rnAct(() => apiReq("POST", "/api/jobs/" + j.id + "/decide", { call_id: q.call_id, card: q.card, decision: d }));
   row.appendChild(btn("Deny", () => ans("deny"), "", "btn"));
@@ -11410,6 +11620,7 @@ function stage4Esc() {
   if ($("crop-modal").classList.contains("show")) { if (state.cropResolve) state.cropResolve(false); return true; }
   if ($("pdf-modal").classList.contains("show")) { pdfClose(); return true; }
   if (state.officeClose) { state.officeClose(); return true; }
+  if ($("cmpct-modal").classList.contains("show") && state.cp.running) { stopAnswer(); return true; }      // the dialog stays, with the text so far
   if (!$("unc-pop").hidden) { uncHide(); return true; }
   return false;
 }
@@ -11474,6 +11685,7 @@ function leaveIncognito() {
     "Quitter cette discussion incognito ? Elle n'est gardée nulle part : elle ne pourra pas être rouverte."))) return false;
   for (const m of c.nodes) for (const a of m.attachments || []) { state.fileTextCache.delete(a.id); state.fileDataUrlCache.delete(a.id); state.filesMeta.delete(a.id); }
   dropped.add(c);                              // its answer stops; one that runs in another chat goes on
+  for (const [k, e] of state.edits) if (e.conv === c) state.edits.delete(k);
   keepDraft(c);                                // its unsent message goes nowhere else
   if (waits) state.queued = null;
   if (runningIn(c)) stopAnswer();
@@ -11501,6 +11713,7 @@ function adoptIncognito(c) {
   if (runningIn(old)) stopAnswer();
   if (state.queued && state.queued.conv === old) state.queued.conv = c;
   if (isIncognito(old)) dropped.add(old);
+  for (const e of state.edits.values()) if (e.conv === old) e.conv = c;
   state.activeConv = c;
   state.activeConvId = "";
   state.note = null;
@@ -11706,8 +11919,10 @@ async function unzip(buf) {
   let total = 0;
   const count = n => { if ((total += n) > EPUB_MAX) throw new Error(L2("it unpacks to more than ", "une fois décompressé, il dépasse ") + fmtBytes(EPUB_MAX)); };
   return async name => {
-    const f = files.get(name) || files.get(decodeURIComponent(name));
-    if (!f) return "";
+    let real = name;
+    try { real = decodeURIComponent(name); } catch (_) {}
+    const f = files.get(name) || files.get(real);
+    if (!f) return null;
     const s = f.at + 30 + v.getUint16(f.at + 26, true) + v.getUint16(f.at + 28, true), data = u8.subarray(s, s + f.size);
     if (f.method === 0) { count(data.length); return new TextDecoder().decode(data); }
     if (f.method !== 8) throw new Error("unknown compression");
@@ -11721,25 +11936,38 @@ async function unzip(buf) {
     }
   };
 }
+// the names of the characters 160 to 255, in order: older books write &eacute; for é
+const LATIN1 = ("nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest " +
+  "Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig " +
+  "agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml").split(" ");
 function xhtmlText(x) {
-  const ent = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", mdash: "\u2014", ndash: "\u2013", hellip: "\u2026", lsquo: "\u2018", rsquo: "\u2019", ldquo: "\u201C", rdquo: "\u201D", laquo: "\u00AB", raquo: "\u00BB" };
+  const ent = { OElig: "\u0152", oelig: "\u0153", Scaron: "\u0160", scaron: "\u0161", Yuml: "\u0178", euro: "\u20AC", sbquo: "\u201A", bdquo: "\u201E", bull: "\u2022", dagger: "\u2020", trade: "\u2122", ensp: " ", emsp: " ", thinsp: " ", amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", mdash: "\u2014", ndash: "\u2013", hellip: "\u2026", lsquo: "\u2018", rsquo: "\u2019", ldquo: "\u201C", rdquo: "\u201D", laquo: "\u00AB", raquo: "\u00BB" };
   return x.replace(/<head[\s\S]*?<\/head>|<(script|style)[\s\S]*?<\/\1>|<!--[\s\S]*?-->/gi, "").replace(/\s+/g, " ")
     .replace(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, n, t0) => "\n\n" + "#".repeat(n) + " " + t0.replace(/<br[^>]*>/gi, " ").replace(/<[^>]+>/g, "").trim() + "\n\n")
     .replace(/<br[^>]*>/gi, "\n").replace(/<\/?(p|div|li|tr|h[4-6]|blockquote|section|table|ul|ol|hr)\b[^>]*>/gi, "\n\n").replace(/<[^>]+>/g, "")
-    .replace(/&(#x?[0-9a-f]+|\w+);/gi, (m, k) => k[0] === "#" ? String.fromCodePoint(Math.min(0x10FFFF, k[1].toLowerCase() === "x" ? parseInt(k.slice(2), 16) || 32 : parseInt(k.slice(1), 10) || 32)) : ent[k] || m)
+    .replace(/&(#x?[0-9a-f]+|\w+);/gi, (m, k) => k[0] === "#" ? String.fromCodePoint(Math.min(0x10FFFF, k[1].toLowerCase() === "x" ? parseInt(k.slice(2), 16) || 32 : parseInt(k.slice(1), 10) || 32))
+      : Object.hasOwn(ent, k) ? ent[k] : k === "shy" ? "" : LATIN1.includes(k) ? String.fromCharCode(160 + LATIN1.indexOf(k)) : m)
     .replace(/[ \t]*\n[ \t]*/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 async function epubText(file) {
   const read = await unzip(await file.arrayBuffer());
   const attr = (tag, a) => { const m = new RegExp("\\b" + a + "\\s*=\\s*[\"']([^\"']*)", "i").exec(tag); return m ? m[1] : ""; };
-  const opf = attr((/<rootfile\b[^>]*>/i.exec(await read("META-INF/container.xml")) || [""])[0], "full-path"), x = await read(opf), dir = opf.includes("/") ? opf.slice(0, opf.lastIndexOf("/") + 1) : "";
+  const opf = attr((/<rootfile\b[^>]*>/i.exec(await read("META-INF/container.xml") || "") || [""])[0], "full-path"), x = await read(opf) || "", dir = opf.includes("/") ? opf.slice(0, opf.lastIndexOf("/") + 1) : "";
   const items = new Map();
   for (const m of x.matchAll(/<(?:\w+:)?item\b[^>]*>/gi)) items.set(attr(m[0], "id"), attr(m[0], "href"));
-  const parts = [];
-  for (const m of x.matchAll(/<(?:\w+:)?itemref\b[^>]*>/gi)) { const h = items.get(attr(m[0], "idref")); if (h) parts.push(xhtmlText(await read(dir + h))); }
+  const parts = [], place = h => {                   // "../Text/ch1.xhtml#top", seen from the folder of the package file
+    const out = [];
+    for (const s of (h[0] === "/" ? h : dir + h).split("#")[0].split("/")) if (s === "..") out.pop(); else if (s && s !== ".") out.push(s);
+    return out.join("/");
+  };
+  let missing = 0;
+  for (const m of x.matchAll(/<(?:\w+:)?itemref\b[^>]*>/gi)) {
+    const h = items.get(attr(m[0], "idref")), part = h ? await read(place(h)) : null;
+    if (part === null) missing++; else parts.push(xhtmlText(part));
+  }
   const text = parts.filter(Boolean).join("\n\n");
   if (!text) throw new Error("no text in it (a protected book?)");
-  return { text, title: xhtmlText((/<dc:title\b[^>]*>([\s\S]*?)<\/dc:title>/i.exec(x) || ["", ""])[1]) };
+  return { text, missing, title: xhtmlText((/<dc:title\b[^>]*>([\s\S]*?)<\/dc:title>/i.exec(x) || ["", ""])[1]) };
 }
 async function addBook() {
   const f = $("bk-file").files[0], st = $("bk-status");
@@ -11756,6 +11984,7 @@ async function addBook() {
       : L2("Added. No chapters were found: the book is cut into " + b.chapter_count + " parts; your last words read give the exact place.",
            "Ajouté. Aucun chapitre trouvé : le livre est coupé en " + b.chapter_count + " parties ; les derniers mots lus donnent l'endroit exact.");
     if (old && old.enc) st.textContent += " (" + readAs(old.enc) + ")";
+    if (ep && ep.missing) st.textContent += L2(" Parts of the book that are not in the file, so they are missing here: ", " Parties du livre absentes du fichier, donc manquantes ici : ") + ep.missing + ".";
     await booksRender();
     await openPosition(b.id);
   } catch (e) { st.textContent = L2("Not added: ", "Pas ajouté : ") + e.message; }
@@ -12062,15 +12291,16 @@ async function staleFill(ask) {
     $("st-status").textContent = "";
   } catch (e) { $("st-status").textContent = L2("The new versions could not be read: ", "Les nouvelles versions n'ont pas pu être lues : ") + e.message; }
 }
-async function staleAdd() {
+function staleAdd() { return preparing(staleAddTo); }
+async function staleAddTo(home) {
   const w = state.staleWork;
   if (!w || w.conv !== state.activeConv) return;
   try {
     for (const x of w.upd) {
-      const meta = await storeUploadBrowserFile(new File([x.text], x.name, { type: "text/plain" }));
+      const meta = await storeUploadBrowserFile(new File([x.text], x.name, { type: "text/plain" }), undefined, false, home);
       meta.bundle = true;
       meta.src = x.src;
-      state.pendingAtts.push(meta);
+      addPending(home, meta);
     }
   } catch (e) { $("st-status").textContent = e.message; return; }
   closeModal("st-modal");
@@ -12141,6 +12371,7 @@ async function openForget(id, title) {
     return;
   }
   state.forget = null;
+  const seq = state.forgetSeq = (state.forgetSeq || 0) + 1, here = () => seq === state.forgetSeq && $("fg-modal").classList.contains("show");
   $("fg-name").textContent = title;
   $("fg-lead").textContent = "";
   $("fg-items").textContent = "";
@@ -12152,7 +12383,8 @@ async function openForget(id, title) {
   openModalEl("fg-modal", "fg-cancel");
   let j;
   try { j = await apiReq("POST", "/api/privacy/forget", { conversation: id }); }
-  catch (e) { $("fg-status").textContent = e.message; return; }
+  catch (e) { if (here()) $("fg-status").textContent = e.message; return; }
+  if (!here()) return;                          // closed, or opened for another chat meanwhile
   $("fg-status").textContent = "";
   $("fg-lead").textContent = L2("This will be deleted:", "Ceci sera supprimé :");
   for (const i of j.items) {
@@ -12166,7 +12398,7 @@ async function openForget(id, title) {
   $("fg-go").disabled = false;
 }
 async function doForget() {
-  const w = state.forget;
+  const w = state.forget, seq = state.forgetSeq;
   if (!w) return;
   const skip = [], also = [];
   for (const b of $("fg-items").querySelectorAll("input")) { if (b.dataset.was && !b.checked) skip.push(b.dataset.key); if (!b.dataset.was && b.checked) also.push(b.dataset.key); }
@@ -12176,8 +12408,8 @@ async function doForget() {
   if (live) await stopTurn(live);
   let j;
   try { j = await apiReq("POST", "/api/privacy/forget", { conversation: w.id, delete: true, skip, also }); }
-  catch (e) { $("fg-status").textContent = e.message; $("fg-go").disabled = false; return; }
-  state.forget = null;
+  catch (e) { if (seq === state.forgetSeq) { $("fg-status").textContent = e.message; $("fg-go").disabled = false; } return; }
+  if (seq === state.forgetSeq) state.forget = null;
   const gone = [w.id].concat(j.deleted.filter(i => i.kind === "copy").map(i => i.key.slice(5)));
   forgetLive(gone);
   for (const i of j.deleted) { if (i.kind === "file") { state.filesMeta.delete(i.key.slice(5)); state.fileTextCache.delete(i.key.slice(5)); state.fileDataUrlCache.delete(i.key.slice(5)); } if (i.kind === "snapshot") state.sessCache.delete(i.key.slice(9)); }
@@ -12186,6 +12418,7 @@ async function doForget() {
   if (gone.includes(state.activeConvId)) await startNewChat();
   renderProjects();
   renderConversations();
+  if (seq !== state.forgetSeq) return;          // the dialog is open for another chat
   $("fg-go").hidden = true;
   $("fg-items").textContent = "";
   $("fg-lead").textContent = L2("Deleted: ", "Supprimé : ") + j.deleted.length + (j.failed.length || j.left.length ? L2(". This could not be removed:", ". Ceci n'a pas pu être retiré :") : L2(". Nothing else in the data folder names it.", ". Rien d'autre dans le dossier de données ne la nomme."));
@@ -12620,10 +12853,14 @@ Object.assign(I18N.fr, {
   "This is not a text file: what is in it cannot be shown.": "Ce n'est pas un fichier texte : son contenu ne peut pas être montré.",
   "The file is too large: the change is not shown. Accepting takes all of it.": "Le fichier est trop grand : la modification n'est pas montrée. Accepter prend le tout.",
   "The test command names this file: a test that passes may say nothing any more.": "La commande de test nomme ce fichier : un test réussi peut ne plus rien dire.",
+  "A line holds bytes that are not UTF-8 text: they cannot be shown exactly, and two lines that look the same can differ.": "Une ligne contient des octets qui ne sont pas du texte UTF-8 : ils ne peuvent pas être montrés exactement, et deux lignes qui semblent identiques peuvent différer.",
+  "The ends of some lines change (LF or CR LF): this cannot be seen in the lines.": "La fin de certaines lignes change (LF ou CR LF) : cela ne se voit pas dans les lignes.",
   "A line is longer than 2,000 characters: its end is not shown. Accepting takes all of it.": "Une ligne dépasse 2 000 caractères : sa fin n'est pas montrée. Accepter prend le tout.",
   "A line holds a line break that most programs do not show: what follows it is a line of its own.": "Une ligne contient un saut de ligne que la plupart des programmes ne montrent pas : ce qui le suit est une ligne à part.",
   "another file has the same name but for upper and lower case": "un autre fichier a le même nom, aux majuscules près",
   "This is a program.": "C'est un programme.", "This file holds settings: a small change can have a large effect.": "Ce fichier contient des réglages : un petit changement peut avoir un grand effet.",
+  "Something else? Write it: the model answers with a plan, and changes nothing before you allow it.": "Autre chose ? Écrivez-le : le modèle répond par un plan, et ne modifie rien avant votre accord.",
+  "A changed line holds bytes that are not UTF-8: they cannot be shown exactly, so two lines that look the same can differ.": "Une ligne modifiée contient des octets qui ne sont pas de l'UTF-8 : ils ne peuvent pas être montrés exactement, donc deux lignes d'apparence identique peuvent différer.",
   "It is not right yet? Write what is missing: the work goes on with the same permission.": "Ce n'est pas encore bon ? Écrivez ce qui manque : le travail continue avec le même accord.",
   "Write to the model": "Écrire au modèle", "Look at the changes so far": "Voir les modifications jusqu'ici", "Hide the changes": "Masquer les modifications", "Reasoning": "Raisonnement",
   "Nothing yet.": "Rien pour l'instant.", "Copy it too": "Copier aussi", "Do not copy": "Ne pas copier", "Write the goal first.": "Écrivez d'abord le but.", "Give the folder first.": "Indiquez d'abord le dossier.",
@@ -12679,6 +12916,7 @@ Object.assign(I18N.fr, {
   "the file was only written in part: undo puts back what was there before": "le fichier n'a été écrit qu'en partie : annuler remet l'ancien contenu",
   "the file could not be written (is the drive full?): it was left as it was": "le fichier n'a pas pu être écrit (disque plein ?) : il est resté tel quel",
   "\"window.hours\" must look like \"22:00-07:00\"": "les heures s'écrivent comme 22:00-07:00", "\"window.idle_minutes\" must be 0 to 1440": "les minutes sans clavier ni souris vont de 0 à 1440",
+  "The agent works with the files of its folder: nothing was attached.": "L'agent travaille avec les fichiers de son dossier : rien n'a été joint.",
   "\"test\" must be one command line": "la commande de test doit tenir sur une ligne", "\"limits.minutes\" must be 1 to 1440": "les minutes de travail vont de 1 à 1440",
   "steps 1 to 1000, minutes 1 to 1440": "de 1 à 1000 étapes, de 1 à 1440 minutes"
 });
@@ -13257,6 +13495,8 @@ function agHistory(box) {
   box.appendChild(d);
 }
 
+// no plan of this task was approved: the work can neither go on nor "keep" a permission (a grant ends with the work, not with Stop)
+function agNoYes(x) { return !x.grant && (x.stage === "stopped" || !x.plan_id); }
 // ---- the review: what the model says beside what was measured, then the changes
 function agTestFact(x) {
   const l = x.last_test, s = l ? " (" + fmtSec(l.ms / 1000) + ")" : "";
@@ -13270,7 +13510,7 @@ function agStopped(box, x) {
   card.appendChild(el("b", "no-i18n", L2("The work stopped: ", "Le travail s'est arrêté : ") + (t(x.reason) || "?")));
   const [l1, st] = num("Steps", 20), [l2, mi] = num("Minutes of work", 30);
   if (more) for (const n of [el("span", "no-i18n", L2("Give it more:", "Lui donner plus :")), l1, l2]) r.appendChild(n);
-  r.appendChild(btn("Go on", () => agDo("/resume", more ? { steps: Math.min(1000, x.steps + (numOrNull(st.value) || 20)), minutes: Math.min(1440, Math.ceil(x.active_ms / 60000) + (numOrNull(mi.value) || 30)) } : {}), "", "primary"));
+  r.appendChild(btn(agNoYes(x) && x.plan_id && !more ? "Read the plan" : "Go on", () => agDo("/resume", more ? { steps: Math.min(1000, x.steps + (numOrNull(st.value) || 20)), minutes: Math.min(1440, Math.ceil(x.active_ms / 60000) + (numOrNull(mi.value) || 30)) } : {}), "", "primary"));
   card.appendChild(r);
   card.appendChild(agAgain(el("span", "hint-txt no-i18n", L2("Or look at the changes made so far and decide about them.", "Ou regardez les modifications faites jusqu'ici et décidez."))));
   card.appendChild(state.ag.el.late = late);
@@ -13293,7 +13533,7 @@ function agReview(box, x) {
   for (const s of x.notes || []) box.appendChild(el("span", "hint-txt", s));
   if (live) {
     const d = el("details", "ag-more"), w = agCol();
-    d.appendChild(el("summary", "", "It is not right yet? Write what is missing: the work goes on with the same permission."));
+    d.appendChild(el("summary", "", agNoYes(x) ? "Something else? Write it: the model answers with a plan, and changes nothing before you allow it." : "It is not right yet? Write what is missing: the work goes on with the same permission."));
     agMessage(w, x);
     d.appendChild(w);
     d.open = !!(a.draft[x.id] || {}).msg;
@@ -13315,6 +13555,7 @@ function agRisk(c) {
   if (c.kind !== "new" && AG_TEST_FILE.test(c.path)) w.push("This is a test. A test that was changed can pass for the wrong reason.");
   if (AG_SETTINGS.test(c.path) && !(c.warnings || []).length) w.push("This file holds settings: a small change can have a large effect.");
   if (c.kind !== "deleted" && (c.hunks || []).some(h => h.lines.some(l => l[0] === "+" && l[1].replace(/^\ufeff/, "").search(AG_HIDDEN) >= 0))) w.push("It holds characters that cannot be seen; they are shown here as [U+...].");
+  if (!w.some(s => /UTF-8/.test(s)) && (c.hunks || []).some(h => h.lines.some(l => l[0] !== " " && l[1].includes("\ufffd")))) w.push("A changed line holds bytes that are not UTF-8: they cannot be shown exactly, so two lines that look the same can differ.");
   if (c.path.search(AG_HIDDEN) >= 0) w.push("Its name holds characters that cannot be seen; they are shown here as [U+...].");
   if (c.cut) w.push("Large change: the rest is not shown here. Accepting takes all of it.");
   return w;

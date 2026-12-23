@@ -33,6 +33,10 @@ std::string unwrap_untrusted(std::string_view wrapped);
 std::string deface_markers(std::string_view text, size_t* count = nullptr);
 std::string clean_source(std::string_view source);
 std::string strip_hidden_chars(std::string_view utf8, size_t* removed = nullptr);
+// Text that a person reads before saying yes holds characters that change the order of what is shown, or that take no room and
+// show nothing. The joiners and selectors that emoji and some scripts need do not count.
+// order_only: just the controls that turn the direction of the text (U+202A to U+202E, U+2066 to U+2069).
+bool misleading_chars(std::string_view utf8, bool order_only = false);
 std::string html_to_text(std::string_view html, const Url* base, std::string* title);
 
 }  // namespace nc::net

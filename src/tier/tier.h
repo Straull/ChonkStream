@@ -398,6 +398,7 @@ struct TierOptions {
     // records) until it is granted, and when not even the staging buffers can be locked the manager stops with a message
     // (it no longer falls through to the pageable fallback there). t_tier D3 / D4.
     bool lock_fallback_shrink = true;
+    size_t debug_commit_limit = 0;   // tests only: Windows "refuses" an arena of more than this many bytes (0 = off)
     size_t debug_lock_limit = 0;     // tests only: VirtualLock "fails" beyond this many arena bytes (0 = off)
     size_t debug_ws_limit = 0;       // tests only: the working-set quota is "refused" for more than this many arena bytes (0 = off)
 
@@ -640,6 +641,7 @@ class Tiers {
     bool quiescent() const;              // no step pending, no speculative read, no promotion / fill / demotion outstanding
     u64  conv_of(int g) const;           // conversations that routed expert g (usage file + this process)
     u64  conversations() const;          // conversations counted
+    const std::string& usage_path() const;   // "" also when the file could not be opened at the start (this run then leaves it alone)
     bool usage_loaded() const;       // the constructor found a matching usage file
 
     // ---- state snapshot (measurement: `nc abbench` replays a conversation from the same tier state every time)

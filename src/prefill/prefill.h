@@ -180,6 +180,7 @@ struct Options {
     //   15 routing weights of block fault_block without routed_scale
     //   20 one needed expert of block fault_block is not staged, slot-tag check ON (must die naming the slot)
     int fault = 0, fault_block = -1;
+    size_t debug_vram_taken = 0;   // tests: another program takes that much between the plan and the allocations
     // ---- stress of the SSD reader (validation only, pf_io.h IoDebug); 0 / -1 = production
     int io_dbg_delay_ms = 0, io_dbg_jitter_ms = 0;
     long long io_dbg_fail_request = -1, io_dbg_short_request = -1;
@@ -281,6 +282,7 @@ struct Stats {
     u64 records_host = 0;                  // records produced by ExpertSource::host_fill (not read from the SSD)
     double sec_host = 0;                   // sum over host runs of issue -> completion observed
     bool cancelled = false;                // Request::cancel returned true: the pass stopped early (state undefined)
+    std::string no_room;                   // not empty: its buffers did not fit any more, nothing was queued (the cores are untouched)
     double sec_cancel = 0;                 // cancel observed -> run() returned
     struct Seg { int pos0 = 0, n = 0; double sec = 0, sec_wait = 0; u64 bytes = 0; size_t vram_peak = 0; };
     std::vector<Seg> seg;                  // per segment

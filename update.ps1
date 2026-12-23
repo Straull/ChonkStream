@@ -1,10 +1,10 @@
 # update.ps1 - ChonkStream: updates this installation from a release ZIP, keeps the previous version for a rollback.
 # It never downloads anything by itself: you give the ZIP, or you ask for a download explicitly with -Fetch.
 #
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.0-win-x64.zip
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.0-win-x64.zip -DryRun
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip -DryRun
 #   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.3.0      downloads that release, then updates
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.3.1      downloads that release, then updates
 #
 # What it does, in order:
 #  1. checks the ZIP against a checksum file when there is one: -Sums FILE, else SHA256SUMS (or SHA256SUMS.txt) in the
@@ -24,6 +24,8 @@
 #               update), removes the files the update added, then deletes that folder.
 # -Fetch        downloads ChonkStream-<Version>-win-x64.zip and its .sha256 from the project's GitHub releases into
 #               data\downloads\ (asks first; -Repo OWNER/NAME for a fork), then updates from it. -Version is required.
+# An update that was cut (power, closed window) leaves files of both versions: the next run says so, and with the same ZIP
+# it finishes the copy and keeps the first backup.
 # -DryRun       shows the plan and the rebuild notes, changes nothing. -Yes answers yes to every question.
 # -Force        allows the same version again, an older version, a git checkout, or a checksum file without the ZIP.
 # -Root DIR     the installation to update (default: the folder of this script).
@@ -41,6 +43,7 @@ param(
     [string]$Root = ''
 )
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 if (-not $Root) { $Root = $PSScriptRoot }
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 $DataDir = Join-Path $Root 'data'
@@ -48,6 +51,7 @@ $Staging = Join-Path $DataDir 'update-staging'
 $Backup = Join-Path $DataDir 'previous-version'
 $Manifest = Join-Path $DataDir 'installed-files.json'
 $SettingsFile = Join-Path $Root 'start.settings.json'
+$Marker = Join-Path $DataDir 'update-in-progress.json'      # there while files are being replaced: a stop in between leaves two versions mixed
 $StateFile = Join-Path $Root 'install.state.json'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -301,6 +305,7 @@ function Invoke-Rollback {
     $mb = Join-Path $Backup 'installed-files.json'
     if (Test-Path -LiteralPath $mb) { Copy-Item -LiteralPath $mb -Destination $Manifest -Force } elseif (Test-Path -LiteralPath $Manifest) { Remove-Item -LiteralPath $Manifest -Force }
     if ($bad) { Write-Say "$bad file(s) could not be restored; data\previous-version\ is kept so that you can run -Rollback again." 'Red'; exit 1 }
+    if (Test-Path -LiteralPath $Marker) { Remove-Item -LiteralPath $Marker -Force }
     Remove-Item -LiteralPath $Backup -Recurse -Force
     Write-Say ("Rolled back to {0}. The model, the expert files and the conversations were not touched." -f $rb.from) 'Green'
     if ($rb.kind -eq 'source') { Write-Say 'This is a source installation: rebuild the engine with .\start.bat -Rebuild.' 'Yellow' }
@@ -350,7 +355,18 @@ function Invoke-Update([string]$ZipPath) {
         if (-not $kind -or -not (Test-Path -LiteralPath (Join-Path $Staging 'start.ps1'))) { Write-Say 'This ZIP is not a ChonkStream release (no start.ps1 with dist\nc.exe or with the sources).' 'Red'; exit 1 }
         $old = Get-TreeVersion $Root; $new = Get-TreeVersion $Staging
         Write-Say ("Installed: {0}   new: {1} ({2} release)" -f $(if ($old) { $old } else { 'unknown' }), $(if ($new) { $new } else { 'unknown' }), $kind)
-        if ($old -and $new) {
+        # an update that did not finish: only the same ZIP can go on, and the backup made then is the one to keep
+        $resume = $false
+        if (Test-Path -LiteralPath $Marker) {
+            $mk = $null; try { $mk = Get-Content -LiteralPath $Marker -Raw | ConvertFrom-Json } catch { }
+            if (Test-Path -LiteralPath (Join-Path $Backup 'rollback.json')) {
+                Write-Say ("The last update ({0} to {1}) did not finish: this folder holds files of both versions." -f $(if ($mk) { $mk.from }), $(if ($mk) { $mk.to })) 'Yellow'
+                if (-not $mk -or $mk.zip -ne (Get-Sha $ZipPath)) { Write-Say 'This is not the ZIP of that update. Go back first with .\update.ps1 -Rollback, or finish with that ZIP.' 'Red'; exit 1 }
+                Write-Say 'This run finishes it and keeps the backup made then. To go back instead: .\update.ps1 -Rollback' 'Yellow'
+            }
+            $resume = $true
+        }
+        if ($old -and $new -and -not $resume) {
             $c = Compare-Version $new $old
             if ($c -eq 0 -and -not $Force) { Write-Say 'This version is already installed (-Force installs it again).' 'Yellow'; exit 0 }
             if ($c -lt 0 -and -not $Force) { Write-Say "The ZIP holds an older version. To go back after an update use -Rollback; -Force installs $new anyway." 'Yellow'; exit 1 }
@@ -379,7 +395,8 @@ function Invoke-Update([string]$ZipPath) {
         foreach ($f in $added) { Write-Say "  add     $f" 'DarkGray' }
         foreach ($f in $removed) { Write-Say "  remove  $f" 'DarkGray' }
         if ($skipped.Count) { Write-Say ("  left out of the ZIP (never written by an update): {0}" -f ($skipped -join ', ')) 'Yellow' }
-        Write-Say ("The previous version of these files ({0}) goes to data\previous-version\ for .\update.ps1 -Rollback{1}." -f (Format-Size $bytes), $(if (Test-Path -LiteralPath (Join-Path $Backup 'rollback.json')) { '; the older version kept there now is replaced' } else { '' }))
+        $keepBackup = $resume -and (Test-Path -LiteralPath (Join-Path $Backup 'rollback.json'))
+        if (-not $keepBackup) { Write-Say ("The previous version of these files ({0}) goes to data\previous-version\ for .\update.ps1 -Rollback{1}." -f (Format-Size $bytes), $(if (Test-Path -LiteralPath (Join-Path $Backup 'rollback.json')) { '; the older version kept there now is replaced' } else { '' })) }
         Write-Say ''; Write-Say 'Settings:' 'Cyan'
         foreach ($l in (Update-Settings $Staging -Plan)) { Write-Say "  $l" }
         Write-Say ''; Write-Say 'After the update:' 'Cyan'
@@ -389,7 +406,8 @@ function Invoke-Update([string]$ZipPath) {
         if ($DryRun) { Write-Say ''; Write-Say 'Dry run: nothing changed.' 'Cyan'; exit 0 }
         if (-not (Confirm-Step "Update to $(if ($new) { $new } else { 'the new version' }) now?")) { Write-Say 'Nothing changed.'; exit 0 }
 
-        # backup of the previous version
+        # backup of the previous version (an update that is finished now has one already: its files were still the old ones)
+        if (-not $keepBackup) {
         if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force }
         $bf = Join-Path $Backup 'files'
         New-Item -ItemType Directory -Force $bf | Out-Null
@@ -405,7 +423,10 @@ function Invoke-Update([string]$ZipPath) {
                           replaced = @($replaced); added = @($added); removed = @($removed); settings = $hadSettings }
         [IO.File]::WriteAllText((Join-Path $Backup 'rollback.json'), ($rb | ConvertTo-Json -Depth 3), (New-Object Text.UTF8Encoding($false)))
 
+        }
+
         # install
+        [IO.File]::WriteAllText($Marker, ([ordered]@{ from = $(if ($keepBackup) { $mk.from } else { $old }); to = $new; zip = (Get-Sha $ZipPath) } | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
         $failed = $null
         try {
             foreach ($f in @($replaced) + @($added)) {
@@ -423,6 +444,7 @@ function Invoke-Update([string]$ZipPath) {
         }
         $null = Update-Settings $Staging
         Write-Manifest $new $newFiles
+        Remove-Item -LiteralPath $Marker -Force
         Write-Say ''; Write-Say ("Updated to {0}. Back to {1}: .\update.ps1 -Rollback" -f $(if ($new) { $new } else { 'the new version' }), $(if ($old) { $old } else { 'the previous version' })) 'Green'
         $todo = @($notes | Where-Object { $_ -match 'Rebuild|Run \.\\install|Delete' })
         if ($todo.Count) { Write-Say 'To do now:' 'Yellow'; foreach ($l in $todo) { Write-Say "  $l" 'Yellow' } }

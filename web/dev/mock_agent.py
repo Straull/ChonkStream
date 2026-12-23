@@ -377,13 +377,15 @@ def route(h, method, parts, b):
                 return h.err(409, "changes were accepted or refused already: start a new task for more work", "review_begun")
             if act == "message":
                 t.inbox.append(b.get("text") or "")
-                if t.stage == "approve":
-                    t.script = [("text", PLAN)]
+                if t.stage == "approve" or (t.stage == "stopped" and t.plan_id and not t.grant):      # a plan that was not approved
+                    t.script, t.stage = [("text", PLAN)], "approve"
                 elif t.stage == "review":
                     t.script = [("write_file", {"path": "MORE.md", "content": "more\n"}, ""), ("finish", {"status": "done", "report": "Done as you asked."}, "")]
             if t.steps >= t.limits["steps"]:
                 t.limits["steps"] = b.get("steps") or t.steps + 20
-            if not going:
+            if act == "resume" and t.plan_id and not t.grant:
+                t.stage, t.reason, t.code = "approve", "the plan waits for you", ""
+            elif not going:
                 t.stage, t.reason, t.code, t.busy = "working" if t.stage != "approve" and t.plan_id else "planning", "", "", True
         else:
             return h.err(404, "unknown action", "not_found")

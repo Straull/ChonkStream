@@ -381,7 +381,8 @@ Rules attached to the grammar:
 - Role alternation is validated over user messages and assistant messages WITHOUT tool calls: these must
   alternate user, assistant, user, ... starting with user; tool messages and assistant-with-tool-calls are
   not counted [B] jinja:40-48.
-- An assistant message with no content and no tool calls raises; a user message whose content is an empty
+- An assistant message with no content and no tool calls raises (ChonkStream since 1.3.1: except as the last message it is an
+  empty turn, only its `</s>`; see `chat_error`); a user message whose content is an empty
   list raises; an empty user string gives `INST /INST` [B] jinja:54-56,68-69,74-76.
 - There is NO generation-prompt token. After the last `/INST` (or `/TOOL_RESULTS`) the model continues
   directly. `add_generation_prompt` is not referenced by the template. A agrees for the Mistral format in

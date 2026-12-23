@@ -73,14 +73,29 @@ void agent_say(Job& j, const std::string& text) {
     } else if (role == "assistant") j.messages.push_back(message("user", text));
     else last.set("content", str(last.str_or("content", "") + "\n" + text));
 }
+// Was a plan of this task ever approved? Only then a message in the review gives the same permission again.
+bool agent_approved(const Job& j) {
+    if (j.agent.bool_or("approved", false)) return true;
+    for (const Value& m : j.messages) {                            // a task of 1.3.0 has no such mark, but it has the words of the server
+        const std::string t = m.str_or("role", "") == "user" ? m.str_or("content", "") : "";
+        for (const char* k : {ag::texts::kApproved, ag::texts::kApprovedEdited}) if (t.compare(0, strlen(k), k) == 0) return true;
+    }
+    return false;
+}
 // g_mu held, before a step of the model: what the person wrote meanwhile
 void agent_before_step(Job& j) {
+    if (agent_phase(j) == "approve") j.agent.set("phase", str("plan"));      // the model works again: what it answers is a new plan, and a question
     const bool last_part = (j.max_steps >= 15 && j.max_steps - j.steps <= 5) || j.active_ms > (long long)j.max_minutes * 54000;
     if (last_part && agent_phase(j) == "work" && !j.agent.bool_or("warned", false)) {
         j.agent.set("warned", Value::boolean(true));
         agent_say(j, ag::texts::kNearEnd);
     }
-    if (!inbox_size(j)) return;
+    if (!inbox_size(j)) {
+        // stopped after an answer that was cut or empty, then "go on": the chat format wants a word of the person first
+        if (j.messages.back().str_or("role", "") == "assistant" && !j.messages.back().get("tool_calls"))
+            agent_say(j, agent_phase(j) == "plan" ? "Answer with the plan as plain text." : ag::texts::kNudge);
+        return;
+    }
     std::string t;
     for (const Value& m : j.agent.get("inbox")->a) t += (t.empty() ? "" : "\n\n") + m.s;
     const bool mid = j.messages.back().str_or("role", "") != "assistant" || j.messages.back().get("tool_calls");
@@ -564,6 +579,7 @@ bool agent_action(const std::shared_ptr<Job>& hold, const std::string& act, cons
         }
         agent_say(j, say + (note.empty() ? "" : "\n\n" + note));
         j.agent.set("phase", str("work"));
+        j.agent.set("approved", Value::boolean(true));
         agent_reset_loops(j);
         set_state(j, "queued");
         g_cv.notify_all();
@@ -587,9 +603,9 @@ bool agent_action(const std::shared_ptr<Job>& hold, const std::string& act, cons
         in.push(str(t));
         j.agent.set("inbox", std::move(in));
         agent_log(j.id, "agent_message", "user_allow_once", "{\"characters\":" + std::to_string(tj::utf8_length(t)) + "}");
-        if (stage == "approve") j.agent.set("phase", str("plan"));
+        if (agent_phase(j) == "approve") j.agent.set("phase", str("plan"));      // also after a stop: the answer is a new plan
         if (stage == "review") {                                   // the same terms as before, given again with this message
-            const bool planned = !j.agent.str_or("plan_id", "").empty();
+            const bool planned = !j.agent.str_or("plan_id", "").empty() && agent_approved(j);
             j.agent.set("phase", str(planned ? "work" : "plan"));
             if (planned) j.work->approve(j.agent.str_or("plan_id", ""), j.work->limits(), j.work->test(), j.work->programs());
         }
@@ -599,7 +615,9 @@ bool agent_action(const std::shared_ptr<Job>& hold, const std::string& act, cons
         if (stage != "paused" && stage != "stopped") return refuse(r, 409, "only a paused or stopped task can go on");
         if (j.busy) return refuse(r, 409, "the changes are being written, try again in a moment", "busy");
         if (decided) return refuse(r, 409, "changes were accepted or refused already: start a new task for more work", "review_begun");
+        const bool asks = agent_phase(j) == "approve";             // stopped while its plan waited: the question comes back
         if (agent_go_on(j, r, b.int_or("steps", more_steps(j)), b.int_or("minutes", more_minutes(j)))) return true;
+        if (asks) set_state(j, "waiting", "the plan waits for you");
     } else return refuse(r, 404, "unknown action", "not_found");
     return false;
 }

@@ -1,5 +1,6 @@
 """test_page_details.py - small things of the chat page that go wrong without a word: old text files, cells pasted from Excel, more than
-16 pictures, the unsent message and the settings of each chat, French. Runs the page against the stand-in server (page_browser.py)
+16 pictures, the unsent message and the settings of each chat, stopped tool calls, deleted questions, attachments that are not ready,
+chats kept in the browser only, French. Runs the page against the stand-in server (page_browser.py)
 in a headless Edge or Chrome. No model, no GPU, no network.
 
     python tests/test_page_details.py [scratch folder]
@@ -17,6 +18,31 @@ import page_browser
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 CHECKS = [0, 0]
+# the stand-in model for "!deep": it thinks for a long time, and calls a tool when its thinking is ended
+DEEP = r"""
+import json, time
+first = m.H.chat
+def chat(self, b):
+    said = [m.part_text(x.get("content"))[0] for x in b["messages"] if x.get("role") == "user"]
+    if not said or "!deep" not in said[-1] or b["messages"][-1]["role"] == "tool" or m.order_error(b["messages"]):
+        return first(self, b)
+    self.send_response(200)
+    self.send_header("Content-Type", "text/event-stream")
+    self.end_headers()
+    def w(delta, fin=None):
+        self.wfile.write(("data: " + json.dumps({"id": "chatcmpl-deep", "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}) + "\n\n").encode())
+        self.wfile.flush()
+    try:
+        for k in range(0 if b.get("continue") else 200):
+            w({"reasoning_content": "thinking about the file "})
+            time.sleep(0.05)
+        w({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "calculator", "arguments": "{}"}}]})
+        w({}, "tool_calls")
+        self.wfile.write(b"data: [DONE]\n\n")
+    except OSError:
+        pass
+m.H.chat = chat
+"""
 
 
 def check(ok, what, more=""):
@@ -29,6 +55,8 @@ def check(ok, what, more=""):
 TEXT = "Été à Noël : l'élève a reçu ses clés près de l'hôtel, où ça brûle. Dès août, le maïs coûte 3 £.\nÇA ALORS, DÉJÀ ÉCRIT À L'ÉCOLE !\n"
 OLD = [("cp1252", "Windows-1252", TEXT + "Un cœur d'œuf « bœuf » – l’été… 12 €\n"), ("latin-1", "Windows-1252", TEXT), ("iso8859-15", "ISO 8859-15", TEXT + "Un cœur, un œuf, 12 €\n"),
        ("mac_roman", "Mac Roman", TEXT + "Un cœur d'œuf « bœuf » l’été\n"), ("cp850", "DOS (850)", TEXT), ("cp1252", "Windows-1252", "\"Prénom\";\"Prix\"\r\n\"Zoé\";\"12,50\"\r\n"),
+       ("cp1252", "Windows-1252", "Vis;12,50 €\r\n"), ("cp1252", "Windows-1252", "I don’t think it’s ready. We’ll see – “maybe”\n"),
+       ("cp1252", "Windows-1252", "Désignation;Prix\r\nVis à bois;12,50 €\r\nMètre;4 €\r\n" + "Clou;3 €\r\n" * 8), ("cp1252", "Windows-1252", "½ tasse, 10 €\n"),
        ("cp1252", "Windows-1252", "1\r\n00:00:01,000 --> 00:00:02,000\r\n- Où ça ?\r\n- Là-bas.\r\n"), ("cp1252", "Windows-1252", "Grüße aus Köln, schöne Straße. El niño comió piñas.\n")]
 
 
@@ -134,6 +162,105 @@ def settings(p):
     check(r == [0, 42, 0], "sent, then another chat opened at once: the settings of the chat it was sent from", r)
 
 
+# what the tests below share: the roles of the last request, as the engine would get them
+HELP = """window.sleep = ms => new Promise(r => setTimeout(r, ms)); window.until = async (f, ms) => { for (let k = 0; k < (ms || 20000) / 20; k++) { if (f()) return true; await sleep(20); } return false; };
+  window.idle = async () => { await until(() => !isBusy() && !state.saving.size && !state.queued); while ((await (await fetch("/health")).json()).busy) await sleep(30); }; window.ask = async x => { $("input").value = x; await send(); await idle(); };
+  window.roles = () => state.activeConv.messages.map(m => m.role[0] + (m.tool_calls ? "c" : "")).join(" "); window.note = () => { const n = document.querySelector("#log .turn-note"); return n ? n.textContent : ""; };
+  window.last = () => state.activeConv.messages[state.activeConv.messages.length - 1]; window.sent = async () => (await (await fetch("/mock/last")).json()).messages; window.drop = async i => { await deleteNode(state.activeConv.messages[i]); await idle(); };"""
+
+
+def broken(p):
+    print("[order] stopped tool calls, deleted questions, imports: the chat goes on")
+    p.js(HELP)
+    r = p.js("""(async () => { const out = []; state.toolsOn = true; const slow = toolCall; await startNewChat();
+      toolCall = async (c, v, ctl) => { await sleep(300); if (ctl.signal.aborted) return { aborted: true }; return slow(c, v, ctl); };
+      $("input").value = "!tool one"; send(); await until(() => roles() === "u ac"); await sleep(50); stopAnswer(); await idle(); out.push(roles(), last().note || ""); await ask("go on"); out.push(roles(), note(), last().content.slice(0, 20));
+      await startNewChat(); $("input").value = "!tool two"; send(); await until(() => roles() === "u ac t"); stopAnswer(); await idle(); out.push(roles()); await ask("go on"); out.push(roles(), note()); await ask("and on"); out.push(note());
+      toolCall = slow; await startNewChat(); await ask("!tool three"); out.push(roles()); const js = JSON.stringify(state.activeConv); await drop(1); await ask("after the call was deleted"); out.push(note());
+      state.toolsOn = false; await importFile(new File([js], "x.json")); out.push(roles()); await ask("imported"); out.push(note(), roles());
+      return out; })()""")
+    check(r[0] == "u ac" and "Stopped during the tool calls" in r[1], "a stopped call says so", r)
+    check(r[2] == "u ac u a" and r[3] == "" and r[4].startswith("You said: *go on"), "and the next message is answered", r)
+    check(r[5] == "u ac t" and r[6] == "u ac t u a" and r[7] == r[8] == "", "stopped after the result: the same", r)
+    check(r[9] == "u ac t a" and r[10] == "", "the call deleted, its result left: the same", r)
+    check(r[11] == "u ac t a" and r[12] == "" and r[13] == "u ac t a u a", "an import keeps the tools and goes on", r)
+    r = p.js("""(async () => { const out = []; await startNewChat(); await ask("one"); await ask("two"); await drop(2); out.push(roles()); await ask("three"); out.push(note(), (await sent()).map(m => m.role[0]).join(""));
+      await drop(0); await ask("four"); out.push(roles(), note()); await startNewChat(); await ask("plain"); await ask("chat"); out.push(JSON.stringify((await sent()).map(m => m.content)).includes("deleted"));
+      const c = state.activeConv; c.messages[1].content = ""; c.messages[1].reasoning = "only thoughts"; await ask("more"); openCompact(); await compactDropReasoning(); out.push(state.activeConv.messages[1].reasoning); await ask("compacted"); out.push(note()); return out; })()""")
+    check(r[0] == "u a a" and r[1] == "" and r[2] == "uauau", "a deleted question: the chat goes on", r)
+    check(r[3] == "a a u a u a" and r[4] == "", "also when it was the first one", r)
+    check(r[5] is False, "nothing is added to a chat in order", r)
+    check(r[6] == "only thoughts" and r[7] == "", "compact: an answer that is only reasoning keeps it", r)
+    # the limit of the rounds, a comparison, and a call after "Stop thinking"
+    r = p.js("""(async () => { const out = []; state.toolsOn = true; await startNewChat(); state.cmpArm = { a: { s: samplerFromFields(), label: "One" }, b: { s: samplerFromFields(), label: "Two" } }; await ask("!tool compared");
+      out.push(state.activeConv.nodes.filter(n => /not run in a comparison/.test(n.note || "")).length); await ask("then"); out.push(note());
+      await startNewChat(); $("input").value = "!deep read my todo"; send(); await until(() => state.gen && state.gen.thinking && state.gen.nTok > 3); await sleep(700); await earlyStopThinking(); await idle(); out.push(roles(), last().content.slice(0, 17), state.activeConv.messages[1].finish, last().recipe.max_reasoning_tokens);
+      state.toolsOn = false; return out; })()""")
+    check(r[0] == 2 and r[1] == "", "compare: the calls are not run, and the page says so", r)
+    check(r[2] == "u ac t a" and r[3] == "The tool returned" and r[4] == "tool_calls" and r[5] is None, "a call made after Stop thinking is run, and the next answer may think again", r)
+
+
+def crossed(p):
+    print("[crossed] what comes late stays with its chat")
+    r = p.js("""(async () => { const out = [], real = window.fetch, gone = []; window.confirm = () => true; await startNewChat(); await ask("chat A"); const A = state.activeConv; await startNewChat(); await ask("chat B"); const B = state.activeConv;
+      window.fetch = async (u, o) => { if (u !== "/api/privacy/forget") return real(u, o); const q = JSON.parse(o.body); if (q.delete) { gone.push(q.conversation); return new Response(JSON.stringify({ deleted: [], failed: [], left: [] })); }
+        await sleep(q.conversation === A.id ? 500 : 60); return new Response(JSON.stringify({ items: [{ kind: "conversation", key: "conv:" + q.conversation, label: q.conversation === A.id ? "chat A" : "chat B" }], stays: [] })); };
+      const was = state.features.privacy; state.features.privacy = true; openForget(A.id, "chat A"); $("fg-close").click(); openForget(B.id, "chat B"); await sleep(800); out.push($("fg-name").textContent, $("fg-items").textContent); $("fg-go").click(); await sleep(100);
+      out.push(gone.join() === B.id); closeModal("fg-modal"); state.features.privacy = was; window.fetch = real; await idle();
+      await openConversation(A.id); openCompact(); compactSummarise(); await until(() => state.ctl && $("cp-text").value.length > 3); $("cp-sum").focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); await idle();
+      out.push($("cmpct-modal").classList.contains("show"), $("cp-status").textContent, $("cp-start").hidden); compactSummarise(); await until(() => state.ctl && $("cp-text").value.length > 3); $("cp-close").click(); await startNewChat(); await ask("chat C"); openCompact(); await sleep(300);
+      out.push($("cp-start").hidden, $("cp-text").value, isBusy()); closeCompact(); return out; })()""")
+    check(r[0] == "chat B" and "chat A" not in r[1] and "chat B" in r[1] and r[2] is True, "forget: only the chat that the dialog names", r)
+    check(r[3] is True and r[4] == "Stopped." and r[5] is False, "Esc stops the summary, and the text so far can be used", r)
+    check(r[6] is True and r[7] == "" and r[8] is False, "closed: stopped, and nothing of it in the dialog of another chat", r)
+    r = p.js("""(async () => { const out = [], wait = storeUploadBrowserFile; storeUploadBrowserFile = async (...a) => { await sleep(250); return wait(...a); }; const F = n => new File(["text of " + n], n, { type: "text/plain" });
+      await startNewChat(); await ask("home"); const H = state.activeConv; $("input").value = "with the file"; let job = attachFiles([F("one.txt")]); await sleep(50); await send(); out.push(roles(), $("input").value, $("comp-status").textContent); await job; await send(); await idle();
+      out.push(H.messages[2].attachments.length); job = attachFiles([F("two.txt")]); await sleep(50); await startNewChat(); await job; out.push(state.pendingAtts.length); await startNewChat(); job = attachFiles([F("three.txt")]); await sleep(50); await startIncognito(); await job; out.push(state.pendingAtts.length);
+      await openConversation(H.id); out.push(state.pendingAtts.map(a => a.name).join()); discardPending();
+      const cv = document.createElement("canvas"); cv.width = cv.height = 1200; const blob = await new Promise(r => cv.toBlob(r)); await attachFiles([new File([blob], "p.png", { type: "image/png" })]); const a = state.pendingAtts[0]; job = reprocessImage(a, a._src, 512);
+      $("input").value = "look"; await send(); out.push(roles()); await job; await send(); await idle(); const id = H.messages[4] && H.messages[4].attachments[0].id; out.push(id === last().id ? "" : (await fetch("/api/files/" + state.activeConv.messages[4].attachments[0].id)).status, state.activeConv.messages[4].attachments[0].w); storeUploadBrowserFile = wait; return out; })()""")
+    check(r[0] == "u a" and r[1] == "with the file" and "not ready yet" in r[2] and r[3] == 1, "a message waits for its attachment", r)
+    check(r[4] == 0 and r[5] == 0 and r[6] == "two.txt", "a file that is ready late is in the chat it was chosen for, never in an incognito one", r)
+    check(r[7] == "u a u a" and r[8] == 200 and r[9] == 512, "a picture made smaller: the one that was sent is there", r)
+    r = p.js("""(async () => { const out = []; await plainFetch("/api/retrieval/indexes", { method: "POST", headers: Object.assign(authHeaders(true), { "X-NC-Token": ncToken }), body: JSON.stringify({ name: "docs", folder: "notes" }) }); await sleep(3200);
+      state.retrUse = "docs"; await startNewChat(); await ask("about x"); await submitEdit(state.activeConv.messages[0], "about y"); await idle(); out.push(!!state.activeConv.messages[0].retrieval, (await sent())[0].content.includes("Mock passage 1 about: about y")); state.retrUse = "";
+      const list = []; for (let i = 0; i < 120; i++) list.push({ file: new File(["file " + i], "f" + i + ".txt"), path: "f" + i + ".txt" }); openFolderLoader("attach"); const one = flLoad(list, "p"); await sleep(3); const two = flLoad(list, "p"); await one; await two; out.push(state.fl.items.length, flSelected().length); closeModal("fl-modal"); state.fl.items = [];
+      await startNewChat(); await ask("a question"); const c = state.activeConv; Array.from(document.querySelectorAll("#log .msg-wrap.user button")).find(b => b.textContent === "Edit").click(); const ta = () => document.querySelector("#log .edit-box textarea"); out.push(holdsWork()); ta().value = "rewritten"; ta().dispatchEvent(new Event("input")); out.push(holdsWork());
+      await startNewChat(); out.push(!!ta(), document.querySelector(".conv-state") && document.querySelector(".conv-state").textContent); await openConversation(c.id); out.push(ta() && ta().value); await submitEdit(state.activeConv.messages[0], ta().value); await idle(); out.push(state.activeConv.messages[0].content, holdsWork()); return out; })()""")
+    check(r[0] is True and r[1] is True, "an edited question is searched in the index too", r)
+    check(r[2] == 120 and r[3] == 120, "the folder loader started twice lists each file once", r)
+    check(r[4] is False and r[5] is True and r[6] is False and r[7] == "Draft" and r[8] == "rewritten" and r[9] == "rewritten" and r[10] is False, "a rewritten question comes back with its chat", r)
+
+
+def browser_only(exe, scratch):
+    print("[browser] chats kept in the browser: what is gone is said, a fork keeps its files, a move takes them along")
+    p = page_browser.Page(exe, scratch, tps=2000, args=["--no-workspace", "--no-tools"])
+    try:
+        p.open()
+        p.js(HELP)
+        note = "($('gone-note').hidden ? '' : $('gone-note').textContent)"
+        r = p.js("""(async () => { const out = [], cv = document.createElement("canvas"); cv.width = cv.height = 56; const blob = await new Promise(r => cv.toBlob(r)); window.confirm = () => true;
+          await startNewChat(); await attachFiles([new File([blob], "photo.png", { type: "image/png" })]); out.push(%s); await ask("what is it?"); out.push(typeof (await sent())[0].content, %s);
+          await startNewChat(); await attachFiles([new File(["the word is plum"], "word.txt", { type: "text/plain" })]); await ask("read it"); const c = state.activeConv; await forkConversation(c.messages[1]); await deleteConversation(state.activeConv.id); await openConversation(c.id);
+          out.push(!!localStorage.getItem("cs_ftxt_" + c.messages[0].attachments[0].id)); return out; })()""" % (note, note))
+        check("kept in this browser only" in r[0] and r[1] == "object" and r[2] == "", "a picture: said before it is sent", r)
+        check(r[3] is True, "the deleted fork leaves the file of the original", r)
+        p.open()
+        p.js(HELP)
+        r = p.js("""(async () => { const out = [], id = s => state.conversations.find(c => c.title.startsWith(s)).id; await openConversation(id("what is it")); await until(() => !$("gone-note").hidden, 4000); out.push(%s); await ask("and now?"); out.push((await sent())[0].content);
+          await openConversation(id("read it")); await ask("again"); out.push((await sent())[0].content, %s);
+          // the workspace of the server is turned on: the chats move there. Its answers are made here
+          const files = [], chats = []; apiReq = async (m, path, b) => { if (path === "/api/files") { const f = { id: "file_disk" + files.length, name: b.name, size: b.text.length, is_text: true }; files.push(b.text); return f; } b = JSON.parse(JSON.stringify(b)); b.id = "conv_disk" + chats.length; chats.push(b); return b; };
+          state.workspaceApi = true; const n = await migrateOldChats(); const w = chats.find(c => c.title.startsWith("read it")), x = chats.find(c => c.title.startsWith("what is")); out.push(n, files.join("|"), w.nodes[0].attachments[0].id, x.nodes[0].attachments[0].name, Object.keys(localStorage).filter(k => k.startsWith("cs_ftxt_")).length); return out; })()""" % (note, note))
+        check("photo.png" in r[0] and "Not sent to the model" in r[0] and "[image photo.png is no longer available]" in str(r[1]), "after a reload the page and the prompt say that the picture is gone", r)
+        check("the word is plum" in str(r[2]) and r[3] == "", "a text file is still there", r)
+        check(r[4] == 2 and r[5] == "the word is plum" and r[6] == "file_disk0" and r[7] == "photo.png" and r[8] == 0, "moved to the disk with its text", r)
+        errors = [x for x in p.errors() if not x.endswith(("/api/presets", "/api/prompts"))]        # routes of the workspace
+        check(not errors, "no error in the page", errors)
+    finally:
+        p.close()
+
+
 def still(p):
     print("[still] nothing moves when an answer runs")
     for w in (1000, 1180, 1400, 1920):
@@ -180,6 +307,9 @@ def french(p):
     r = p.js("""(() => { const h = (n) => { agSync(Object.assign({}, state.health, { agent: Object.assign({ tasks: 1, working: 0, waiting: 0, review: 0 }, n) })); return $("ag-chip").textContent; }, was = tabAway; tabAway = () => true;
       const out = [h({ working: 1 }), document.title, h({ waiting: 1 }), document.title, h({ review: 1 }), h({})]; tabAway = was; agSync(state.health); tabTitle(); return out; })()""")
     check(r == ["Agent : au travail", "ChonkStream", "Agent : plan à lire", "L'agent vous attend - ChonkStream", "Agent : à vérifier", "Agent : à l'arrêt"], "what waits for the person", r)
+    r = p.js("""(async () => { const f = window.fetch, s = () => $("comp-status").textContent, out = []; $("comp-status").textContent = STATUS_IDLE; window.fetch = (u, o) => u === "/health" ? Promise.reject(new TypeError("x")) : f(u, o); await pollHealth(); await new Promise(r => setTimeout(r, 60)); out.push(s());
+      window.fetch = f; await pollHealth(); await new Promise(r => setTimeout(r, 60)); out.push(s()); return out; })()""")
+    check(r[0].startswith("Le moteur ne répond pas") and r[1].startswith("Entrée envoie"), "the engine is back: the sentence goes", r)
     foot = p.js("Array.from(document.querySelectorAll('#log .msg-foot > span'), x => x.textContent).filter(x => x.length > 5)")
     check(foot and all("prompt " in x and "générés" in x and "jetons/s" in x and "." not in x for x in foot), "the figures under an answer", foot)
     en = p.js("state.activeConv.messages[1].stats")
@@ -204,7 +334,8 @@ def main():
         print("no Edge or Chrome found")
         return 2
     scratch = sys.argv[1] if len(sys.argv) > 1 else tempfile.gettempdir()
-    p = page_browser.Page(exe, scratch, tps=2000)
+    browser_only(exe, scratch)
+    p = page_browser.Page(exe, scratch, tps=2000, setup=DEEP)
     try:
         p.open()
         old_texts(p)
@@ -212,9 +343,11 @@ def main():
         pictures(p)
         drafts(p)
         settings(p)
+        broken(p)
+        crossed(p)
         still(p)
         french(p)
-        errors = [x for x in p.errors() if "/api/privacy/release" not in x]      # a route the stand-in server does not have
+        errors = [x for x in p.errors() if "/api/privacy/release" not in x and "/chatcmpl-deep/cancel" not in x]      # what the stand-in server does not have
         check(not errors, "no error in the page", errors)
         check(not p.outside(), "nothing asked from another address", p.outside())
     finally:

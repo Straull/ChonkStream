@@ -71,6 +71,50 @@ static void test_base64_and_data_url() {
     CHECK(!parse_data_url("data:image/png,raw", mime, out, &err), "non-base64 rejected");
 }
 
+// A camera held on its side stores the picture as the sensor saw it, and says so (EXIF orientation).
+static void test_orientation() {
+    printf("[2a] pictures that say how the camera was held; bytes behind the end of a PNG\n");
+    // 32x16: red above on the left, green above on the right, blue below. at = the byte that holds the orientation
+    struct { const char* name; const char* b64; size_t at; } files[] = {{"JPEG", "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUG"
+        "BgYFBgYGBwkIBgcJBwYGCAsICQoKCgoKBggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoK"
+        "CgoKCgoKCgoKCgoKCgr/wAARCAAQACADAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAAkI/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/EABcBAQADAAAA"
+        "AAAAAAAAAAAAAAAICQr/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwDF6Ka/wBShFthXAQbbTFrAAAD/2Q==", 49},
+        {"WebP", "UklGRmoAAABXRUJQVlA4WAoAAAAIAAAAHwAADwAAVlA4TCkAAAAvH8ADABcgEEjaH3qN+RcQFPk/2vwHXwoIsm0uWcmpXiCi/xNQBT+7BwBFWElGGgAAAE1N"
+        "ACoAAAAIAAEBEgADAAAAAQAGAAAAAAAA", 107}};
+    // where red and green are seen for 1 to 8: 0 above left, 1 above right, 2 below left, 3 below right
+    const int red[8] = {0, 1, 3, 2, 0, 1, 3, 2}, green[8] = {1, 0, 2, 3, 2, 3, 1, 0};
+    for (const auto& f : files) {
+        std::vector<u8> b;
+        std::string err;
+        CHECK(base64_decode(f.b64, b, &err) && b.size() > f.at && b[f.at] == 6, "%s: test picture", f.name);
+        for (int o = 0; o <= 9; o++) {                 // 0 and 9 mean nothing
+            b[f.at] = (u8)o;
+            RgbImage m;
+            if (!decode_image_bytes(b.data(), b.size(), m, &err)) {
+                if (err.find("decoder is installed") != std::string::npos) { printf("  %s: %s, not tested\n", f.name, err.c_str()); break; }
+                CHECK(false, "%s %d: %s", f.name, o, err.c_str());
+                continue;
+            }
+            const int k = o >= 1 && o <= 8 ? o - 1 : 0, w = k >= 4 ? 16 : 32, h = k >= 4 ? 32 : 16;
+            CHECK(m.width == w && m.height == h && m.rgb.size() == 32 * 16 * 3, "%s %d: %dx%d", f.name, o, m.width, m.height);
+            if (m.width != w || m.height != h) continue;
+            for (int q = 0; q < 4; q++) {
+                const u8* p = &m.rgb[(size_t)((q / 2 ? h * 3 / 4 : h / 4) * w + (q % 2 ? w * 3 / 4 : w / 4)) * 3];
+                const int want = q == red[k] ? 0 : q == green[k] ? 1 : 2;
+                CHECK(p[want] > 200 && p[(want + 1) % 3] < 60 && p[(want + 2) % 3] < 60, "%s %d: quarter %d is %d %d %d", f.name, o, q, p[0], p[1], p[2]);
+            }
+        }
+    }
+    std::vector<u8> png;
+    std::string err;
+    RgbImage m;
+    base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", png, &err);
+    const size_t n = png.size();
+    png.resize(n + 50, 0x5A);
+    CHECK(decode_image_bytes(png.data(), png.size(), m, &err) && m.width == 1, "50 bytes behind the end: %s", err.c_str());
+    for (size_t cut = 8; cut < n; cut++) CHECK(!image_container_ok(png.data(), cut, &err), "a PNG cut at %zu passes", cut);
+}
+
 static void test_wic_decode_and_preprocess() {
     printf("[2] WIC image decoding & Pixtral preprocessing\n");
     // 1x1 red PNG (standard valid PNG with IHDR, IDAT, IEND)
@@ -152,6 +196,7 @@ static void test_config_and_token_grid() {
 
 int main() {
     test_base64_and_data_url();
+    test_orientation();
     test_wic_decode_and_preprocess();
     test_config_and_token_grid();
     printf("t_vision: %d checks, %d failed\n", g_checks, g_fail);

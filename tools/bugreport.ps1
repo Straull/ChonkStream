@@ -38,6 +38,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 if (-not $Root) { $Root = Split-Path $PSScriptRoot }      # the repository root (this script lives in tools\)
 $Root = [IO.Path]::GetFullPath($Root)
 $SettingsFile = Join-Path $Root 'start.settings.json'

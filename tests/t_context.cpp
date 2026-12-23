@@ -206,6 +206,9 @@ static void test_forget(const std::string& data) {
     hooks::HttpReply r = call("POST", "/api/privacy/retention/run", "{\"dry_run\":true,\"days\":{\"tool_log\":30,\"request_log\":30,\"snapshot\":30}}");
     CHECK(has(r.body, "\"kind\":\"tool_log\",\"count\":3") && has(r.body, "\"kind\":\"request_log\",\"count\":2") && has(r.body, "\"kind\":\"snapshot\",\"count\":3"), "dry run: %s", r.body.c_str());
     CHECK(call("PUT", "/api/privacy/retention", "{\"days\":{\"nonsense\":3}}").status == 400, "an unknown kind");
+    for (const char* b : {"{\"dry_run\":\"true\"}", "{\"dry_run\":1}", "{\"dry_run\":null}"}) CHECK(call("POST", "/api/privacy/retention/run", b).status == 400, "a dry run of the wrong type must not delete: %s", b);
+    for (const char* b : {"\"delete\":\"no\"", "\"delete\":1", "\"delete\":true,\"skip\":\"snapshot\"", "\"delete\":true,\"skip\":[1]", "\"also\":{}"})
+        CHECK(call("POST", "/api/privacy/forget", "{\"conversation\":\"" + id + "\"," + b + "}").status == 400, "%s", b);
 
     // ---- the list, then the deletion
     r = call("POST", "/api/privacy/forget", "{\"conversation\":\"" + id + "\"}");

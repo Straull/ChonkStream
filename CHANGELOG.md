@@ -1,5 +1,71 @@
 # Changes
 
+## 1.3.1 (2026-12-23)
+
+Corrections only. A text request gives the same tokens as in 1.3.0, and the published speeds are those of 1.3.0. Most of these
+faults are in 1.2.1 too.
+
+> **Do not run the `uninstall.ps1` of 1.3.0 or earlier.** It deletes the whole folder the ZIP was unpacked into, with your own
+> files in it, and the whole toolchain folder. Update first, or take `uninstall.ps1` from the new ZIP: it works on its own.
+
+### Nothing of yours is lost
+
+- **`uninstall.ps1` and `tools\storage.ps1 -Reclaim` delete only files that ChonkStream put there**, and `uninstall.ps1` names
+  what stays. A model whose download was not finished no longer goes with the group `Engine`.
+- **A chat file that is damaged or held by another program** no longer costs the attachments of other chats. In a browser-only
+  chat, deleting a fork no longer removes the files of the original, and a smaller copy of a picture no longer deletes the one
+  just sent.
+- **Long chats with the Uncertainty view are saved again.** After a few long answers the server refused them. Version 1.3.0
+  cannot open a chat above its old limit of 200,000 values.
+- **"Delete all of this" deletes only the chat it names.** A slow file goes to the chat it was chosen for, never into an
+  incognito chat.
+- **`usage.bin` and `tools.json`** are no longer replaced when another program holds them, and `install.ps1` keeps a file of
+  another size in the model folder as `.old`.
+- **An update that was cut** is announced and can be finished or undone (from 1.3.1 on). `storage.ps1 -MoveData` can be stopped.
+
+### Chats and answers
+
+- **A chat no longer gets stuck** with an error at every message after a stopped tool call, a deleted question or an import.
+  Chats that were stuck work again. A tool call made after "Stop thinking" or Continue is run.
+- **A game that takes the graphics memory no longer ends the server.** A long answer ends early with a message, and Continue
+  goes on once there is room. The automatic game mode no longer stays on when the game ends during an answer.
+- **Agent mode: Stop on a waiting plan can no longer lead to a permission without an approved plan**, and *Go on* works then.
+- **What you approve is what is shown**: invisible characters, characters that reorder the text, bytes that are not UTF-8 and
+  changed line ends are named. `web_fetch` also refuses the public addresses of this computer and its networks.
+- **Files are read correctly**: euro signs and curly quotes in older text files, accents and all chapters of an `.epub`, times
+  and phone numbers in Excel, the indentation of code from the web. Books added before must be added again.
+- **Pictures** are turned upright as the camera recorded it, in the API and up to 1540 pixels in the page; their tokens change.
+  A PNG with extra bytes behind its end is accepted.
+- Uploads over a slow link are not cut after 60 s. The page says when a file can no longer be sent to the model.
+- An answer cut at the beginning of a stop string can be continued exactly.
+
+### Installing and starting
+
+- **After an installation or an update, relative file names led into the kernel cache**: `--load-session work.ses` was not found.
+- **Folders, model paths and file names with an accent** work, also in `install.ps1` and with `--prompt-file`.
+- **Building** works from the repository ZIP and in a folder with a space. An installation from source now holds
+  `nc-sandbox.exe`: without it, scripts, local MCP servers and agent programs were refused. Run `install.ps1` again to repair.
+- **A page file that is off or too small**: the engine starts with fewer experts in RAM and says why.
+- `start.bat -Rebuild` never goes on with the old engine, `start.ps1 -SelfTest` works with an API key, and the scripts work when
+  they are started through PowerShell 7. `fit.ps1` shows its warning about low memory again.
+- `--lookup` no longer stops with `--route-log` or the old schedules.
+
+### API
+
+- An empty assistant message in the history is accepted, except as the last one. 64-bit seeds can be replayed. A `dry_run` of the
+  wrong type gives 400; before, the deletion was carried out.
+- New answers: 413 `too_large` and 503 `file_busy` for a chat, 503 `context_vram_unavailable`, and
+  `usage.engine.stopped_by: "vram"`.
+
+### Still open
+
+- Pictures in browser-only chats are not kept over a reload; the page says so before you send one.
+- `web_fetch` cannot know the public IPv4 address of your router ([why it matters](docs/SECURITY-MODEL.md#web-pages-web_fetch)).
+- Folders whose name has a square bracket are refused with a message when building or installing.
+- Tested on one PC. Not tried: a real game that takes the memory, a PC without a page file, PowerShell 7 itself.
+
+Read library documents and snapshots again: they fit only the build that wrote them. Everything else stays valid.
+
 ## 1.3.0 (2026-12-23)
 
 Faster, with the same tokens for the same text request; an agent mode that works on a private copy of a folder; a chat

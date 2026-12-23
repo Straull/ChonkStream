@@ -1,6 +1,7 @@
 // tjson.cpp - see tjson.h.
 #include "tjson.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -182,7 +183,11 @@ struct Parser {
         std::string t(s, p);
         v.t = Value::NUM;
         v.d = strtod(t.c_str(), nullptr);
-        if (integral && t.size() <= 18) { v.is_int = true; v.i = strtoll(t.c_str(), nullptr, 10); }
+        if (integral) {                              // every whole number that fits is kept exactly: a seed may use all 64 bits
+            errno = 0;
+            const long long x = strtoll(t.c_str(), nullptr, 10);
+            if (errno != ERANGE) { v.is_int = true; v.i = x; }
+        }
         return true;
     }
     bool lit(const char* w) {

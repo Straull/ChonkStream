@@ -89,7 +89,8 @@ struct Options {
     size_t max_body_bytes = (size_t)16 << 20;
     int idle_timeout_ms = 5000;
     int header_timeout_ms = 10000;
-    int body_timeout_ms = 60000;
+    int body_timeout_ms = 60000;     // a body: the longest pause between two pieces, and the time that every body may take
+    int body_min_rate = 16384;       // bytes per second: a body that goes on arriving may take body_timeout_ms and one second more for each
     int send_timeout_ms = 30000;
     int max_requests_per_conn = 1000;
     std::string server_name = "nc";  // "Server:" header ("" = none)

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../common/winpath.h"
+#include "../net/egress_text.h"
 
 namespace nc::tools {
 
@@ -208,6 +209,8 @@ std::string fs_check_path(const Settings& s, std::string_view path, bool write, 
     display = t.display;
     if (write && !t.folder->write) return "path_not_allowed: the folder \"" + t.folder->name + "\" is read-only";
     if (write && t.segs.empty()) return "a file name is needed";
+    // the person says yes to the name as it is shown: "photo<U+202E>gpj.bat" is shown as phototab.jpg
+    if (write && net::misleading_chars(display, true)) return "the path holds characters that change the direction of the text: not allowed in the name of a file to write";
     return "";
 }
 

@@ -35,6 +35,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 $root = $PSScriptRoot
+if ($root -match '[\[\]]') { throw "the path of this folder has a square bracket, which PowerShell reads as a search pattern: rename or move $root" }
 $out = Join-Path $root 'build'
 $obj = Join-Path $out 'obj'
 
@@ -215,13 +216,17 @@ foreach ($n in $want) {
 # the other objects do not depend on the commit. build\obj\buildid.txt keeps the identity of the last build; when it
 # changes, the objects of those sources are deleted so that they are compiled again.
 $ncCommit = 'unknown'; $ncDirty = '0'
-if (Get-Command git -ErrorAction SilentlyContinue) {
+# (what git writes on stderr, for example 'not a git repository' in the unpacked ZIP, would stop the script under 'Stop';
+# without the test for .git, git would also answer for a repository of somebody else around this folder)
+if ((Test-Path -LiteralPath (Join-Path $root '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    $ErrorActionPreference = 'Continue'
     $h = (& git -C $root rev-parse --short=7 HEAD 2>$null)
     if ($LASTEXITCODE -eq 0 -and "$h" -match '^[0-9a-f]{7}$') {
         $ncCommit = "$h"
         $st = (& git -C $root status --porcelain --untracked-files=no 2>$null)
         if ($st) { $ncDirty = '1' }
     }
+    $ErrorActionPreference = 'Stop'
 }
 $idFlags = @("-DNC_COMMIT=\`"$ncCommit\`"", "-DNC_DIRTY=$ncDirty")
 $versionUnits = @{}
@@ -250,7 +255,7 @@ while (($queue.Count -gt 0 -and -not $timeUp) -or $running.Count -gt 0) {
               elseif ($s -like '*_avx2.cpp') { $avx2Flags }
               else { $flags }
         if ($versionUnits.ContainsKey($s)) { $uf = @($uf) + $idFlags }
-        $argl = @($uf) + @("`"$prefixMap`"") + @('-I', (Join-Path $root 'src'), '-I', (Join-Path $root 'src\prefill'), '-MMD', '-MF', "`"$o.d`"", '-c', "`"$s`"", '-o', "`"$o`"")
+        $argl = @($uf) + @("`"$prefixMap`"") + @('-I', "`"$(Join-Path $root 'src')`"", '-I', "`"$(Join-Path $root 'src\prefill')`"", '-MMD', '-MF', "`"$o.d`"", '-c', "`"$s`"", '-o', "`"$o`"")
         $p = Start-Process -FilePath $env:NC_CXX -ArgumentList $argl -NoNewWindow -PassThru -RedirectStandardError $log
         $null = $p.Handle          # keeps the handle so that ExitCode is available after exit
         $running += , @($p, $s, $log, $o)

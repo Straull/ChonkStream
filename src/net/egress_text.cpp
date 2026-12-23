@@ -181,6 +181,10 @@ bool style_hides(std::string_view style) {
     return false;
 }
 
+// html_to_text puts it at the start of a line of preformatted text, whose spaces are part of what it says (Python, YAML). A page
+// that writes it itself gains nothing but its own spaces.
+constexpr char kPre = '\x01';
+
 std::string clean_lines(const std::string& in) {
     std::string o;
     int nl = 0;
@@ -190,7 +194,8 @@ std::string clean_lines(const std::string& in) {
         if (e == std::string::npos) e = in.size();
         std::string_view line(in.data() + i, e - i);
         while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
-        while (!line.empty() && line.front() == ' ') line.remove_prefix(1);
+        if (!line.empty() && line.front() == kPre) line.remove_prefix(1);
+        else while (!line.empty() && line.front() == ' ') line.remove_prefix(1);
         if (line.empty()) nl++;
         else {
             if (!o.empty()) o += nl >= 1 ? "\n\n" : "\n";
@@ -216,6 +221,18 @@ std::string strip_hidden_chars(std::string_view s, size_t* removed) {
     }
     if (removed) *removed += rm;
     return o;
+}
+
+bool misleading_chars(std::string_view s, bool order_only) {
+    for (size_t i = 0; i < s.size();) {
+        const uint32_t cp = next_cp(s, i);
+        if ((cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069)) return true;
+        if (order_only) continue;
+        if (cp == '\r' && i < s.size() && s[i] == '\n') continue;      // alone it starts a line that the page does not show as one
+        if (cp == 0x200C || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF)) continue;
+        if (hidden_cp(cp)) return true;
+    }
+    return false;
 }
 
 std::string html_to_text(std::string_view h, const Url* base, std::string* title) {
@@ -393,6 +410,7 @@ std::string html_to_text(std::string_view h, const Url* base, std::string* title
             continue;
         }
         if (!skip.empty()) { i++; continue; }
+        if (pre && c != '\n' && c != '\r' && (out.empty() || out.back() == '\n')) out += kPre;
         if (c == '&' && decode_entity(h, i, out)) continue;
         if (!pre && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')) {
             if (!out.empty() && out.back() != ' ' && out.back() != '\n') out += ' ';

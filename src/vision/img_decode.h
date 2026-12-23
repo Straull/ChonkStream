@@ -32,11 +32,12 @@ bool base64_decode(std::string_view in, std::vector<u8>& out, std::string* err =
 // Parses "data:<mime>;base64,<payload>" (or rejects non-base64 / malformed data URLs).
 bool parse_data_url(std::string_view url, std::string& mime, std::vector<u8>& bytes, std::string* err = nullptr);
 
-// Container allow-list: true when the bytes start like a PNG, JPEG, GIF, BMP or WebP file (and a PNG ends with its
+// Container allow-list: true when the bytes start like a PNG, JPEG, GIF, BMP or WebP file (and a PNG holds its
 // IEND chunk). decode_image_bytes() checks this first and then uses only that container's WIC decoder.
 bool image_container_ok(const u8* data, size_t len, std::string* err = nullptr);
 
 // Decodes PNG / JPEG / BMP / GIF / WebP bytes into RGB8 (transparent pixels composited over white).
+// A JPEG or WebP that says how the camera was held (EXIF orientation) is turned upright, as a browser shows it.
 // Guards against decompression bombs (dimensions > 16384 or > 64 MP).
 bool decode_image_bytes(const u8* data, size_t len, RgbImage& out, std::string* err = nullptr);
 

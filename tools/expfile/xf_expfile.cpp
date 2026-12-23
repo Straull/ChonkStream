@@ -22,6 +22,7 @@
 #include "cpu/expert_kernel.h"
 #include "load/ckpt.h"
 #include "load/dense.h"
+#include "load/json.h"      // widen_path, env_utf8, args_utf8
 #include "../../src/expfile/expfile.h"
 
 #include <algorithm>
@@ -41,15 +42,8 @@ static i64 qpc() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPa
 static double qfreq() { static double f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return (double)x.QuadPart; }(); return f; }
 static double sec_of(i64 d) { return (double)d / qfreq(); }
 
-static std::wstring widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    for (auto& c : w) if (c == L'/') c = L'\\';
-    if (w.size() >= 240 && w[1] == L':') w = L"\\\\?\\" + w;
-    return w;
-}
-static std::wstring full_path(const std::string& p) {
+static std::wstring widen(const std::string& s) { return widen_path(s); }
+static std::wstring lower_full(const std::string& p) {
     std::wstring w = widen(p);
     wchar_t buf[2048];
     DWORD n = GetFullPathNameW(w.c_str(), 2048, buf, nullptr);
@@ -67,8 +61,12 @@ static u8* valloc(size_t n) {
 static void vfree(void* p) { if (p) VirtualFree(p, 0, MEM_RELEASE); }
 
 static std::string root_dir() {
-    const char* r = getenv("NC_ROOT");
-    return r ? r : "<NC_ROOT not set>";
+    const std::string r = env_utf8("NC_ROOT");
+    return r.empty() ? "<NC_ROOT not set>" : r;
+}
+static std::string ckpt_dir() {
+    const std::string d = env_utf8("NC_CKPT");
+    return d.empty() ? "<NC_CKPT not set>" : d;
 }
 static std::string default_file() { return root_dir() + "/data/experts.ncx"; }
 
@@ -116,7 +114,7 @@ struct Ctx {
     xf::Identity id;
     u64 probe = 0;
 
-    explicit Ctx(bool need_cpu = true) : ck(Checkpoint::open(getenv("NC_CKPT") ? getenv("NC_CKPT") : "<NC_CKPT not set>")) {
+    explicit Ctx(bool need_cpu = true) : ck(Checkpoint::open(ckpt_dir())) {
         cfg = ck.cfg;
         n_trunk = cfg.n_moe;
         n_ord = cfg.n_moe + (cfg.has_mtp ? 1 : 0);
@@ -297,7 +295,7 @@ static int cmd_selftest() {
         printf("xxh64(\"%s\") = %016llx expected %016llx %s\n", v.s, (unsigned long long)h, (unsigned long long)v.h, h == v.h ? "ok" : "MISMATCH");
         bad += h != v.h;
     }
-    Checkpoint ck = Checkpoint::open(getenv("NC_CKPT") ? getenv("NC_CKPT") : "<NC_CKPT not set>");
+    Checkpoint ck = Checkpoint::open(ckpt_dir());
     CpuExperts cpu(ck.cfg, 1);
     const size_t n = cpu.record_bytes();
     u8* can = valloc(n); u8* r1 = valloc(n); u8* r2 = valloc(n); u8* r3 = valloc(n);
@@ -344,7 +342,7 @@ static int cmd_build(const Args& a) {
     if (f == INVALID_HANDLE_VALUE) {
         if (GetLastError() != ERROR_FILE_NOT_FOUND) die("cannot open %s (error %lu)", path.c_str(), GetLastError());
         // free space: the file plus 60 GB must fit
-        std::wstring fp = full_path(path);
+        std::wstring fp = lower_full(path);
         std::wstring dir = fp.substr(0, fp.find_last_of(L'\\') + 1);
         ULARGE_INTEGER avail{}, tot{}, fr{};
         if (!GetDiskFreeSpaceExW(dir.c_str(), &avail, &tot, &fr)) die("GetDiskFreeSpaceEx failed (%lu); does the folder exist?", GetLastError());
@@ -821,7 +819,7 @@ static int cmd_poke(const Args& a) {
     const std::string path = a.get("--file");
     const u64 off = (u64)atoll(a.get("--offset", "-1").c_str());
     if (path.empty() || a.get("--offset").empty()) die("poke --file F --offset O");
-    const std::wstring fp = full_path(path), allowed = full_path(root_dir() + "/build/xf") + L"\\";
+    const std::wstring fp = lower_full(path), allowed = lower_full(root_dir() + "/build/xf") + L"\\";
     if (fp.compare(0, allowed.size(), allowed) != 0) die("poke only modifies files under build\\xf\\ (refusing %s)", path.c_str());
     HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED, nullptr);
@@ -836,11 +834,12 @@ static int cmd_poke(const Args& a) {
     return 0;
 }
 
-int main(int argc, char** argv) {
+int main() {
     setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
     Args a;
-    for (int i = 2; i < argc; i++) a.v.push_back(argv[i]);
-    const std::string cmd = argc >= 2 ? argv[1] : "";
+    a.v = args_utf8();
+    const std::string cmd = a.v.empty() ? "" : a.v[0];
+    if (!a.v.empty()) a.v.erase(a.v.begin());
     if (cmd == "build") return cmd_build(a);
     if (cmd == "verify" && a.has("--against-shards")) return cmd_verify_shards(a);
     if (cmd == "verify" && a.has("--checksums")) return cmd_verify_checksums(a);

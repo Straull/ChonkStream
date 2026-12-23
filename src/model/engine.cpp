@@ -713,6 +713,31 @@ void Engine::kv_commit(int tokens) {
         if (k.att && gpu::attn_progressive(k.att) && gpu::attn_capacity(k.att) < tokens) gpu::attn_reserve(k.att, tokens);
 }
 
+bool Engine::can_hold(int tokens, std::string* why) {
+    tokens = std::min(tokens, opt_.max_ctx);
+    if (!opt_.kv_grow || kv_capacity() >= tokens) return true;
+    if (pair_open_ || rows_n_) {                // no expert may move now: only what fits as it is
+        size_t need = opt_.vram_headroom;
+        for (const Blk& k : m_->blk) if (k.att) need += gpu::attn_reserve_bytes(k.att, tokens);
+        if (gpu::vram_free() < need) return false;
+    } else mtp_cancel_();
+    std::vector<int> had;
+    for (const Blk& k : m_->blk) had.push_back(k.att ? gpu::attn_capacity(k.att) : 0);
+    std::string err;
+    const int slots = slab_slots();
+    bool ok = true;
+    for (Blk& k : m_->blk)
+        if (k.att && gpu::attn_capacity(k.att) < tokens && !gpu::attn_try_reserve(k.att, tokens, &err)) { ok = false; break; }
+    if (ok) return true;
+    // not a part of it: what these cores took goes back to the experts (or to whoever needs it)
+    for (size_t b = 0; b < had.size(); b++) if (m_->blk[b].att) gpu::attn_trim(m_->blk[b].att, std::max(had[b], pos_));
+    if (slab_slots() < slots) regrow_slab();
+    if (opt_.verbose) fprintf(stderr, "engine: no VRAM for a context of %d tokens: %s\n", tokens, err.c_str());
+    if (why) *why = strf("Other programs use the VRAM: there is no room for a context of %d tokens (%.0f MB more would be needed)", tokens,
+                         (double)kv_bytes_per_token() * std::max(0, tokens - kv_capacity()) / 1048576.0);
+    return false;
+}
+
 int Engine::slab_slots() const { return slab_ ? gpu::slab_slots(slab_) : 0; }
 int Engine::n_attn() const {
     int n = 0;
@@ -1393,13 +1418,13 @@ void Engine::restore_pos(int p, bool mtp_rows) {
     // then leaves the running conversation intact): the provider is told that another sequence starts (a no-op right
     // after a reset()). The slab is NOT grown back here: the caller does it (regrow_slab) when the load released VRAM
     // and not when it took some through a hand-over, whose margin (handover_bytes) would be undone at once.
-    if (opt_.kv_reserve > 0) kv_commit(opt_.kv_reserve);
+    if (opt_.kv_reserve > 0) can_hold(opt_.kv_reserve);      // (no room: the caches grow with the text)
     if (prov_) prov_->sequence_reset();
 }
 
 void Engine::reset() {
     reset_state();
-    if (opt_.kv_reserve > 0) kv_commit(opt_.kv_reserve);
+    if (opt_.kv_reserve > 0) can_hold(opt_.kv_reserve);      // (no room: the caches grow with the text)
     regrow_slab();                                   // caches released: give the VRAM back to the experts
     if (prov_) prov_->sequence_reset();
 }
@@ -1559,6 +1584,14 @@ bool Engine::pair_ready(std::string* why) const {
                     !opt_.rank_sum ? "rank_sum off" : opt_.time_attn ? "time_attn" : hook_ ? "a route hook is set" : rec_ ? "a recording is on" :
                     !m_->has_moe ? "no MoE block" : !prov_ || !prov_->ranked() || prov_->max_rows() < 2 ? "the expert provider takes one token per step" :
                     pos_ + 2 > opt_.max_ctx ? "fewer than two free positions" : nullptr;
+    if (why) *why = w ? w : "";
+    return !w;
+}
+
+bool Engine::rows_ready(std::string* why) const {
+    const char* w = m_->mt ? "the MTP head is in use" : opt_.max_rows < 2 ? "the engine was built for one row" : opt_.sched != 1 ? "schedule \"old\"" : opt_.trace ? "trace mode" :
+                    opt_.time_attn ? "time_attn" : !opt_.rank_sum ? "rank_sum off" : !opt_.fuse ? "fuse off" : hook_ ? "a route hook is set" : !m_->has_moe ? "no MoE block" :
+                    !prov_ || !prov_->ranked() || prov_->max_rows() < opt_.max_rows || cfg_.top_k > 32 ? "the expert provider takes one token per step" : nullptr;
     if (why) *why = w ? w : "";
     return !w;
 }
@@ -3190,6 +3223,7 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     // (from 8,192 tokens on the reads are hidden behind the kernels: more buffers may wait for their encoding)
     po.retain_share = o.retain_tokens <= 0 || n < o.retain_tokens ? 0.0 : n < 8192 ? 1.0 / 3 : 2.0 / 3;
     po.verbose = o.verbose;
+    po.debug_vram_taken = o.debug_vram_taken;
     // 3. segment (never the module's automatic one)
     const int seg_max = std::max(1, o.seg_max);
     int T = o.segment > 0 ? std::min(o.segment, n) : n <= seg_max ? n : (n + (n + seg_max - 1) / seg_max - 1) / ((n + seg_max - 1) / seg_max);
@@ -3221,14 +3255,17 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     // (a slab past the budget: cuMemGetInfo reads 0 however far past it is; the pass needs more than this back anyway)
     if (gpu::vram_phys_on()) ensure_free();
     // gives the parked cores their own memory back; keep = with their rows (false: the caller resets the sequence)
+    // false: another program took the VRAM meanwhile (then the rows are lost, and the caller resets too)
     auto unpark = [&](bool keep) {
-        if (!park) return;
+        if (!park) return true;
+        const bool wanted = keep;
         Timer t;
+        std::string why;
         gpu::sync();
         for (gpu::AttCore* a : park->cores) gpu::attn_lend(a, nullptr);
         if (keep) {
             for (size_t j = 0; j < park->cores.size(); j++) {
-                gpu::attn_reserve(park->cores[j], gpu::attn_len(park->cores[j]));
+                if (!(keep = gpu::attn_try_reserve(park->cores[j], gpu::attn_len(park->cores[j]), &why))) break;
                 park->copy((int)j, 0, gpu::attn_len(park->cores[j]), true);
             }
             gpu::sync();
@@ -3238,12 +3275,39 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
         else prov_->ingest_return_ram();
         park.reset();
         st.sec_park_out = t.sec();
+        return keep == wanted;
     };
     auto end_provider = [&]() {          // nothing was ingested
         if (!prov_) return;
         prov_->ingest_end(nullptr, 0, nullptr, 0);
         prov_->ingest_refill_ram();
     };
+    auto reserve_back = [&]() { if (po.vram_reserve != opt_.vram_reserve) gpu::attn_set_alloc_headroom(opt_.vram_headroom); };
+    // the cores hold no usable state any more: start over
+    auto start_over = [&](const char* note) {
+        reset_state();
+        logits_state_ = 0;
+        std::string why;
+        if (opt_.kv_reserve > 0) can_hold(opt_.kv_reserve, &why);
+        regrow_slab();
+        if (prov_) { end_provider(); prov_->sequence_reset(); }
+        st.status = -1;
+        st.note = note;
+        st.slab_after = slab_slots();
+        st.sec = t_all.sec();
+        return -1;
+    };
+    static const char kTaken[] = "Other programs took the VRAM while the prompt was read";
+    // the pass does not run: everything as it was, then `why`
+    auto give_up = [&](const std::string& why, bool regrow = true) {
+        reserve_back();
+        if (!unpark(true)) return start_over(kTaken);
+        if (regrow) regrow_slab();
+        end_provider();
+        st.slab_after = slab_slots();
+        return refuse(why);
+    };
+    std::string no_vram;
     if (opt_.kv_grow && kv_progressive()) {
         std::vector<gpu::AttCore*> att = attn_cores();
         prefill::Options pd = po;
@@ -3298,7 +3362,11 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                 for (int j = 0; j < parked; j++) park->copy(j, 0, gpu::attn_len(park->cores[(size_t)j]), false);
                 gpu::sync();
                 for (int j = 1; j < parked; j++) gpu::attn_release_memory(park->cores[(size_t)j]);
-                for (int i = 0; i <= N - parked; i++) gpu::attn_reserve(att[(size_t)i], rows);
+                for (int i = 0; i <= N - parked && no_vram.empty(); i++)
+                    if (!gpu::attn_try_reserve(att[(size_t)i], rows, &no_vram)) {
+                        for (int j = 0; j <= i; j++) gpu::attn_trim(att[(size_t)j], gpu::attn_len(att[(size_t)j]));
+                        return give_up("free VRAM: " + no_vram);
+                    }
                 for (gpu::AttCore* a : park->cores) gpu::attn_lend(a, park->cores[0]);
                 po.park = park.get();
                 park->copied = 0;
@@ -3311,10 +3379,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                         mem ? "parked in RAM during the pass" : "could not be parked in RAM", bytes / 1048576.0, own ? "page-locked memory" : "RAM lent by the experts",
                         !mem ? "refused" : own || !park->reg.empty() ? "page-locked for the GPU" : "copied through the driver's buffers", t1, t0, t.sec());
         }
-        if (!park) kv_commit(rows);
+        if (!park && !can_hold(rows, &no_vram)) return give_up("free VRAM: " + no_vram);
     }
     st.vram_reserve = po.vram_reserve;
-    auto reserve_back = [&]() { if (po.vram_reserve != opt_.vram_reserve) gpu::attn_set_alloc_headroom(opt_.vram_headroom); };
     // 5. plan, slab shrink, plan again; smaller segments when it does not fit
     prefill::Plan p;
     std::unique_ptr<prefill::Prefill> pf;
@@ -3359,14 +3426,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                 st.host_planned = host_need(p);
                 st.ram_avail_gb = av;
                 const bool shrunk = slab_slots() < st.slab_before;
-                reserve_back();
-                unpark(true);
-                if (shrunk) regrow_slab();
-                end_provider();
-                st.slab_after = slab_slots();
-                return refuse(strf("host memory: even the smallest SSD reader (%s) needs %.2f GB, %.2f GB of RAM available (keeps %.1f GB)%s",
-                                   reader_text().c_str(), (double)st.host_planned / 1073741824.0, av, o.host_keep_ram_gb,
-                                   shrunk ? "; the slab was grown back" : "; the slab was not touched"));
+                return give_up(strf("host memory: even the smallest SSD reader (%s) needs %.2f GB, %.2f GB of RAM available (keeps %.1f GB)%s",
+                                    reader_text().c_str(), (double)st.host_planned / 1073741824.0, av, o.host_keep_ram_gb,
+                                    shrunk ? "; the slab was grown back" : "; the slab was not touched"), shrunk);
             }
         } else {
             pf.reset(new prefill::Prefill(ck_, R, &src, po));
@@ -3381,12 +3443,8 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
             if (av - need0 < o.host_keep_ram_gb) {
                 st.host_planned = host_need(p);
                 st.ram_avail_gb = av;
-                reserve_back();
-                unpark(true);
-                if (gpu::vram_phys_on()) regrow_slab();
-                end_provider();
-                st.slab_after = slab_slots();
-                return refuse(strf("host memory: the pass needs %.2f GB, %.2f GB of RAM available (keeps %.1f GB); the slab was not touched", need0, av, o.host_keep_ram_gb));
+                return give_up(strf("host memory: the pass needs %.2f GB, %.2f GB of RAM available (keeps %.1f GB); the slab was not touched", need0, av, o.host_keep_ram_gb),
+                               gpu::vram_phys_on());
             }
         }
         if (!fits_now(p)) {
@@ -3416,15 +3474,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.segments = p.n_segments;
     st.bank_sets = p.bank_sets;
     st.slab_during = slab_slots();
-    if (!fits) {
-        reserve_back();
-        unpark(true);
-        regrow_slab();
-        end_provider();
-        st.slab_after = slab_slots();
-        return refuse(strf("the plan does not fit: %.0f MB of free VRAM needed (+ %.0f MB of margin), %.0f MB free with the slab at %d slots", p.vram_needed / 1048576.0,
-                           margin / 1048576.0, gpu::mem_free() / 1048576.0, slab_slots()));
-    }
+    if (!fits)
+        return give_up(strf("the plan does not fit: %.0f MB of free VRAM needed (+ %.0f MB of margin), %.0f MB free with the slab at %d slots", p.vram_needed / 1048576.0,
+                            margin / 1048576.0, gpu::mem_free() / 1048576.0, slab_slots()));
     // the host memory again, with the final plan, checked against what is available NOW (the watchdog stops a process
     // when less than 1.5 GB of RAM or 2 GB of commit is left); the commit part only here: the slab shrink released commit
     if (graded) {
@@ -3434,16 +3486,11 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
         const bool host_ok = select_level(st.ram_avail_gb, true, cm);
         st.host_planned = host_need(p);
         if (!host_ok || !fits_now(p)) {
-            reserve_back();
-            unpark(true);
-            regrow_slab();
-            end_provider();
-            st.slab_after = slab_slots();
             if (host_ok)
-                return refuse(strf("the free VRAM changed before the pass: %.0f MB needed (+ %.0f MB of margin), %.0f MB free", p.vram_needed / 1048576.0,
-                                   margin / 1048576.0, gpu::mem_free() / 1048576.0));
-            return refuse(strf("host memory: even the smallest SSD reader (%s) needs %.2f GB, %.2f GB of RAM available and %.2f GB of commit left (keeps %.1f / %.1f GB)",
-                               reader_text().c_str(), (double)st.host_planned / 1073741824.0, st.ram_avail_gb, cm, o.host_keep_ram_gb, o.host_keep_commit_gb));
+                return give_up(strf("the free VRAM changed before the pass: %.0f MB needed (+ %.0f MB of margin), %.0f MB free", p.vram_needed / 1048576.0,
+                                    margin / 1048576.0, gpu::mem_free() / 1048576.0));
+            return give_up(strf("host memory: even the smallest SSD reader (%s) needs %.2f GB, %.2f GB of RAM available and %.2f GB of commit left (keeps %.1f / %.1f GB)",
+                                reader_text().c_str(), (double)st.host_planned / 1073741824.0, st.ram_avail_gb, cm, o.host_keep_ram_gb, o.host_keep_commit_gb));
         }
         if (opt_.verbose && st.io_level > 0)
             fprintf(stderr, "ingest: RAM short for the default SSD reader: %s (%.2f GB planned on the host, %.2f GB of RAM available)\n", reader_text().c_str(),
@@ -3452,15 +3499,9 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.host_planned = host_need(p);
     st.ram_avail_gb = graded ? st.ram_avail_gb : ram_avail();
     const double need_gb = (double)st.host_planned / 1073741824.0;
-    if (!graded && (st.ram_avail_gb - need_gb < o.host_keep_ram_gb || commit_margin_gb() - need_gb < o.host_keep_commit_gb)) {
-        reserve_back();
-        unpark(true);
-        regrow_slab();
-        end_provider();
-        st.slab_after = slab_slots();
-        return refuse(strf("host memory: the pass needs %.2f GB, %.2f GB of RAM available and %.2f GB of commit left (keeps %.1f / %.1f GB)", need_gb,
-                           st.ram_avail_gb, commit_margin_gb(), o.host_keep_ram_gb, o.host_keep_commit_gb));
-    }
+    if (!graded && (st.ram_avail_gb - need_gb < o.host_keep_ram_gb || commit_margin_gb() - need_gb < o.host_keep_commit_gb))
+        return give_up(strf("host memory: the pass needs %.2f GB, %.2f GB of RAM available and %.2f GB of commit left (keeps %.1f / %.1f GB)", need_gb,
+                            st.ram_avail_gb, commit_margin_gb(), o.host_keep_ram_gb, o.host_keep_commit_gb));
     st.commit_before = process_commit();
     st.commit_peak = st.commit_before;
     st.ram_avail_min_gb = st.ram_avail_gb;
@@ -3543,6 +3584,10 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
     st.sec_route = ps.sec_route_host;
     st.sec_host = ps.sec_host;
     st.sec_gpu_idle_reads = ps.sec_gpu_idle_reads;
+    if (!ps.no_room.empty()) {                   // nothing was queued: the sequence is as it was
+        if (m.mt) m.mt->forget(pos_);
+        return give_up(ps.no_room);
+    }
     st.vram_min_free = ps.vram_min_free;
     st.segments = ps.segments;
     st.segment = ps.segment;
@@ -3554,21 +3599,13 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
         st.sec_park_copy = park->copy_seconds();
         st.park_bytes = park->copied;
     }
-    unpark(!ps.cancelled);
-    if (ps.cancelled) {
-        // the cores hold an undefined intermediate state (some blocks saw more tokens than others): start over
-        reset_state();
-        logits_state_ = 0;
-        if (opt_.kv_reserve > 0) kv_commit(opt_.kv_reserve);
-        regrow_slab();
-        if (prov_) { end_provider(); prov_->sequence_reset(); }
-        st.status = -1;
-        st.note = "cancelled";
-        st.slab_after = slab_slots();
+    const bool rows_back = unpark(!ps.cancelled);
+    if (ps.cancelled || !rows_back) {
+        // the cores hold an undefined intermediate state (some blocks saw more tokens than others), or not all their rows
+        start_over(ps.cancelled ? "cancelled" : kTaken);
         st.sec_after = t_after.sec();
-        st.sec = t_all.sec();
         st.sec_cancel = t_cancel.sec();
-        if (opt_.verbose) fprintf(stderr, "ingest: cancelled after %.2f s of the pass; the sequence was reset (%.0f ms from the cancel to the return)\n", st.sec_pass,
+        if (opt_.verbose) fprintf(stderr, "ingest: %s after %.2f s of the pass; the sequence was reset (%.0f ms from the cancel to the return)\n", st.note.c_str(), st.sec_pass,
                                   st.sec_cancel * 1e3);
         return -1;
     }

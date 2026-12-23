@@ -1,5 +1,6 @@
 // topics_make.cpp - see topics_make.h
 #include "topics_make.h"
+#include "../load/json.h"      // widen_path
 
 namespace nc::topics {
 int make_library(const ModelConfig& c, u64 ident, const std::vector<std::string>& rlogs, const std::string& out) {
@@ -13,7 +14,7 @@ int make_library(const ModelConfig& c, u64 ident, const std::vector<std::string>
     for (const std::string& path : rlogs) {
         if (path.empty()) continue;
         if (l.rows >= MAX_ROWS) die("nc topics: more than %d files", MAX_ROWS);
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = _wfopen(widen_path(path).c_str(), L"rb");
         if (!f) die("nc topics: cannot read %s", path.c_str());
         std::vector<i32> rec((size_t)c.top_k + 1);
         std::vector<u32> counts(l.n(), 0);

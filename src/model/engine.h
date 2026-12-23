@@ -498,9 +498,10 @@ struct IngestOptions {
     bool io_graded = false;
     double debug_ram_avail_gb = 0;   // tests only: > 0 replaces the measured available RAM in the host checks
     // free VRAM required ON TOP of the pass's plan (Plan::vram_needed = its buffers + the reserve) before it
-    // runs: the driver rounds every allocation up and the desktop shares the GPU, and an allocation of the pass that
-    // does not fit above the reserve is fatal (engine.cpp "DEFECT FIXED"). 128 MB = a little more than one slab chunk.
+    // runs: the driver rounds every allocation up and the desktop shares the GPU, and when an allocation of the pass does
+    // not fit above the reserve the pass is not run (status 0) although all is ready for it. 128 MB = a little more than one slab chunk.
     size_t vram_margin = (size_t)128 << 20;
+    size_t debug_vram_taken = 0;     // tests only: other programs take that much between the plan and the pass
     // Parked attention caches: when the caches of the whole context leave no room for the wanted segment, some of them live
     // in host memory during the pass (RAM slots borrowed from the provider, else page-locked memory when enough RAM is
     // available) and take turns in ONE device cache memory, around the mixer of their block. Every segment then costs a
@@ -524,7 +525,8 @@ struct IngestOptions {
     bool verbose = false;      // the module's per-segment lines
 };
 struct IngestStats {
-    int status = 0;            // 1 = ingested, 0 = not run (reason in note: the caller feeds the tokens by step()), -1 = cancelled
+    int status = 0;            // 1 = ingested, 0 = not run (reason in note: the caller feeds the tokens by step()), -1 = cancelled, or
+                               // (note) the VRAM was taken meanwhile: the sequence was reset
     std::string note;
     int tokens = 0, segments = 0, segment = 0, bank_sets = 0;
     // SSD reader of the pass (the last one planned): reads in flight, buffers, records per buffer; io_level = its index in
@@ -645,6 +647,7 @@ class Engine {
     // Schedule D with the rank-order sum, no trace, no route hook, no recording, no time_attn, and a provider with max_rows() >= 2; two
     // free positions. pair_ready says whether that holds, *why what is missing.
     bool pair_ready(std::string* why = nullptr) const;
+    bool rows_ready(std::string* why = nullptr) const;     // step_rows can run with this engine and these options
     const LogitCands* step_pair(int t0, int t1, f32 delta);
     const LogitCands* pair_keep(f32 delta);
     void pair_drop();
@@ -716,6 +719,10 @@ class Engine {
     // slab already empty): the caller must then allocate nothing and call borrow_vram_end().
     bool borrow_vram_begin(size_t bytes);
     void borrow_vram_end();
+    // Between two tokens: makes room in the attention caches for `tokens` positions, exactly as the step that needs them would
+    // (experts move out of the VRAM). false = other programs hold it: nothing has changed, and a step past kv_capacity() would
+    // end the process, so the caller ends the answer. With a pass of two tokens still open no expert can move: close it, ask again.
+    bool can_hold(int tokens, std::string* why = nullptr);
     // Between two tokens: gives slab chunks back until vram_floor is physically free again. Returns the slots given up.
     int  keep_floor();
 

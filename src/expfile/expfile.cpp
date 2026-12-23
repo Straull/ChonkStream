@@ -12,6 +12,7 @@
 #include "cpu/cpuexp.h"
 #include "load/ckpt.h"
 #include "load/dense.h"
+#include "load/json.h"      // widen_path
 
 namespace nc::expfile {
 
@@ -106,15 +107,7 @@ u64 layout_probe(const CpuExperts& cpu) {
 
 // ------------------------------------------------------------------------------------------------ low-level I/O
 namespace {
-std::wstring widen(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    for (auto& c : w) if (c == L'/') c = L'\\';
-    if (w.size() >= 240 && w.size() > 2 && w[1] == L':' && w.compare(0, 4, L"\\\\?\\") != 0) w = L"\\\\?\\" + w;
-    return w;
-}
+std::wstring widen(const std::string& s) { return widen_path(s); }
 } // namespace
 
 bool read_at(void* h, u64 off, void* dst, u32 n, u32* got) {

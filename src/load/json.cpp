@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
 
 namespace nc {
 
@@ -401,6 +402,58 @@ Json Json::parse_file(const std::string& path) {
 }
 
 // ------------------------------------------------------------------------------------------------ files
+static std::wstring g_start_dir;            // written once, before there are other threads
+void pin_start_dir(bool on) {
+    g_start_dir.clear();
+    const DWORD need = on ? GetCurrentDirectoryW(0, nullptr) : 0;
+    if (!need) return;
+    std::wstring d((size_t)need, L'\0');
+    const DWORD got = GetCurrentDirectoryW(need, d.data());
+    if (got == 0 || got >= need) return;
+    d.resize((size_t)got);
+    if (d.back() != L'\\') d += L'\\';
+    g_start_dir = d;
+}
+// a relative path (backslashes) from the start folder on
+static std::wstring from_start(const std::wstring& w) {
+    if (g_start_dir.empty() || w.empty() || (w.size() > 1 && (w[1] == L':' || (w[0] == L'\\' && w[1] == L'\\')))) return w;
+    wchar_t dev[16];                        // NUL, CON, ...
+    const DWORD n = GetFullPathNameW(w.c_str(), 16, dev, nullptr);
+    if (n > 0 && n < 16 && !wcsncmp(dev, L"\\\\.\\", 4)) return w;
+    if (w[0] == L'\\') return g_start_dir[1] == L':' ? g_start_dir.substr(0, 2) + w : w;
+    return g_start_dir + w;
+}
+static std::string utf8_of(const wchar_t* w, int n) {
+    std::string s((size_t)n * 3, '\0');
+    s.resize(n ? (size_t)WideCharToMultiByte(CP_UTF8, 0, w, n, s.data(), (int)s.size(), nullptr, nullptr) : 0);
+    return s;
+}
+std::string env_utf8(const char* name) {
+    const std::wstring key(name, name + strlen(name));
+    std::wstring v(256, L'\0');
+    for (;;) {
+        const DWORD n = GetEnvironmentVariableW(key.c_str(), v.data(), (DWORD)v.size());
+        if (n < v.size()) return utf8_of(v.data(), (int)n);
+        v.resize(n);
+    }
+}
+std::vector<std::string> args_utf8() {
+    int n = 0;
+    wchar_t** w = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (!w) die("CommandLineToArgvW failed");
+    std::vector<std::string> v;
+    for (int i = 1; i < n; i++) v.push_back(utf8_of(w[i], (int)wcslen(w[i])));
+    LocalFree(w);
+    return v;
+}
+std::string full_path(const std::string& utf8_path) {
+    const std::wstring w = widen_path(utf8_path);
+    wchar_t b[4096];
+    const DWORD n = w.empty() || w.compare(0, 4, L"\\\\?\\") == 0 ? 0 : GetFullPathNameW(w.c_str(), 4096, b, nullptr);
+    if (n == 0 || n >= 4096) return utf8_path;
+    return utf8_of(b, (int)n);
+}
+
 std::wstring widen_path(const std::string& utf8_path) {
     std::wstring w;
     if (!utf8_path.empty()) {
@@ -413,6 +466,7 @@ std::wstring widen_path(const std::string& utf8_path) {
         if (c == L'/') c = L'\\';
     bool prefixed = w.size() >= 4 && w[0] == L'\\' && w[1] == L'\\' && (w[2] == L'?' || w[2] == L'.') && w[3] == L'\\';
     if (prefixed || w.empty()) return w;
+    w = from_start(w);
     // Long paths. Without a prefix Win32 refuses paths of MAX_PATH (260; 248 for directories) or more characters; the
     // \\?\ prefix lifts that limit but also switches OFF every normalisation ("." and ".." segments, doubled
     // separators, relative paths), so the prefix may only be put in front of the fully resolved absolute path.

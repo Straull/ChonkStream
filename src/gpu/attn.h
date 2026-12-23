@@ -104,12 +104,15 @@ inline AttCore* attn_create(const Cfg& c, const std::vector<f32>& qn_w, const st
 // Process-wide allocation hook. Before a growth step that does not fit in the free VRAM (gpu::vram_free() <
 // bytes_needed, where bytes_needed = the step + the headroom below), `hook(bytes_needed, user)` is called: it should
 // free at least that much device memory (e.g. evict routed experts) and return true = "retry", or return false. It is
-// called again as long as the step still does not fit and it keeps returning true (at most 64 times). The module
-// die()s with the sizes involved if there is no hook, if the hook returns false, or after 64 fruitless calls.
+// called again as long as the step still does not fit and it keeps returning true (at most 64 times). If there is no hook, if
+// the hook returns false, or after 64 fruitless calls, the step is still made when 128 MB stay free (one warning), else the
+// module die()s with the sizes involved; attn_try_reserve() reports that instead.
 // The hook runs inside attn_create / attn_step / attn_reserve, before the step queues any kernel; it may sync.
 void attn_set_alloc_hook(bool (*hook)(size_t bytes_needed, void* user), void* user);
 void attn_set_alloc_headroom(size_t bytes);                   // VRAM that must stay free after a growth step (default 0)
 void attn_reserve(AttCore*, int tokens);                      // commit memory for `tokens` rows now (e.g. before a long prompt)
+bool attn_try_reserve(AttCore*, int tokens, std::string* err);   // the same; false = no VRAM for it (what was committed stays), *err says why
+void attn_trim(AttCore*, int tokens);                         // gives back the chunks behind row `tokens` (>= attn_len(); syncs when there are any)
 bool   attn_progressive(const AttCore*);                      // caches really grow on demand (grow requested and VMM available)
 size_t attn_bytes_per_token(const AttCore*);                  // cache bytes per token of this core (all arrays)
 size_t attn_bytes_committed(const AttCore*);                  // device memory currently backing the caches of this core

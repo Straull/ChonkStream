@@ -1594,6 +1594,51 @@ static void test_kv(const std::string& root, const std::string& py) {
               r1.fam["final_logits"].array, r1.first_fail.empty() ? "" : (" — " + r1.first_fail).c_str());
         eng.set_provider(nullptr);
     }
+    // (3) other programs hold the VRAM: the experts go, then can_hold says no and nothing has changed; when there is room again the
+    // sequence goes on as that of an engine that never met a shortage
+    {
+        EngineOptions eo;
+        eo.verbose = false;
+        eo.max_ctx = 262144;
+        eo.kv_grow = true;
+        eo.vram_slots = 8;
+        eo.slab_chunk_slots = 4;
+        eo.handover_bytes = 1;
+        eo.vram_headroom = 0;
+        Engine a(ck, eo), b(ck, eo);
+        SlotProv pa(ck, a.slab()), pb(ck, b.slab());
+        a.set_provider(&pa);
+        b.set_provider(&pb);
+        b.set_vram_vacate([&](int keep) { return pb.vacate(keep); });
+        std::vector<f32> la, lb;
+        double tol = 0, worst = 0;
+        auto same = [&](int t) {
+            const f32* x = a.step(1 + 37 * t % 500, true);
+            la.assign(x, x + c.vocab);
+            const f32* y = b.step(1 + 37 * t % 500, true);
+            lb.assign(y, y + c.vocab);
+            double d = 0;
+            for (size_t i = 0; i < la.size(); i++) d = std::max(d, (double)std::fabs(la[i] - lb[i]));
+            worst = std::max(worst, d);
+            return d <= tol;
+        };
+        bool ok = true;
+        for (int t = 0; t < 12; t++) ok &= same(t);
+        tol = 2e-4;                          // b's experts leave the VRAM: this provider rounds differently on the two sides
+        gpu::attn_dbg_set_mem_free([](void*) -> size_t { return 0; }, nullptr);      // (b owns the hook: the engine made last)
+        std::string why;
+        const int cap = b.kv_capacity();
+        const size_t kv = b.kv_bytes_committed();
+        ok &= b.can_hold(cap, &why) && why.empty();                                   // nothing to commit: no question
+        const bool refused = !b.can_hold(cap + 1, &why) && !why.empty() && b.pos() == 12 && b.kv_bytes_committed() == kv && b.kv_stats().handovers > 0;
+        gpu::attn_dbg_set_mem_free(nullptr, nullptr);
+        const bool again = b.can_hold(cap + 1, &why) && b.kv_capacity() > cap;
+        for (int t = 12; t < 20; t++) ok &= same(t);
+        check(ok && refused && again, "no VRAM for a longer context: refused without a stop %d (%s), given when there is room %d, same logits throughout %d (%.1e)", (int)refused,
+              why.c_str(), (int)again, (int)ok, worst);
+        a.set_provider(nullptr);
+        b.set_provider(nullptr);
+    }
 }
 
 static void test_wrong_model(const std::string& root) {
@@ -2340,7 +2385,7 @@ extern "C" __global__ void lagb(float* p, int iters) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool no_python = false, sched_only = false, rank_only = false, session_only = false, bell_only = false;
+    bool no_python = false, sched_only = false, rank_only = false, session_only = false, bell_only = false, kv_only = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-python")) no_python = true;
         else if (!strcmp(argv[i], "--sched-only")) sched_only = true;
@@ -2348,6 +2393,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rank-only")) rank_only = true;      // only the rank-order test (needs build\te_a, te_k)
         else if (!strcmp(argv[i], "--session-only")) session_only = true;   // only the session test (needs build\te_a, te_k)
         else if (!strcmp(argv[i], "--bell-only")) bell_only = true;         // only the doorbell test (needs build\te_a, te_k)
+        else if (!strcmp(argv[i], "--kv-only")) kv_only = true;             // only the attention caches and the VRAM hand-over (needs build\te_k)
         else { printf("unknown option %s\n", argv[i]); return 2; }
     }
     const char* root_e = getenv("NC_ROOT");
@@ -2357,6 +2403,14 @@ int main(int argc, char** argv) {
     if (session_only) {
         gpu::init();
         test_session(root);
+        gpu::sync();
+        printf("%d checks, %d failed\n", g_checks, g_fails);
+        printf("ALL: %s\n", g_fails ? "FAIL" : "PASS");
+        return g_fails ? 1 : 0;
+    }
+    if (kv_only) {
+        gpu::init();
+        test_kv(root, py);
         gpu::sync();
         printf("%d checks, %d failed\n", g_checks, g_fails);
         printf("ALL: %s\n", g_fails ? "FAIL" : "PASS");

@@ -265,7 +265,7 @@ std::string web_check_url(const std::string& url, std::string& host, std::string
     apply_test_mode(p, url);
     if (std::find(p.ports.begin(), p.ports.end(), u.port) == p.ports.end()) return "URL refused: port " + std::to_string(u.port) + " is not allowed (80 and 443 only)";
     if (u.host_is_ip) {
-        const char* cls = net::refused_address_class(u.ip);
+        const char* cls = net::refused_address(u.ip);
         if (cls && std::find(p.test_allow_addresses.begin(), p.test_allow_addresses.end(), u.ip) == p.test_allow_addresses.end())
             return std::string("URL refused: address refused (") + cls + ")";
     }

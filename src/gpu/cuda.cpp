@@ -385,8 +385,8 @@ void free_pinned(void* p) { graph_cut(); if (p) CK(cuMemFreeHost(p)); }
 // token, 6 to 7 s in the first long prompt), even with a filled cache folder. So every compilation runs with the current
 // directory set to one fixed folder: the engine's kernel-cache folder (set_kernel_cache), else a CUDA_CACHE_PATH given in
 // the environment, else the folder of the executable. It is restored right after the call, also when it fails. The
-// current directory is process-wide: compilations are serialised, and no other thread of the engine opens a relative
-// path while one runs (the engine's files are opened by absolute path or before the first compilation).
+// current directory is process-wide: compilations are serialised, and since one may run on a side thread while others open
+// files, relative paths are resolved from the folder the process was started in (pin_start_dir, src/load/json.h).
 static std::mutex g_compile_mu;
 static std::wstring g_compile_cwd;              // "" = not chosen yet
 static bool g_compile_cwd_done = false;

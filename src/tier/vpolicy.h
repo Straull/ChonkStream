@@ -1,6 +1,7 @@
 // vpolicy.h - the pure parts of game mode (src/tier/vmode.h): the automatic trigger's decision and the test plan of
 // `nc run --vram-test`. Header only, no GPU, no engine: tests/t_ops_game.cpp checks them on their own.
 #pragma once
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -10,7 +11,8 @@ namespace nc::vmode {
 
 // ---- automatic trigger (--game-mode auto). Every poll (2 s) the caller passes whether a full-screen application runs
 // (SHQueryUserNotificationState: QUNS_RUNNING_D3D_FULL_SCREEN or QUNS_BUSY), the time, whether the current mode is
-// "normal", and whether the current mode was set by this trigger (not by a manual request in between).
+// "normal", and whether the current mode was set by this trigger (not by a manual request in between), or is about to be:
+// its request for the reduced mode still waits for the running answer.
 // Returns "reduced" (ask for the reduced mode), "normal" (give the VRAM back) or "" (nothing to do).
 struct AutoState {
     bool engaged = false;          // the trigger asked for the reduced mode and has not released it yet
@@ -25,10 +27,20 @@ inline const char* auto_decide(AutoState& st, bool full_screen, long long now_ms
     }
     if (st.engaged && now_ms - st.last_full_ms >= release_ms) {
         st.engaged = false;
-        return auto_owned ? "normal" : "";      // a manual request took over in between: leave its mode alone
+        return auto_owned ? "normal" : "";      // a manual request took over in between: leave its mode alone. ("normal" replaces a "reduced" that still waits)
     }
     return "";
 }
+
+// Whose is the mode in use? A request of the trigger waits until the running answer ends, in a queue that keeps only the newest.
+struct AutoOwner {
+    std::atomic<bool> pending{false};      // the trigger's request for the reduced mode has not run yet
+    std::atomic<bool> owned{false};        // the reduced mode in use is the trigger's
+    std::atomic<bool> waits{false};        // a request of the trigger, of either mode, has not run yet: nothing may replace it
+    void asked(bool reduced) { pending.store(reduced); waits.store(true); }
+    void ran(bool reduced) { owned.store(pending.exchange(false) && reduced); waits.store(false); }       // any mode change
+    bool mine() const { return owned.load() || pending.load(); }
+};
 
 // ---- test plan: "N:MODE[:GB],N:MODE,..." = after generated token N, switch to MODE ("normal", "reduced" with GB,
 // "freed") or "regrow" (Engine::regrow_slab, which must respect the mode's limit). Returns false with a message on a

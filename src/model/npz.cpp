@@ -1,5 +1,6 @@
 // npz.cpp — see npz.h. ZIP layout: local headers + data ..., central directory, [ZIP64 EOCD + locator], EOCD.
 #include "npz.h"
+#include "../load/json.h"      // widen_path
 
 #include <algorithm>
 
@@ -58,7 +59,7 @@ void parse_npy_header(const std::string& h, const std::string& what, NpzArray& a
 } // namespace
 
 Npz::Npz(const std::string& path) : path_(path) {
-    f_ = fopen(path.c_str(), "rb");
+    f_ = _wfopen(widen_path(path).c_str(), L"rb");
     if (!f_) die("npz: cannot open %s", path.c_str());
     if (_fseeki64(f_, 0, SEEK_END) != 0) die("npz %s: seek failed", path.c_str());
     const u64 size = (u64)_ftelli64(f_);

@@ -241,6 +241,48 @@ const char* refused_address_class(const IpAddr& a) {
     return nullptr;
 }
 
+std::vector<LocalNet> local_networks() {
+    using Fn = ULONG(WINAPI*)(ULONG, ULONG, PVOID, PIP_ADAPTER_ADDRESSES, PULONG);
+    static const Fn fn = [] {
+        HMODULE h = load_system_dll(L"iphlpapi.dll");
+        return h ? (Fn)(void*)GetProcAddress(h, "GetAdaptersAddresses") : (Fn) nullptr;
+    }();
+    std::vector<LocalNet> v;
+    ULONG size = 32768, e = ERROR_BUFFER_OVERFLOW;
+    std::vector<ULONG64> buf;
+    for (int k = 0; fn && k < 4 && e == ERROR_BUFFER_OVERFLOW; k++) {
+        buf.assign(size / 8 + 1, 0);
+        e = fn(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME, nullptr, (PIP_ADAPTER_ADDRESSES)buf.data(), &size);
+    }
+    if (e != ERROR_SUCCESS) return v;
+    for (auto* a = (PIP_ADAPTER_ADDRESSES)buf.data(); a; a = a->Next)
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            const sockaddr* s = u->Address.lpSockaddr;
+            LocalNet n;
+            if (s && s->sa_family == AF_INET) memcpy(n.address.b, &((const sockaddr_in*)s)->sin_addr, 4);
+            else if (s && s->sa_family == AF_INET6) { n.address.v6 = true; memcpy(n.address.b, &((const sockaddr_in6*)s)->sin6_addr, 16); }
+            else continue;
+            n.prefix = u->OnLinkPrefixLength;
+            v.push_back(n);
+        }
+    return v;
+}
+const char* local_address_class(const IpAddr& a, const std::vector<LocalNet>& nets) {
+    for (const LocalNet& n : nets) if (n.address == a) return "this computer";
+    for (const LocalNet& n : nets) {
+        const int most = a.v6 ? 128 : 32;
+        if (n.address.v6 != a.v6 || n.prefix < (a.v6 ? 48 : 16) || n.prefix > most) continue;
+        bool same = true;
+        for (int k = 0; k < n.prefix && same; k++) same = ((a.b[k / 8] ^ n.address.b[k / 8]) >> (7 - k % 8) & 1) == 0;
+        if (same) return "your local network";
+    }
+    return nullptr;
+}
+const char* refused_address(const IpAddr& a) {
+    const char* c = refused_address_class(a);
+    return c ? c : local_address_class(a, local_networks());
+}
+
 // ================================================================================================ names
 static const char* kReservedSuffixes[] = {"localhost", "local", "localdomain", "internal", "intranet", "lan", "home",
                                           "home.arpa", "corp", "private", "onion", "invalid", "test", "arpa", "example"};
@@ -781,7 +823,7 @@ Egress::Verdict Egress::decide(const EgressAsk& ask) const {
 }
 
 bool Egress::address_ok(const IpAddr& a, std::string& why) const {
-    const char* cls = refused_address_class(a);
+    const char* cls = refused_address(a);
     if (!cls) return true;
     for (const auto& t : policy_.test_allow_addresses)
         if (t == a) return true;
@@ -1732,7 +1774,7 @@ bool configured_endpoint(const std::string& url0, Policy& out, std::string& why,
     out.allowed_hosts = {u.host};
     out.ask_other_hosts = false;
     out.ports = {u.port};
-    for (const auto& a : addrs) if (refused_address_class(a)) out.configured_addresses.push_back(a);
+    for (const auto& a : addrs) if (refused_address(a)) out.configured_addresses.push_back(a);
     return true;
 }
 

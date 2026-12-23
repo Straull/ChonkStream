@@ -805,10 +805,28 @@ void attn_set_alloc_headroom(size_t bytes) { g_headroom = bytes; }
 void attn_dbg_set_mem_free(size_t (*fn)(void* user), void* user) { g_free_fn = fn; g_free_user = user; }
 static size_t free_now() { return g_free_fn ? g_free_fn(g_free_user) : vram_free(); }
 
+// The free VRAM without the headroom: what is physically free when that is known.
+static size_t free_tight() { return g_free_fn ? g_free_fn(g_free_user) : vram_phys_on() ? vram_phys_free() : mem_free(); }
+static constexpr size_t kTight = (size_t)128 << 20;
+
 // Commits `bytes` at address p of a reservation. The allocation hook is called (repeatedly while it returns true)
-// as long as the growth does not fit in the free VRAM.
-static u64 commit_checked(dptr p, size_t bytes, const char* what, int rows_now, int rows_wanted) {
+// as long as the growth does not fit in the free VRAM. When it can free nothing, the step (a few MB) goes into the headroom
+// as long as 128 MB stay free. 0 = no memory: *err says why (err null: the process ends with that message).
+static u64 commit_checked(dptr p, size_t bytes, const char* what, int rows_now, int rows_wanted, std::string* err) {
     const size_t want = bytes + g_headroom;
+    auto fail = [&](const std::string& why) {
+        const size_t fr = free_tight();
+        if (g_headroom > kTight && fr >= bytes + kTight)
+            if (const u64 h = vmm_commit(p, bytes)) {
+                static bool said = false;
+                if (!said) fprintf(stderr, "warning: other programs use the VRAM and no expert is left to move out: the context grows into the reserve (%.0f MB of VRAM free)\n", fr / 1048576.0);
+                said = true;
+                return h;
+            }
+        if (!err) die("%s", why.c_str());
+        *err = why;
+        return (u64)0;
+    };
     for (int calls = 0;; calls++) {
         const size_t fr = free_now();
         bool refused = false;
@@ -820,15 +838,16 @@ static u64 commit_checked(dptr p, size_t bytes, const char* what, int rows_now, 
         const std::string why = strf("attn: cannot grow the %s cache by %.1f MB (context %d -> %d tokens): %.1f MB of VRAM free, %.1f MB needed%s",
                                      what, bytes / 1048576.0, rows_now, rows_wanted, fr / 1048576.0, want / 1048576.0,
                                      refused ? " (the driver refused the allocation)" : "");
-        if (!g_hook) die("%s; no allocation hook is installed (attn_set_alloc_hook)", why.c_str());
-        if (calls >= 64) die("%s; the allocation hook returned true %d times without making room", why.c_str(), calls);
-        if (!g_hook(want, g_hook_user)) die("%s; the allocation hook could not free memory", why.c_str());
+        if (!g_hook) return fail(why + "; no allocation hook is installed (attn_set_alloc_hook)");
+        if (calls >= 64) return fail(strf("%s; the allocation hook returned true %d times without making room", why.c_str(), calls));
+        if (!g_hook(want, g_hook_user)) return fail(why + "; the allocation hook could not free memory");
     }
 }
 
-static void arr_grow(AttCore* a, CacheArr& r, int rows) {
+// false: no memory, *err says why (never with err null: commit_checked ends the process)
+static bool arr_grow(AttCore* a, CacheArr& r, int rows, std::string* err = nullptr) {
     const size_t need = (size_t)rows * r.stride;
-    if (need <= r.committed) return;
+    if (need <= r.committed) return true;
     const size_t gran = vmm_granularity();
     while (r.committed < need) {
         // growth step: the chunk size, or 1/8 of what is committed once that is larger (keeps the number of mappings
@@ -838,10 +857,12 @@ static void arr_grow(AttCore* a, CacheArr& r, int rows) {
         if (geo > step) step = geo;
         if (step > r.reserved - r.committed) step = r.reserved - r.committed;
         NC_ASSERT(step > 0);
-        const u64 h = commit_checked(r.p + r.committed, step, r.name, a->len, rows);
+        const u64 h = commit_checked(r.p + r.committed, step, r.name, a->len, rows, err);
+        if (!h) return false;
         r.chunks.push_back({r.committed, step, h});
         r.committed += step;
     }
+    return true;
 }
 
 // what arr_grow(r, rows) would commit (same steps)
@@ -1030,6 +1051,26 @@ void attn_reserve(AttCore* a, int tokens) {
     if (tokens < 0 || tokens > a->max_ctx) die("attn_reserve: %d tokens outside 0..max_ctx=%d", tokens, a->max_ctx);
     if (!a->progressive) return;
     for (int x = 0; x < a->narr; x++) arr_grow(a, a->arr[x], tokens);
+}
+
+bool attn_try_reserve(AttCore* a, int tokens, std::string* err) {
+    if (a->lent || tokens < 0 || tokens > a->max_ctx || !err) die("attn_try_reserve: %d tokens (max_ctx=%d%s)", tokens, a->max_ctx, a->lent ? ", lent memory" : "");
+    if (a->progressive) for (int x = 0; x < a->narr; x++) if (!arr_grow(a, a->arr[x], tokens, err)) return false;
+    return true;
+}
+
+void attn_trim(AttCore* a, int tokens) {
+    if (a->lent || !a->progressive || tokens < a->len) return;
+    bool synced = false;
+    for (int x = 0; x < a->narr; x++) {
+        CacheArr& r = a->arr[x];
+        size_t keep = r.chunks.size();
+        while (keep > 1 && r.chunks[keep - 1].off >= (size_t)tokens * r.stride) keep--;
+        if (keep == r.chunks.size()) continue;
+        if (!synced) sync();
+        synced = true;
+        arr_release_from(r, keep);
+    }
 }
 
 void attn_dbg_set_len(AttCore* a, int len) {

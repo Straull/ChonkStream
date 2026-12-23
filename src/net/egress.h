@@ -55,6 +55,12 @@ bool parse_ipv6_literal(std::string_view s, IpAddr& out);   // RFC 4291 text for
 std::string ip_to_string(const IpAddr& a);
 // nullptr for a public unicast address, else the name of the refused class ("loopback", "private", ...)
 const char* refused_address_class(const IpAddr& a);
+// Addresses that look public and are not: with IPv6 every device of a home has one. The addresses of the network cards of this
+// computer, and the networks they are on (a prefix shorter than /48, or /16 with IPv4, is not a local network). Read at every call.
+struct LocalNet { IpAddr address; int prefix = 0; };
+std::vector<LocalNet> local_networks();
+const char* local_address_class(const IpAddr& a, const std::vector<LocalNet>& nets);      // nullptr = not one of them
+const char* refused_address(const IpAddr& a);                                             // both checks
 
 // ------------------------------------------------------------------------------------------------ names and URLs
 bool valid_host_name(std::string_view host, std::string& why);            // lower-case DNS name, >= 2 labels, not reserved

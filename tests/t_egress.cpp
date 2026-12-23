@@ -295,6 +295,24 @@ static void test_resolution() {
     }
 }
 
+static void test_local() {
+    printf("[this computer and its networks]\n");
+    const std::vector<LocalNet> nets = {{v6("2a01:cb00:1:2::5"), 64}, {v4("93.184.215.14"), 24}, {v6("2a02:1::1"), 0}, {v4("8.8.4.4"), 8}};
+    struct { IpAddr a; const char* want; } t[] = {{v6("2a01:cb00:1:2::5"), "this computer"}, {v6("2a01:cb00:1:2:ffff::9"), "your local network"}, {v6("2a01:cb00:1:3::5"), nullptr},
+        {v4("93.184.215.200"), "your local network"}, {v4("93.184.216.14"), nullptr}, {v6("2a02:1::2"), nullptr}, {v4("8.8.4.4"), "this computer"}, {v4("8.8.8.8"), nullptr}};
+    for (auto& x : t) {
+        const char* got = local_address_class(x.a, nets);
+        CHECK((!got && !x.want) || (got && x.want && !strcmp(got, x.want)), "%s: %s", ip_to_string(x.a).c_str(), got ? got : "public");
+    }
+    // the real ones: every address of this computer is refused
+    const std::vector<LocalNet> mine = local_networks();
+    Egress eg(Policy{});
+    std::string why;
+    CHECK(!mine.empty(), "this computer has at least its loopback address");
+    for (const LocalNet& n : mine) CHECK(!eg.address_ok(n.address, why), "an address of this computer is accepted");
+    CHECK(eg.address_ok(v4("93.184.215.14"), why), "a public address: %s", why.c_str());
+}
+
 static void test_signals() {
     printf("[signals]\n");
     CHECK(exfil_signals("/search?q=how+to+cook+rice", nullptr).empty(), "plain query has no signal");
@@ -373,6 +391,10 @@ static void test_text() {
         fr.ok = true; fr.status = 200; fr.final_url = "https://e.example.org/"; fr.content_type = "text/html";
         fr.body = "<html><head><meta charset=\"windows-1252\"><title>T</title></head><body><p>caf\xE9</p></body></html>";
         CHECK(page_text(fr).text.find("caf\xC3\xA9") != std::string::npos, "meta charset: %s", page_text(fr).text.c_str());
+    }
+    {
+        const std::string x = html_to_text("<p>  Text</p><pre><code>def f(x):\r\n    if x:\n&#32;       <b>return</b> 1\n\n\n    return 2\n   \n</code></pre><div>   after\n  it</div>", &base, nullptr);
+        CHECK(x == "Text\n\ndef f(x):\r\n    if x:\n        return 1\n\n    return 2\n\nafter it", "the spaces of a <pre> block stay: [%s]", x.c_str());
     }
     CHECK(content_type_is_text("text/html; charset=UTF-8") && content_type_is_text("application/json") &&
               !content_type_is_text("application/octet-stream") && !content_type_is_text("image/svg+xml") &&
@@ -743,6 +765,7 @@ int main(int argc, char** argv) {
     if (argc >= 2) dir = argv[1];
     CreateDirectoryA(dir.c_str(), nullptr);
     test_urls();
+    test_local();
     test_resolution();
     test_signals();
     test_text();

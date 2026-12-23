@@ -265,6 +265,14 @@ bool SnapshotStore::valid_name(const std::string& n) {
     if (b == "CON" || b == "PRN" || b == "AUX" || b == "NUL") return false;
     return !(b.size() == 4 && (b.compare(0, 3, "COM") == 0 || b.compare(0, 3, "LPT") == 0) && b[3] >= '0' && b[3] <= '9');
 }
+void SnapshotStore::open(const std::string& dir, u64 quota) {
+    dir_ = dir;
+    quota_ = quota;
+    // as large as the snapshot it was to become. One that another server writes now is open without sharing: it stays
+    for (const DirFile& f : list_dir(dir_))
+        for (const char* e : {".ncsess.tmp", ".ncsess.json.tmp"})
+            if (ends_with(f.name, e) && valid_name(f.name.substr(0, f.name.size() - strlen(e)))) erase_file(dir_ + "\\" + f.name);
+}
 bool SnapshotStore::make_dir() const { return make_dirs(dir_); }
 bool SnapshotStore::exists(const std::string& name) const { return file_exists(path(name)); }
 u64 SnapshotStore::used(const std::string& except) const {
@@ -317,6 +325,8 @@ std::vector<std::string> SnapshotStore::names() const {
 bool SnapshotStore::remove(const std::string& name, bool& existed) {
     existed = exists(name);
     if (!erase_file(path(name))) return false;
+    erase_file(path(name) + ".tmp");
+    erase_file(path(name) + ".json.tmp");
     return erase_file(path(name) + ".json");
 }
 

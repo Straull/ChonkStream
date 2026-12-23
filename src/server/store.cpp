@@ -7,6 +7,7 @@
 #include <cstring>
 #include <ctime>
 #include <set>
+#include <thread>
 
 #include "../net/egress_text.h"
 #include "../tools/taint.h"
@@ -99,21 +100,36 @@ std::string json_stringify(const Json& j) {
 }
 
 bool safe_parse_json(const std::string& raw, Json& out) {
-    if (!json_validate(raw).empty()) return false;
+    if (!json_validate(raw, 64, WorkspaceStore::kStoredValues).empty()) return false;
     out = Json::parse(raw.data(), raw.size());
     return true;
 }
 
+// cut to n bytes, never inside a character
+void cut_utf8(std::string& s, size_t n) {
+    if (s.size() <= n) return;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    s.resize(n);
+}
+
 std::string sanitize_filename(std::string_view name) {
     std::string out;
-    out.reserve(std::min<size_t>(name.size(), 180));
+    out.reserve(name.size());
     for (char c : name) {
         unsigned char u = (unsigned char)c;
         if (u < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
             out.push_back('_');
         else
             out.push_back(c);
-        if (out.size() >= 180) break;
+    }
+    // a long name keeps its extension: a download, and the choice of a reader, need it
+    const size_t dot = out.rfind('.');
+    const std::string ext = out.size() > 180 && dot != std::string::npos && dot > 0 && out.size() - dot <= 20 ? out.substr(dot) : "";
+    if (out.size() > 180) {
+        out.resize(out.size() - ext.size());
+        cut_utf8(out, 180 - ext.size());
+        while (!ext.empty() && !out.empty() && out.back() == ' ') out.pop_back();
+        out += ext;
     }
     while (!out.empty() && (out.front() == '.' || out.front() == ' ')) out.erase(0, 1);
     while (!out.empty() && out.back() == ' ') out.pop_back();
@@ -156,7 +172,7 @@ std::string build_preview(const Json& msgs) {
         if (!m.is_object()) continue;
         if (m.string_or("role", "") == "user") {
             std::string t = m.string_or("content", "");
-            if (t.size() > 140) t = api_utf8_sanitize(t.substr(0, 140));
+            cut_utf8(t, 140);
             return t;
         }
     }
@@ -274,7 +290,9 @@ bool WorkspaceStore::atomic_write(const std::string& path, const void* data, siz
     fclose(f);
     if (!ok) { delete_file_path(tmp); return false; }
 #ifdef _WIN32
-    if (!MoveFileExW(widen(tmp).c_str(), widen(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    for (int k = 0; !MoveFileExW(widen(tmp).c_str(), widen(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); k++) {
+        const DWORD e = GetLastError();              // a backup or a scan may hold the old file for a moment
+        if (k < 8 && (e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED || e == ERROR_LOCK_VIOLATION)) { Sleep(30); continue; }
         delete_file_path(tmp);
         return false;
     }
@@ -287,20 +305,37 @@ bool WorkspaceStore::atomic_write(const std::string& path, const void* data, siz
     return true;
 }
 
-bool WorkspaceStore::read_all(const std::string& path, std::string& out) {
+WorkspaceStore::Got WorkspaceStore::get(const std::string& path, std::string& out, int& waits) {
+    for (;; waits--) {
 #ifdef _WIN32
-    FILE* f = _wfopen(widen(path).c_str(), L"rb");
+        FILE* f = _wfopen(widen(path).c_str(), L"rb");
+        if (!f) {
+            const DWORD a = GetFileAttributesW(widen(path).c_str()), e = a == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return Got::Missing;
+        }
 #else
-    FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f && !path_is_file(path)) return Got::Missing;
 #endif
-    if (!f) return false;
-    out.clear();
-    char buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
-    bool err = ferror(f) != 0;
-    fclose(f);
-    return !err;
+        if (f) {
+            out.clear();
+            char buf[65536];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+            const bool err = ferror(f) != 0;
+            fclose(f);
+            if (!err) return Got::Ok;
+        }
+        if (waits <= 0) return Got::Busy;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+}
+bool WorkspaceStore::read_one(const std::string& path, std::string& out, const char* what, StoreResult& no) {
+    int waits = 10;
+    const Got g = get(path, out, waits);
+    if (g == Got::Missing) no = err_res(404, std::string(what) + " not found", "not_found");
+    if (g == Got::Busy) no = err_res(503, std::string("another program holds the file of this ") + what + ": try again in a moment", "file_busy");
+    return g == Got::Ok;
 }
 
 std::vector<std::string> WorkspaceStore::list_json_ids(const std::string& subdir, const char* suffix) {
@@ -385,7 +420,8 @@ StoreResult WorkspaceStore::get_project(std::string_view id) {
     if (!valid_id(id)) return err_res(400, "invalid project id");
     std::lock_guard<std::mutex> lk(mu_);
     std::string raw;
-    if (!read_all(proj_path(id), raw)) return err_res(404, "project not found", "not_found");
+    StoreResult no;
+    if (!read_one(proj_path(id), raw, "project", no)) return no;
     return {200, "application/json", std::move(raw), ""};
 }
 
@@ -408,7 +444,7 @@ StoreResult WorkspaceStore::new_project(const std::string& id, const Json& body,
     if (!body.is_object()) return err_res(400, "project body must be a JSON object");
     std::string name = body.string_or("name", "");
     if (name.empty()) return err_res(400, "project 'name' is required");
-    if (name.size() > 160) name.resize(160);
+    cut_utf8(name, 160);
     std::string desc = body.string_or("description", "");
     std::string sys = body.string_or("system_prompt", "");
     std::string color = body.string_or("color", "");
@@ -428,13 +464,14 @@ StoreResult WorkspaceStore::update_project(std::string_view id, const Json& body
     if (!body.is_object()) return err_res(400, "project body must be a JSON object");
     std::lock_guard<std::mutex> lk(mu_);
     std::string cur_raw;
-    if (!read_all(proj_path(id), cur_raw)) return err_res(404, "project not found", "not_found");
+    StoreResult no;
+    if (!read_one(proj_path(id), cur_raw, "project", no)) return no;
     Json cur;
     if (!safe_parse_json(cur_raw, cur) || !cur.is_object()) return err_res(500, "corrupted project file");
 
     std::string name = body.has("name") ? body.string_or("name", "") : cur.string_or("name", "");
     if (name.empty()) return err_res(400, "project 'name' cannot be empty");
-    if (name.size() > 160) name.resize(160);
+    cut_utf8(name, 160);
     std::string desc = body.has("description") ? body.string_or("description", "") : cur.string_or("description", "");
     std::string sys = body.has("system_prompt") ? body.string_or("system_prompt", "") : cur.string_or("system_prompt", "");
     std::string color = body.has("color") ? body.string_or("color", "") : cur.string_or("color", "");
@@ -471,9 +508,10 @@ StoreResult WorkspaceStore::delete_project(std::string_view id) {
     }
     if (!delete_file_path(proj_path(id))) return err_res(500, "failed to delete project");
     // Unassign conversations belonging to this project (keep the conversations themselves safe!)
+    int waits = 10;
     for (const std::string& cid : list_json_ids("conversations")) {
         std::string raw;
-        if (!read_all(conv_path(cid), raw)) continue;
+        if (get(conv_path(cid), raw, waits) != Got::Ok) continue;
         Json j;
         if (!safe_parse_json(raw, j) || !j.is_object()) continue;
         if (j.string_or("project_id", "") == id) {
@@ -526,6 +564,11 @@ static bool only_labels(const Json& body) {
 // Pass-through fields of a conversation (branch tree and flags): nodes (array), active_leaf and session (string or
 // null), pinned (bool). A field absent from the body keeps its stored value. Returns "" or an error message.
 static const size_t kConvLimit = (size_t)64 << 20;
+// "" when the text of a conversation can be stored, and read again
+static std::string too_large(const std::string& raw) {
+    if (raw.size() > kConvLimit) return "conversation exceeds 64 MB limit";
+    return json_validate(raw, 64, WorkspaceStore::kStoredValues).empty() ? "" : "this conversation cannot be saved: it holds too many JSON values, or they are nested too deep";
+}
 static std::string conv_extras(const Json& body, const Json* cur, std::string& out) {
     struct F { const char* key; int kind; };   // 0 array, 1 string or null, 2 bool
     static const F fields[] = {{"nodes", 0}, {"active_leaf", 1}, {"session", 1}, {"pinned", 2}};
@@ -713,21 +756,26 @@ void WorkspaceStore::file_refs_of(const Json& j, std::vector<std::string>& out) 
     }
 }
 
-void WorkspaceStore::collect_file_refs(std::vector<std::string>& out) {
+bool WorkspaceStore::collect_file_refs(std::vector<std::string>& out, std::string_view except, std::vector<std::string>* mine) {
+    int waits = 10;
+    bool all = true;
     for (const char* sub : {"conversations", "projects"}) {
         for (const std::string& id : list_json_ids(sub)) {
             std::string raw;
-            if (!read_all(root_ + "/" + sub + "/" + id + ".json", raw)) continue;
+            const Got g = get(root_ + "/" + sub + "/" + id + ".json", raw, waits);
+            if (g == Got::Missing) continue;
             Json j;
-            if (safe_parse_json(raw, j) && j.is_object()) file_refs_of(j, out);
+            if (g == Got::Ok && safe_parse_json(raw, j) && j.is_object()) file_refs_of(j, mine && id == except ? *mine : out);
+            else all = false;
         }
     }
+    return all;
 }
 
 int WorkspaceStore::delete_orphan_files(const std::vector<std::string>& candidates) {
     if (candidates.empty()) return 0;
     std::vector<std::string> refs;
-    collect_file_refs(refs);
+    if (!collect_file_refs(refs)) return 0;
     std::set<std::string> used(refs.begin(), refs.end());
     std::set<std::string> done;
     int n = 0;
@@ -745,9 +793,10 @@ StoreResult WorkspaceStore::list_conversations(std::string_view project_filter) 
     std::lock_guard<std::mutex> lk(mu_);
     struct Item { i64 updated; std::string summary; };
     std::vector<Item> items;
+    int waits = 10;
     for (const std::string& id : list_json_ids("conversations")) {
         std::string raw;
-        if (!read_all(conv_path(id), raw)) continue;
+        if (get(conv_path(id), raw, waits) != Got::Ok) continue;
         Json j;
         if (!safe_parse_json(raw, j) || !j.is_object()) continue;
         std::string pid = j.string_or("project_id", "");
@@ -783,7 +832,8 @@ StoreResult WorkspaceStore::get_conversation(std::string_view id) {
     if (!valid_id(id)) return err_res(400, "invalid conversation id");
     std::lock_guard<std::mutex> lk(mu_);
     std::string raw;
-    if (!read_all(conv_path(id), raw)) return err_res(404, "conversation not found", "not_found");
+    StoreResult no;
+    if (!read_one(conv_path(id), raw, "conversation", no)) return no;
     return {200, "application/json", std::move(raw), ""};
 }
 
@@ -796,7 +846,7 @@ StoreResult WorkspaceStore::new_conversation(const std::string& id, const Json& 
     if (!body.is_object()) return err_res(400, "conversation body must be a JSON object");
     std::string title = body.string_or("title", "New chat");
     if (title.empty()) title = "New chat";
-    if (title.size() > 200) title.resize(200);
+    cut_utf8(title, 200);
     std::string pid = body.string_or("project_id", "");
     if (!pid.empty() && !valid_id(pid)) return err_res(400, "invalid project_id");
     std::string sys = body.string_or("system_prompt", "");
@@ -818,7 +868,7 @@ StoreResult WorkspaceStore::new_conversation(const std::string& id, const Json& 
     if (std::string e = conv_extras(body, nullptr, extra); !e.empty()) return err_res(400, e);
     mark_conversation(id, pid, sys, body, nullptr, msgs_json, extra);
     std::string raw = serialize_conversation(id, title, pid, sys, msgs_json, fids, set_json, extra, 1, created, updated);
-    if (raw.size() > kConvLimit) return err_res(413, "conversation exceeds 64 MB limit");
+    if (const std::string e = too_large(raw); !e.empty()) return err_res(413, e, "too_large");
     if (!atomic_write(conv_path(id), raw.data(), raw.size()))
         return err_res(500, "failed to write conversation to disk");
     return {201, "application/json", std::move(raw), ""};
@@ -829,7 +879,8 @@ StoreResult WorkspaceStore::update_conversation(std::string_view id, const Json&
     if (!body.is_object()) return err_res(400, "conversation body must be a JSON object");
     std::lock_guard<std::mutex> lk(mu_);
     std::string cur_raw;
-    if (!read_all(conv_path(id), cur_raw)) return err_res(404, "conversation not found", "not_found");
+    StoreResult no;
+    if (!read_one(conv_path(id), cur_raw, "conversation", no)) return no;
     Json cur;
     if (!safe_parse_json(cur_raw, cur) || !cur.is_object()) return err_res(500, "corrupted conversation file");
     const i64 rev = conv_rev(cur);
@@ -842,7 +893,7 @@ StoreResult WorkspaceStore::update_conversation(std::string_view id, const Json&
 
     std::string title = body.has("title") ? body.string_or("title", "") : cur.string_or("title", "New chat");
     if (title.empty()) title = "New chat";
-    if (title.size() > 200) title.resize(200);
+    cut_utf8(title, 200);
     std::string pid = body.has("project_id") ? body.string_or("project_id", "") : cur.string_or("project_id", "");
     if (!pid.empty() && !valid_id(pid)) return err_res(400, "invalid project_id");
     std::string sys = body.has("system_prompt") ? body.string_or("system_prompt", "") : cur.string_or("system_prompt", "");
@@ -876,7 +927,7 @@ StoreResult WorkspaceStore::update_conversation(std::string_view id, const Json&
     const i64 updated_at = now_ms();
     mark_conversation(std::string(id), pid, sys, body, &cur, msgs_json, extra);
     std::string raw = serialize_conversation(std::string(id), title, pid, sys, msgs_json, fids, set_json, extra, only_labels(body) ? rev : rev + 1, created_at, updated_at);
-    if (raw.size() > kConvLimit) return err_res(413, "conversation exceeds 64 MB limit");
+    if (const std::string e = too_large(raw); !e.empty()) return err_res(413, e, "too_large");
     if (!atomic_write(conv_path(id), raw.data(), raw.size()))
         return err_res(500, "failed to save conversation");
     return {200, "application/json", std::move(raw), ""};
@@ -890,7 +941,9 @@ StoreResult WorkspaceStore::delete_conversation(std::string_view id) {
     {
         std::string raw;
         Json j;
-        if (read_all(conv_path(id), raw) && safe_parse_json(raw, j) && j.is_object()) file_refs_of(j, cand);
+        StoreResult no;
+        if (!read_one(conv_path(id), raw, "conversation", no)) return no;
+        if (safe_parse_json(raw, j) && j.is_object()) file_refs_of(j, cand);
     }
     if (!delete_file_path(conv_path(id))) return err_res(500, "failed to delete conversation");
     taint::forget(std::string(id));
@@ -905,19 +958,14 @@ std::vector<ConvFile> WorkspaceStore::conversation_files(std::string_view id) {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<ConvFile> out;
     std::vector<std::string> mine, refs;
-    for (const char* sub : {"conversations", "projects"})
-        for (const std::string& x : list_json_ids(sub)) {
-            std::string raw;
-            Json j;
-            if (read_all(root_ + "/" + sub + "/" + x + ".json", raw) && safe_parse_json(raw, j) && j.is_object()) file_refs_of(j, x == id ? mine : refs);
-        }
+    const bool all = collect_file_refs(refs, id, &mine);         // when one cannot be read, every file stays: it may need them
     const std::set<std::string> others(refs.begin(), refs.end());
     std::set<std::string> done;
     for (const std::string& f : mine) {
         std::string raw;
         Json j;
         if (!valid_id(f) || !done.insert(f).second || !read_all(file_meta_path(f), raw) || !safe_parse_json(raw, j) || !j.is_object()) continue;
-        out.push_back({f, j.string_or("name", f), (u64)std::max<i64>(0, j.i64_or("size", 0)), others.count(f) > 0});
+        out.push_back({f, j.string_or("name", f), (u64)std::max<i64>(0, j.i64_or("size", 0)), !all || others.count(f) > 0});
     }
     return out;
 }
@@ -961,12 +1009,13 @@ std::vector<ConvCopy> WorkspaceStore::old_conversations(i64 before_ms, bool keep
     }
     return out;
 }
-std::vector<ConvFile> WorkspaceStore::unused_files(i64 before_ms) {
+std::vector<ConvFile> WorkspaceStore::unused_files(i64 before_ms, bool& all) {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<std::string> refs;
-    collect_file_refs(refs);
-    const std::set<std::string> used(refs.begin(), refs.end());
     std::vector<ConvFile> out;
+    all = collect_file_refs(refs);
+    if (!all) return out;
+    const std::set<std::string> used(refs.begin(), refs.end());
     for (const std::string& f : list_json_ids("files", ".meta.json")) {
         std::string raw;
         Json j;
@@ -1006,7 +1055,8 @@ StoreResult WorkspaceStore::get_file_meta(std::string_view id) {
     if (!valid_id(id)) return err_res(400, "invalid file id");
     std::lock_guard<std::mutex> lk(mu_);
     std::string raw;
-    if (!read_all(file_meta_path(id), raw)) return err_res(404, "file not found", "not_found");
+    StoreResult no;
+    if (!read_one(file_meta_path(id), raw, "file", no)) return no;
     return {200, "application/json", std::move(raw), ""};
 }
 
@@ -1014,8 +1064,8 @@ StoreResult WorkspaceStore::get_file_data(std::string_view id) {
     if (!valid_id(id)) return err_res(400, "invalid file id");
     std::lock_guard<std::mutex> lk(mu_);
     std::string meta_raw, bin;
-    if (!read_all(file_meta_path(id), meta_raw) || !read_all(file_bin_path(id), bin))
-        return err_res(404, "file not found", "not_found");
+    StoreResult r;
+    if (!read_one(file_meta_path(id), meta_raw, "file", r) || !read_one(file_bin_path(id), bin, "file", r)) return r;
     Json meta;
     std::string mime = "application/octet-stream";
     std::string name = std::string(id);
@@ -1023,7 +1073,6 @@ StoreResult WorkspaceStore::get_file_data(std::string_view id) {
         mime = meta.string_or("mime_type", mime);
         name = sanitize_filename(meta.string_or("name", name));
     }
-    StoreResult r;
     r.status = 200;
     if (is_safe_inline_image_mime(mime)) {
         r.content_type = mime;
@@ -1215,7 +1264,8 @@ StoreResult WorkspaceStore::get_item(const std::string& kind, std::string_view i
     if (!valid_id(id)) return err_res(400, "invalid id");
     std::lock_guard<std::mutex> lk(mu_);
     std::string raw;
-    if (!read_all(item_path(kind, id), raw)) return err_res(404, "not found", "not_found");
+    StoreResult no;
+    if (!read_one(item_path(kind, id), raw, "entry", no)) return no;
     return {200, "application/json", std::move(raw), ""};
 }
 
@@ -1236,7 +1286,8 @@ StoreResult WorkspaceStore::update_item(const std::string& kind, std::string_vie
     if (!body.is_object()) return err_res(400, "the body must be a JSON object");
     std::lock_guard<std::mutex> lk(mu_);
     std::string cur_raw;
-    if (!read_all(item_path(kind, id), cur_raw)) return err_res(404, "not found", "not_found");
+    StoreResult no;
+    if (!read_one(item_path(kind, id), cur_raw, "entry", no)) return no;
     Json cur;
     if (!safe_parse_json(cur_raw, cur) || !cur.is_object()) return err_res(500, "corrupted file");
     std::string raw;

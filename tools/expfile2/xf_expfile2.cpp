@@ -46,6 +46,7 @@
 #include "expfile/expfile2.h"
 #include "load/ckpt.h"
 #include "load/dense.h"
+#include "load/json.h"      // widen_path, env_utf8, args_utf8
 
 using namespace nc;
 namespace xf = nc::expfile;
@@ -59,14 +60,8 @@ static const char* TOOL_ID = "xf_expfile2 1 / compact layout 1";
 static double now_s() { static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }(); LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)t.QuadPart / (double)f.QuadPart; }
 static u8* valloc(size_t n) { u8* p = (u8*)VirtualAlloc(nullptr, n ? n : 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); if (!p) die("VirtualAlloc(%zu) failed: %lu", n, GetLastError()); return p; }
 static void vfree(void* p) { if (p) VirtualFree(p, 0, MEM_RELEASE); }
-static std::string root_dir() { const char* r = getenv("NC_ROOT"); return r ? r : "."; }
-static std::wstring widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    for (auto& c : w) if (c == L'/') c = L'\\';
-    return w;
-}
+static std::string root_dir() { const std::string r = env_utf8("NC_ROOT"); return r.empty() ? "." : r; }
+static std::wstring widen(const std::string& s) { return widen_path(s); }
 
 struct Args {
     std::vector<std::string> v;
@@ -81,7 +76,7 @@ struct Source {
     xf::File f1;
     xf::Identity id;
     int n_ord = 0, n_trunk = 0, n_exp = 0;
-    explicit Source(const std::string& path) : ck(Checkpoint::open(getenv("NC_CKPT") ? getenv("NC_CKPT") : die_ckpt())) {
+    explicit Source(const std::string& path) : ck(Checkpoint::open(ckpt_dir())) {
         const ModelConfig& c = ck.cfg;
         n_trunk = c.n_moe;
         n_ord = c.n_moe + (c.has_mtp ? 1 : 0);
@@ -99,7 +94,11 @@ struct Source {
         if (!f1.open(path, w, &why)) die("source file %s refused: %s", path.c_str(), why.c_str());
         if (!f1.spot_check(6, (u64)time(nullptr), &why)) die("source file %s: spot check failed: %s", path.c_str(), why.c_str());
     }
-    static const char* die_ckpt() { die("set NC_CKPT (the model folder)"); }
+    static std::string ckpt_dir() {
+        const std::string d = env_utf8("NC_CKPT");
+        if (d.empty()) die("set NC_CKPT (the model folder)");
+        return d;
+    }
     x2::Expect expect2() const {
         x2::Expect e;
         e.ident = id.full; e.n_ord = (u32)n_ord; e.n_experts = (u32)n_exp; e.latent = cx::NI; e.hidden = cx::NH; e.raw_record_bytes = cx::RAW_BYTES;
@@ -331,7 +330,7 @@ struct RealInputs {
     std::vector<float> r;
     std::vector<int> ids;
     bool load(const std::string& p) {
-        FILE* f = fopen(p.c_str(), "rb");
+        FILE* f = _wfopen(widen(p).c_str(), L"rb");
         if (!f) return false;
         int hd[4];
         if (fread(hd, 4, 4, f) != 4 || hd[2] != cx::NI) { fclose(f); return false; }
@@ -666,7 +665,7 @@ static int cmd_sizes(const Args& a) {
     if (H.header_hash != x2::header_hash(H) || H.state != x2::STATE_COMPLETE) die("not a complete version-2 file");
     u8* t = valloc(H.data_offset);
     if (!xf::read_at(f, 0, t, (u32)H.data_offset, &got) || xf::xxh64(t + x2::HEADER_BYTES, H.n_records * x2::ENTRY_BYTES) != H.table_hash) die("table unreadable or damaged");
-    FILE* o = fopen(out.c_str(), "wb");
+    FILE* o = _wfopen(widen(out).c_str(), L"wb");
     if (!o) die("cannot create %s", out.c_str());
     for (u64 g = 0; g < H.n_records; g++) {
         const x2::Entry& e = ((const x2::Entry*)(t + x2::HEADER_BYTES))[g];
@@ -709,10 +708,11 @@ static int cmd_selftest() {
     return bad ? 1 : 0;
 }
 
-int main(int argc, char** argv) {
+int main() {
     Args a;
-    for (int i = 2; i < argc; i++) a.v.push_back(argv[i]);
-    const std::string cmd = argc >= 2 ? argv[1] : "";
+    a.v = args_utf8();
+    const std::string cmd = a.v.empty() ? "" : a.v[0];
+    if (!a.v.empty()) a.v.erase(a.v.begin());
     if (cmd == "build") return cmd_build(a);
     if (cmd == "verify") return cmd_verify(a);
     if (cmd == "info") return cmd_info(a);

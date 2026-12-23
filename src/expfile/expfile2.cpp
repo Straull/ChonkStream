@@ -12,6 +12,7 @@
 
 #include "cpu/compact.h"
 #include "cpu/expert_kernel.h"
+#include "load/json.h"      // widen_path
 
 namespace nc::expfile2 {
 
@@ -96,14 +97,7 @@ void File::close() {
     hd_ = Header{};
 }
 
-static std::wstring widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    for (auto& c : w) if (c == L'/') c = L'\\';
-    if (w.size() >= 240 && w.size() > 2 && w[1] == L':') w = L"\\\\?\\" + w;
-    return w;
-}
+static std::wstring widen(const std::string& s) { return widen_path(s); }
 
 bool File::open(const std::string& path, const Expect& want, std::string* why) {
     close();

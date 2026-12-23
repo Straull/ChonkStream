@@ -1792,6 +1792,44 @@ static void test_growth(const char* name, const gpu::AttDims& d, int T, u64 seed
            top / 1048576.0, (top - first) / 1048576.0, freed / 1048576.0, e_o2, -leak / 1048576.0);
 }
 
+// No hook call can free anything: the step goes into the headroom while 128 MB stay free; below that attn_try_reserve says no and
+// the core works on with the rows it had; attn_trim gives back what was taken for nothing.
+static void test_growth_refused() {
+    const int f0 = fails;
+    if (!gpu::vmm_available()) return;
+    const size_t G = gpu::vmm_granularity(), MB = (size_t)1 << 20;
+    const gpu::AttDims d{16, 1, 4096, 1, 64, 100, 1e-6f};
+    Stream s = make_stream(d, 8, 5, 0);
+    gpu::AttCore* a = gpu::attn_create(d, s.qnw, s.qnb, s.knw, s.knb, 1 << 20, mk_opts(true, false, true));
+    const size_t first = gpu::attn_bytes_committed(a), base = first + 900 * MB;
+    const int cap = gpu::attn_capacity(a);
+    g_core = a;
+    g_hook_mode = 2; g_hook_calls = 0;
+    gpu::attn_set_alloc_hook(test_hook, &g_budget);
+    gpu::attn_set_alloc_headroom(1024 * MB);
+    gpu::attn_dbg_set_mem_free(fake_free, nullptr);
+    std::string why;
+    g_budget = base;                               // 900 MB free, the headroom is 1024
+    EXPECT(gpu::attn_try_reserve(a, cap + 1, &why) && gpu::attn_capacity(a) > cap && g_hook_calls >= 1 && why.empty());
+    const int cap1 = gpu::attn_capacity(a);
+    gpu::attn_reserve(a, cap1 + 1);                // the same for a caller that would end the process
+    EXPECT(gpu::attn_capacity(a) > cap1);
+    const int cap2 = gpu::attn_capacity(a);
+    g_budget = gpu::attn_bytes_committed(a) + 128 * MB + G + G / 2;      // room for one more chunk of the K/V rows, not for two
+    EXPECT(!gpu::attn_try_reserve(a, 3 * cap2, &why) && !why.empty());
+    EXPECT(gpu::attn_capacity(a) >= cap2 && gpu::attn_len(a) == 0);
+    gpu::attn_trim(a, cap2);
+    EXPECT(gpu::attn_capacity(a) == cap2);
+    gpu::attn_trim(a, 1);
+    EXPECT(gpu::attn_bytes_committed(a) == first);
+    gpu::attn_set_alloc_hook(nullptr, nullptr);
+    gpu::attn_set_alloc_headroom(0);
+    gpu::attn_dbg_set_mem_free(nullptr, nullptr);
+    g_core = nullptr;
+    gpu::attn_destroy(a);
+    printf("a growth that nobody can make room for: into the headroom while 128 MB stay free, then refused without a stop : %s\n", fails == f0 ? "PASS" : "FAIL");
+}
+
 // child modes: a growth that cannot be satisfied must die (exit code 1)
 static int child_grow(const char* what) {
     gpu::init();
@@ -2181,6 +2219,7 @@ static void run_fp8() {
 
 static void run_grow(const char* exe) {
     test_growth_fatal(exe);
+    test_growth_refused();
     test_growth("wide K/V", {16, 1, 4096, 1, 64, 100, 1e-6f}, 700, 201, false);       // K, V: 128 tokens per 2 MB chunk
     test_growth("wide K/V", {16, 1, 4096, 1, 64, 100, 1e-6f}, 1300, 202, true);       // KV row of 8256 bytes: 254.02 tokens per chunk
     test_growth("wide key", {16, 2, 32, 1, 8192, 100, 1e-6f}, 400, 203, false);       // indexer key: 64 tokens per chunk

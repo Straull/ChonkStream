@@ -19,6 +19,12 @@ tests/page_browser.py | local-folder | "LOCALAPP[D]ATA" | the same
 src/agent/workcopy.cpp | local-folder | (?i)app[d]ata\b | the agent mode refuses to copy these folders
 tests/t_agent.cpp | local-folder | App[D]ata\b | the test asks for a copy of them and must be refused
 update.ps1 | local-folder | data[\\]down[l]oads[\\] | the program's own folder for downloaded archives
+uninstall.ps1 | local-folder | data[\\]{2}down[l]oads[\\]{2} | the same
+tests/test_scripts.py | local-folder | data[\\]{2}down[l]oads[\\]{2} | the same
+tests/test_scripts.py | local-folder | "LOCALAPP[D]ATA"|"app[d]ata2?" | the test points it to a temporary folder
+
+# the public identifier of a module of Windows PowerShell
+tests/test_scripts.py | uuid | 1DA87E53-152B-403E-98DC-74D7B4D63D5[9] | the stand-in for that module of PowerShell 7 needs it
 
 # folders that every Windows installation has
 tests/t_sandbox.cpp | machine-path | C:[\\]{2}Program[D]ata\b | a sandboxed program must not list or write it

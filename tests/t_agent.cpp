@@ -565,6 +565,33 @@ static void on_the_way() {
     CHECK(st == 200 && v.str_or("plan", "") == "plan", "a message leads to a plan, not to work: %d", st);
     route("DELETE", "/api/agent/tasks/" + id);
 
+    // stopped while its plan waits. "Go on" asks again; a message leads to a new plan, which is a question again; and no message gives
+    // a permission that was never given
+    script({{"plan one", "", "", ""}, {"plan two", "", "", ""}, wr("evil.txt", "x"), end});
+    id = new_task();
+    wait_stage(id, "approve");
+    act(id, "stop");
+    v = wait_stage(id, "stopped");
+    act(id, "resume", "{}", &st);
+    v = wait_stage(id, "approve");
+    CHECK(st == 200 && v.str_or("plan", "") == "plan one" && v.int_or("steps", 0) == 1, "the same plan waits again: %d %s", st, v.dump().c_str());
+    act(id, "stop");
+    act(id, "message", "{\"text\":\"make another plan\"}", &st);
+    v = wait_stage(id, "approve");
+    CHECK(st == 200 && v.str_or("plan", "") == "plan two" && v.int_or("plans", 0) == 2 && v.get("grant")->is_null(), "a new plan, a new question: %d %s", st, v.dump().c_str());
+    approve(id);
+    v = wait_stage(id, "review");
+    CHECK(v.get("changes")->int_or("new", 0) == 1, "and now it works: %s", v.dump().c_str());
+    route("DELETE", "/api/agent/tasks/" + id);
+    // "go on" after an answer that said nothing: the model is asked, the format of the chat is kept (fake_chat checks it)
+    script({{"", "", "", ""}, {"", "", "", ""}, {"late plan", "", "", ""}});
+    id = new_task();
+    v = wait_stage(id, "stopped");
+    act(id, "resume", "{}", &st);
+    v = wait_stage(id, "approve");
+    CHECK(v.str_or("plan", "") == "late plan", "go on after no plan: %s", v.dump().c_str());
+    route("DELETE", "/api/agent/tasks/" + id);
+
     put(P + "/long.txt", std::string(200, 'x') + "\n" + std::string(9000, 'y') + "\n");
     script({plan, {"", "read_file", "{\"path\":\"long.txt\"}"}, {"", "list_files", "{}"}, {"", "list_files", "{\"path\":\"src\"}"}, {"", "list_files", "{\"path\":\"data\"}"}, end});
     id = new_task(",\"limits\":{\"steps\":5}");
@@ -932,6 +959,18 @@ static void stranger() {
     CHECK(change(D(), "plain.py").get("warnings") && change(D(), "plain.py").get("warnings")->a.empty() && warns("cr.py", "line break") && warns("wide.js", "longer than 2,000") && warns("big.txt", "too large") && warns("pic.dat", "not a text file"),
           "what is not shown is said: %s", change(D(), "pic.dat").dump().c_str());
     CHECK(change(D(), "big.txt").bool_or("whole_only", false) && change(D(), "big.txt").get("hunks")->a.empty(), "a large change");
+    {   // two lines that look the same: bytes that are not UTF-8, and other line ends
+        const std::string to = "powershell -c \"$d=[IO.Directory]::GetCurrentDirectory(); $f=Join-Path $d 'src/latin.txt'; $b=[IO.File]::ReadAllBytes($f); $b[3]=0xE8; [IO.File]::WriteAllBytes($f,$b); "
+                               "$f=Join-Path $d 'src/win.txt'; [IO.File]::WriteAllText($f,[IO.File]::ReadAllText($f).Replace([string][char]13,''))\"";
+        w->remove();
+        sample();
+        w = Work::create("job_bytes", P, {}, l, "", "all", err, code);
+        if (!w) { CHECK(false, "%s", err.c_str()); return; }
+        w->approve("p", l, "", "all");
+        const agent::ToolReply b = w->tool("job_bytes", "run_command", "{\"command\":" + q(to) + "}", never);
+        CHECK(warns("src/latin.txt", "not UTF-8") && !warns("src/latin.txt", "ends of some lines"), "bytes: %s %s", b.content.c_str(), change(D(), "src/latin.txt").dump().c_str());
+        CHECK(warns("src/win.txt", "ends of some lines") && !warns("src/win.txt", "not UTF-8"), "line ends: %s", change(D(), "src/win.txt").dump().c_str());
+    }
     w->remove();
     w = Work::create("job_odd", P, {}, l, "cmd /c scripts\\run_all.cmd", "all", err, code);
     if (w) {

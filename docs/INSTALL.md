@@ -45,7 +45,8 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 
 ## One-command installation
 
-1. **Get ChonkStream** into a folder with a **short path**, for example `C:\nc`:
+1. **Get ChonkStream** into a **new folder of its own** with a **short path**, for example `C:\nc` (the ZIP holds no folder:
+   unpacked straight into Downloads, its files would lie among yours). Spaces are fine; square brackets are not:
    - **Prebuilt release (no compiler needed), when one is published for your version:** download
      `ChonkStream-<version>-win-x64.zip` from the Releases page and unpack it into `C:\nc`. Its `nc.exe` is the
      default x86-64-v3 build: it chooses the AVX-512 or the AVX2 kernel at start-up, like a build from source.
@@ -103,7 +104,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
 **Leaving it alone for the night.** The PC does not go to sleep by itself while the installer works; the screen may
 switch off, and closing the lid of a laptop can still suspend it. A download that is cut goes on where it stopped, as
 often as needed while it advances. After about half an hour without a single new byte the installer stops: run the same
-command again. What it did is in `logs\install.log`: steps, file names, sizes and errors, with folders, names and the
+command again. The folders are remembered from your yes on, the `-Skip...` options are not all. What it did is in `logs\install.log`: steps, file names, sizes and errors, with folders, names and the
 token replaced. Nothing is sent.
 
 **Useful options:**
@@ -193,8 +194,8 @@ it starts and uses what it finds.
 **With a release ZIP**, `update.ps1` does the work and can undo it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.0-win-x64.zip -DryRun   # shows the plan
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.0-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip -DryRun   # shows the plan
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip
 powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 ```
 
@@ -207,10 +208,13 @@ powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 - It says what has to be rebuilt afterwards, and runs none of it.
 - `-Fetch -Version vX.Y.Z` downloads that release first, after a question. This was never tried.
 - The engine must be stopped. `-Yes` answers every question.
+- If the update is cut (power, closed window), the folder holds files of both versions. The next start and the next run of
+  `update.ps1` say so: run the same command again to finish, or `-Rollback`. An update made by `update.ps1` of 1.3.0 or
+  earlier leaves no such notice; there, run `-Rollback` first, then the update again.
 
 An installation of 1.1.0 has no `update.ps1`: take it from the new ZIP, or unpack the new ZIP over the folder once.
 
-**With a source checkout**, run `git pull`, then `.\start.bat -Rebuild`.
+**With a source checkout**, stop the engine, run `git pull`, then `.\start.bat -Rebuild`.
 
 Then:
 
@@ -220,12 +224,12 @@ Then:
    `data\experts2.ncx` (46.5 GB more, on a processor with AVX-512 only), or pass `-SkipExpertFile2`.
 2. The first start after an update compiles the GPU kernels again, once, and is slower. With 1.3.0 it was ready after about 20
    s instead of 14, and its first long prompt (4K tokens) took about 19 s instead of 4 (one run). Later starts are normal.
-3. **If you start the server with `--allow-remote` and have no key, add one before the update**: 1.3.0 does not start without
+3. **If you start the server with `--allow-remote` and have no key, add one before the update**: since 1.3.0 it does not start without
    a key of at least 20 characters. `dist\nc.exe newkey` of the new version makes one; put it in `NC_API_KEY`
    ([how](USAGE.md#use-the-engine-from-another-computer)). Visitors then get the model and nothing else.
 4. Snapshots saved in the library of the page fit only the build that wrote them. Read those documents again.
 
-What changes in behaviour: [with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and
+What changes in behaviour: [with 1.3.1](../CHANGELOG.md#131-2026-12-23), [with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and
 [with 1.2.0](../CHANGELOG.md#know-this-before-you-update) if you come from an older version.
 
 ## Storage
@@ -236,8 +240,8 @@ changes nothing without a question.
 | Option | What it does |
 |---|---|
 | `-Verify` | computes the SHA-256 of the model and of the expert files, in the background; can be stopped and continued |
-| `-Reclaim Safe` | deletes the kernel cache, the logs and the benchmark results. Other names: `Build`, `ExpertFile`, `ExpertFile2`, `Toolchain` |
-| `-MoveData -Destination DIR` | moves the expert files to another folder or drive, with `-IncludeModel` also the model; copies are checked before the original is deleted. The copy was tested within one drive only |
+| `-Reclaim Safe` | deletes the kernel cache, the logs and the benchmark results, and nothing else that lies in these folders. Other names: `Build`, `ExpertFile`, `ExpertFile2`, `Toolchain` |
+| `-MoveData -Destination DIR` | moves the expert files to another folder or drive, with `-IncludeModel` also the model; copies are checked before the original is deleted. If it is stopped, run the same command again. The copy was tested within one drive only |
 | `-WhatIf` | shows what would happen |
 
 ---
@@ -254,15 +258,22 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1              # one ques
 
 | Group | What | By default |
 |---|---|---|
-| `Engine` | the project folder (in a git checkout only the build outputs) | asked |
-| `Toolchain` | the build tools, about 1 GB, if you built from source | asked |
+| `Engine` | the files of the release, logs, settings and update backups (with the sources in the folder: only the build outputs and local files) | asked |
+| `Toolchain` | the build tools, about 1 GB, if you built from source: `llvm-mingw`, `nvrtc` and the `venv` of `setup_toolchain.ps1`, not the rest of that folder | asked |
 | `KernelCache` | the compiled GPU kernels | asked |
 | `ExpertFiles` | both expert files, 96 GB | asked |
 | `Sessions` | your chats, snapshots, recorded runs, tool settings, session files and learnt statistics | kept unless named |
 | `Model` | the 63.3 GB of model files | kept unless named |
 
+**Only files ChonkStream put there are deleted.** Anything else in these folders stays, whatever you answer, and the script
+names it before it asks. Links to other folders are not followed. `nc.toml` stays too: you wrote it.
+
+> **Do not run the `uninstall.ps1` of 1.3.0 or earlier.** It deletes the whole folder the ZIP was unpacked into, and the
+> whole toolchain folder, with your own files in them; `tools\storage.ps1 -Reclaim Toolchain` does the same with the
+> latter. Update first, or take `uninstall.ps1` from a newer ZIP: it works on its own.
+
 `-Remove Engine,Sessions` names groups; `Program` stands for the first four. If you used the notification-area icon,
-run `.\tools\tray\install_shortcuts.ps1 -Remove` first. A chat kept in the browser (version 1.1.0 and earlier) goes
+run `.\tools\tray\install_shortcuts.ps1 -Remove` first (it comes with the sources, not with the ZIP). A chat kept in the browser (version 1.1.0 and earlier) goes
 with the site data of `127.0.0.1`. The sandbox keeps a small list in `ChonkStream\sandbox` in the local
 application-data folder of your Windows account; it can be deleted.
 

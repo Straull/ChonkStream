@@ -49,6 +49,7 @@ $ToolchainBytes = [double]1.0e9                           # llvm-mingw + Python 
 $BuildBytes = [double]0.3e9                               # build\ objects and programs (estimate)
 
 $ErrorActionPreference = 'Continue'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 $results = New-Object System.Collections.Generic.List[object]
 function Add-Check([string]$Status, [string]$Item, [string]$Detail, [string]$Fix = '', [int]$Step = 0) {
     $results.Add([pscustomobject]@{ Status = $Status; Item = $Item; Detail = $Detail; Fix = $Fix; Step = $Step })
@@ -356,6 +357,7 @@ if ($engine) {
     if ($dll.Count -gt 0) { if (-not $Quick) { Add-Check 'OK' 'Engine' "$engine (with its NVRTC DLLs)" } }
     elseif ($haveNvrtcTc -or $env:NC_NVRTC) { if (-not $Quick) { Add-Check 'OK' 'Engine' "$engine (NVRTC from the toolchain)" } }
     else { Add-Check 'MISSING' 'Engine' "$engine has no NVRTC DLL next to it and no toolchain was found" 'Run .\install.ps1 (or tools\get_nvrtc.ps1 -OutDir dist) to fetch NVIDIA''s NVRTC DLLs.' 4 }
+    if (-not $Quick -and -not (Test-Path -LiteralPath (Join-Path $dir 'nc-sandbox.exe'))) { Add-Check 'WARNING' 'Tool sandbox' "no nc-sandbox.exe next to $engine`: scripts of the model, local MCP servers and programs of the agent mode are refused" 'Run .\install.ps1 again: it puts the missing program there.' }
 } elseif (-not $Quick) {
     Add-Check 'MISSING' 'Engine' 'not built yet (no dist\nc.exe or build\nc.exe)' 'Run .\install.ps1, or build it manually (start.ps1 also builds it if the toolchain is present).' 4
 }

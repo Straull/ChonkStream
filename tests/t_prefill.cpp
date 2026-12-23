@@ -297,6 +297,7 @@ static PassOut run_pass(const Checkpoint& ck, const ModelRef& r, const Options& 
     }
     if (on_sel) rq.on_select = on_sel;
     pf.run(rq, &out.st);
+    if (!out.st.no_room.empty()) die("%s", out.st.no_room.c_str());
     return out;
 }
 static Checker make_engine_checker(const ModelRef& r, const EngRef& ref, double tol) {

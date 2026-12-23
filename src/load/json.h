@@ -79,6 +79,15 @@ struct Json {
 // UTF-8 path -> UTF-16 with backslashes. A path whose RESOLVED absolute form has 248+ characters is returned resolved
 // (relative paths, "." / ".." segments) with the \\?\ prefix; shorter paths keep the caller's spelling.
 std::wstring widen_path(const std::string& utf8_path);
+// Top of main(): from here on every relative path given to widen_path (and to what is built on it) means the folder the process
+// was started in. The compilation of a GPU kernel changes the current directory of the whole process (gpu/cuda.cpp, CompileCwd),
+// also on a side thread while others open files.
+void pin_start_dir(bool on = true);
+// An environment variable and the arguments of the command line (without the program) as UTF-8. getenv() and argv give them in the
+// code page of the system, and widen_path() then does not find a folder with an accent. "" = not set.
+std::string env_utf8(const char* name);
+std::vector<std::string> args_utf8();
+std::string full_path(const std::string& utf8_path);       // absolute; as given when it cannot be resolved, or is too long
 // Reads a whole file. Returns false (out untouched) if the file does not exist or cannot be opened; dies on a read
 // error after a successful open.
 bool read_file(const std::string& path, std::vector<char>& out);

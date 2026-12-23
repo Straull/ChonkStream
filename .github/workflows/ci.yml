@@ -7,6 +7,8 @@
 #   - runs the chat-page relay against the mock engine (tests/test_relay.py)
 #   - runs the page's own functions on hostile text in the installed browser, without a network (tests/test_page_untrusted.py)
 #   - runs the installer against a small local server that cuts the connection (tests/test_install.py; no download)
+#   - runs uninstall, update, storage and start on invented folders (tests/test_scripts.py): what is not ours stays
+#   - builds a small program in a folder without .git whose path has a space, as from the repository ZIP
 #   - checks that every PowerShell script parses and every Python file compiles
 #   - checks that every option printed by "nc help" is described in docs/USAGE.md
 #
@@ -106,7 +108,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $targets = @('nc', 'xf_expfile2', 't_cpucheck', 't_tok', 't_npzw', 't_server', 't_remote', 't_vision', 't_workspace', 't_load', 't_placement', 't_avx2', 't_compact')
+          $targets = @('nc', 'xf_expfile2', 't_cpucheck', 't_tok', 't_npzw', 't_server', 't_remote', 't_vision', 't_workspace', 't_load', 't_placement', 't_avx2', 't_compact', 't_ops_game')
           & .\build.ps1 @targets -Jobs 4
 
       - name: Run the tests that need neither a GPU nor the model
@@ -134,7 +136,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "make_tiny.py failed ($LASTEXITCODE)" }
 
           # the CPU part of "build.ps1 check", with the same arguments, plus t_placement
-          $list = @(@('t_tok'), @('t_npzw', $scratch), @('t_server'), @('t_remote'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_placement'), @('t_avx2'), @('t_compact', '--no-real'))
+          $list = @(@('t_tok'), @('t_npzw', $scratch), @('t_server'), @('t_remote'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_placement'), @('t_avx2'), @('t_compact', '--no-real'), @('t_ops_game'))
           $failed = @()
           foreach ($c in $list) {
             $exe = Join-Path $PWD "build\$($c[0]).exe"
@@ -149,6 +151,15 @@ jobs:
           # xf_expfile2 selftest needs no model folder (encoder probe and size-class programme only)
           & build\xf_expfile2.exe selftest
           if ($LASTEXITCODE -ne 0) { $failed += "xf_expfile2 selftest ($LASTEXITCODE)" }
+          # a model folder with an accent, given by NC_CKPT as install.ps1 does: it must be opened (the tiny model is then refused)
+          $m = Join-Path $scratch ('Mod' + [char]0xE8 + 'les')
+          Copy-Item build\tl_reftiny $m -Recurse
+          $env:NC_CKPT = $m
+          $ErrorActionPreference = 'Continue'
+          $out = (& build\xf_expfile2.exe build 2>&1 | Out-String)
+          $ErrorActionPreference = 'Stop'
+          $env:NC_CKPT = $null
+          if ($out -notmatch 'not the Nano geometry') { $failed += "a model folder with an accent: $out" }
 
           if ($failed.Count) { throw "failed: $($failed -join ', ')" }
           Write-Host 'every CPU-only test passed'
@@ -203,6 +214,22 @@ jobs:
         run: |
           python -I tests\test_install.py
           if ($LASTEXITCODE -ne 0) { throw "test_install.py failed ($LASTEXITCODE)" }
+
+      - name: Uninstall, update, storage and start scripts on invented folders
+        shell: pwsh
+        run: |
+          python -I tests\test_scripts.py
+          if ($LASTEXITCODE -ne 0) { throw "test_scripts.py failed ($LASTEXITCODE)" }
+
+      - name: Build from the repository ZIP (no .git) in a folder with a space
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $d = Join-Path $env:RUNNER_TEMP 'a folder\nc'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          foreach ($x in 'build.ps1', 'env.ps1', 'src', 'tests', 'tools') { Copy-Item $x $d -Recurse }
+          & (Join-Path $d 'build.ps1') t_cpucheck
+          if (-not (Test-Path (Join-Path $d 'build\t_cpucheck.exe'))) { throw 'nothing was built' }
 
       - name: Python package against its mock server
         shell: pwsh

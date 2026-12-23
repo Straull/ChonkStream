@@ -26,8 +26,10 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
         if (m.role != "assistant" && (!m.reasoning.empty() || !m.tool_calls.empty()))
             return strf("message %zu: only assistant messages can carry reasoning or tool calls", i);
         if (m.role == "assistant") {
-            if (m.content.empty() && m.reasoning.empty() && m.tool_calls.empty())
-                return strf("message %zu: an assistant message needs content or tool calls", i);
+            // An answer that ended while the model was still thinking has no text. A client that does not know "reasoning_content"
+            // sends it back empty: a turn with nothing in it. As the last message there is nothing it could mean.
+            if (i + 1 == messages.size() && m.content.empty() && m.reasoning.empty() && m.tool_calls.empty())
+                return strf("message %zu: the last assistant message needs content or tool calls", i);
             for (const ToolCall& c : m.tool_calls)
                 if (c.name.empty()) return strf("message %zu: tool call without a name", i);
         }

@@ -88,6 +88,18 @@ computer, and the server is for this computer only; also a proxy in a container 
 `--allow-remote` and a key. `closed_to_remote`: that part is not open to other computers; the message names the option.
 `too_many_wrong_keys`: wait the seconds that the message gives.
 
+**"Other programs use the VRAM", or 503 `context_vram_unavailable`.** The conversation grew, the experts had already left the
+card, and a game or another program holds the rest. Close it, then use Continue or send the message again. The server
+keeps running.
+
+**`Tiers: cannot allocate the RAM arena`, or "Windows gives this program less memory than there is free RAM".** RAM and page
+file together are the limit for all programs, and what the engine puts on the graphics card counts too. The page file is
+off, or fixed at a small size: let Windows manage it (System > About > Advanced system settings > Performance > Advanced > Virtual
+memory), or set at least 16 GB. Until then the engine starts with fewer experts in RAM and answers more slowly.
+
+**"the usage history could not be read" or "was not saved".** Another program held `usage.bin`, or the folder of `nc.exe`
+cannot be written. The answers are not affected; the next start may be slower. Give another place with `--usage FILE`.
+
 **A program gets 503 `model_loading`.**
 Since 1.2.0 the port is open while the model loads. Wait until `/health` says `"status":"ok"`.
 

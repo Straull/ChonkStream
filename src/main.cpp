@@ -454,9 +454,11 @@ static Args parse_args() {
     return a;
 }
 
+static FILE* open_path(const std::string& path, const wchar_t* mode) { return _wfopen(widen_path(path).c_str(), mode); }
+
 static std::string ckpt_dir(const Args& a) {
     std::string d = a.str("ckpt");
-    if (d.empty()) { const char* e = getenv("NC_CKPT"); if (e) d = e; }
+    if (d.empty()) d = env_utf8("NC_CKPT");
     if (d.empty()) die("no checkpoint directory: pass --ckpt DIR or set NC_CKPT");
     return d;
 }
@@ -651,8 +653,8 @@ static std::string exe_dir();
 // --expfile2 auto: the compact-record file data\experts2.ncx found the same way (NC_EXPFILE2, a path or "off", else
 // <directory of nc.exe>\..\data\experts2.ncx, then <directory of nc.exe>\data\experts2.ncx). "" = none found.
 static std::string expfile2_auto_path(std::string* looked) {
-    const char* env = getenv("NC_EXPFILE2");
-    if (env && *env) { *looked = "NC_EXPFILE2"; return strcmp(env, "off") == 0 ? std::string() : std::string(env); }
+    const std::string env = env_utf8("NC_EXPFILE2");
+    if (!env.empty()) { *looked = "NC_EXPFILE2"; return env == "off" ? std::string() : env; }
     const std::string d = exe_dir();
     const size_t cut = d.find_last_of("\\/");
     const std::string parent = cut == std::string::npos ? std::string(".") : d.substr(0, cut);
@@ -663,8 +665,8 @@ static std::string expfile2_auto_path(std::string* looked) {
     return std::string();
 }
 static std::string expfile_auto_path(std::string* looked) {
-    const char* env = getenv("NC_EXPFILE");
-    if (env && *env) { *looked = "NC_EXPFILE"; return strcmp(env, "off") == 0 ? std::string() : std::string(env); }
+    const std::string env = env_utf8("NC_EXPFILE");
+    if (!env.empty()) { *looked = "NC_EXPFILE"; return env == "off" ? std::string() : env; }
     const std::string d = exe_dir();
     const size_t cut = d.find_last_of("\\/");
     const std::string parent = cut == std::string::npos ? std::string(".") : d.substr(0, cut);     // no "..": a \\?\ path keeps it literally
@@ -799,7 +801,11 @@ struct Session {
     size_t n_experts = 0;                // routed experts of the trunk (n_moe x n_experts), tier provider
     void reset_provider_stats() { if (prov) prov->reset_stats(); if (tiers) tiers->reset_stats(); }
     std::string provider_stats() const { return replay ? replay->stats_line() : base ? base->stats_line() : std::string(); }
-    void finish() { if (tiers) tiers->save_usage(); }
+    // the answer is complete and written: a history that cannot be saved is no reason to fail
+    void finish() {
+        if (tiers && !tiers->save_usage(false))
+            fprintf(stderr, "warning: the usage history was not saved in %s (folder not writable, disk full, or another nc at work): the next start may be slower\n", to.usage_path.c_str());
+    }
 };
 
 static std::string exe_dir() {
@@ -826,7 +832,7 @@ static std::string g_kcache_opt = "auto";      // what was asked (run.json)
 static void configure_kernel_cache(const Args& a) {
     if (a.cmd == "serve") opsrt::start_serve();                  // GPU status, keep-awake, sleep / resume, device loss
     std::string v = a.str("kernel-cache");
-    if (v.empty()) { const char* e = getenv("NC_KERNEL_CACHE"); if (e && *e) v = e; }
+    if (v.empty()) v = env_utf8("NC_KERNEL_CACHE");
     if (v.empty()) v = "auto";
     g_kcache_opt = v;
     if (v == "driver") return;                                    // nothing configured: the driver's default, unchanged
@@ -836,7 +842,7 @@ static void configure_kernel_cache(const Args& a) {
         wchar_t buf[1024];
         const DWORD n = GetEnvironmentVariableW(L"LOCALAPP" L"DATA", buf, 1024);   // the local application data folder
         if (n > 0 && n < 1024) cand.push_back(narrow(buf, (int)n) + "\\ChonkStream\\kernel-cache");
-    } else cand.push_back(v);
+    } else cand.push_back(full_path(v));
     gpu::set_kernel_cache(cand, kKernelCacheMaxBytes);
 }
 
@@ -1084,7 +1090,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
     if (g_ing.mode != 2) s.eng->load_pass_kernels(g_ing.io.gemm_order);
     eo.vram_slots = s.eng->slab_slots();
     if (a.has("route-log")) {       // binary trace of the routing: per MoE block evaluation, int32 block then top_k int32 expert ids
-        FILE* rl = fopen(a.str("route-log").c_str(), "wb");
+        FILE* rl = open_path(a.str("route-log"), L"wb");
         if (!rl) die("cannot write %s", a.str("route-log").c_str());
         const int k = c.top_k;
         s.eng->set_route_hook([rl, k](int block, const f32*, int* ids, f32*) {
@@ -1344,6 +1350,7 @@ struct GenStats {
     int n_prompt = 0, n_gen = 0;
     double t_prefill = 0, t_gen = 0;
     bool eos = false, ctx_full = false;
+    std::string no_vram;             // not empty: it ended because the context found no VRAM (why)
     // the layer-major pass over the prompt (all tokens but the last), when the policy chose it
     bool ing_tried = false;
     IngestStats ing;
@@ -1510,6 +1517,19 @@ static void print_mtp(const PairProbe& p, const EngineStats& s) {
     printf("\n");
 }
 
+// Has the next step, with what is drafted ahead of it, room in the attention caches? false = other programs hold the VRAM: the
+// answer ends here. `close` ends passes that are still open: no expert can move out of the VRAM before (never the tokens).
+template <class F>
+static bool room_ahead(Engine& eng, DraftGen* dg, std::string* why, F&& close) {
+    const int n = dg ? 10 : 4;                   // two windows of four and a pair; the rows of a lookup pass
+    if (eng.can_hold(eng.pos() + n, why)) return true;
+    if (dg) dg->settle();
+    close();
+    if (!eng.can_hold(eng.pos() + n, why)) return false;
+    why->clear();
+    return true;
+}
+
 // optional controls and probes of generate()
 struct GenCtl {
     PairProbe* pair = nullptr;                   // --pair-probe
@@ -1561,7 +1581,11 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
     };
     // lookup drafts (or abbench's forced ones): `dr` = the proposed tokens of the open pass, `di` of them confirmed
     LookupDrafts& LK = g_lookup;
-    const bool rows = gs && (LK.n > 0 || LK.probe) && eng.options().max_rows > 1 && !C.force && !C.after_token && !eng.options().head2_verify;
+    bool rows = gs && (LK.n > 0 || LK.probe) && eng.options().max_rows > 1 && !C.force && !C.after_token && !eng.options().head2_verify;
+    if (std::string why; rows && !eng.rows_ready(&why)) {
+        fprintf(stderr, "warning: --lookup: %s: no passes of several tokens\n", why.c_str());
+        rows = false;
+    }
     std::vector<int> hist, dr;
     size_t di = 0;
     bool open = false;
@@ -1607,12 +1631,15 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         const int n_pass = (int)feed.size() - 1;
         if (g_ing.pass_for(n_pass)) {
             g.ing_tried = true;
-            if (eng.ingest(feed.data(), n_pass, g_ing.io, &g.ing) == n_pass) {
+            const int got = eng.ingest(feed.data(), n_pass, g_ing.io, &g.ing);
+            if (got < 0) die("the prompt could not be read: %s", g.ing.note.c_str());
+            if (got == n_pass) {
                 first = (size_t)n_pass;
                 if (C.fed) C.fed->insert(C.fed->end(), feed.begin(), feed.begin() + n_pass);
             } else warn_ingest_refused(g.ing);
         }
     }
+    if (!eng.can_hold(eng.pos() + (int)(feed.size() - first), &g.no_vram)) return g;
     for (size_t i = first; i < feed.size(); i++) {
         if (i + 1 == feed.size()) {
             if (max_new > 0) step_logits(feed[i]);
@@ -1743,6 +1770,7 @@ static GenStats generate(Engine& eng, Sampler& smp, const std::vector<int>& feed
         if (g.n_gen == max_new) break;
         if (C.force && g.n_gen >= (int)C.force->size()) break;
         if ((dg ? dg->pos() : eng.pos()) >= eng.options().max_ctx) { g.ctx_full = true; break; }
+        if (!room_ahead(eng, dg.get(), &g.no_vram, [&] { if (open) { eng.rows_end(); open = false; } if (eng.pair_open()) eng.pair_drop(); })) break;
         counters(&m0, &l0);
         if (dg) { cd = nullptr; logits = nullptr; dtok = dg->next(tok, max_new - g.n_gen); }
         else if (C.pair && gs) pair_step(tok);
@@ -1817,6 +1845,7 @@ static std::string ingest_line(const IngestStats& i) {
 static void print_gen_stats(const GenStats& g, Session& s, const TokLog* tl = nullptr) {
     printf("prompt tokens: %d, generated tokens: %d%s%s\n", g.n_prompt, g.n_gen, g.eos ? " (stopped at </s>)" : " (token limit)",
            g.ctx_full ? " [context full]" : "");
+    if (!g.no_vram.empty()) printf("the generation ended early: %s\n", g.no_vram.c_str());
     // the logits of the first generated token come from the last prefill step: n_gen tokens cost n_gen - 1 engine steps
     printf("prefill: %.2f tokens/s (%d tokens in %.3f s); generation: %.2f tokens/s (%d engine steps + %d samples in %.3f s)\n",
            g.t_prefill > 0 ? g.n_prompt / g.t_prefill : 0.0, g.n_prompt, g.t_prefill, g.t_gen > 0 && g.n_gen > 1 ? (g.n_gen - 1) / g.t_gen : 0.0,
@@ -1912,7 +1941,7 @@ static bool has_prompt(const Args& a) { return a.has("prompt") || a.has("prompt-
 static std::string prompt_text(const Args& a, const char* def = "") {
     if (a.has("prompt") && a.has("prompt-file")) die("--prompt and --prompt-file are exclusive");
     if (!a.has("prompt-file")) return a.str("prompt", def);
-    FILE* f = fopen(a.str("prompt-file").c_str(), "rb");
+    FILE* f = open_path(a.str("prompt-file"), L"rb");
     if (!f) die("cannot read %s", a.str("prompt-file").c_str());
     std::string t;
     char buf[65536];
@@ -1924,7 +1953,7 @@ static std::string prompt_text(const Args& a, const char* def = "") {
     return t;
 }
 static std::string read_ids_file(const Args& a) {
-    FILE* f = fopen(a.str("ids-file").c_str(), "rb");
+    FILE* f = open_path(a.str("ids-file"), L"rb");
     if (!f) die("cannot read %s", a.str("ids-file").c_str());
     std::string t;
     char buf[65536];
@@ -2358,6 +2387,7 @@ static std::string stop_reason(const GenStats& g, int max_new) {
     if (max_new <= 0) return "prefill_only";
     if (g.eos) return "eos";
     if (g.ctx_full) return "context_full";
+    if (!g.no_vram.empty()) return "vram";
     return "length";
 }
 
@@ -2501,7 +2531,13 @@ static bool session_load_conv(Session& s, const std::string& path, bool verify, 
     std::vector<gpu::AttCore*> cores = s.eng->attn_cores();
     bool with_mtp = false;
     SessionInfo info;
-    if (session_peek(path, &info, nullptr) && info.n_att == (int)cores.size() + 1) {
+    const bool peeked = session_peek(path, &info, nullptr);
+    if (std::string why; peeked && info.n_ctx < s.eng->options().max_ctx && !s.eng->can_hold(info.n_ctx, &why)) {     // before anything is touched
+        if (err) *err = why;
+        if (kept) *kept = pos0 > 0;
+        return false;
+    }
+    if (peeked && info.n_att == (int)cores.size() + 1) {
         MtpDraft* mt = s.eng->mtp();
         with_mtp = mt && info.att_rows.back() <= gpu::attn_max_ctx(mt->core());
         if (with_mtp) cores.push_back(mt->core());
@@ -2567,6 +2603,8 @@ static int cmd_run(const Args& a_in) {
     if (a.has("save-at") && (!oneshot || !saving)) die("--save-at N needs --save-session FILE and a one-shot run");
     if (a.has("json") && !oneshot) die("--json needs a one-shot run (--prompt, --ids-file or --continue)");
     if (a.has("force-ids") && !oneshot) die("--force-ids needs a one-shot run");
+    if (a.has("prompt-file")) (void)prompt_text(a);          // a wrong name is reported before the model is loaded
+    if (a.has("ids-file")) (void)read_ids_file(a);
     const std::string lpath = a.str("load-session"), spath = a.str("save-session");
     if (loading) {
         // the cache mode of the file is the engine's unless --kv / --iq say otherwise (then they must agree)
@@ -2756,6 +2794,7 @@ static int cmd_run(const Args& a_in) {
         }
         st.finish();
         if (g.ctx_full && g.n_gen == 0) die("the prompt (%zu tokens) does not fit in the context (--ctx %d)", ids.size(), s.eng->options().max_ctx);
+        if (!g.no_vram.empty() && g.n_gen == 0) die("%s", g.no_vram.c_str());
         if (st.hidden_tokens) printf("(%d reasoning tokens hidden; --show-thinking prints them)\n", st.hidden_tokens);
         printf("\n");
         print_gen_stats(g, s, &tl);
@@ -2777,7 +2816,7 @@ static int cmd_run(const Args& a_in) {
         if (a.has("json")) {
             ri.output_budget = max_new;
             ri.stop_reason = stop_reason(g, max_new);
-            if (!force.empty() && !g.eos && !g.ctx_full && g.n_gen == (int)force.size()) ri.stop_reason = "forced_end";
+            if (!force.empty() && !g.eos && !g.ctx_full && g.no_vram.empty() && g.n_gen == (int)force.size()) ri.stop_reason = "forced_end";
             if (held) ri.stop_reason = "prefill_only_held";
             ri.reasoning_tokens = st.reasoning_tokens;
             if (any_session) ri.session_json = sj.done();
@@ -2845,12 +2884,18 @@ static int cmd_run(const Args& a_in) {
         chat_user(tok, line, ids);
         Streamer st(tok, show);
         int unfed;
+        const int at0 = s.eng->pos();
         s.eng->reset_stats();
         GenCtl ctl;
         ctl.fed = &cs.fed;
         GenStats g = generate(*s.eng, smp, ids, max_new, tok.eos, &unfed, [&](int t) { st.token(t); }, false, nullptr, &ctl);
         st.finish();
         if (g.ctx_full) { printf("(context full: %d of %d tokens used; /reset to start over)\n", s.eng->pos(), s.eng->options().max_ctx); if (g.n_gen == 0) continue; }
+        if (!g.no_vram.empty()) {
+            printf("(%s)\n", g.no_vram.c_str());
+            if (g.n_gen == 0 && s.eng->pos() == at0) continue;
+            if (g.n_gen == 0) { s.eng->reset(); fresh = true; carry.clear(); cs = ConvState(); printf("(new conversation)\n"); continue; }
+        }
         carry.clear();
         if (unfed >= 0) carry.push_back(unfed);
         if (unfed != tok.eos) carry.push_back(tok.eos);
@@ -2924,6 +2969,7 @@ static int cmd_bench(const Args& a) {
         ctl.tiers = replay && r > 0 ? nullptr : s.tiers.get();
         GenStats g = generate(*s.eng, smp, ids, n_new, eos, &unfed, [&](int t) { gen.push_back(t); }, all_logits, &tl, &ctl);
         if (g.ctx_full) die("bench: the sequence does not fit in the context (--ctx %d)", s.eng->options().max_ctx);
+        if (!g.no_vram.empty()) die("bench: %s", g.no_vram.c_str());
         printf("\n---- pass %d of %d%s\n", r + 1, repeat, replay ? (r == 0 ? " (recording)" : " (REPLAY: CPU expert time ~0)") : "");
         print_gen_stats(g, s, &tl);
         if (r == 0) gen1 = gen;
@@ -3733,7 +3779,7 @@ static int cmd_logits(const Args& a) {
     if (from < 0 || from >= (int)ids.size()) die("--from %d outside the %zu ids", from, ids.size());
     open_session(a, s, false, -1, "tier");
     warm_up(s, ids[0]);
-    FILE* f = fopen(a.str("out").c_str(), "wb");
+    FILE* f = open_path(a.str("out"), L"wb");
     if (!f) die("cannot write %s", a.str("out").c_str());
     const int V = s.ck.cfg.vocab;
     Timer t;
@@ -3783,7 +3829,7 @@ static int cmd_usage(const Args& a) {
         const std::string path = list.substr(p, q - p);
         p = q + 1;
         if (path.empty()) continue;
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = open_path(path, L"rb");
         if (!f) die("nc usage: cannot read %s", path.c_str());
         std::vector<i32> rec((size_t)c.top_k + 1);
         std::vector<u32> counts((size_t)T.n_managed(), 0);
@@ -3806,6 +3852,7 @@ static int cmd_usage(const Args& a) {
         evals += n;
         printf("usage: %s: %llu tokens\n", path.c_str(), (unsigned long long)(n / (u64)c.n_moe));
     }
+    if (T.usage_path().empty()) die("nc usage: %s could not be read, so nothing was added to it: try again", to.usage_path.c_str());
     T.save_usage();
     printf("usage: %zu conversation(s), %llu tokens added; %s now holds %llu conversations (%llu before)\n", files,
            (unsigned long long)(evals / (u64)c.n_moe), to.usage_path.c_str(), (unsigned long long)T.conversations(), (unsigned long long)conv0);
@@ -4389,6 +4436,11 @@ struct EngineGenerator : Generator {
         a.status = 201;
         a.body = side_json(si, false);
     }
+    // Another program holds the VRAM that the context needs: a clear refusal, and the server goes on.
+    static void no_room(TokenSink& sink, const std::string& why) {
+        fprintf(stderr, "serve: request refused: %s\n", why.c_str());
+        sink.error(503, why + ". Close the program that uses the graphics card, or start a new conversation, then try again.", "context_vram_unavailable");
+    }
     // Feeds every id of a rendered prompt prefix (A13 "messages"): what the engine or the prompt cache holds of it is reused.
     bool feed_prefix(const ChatRequest& r, const std::vector<int>& ids, TokenSink& sink) {
         Engine& eng = *s.eng;
@@ -4399,7 +4451,7 @@ struct EngineGenerator : Generator {
         };
         size_t from = held_len();
         if (from < ids.size())
-            if (const CacheHit h = find_cached(r, ids, sig, from); h.ok && !h.by_msgs) {
+            if (const CacheHit h = find_cached(r, ids, sig, from); h.ok && !h.by_msgs && eng.can_hold((int)h.e.tokens)) {
                 if (load_state(cache.path(h.e.key), false, h.e.key, SavedConv()).empty()) cache.touch(h.e.key);
                 else cache.drop(h.e.key);
                 from = held_len();
@@ -4415,13 +4467,14 @@ struct EngineGenerator : Generator {
             io.progress = [&](int b, int nb) { sink.counts(total, cached, (int)((long long)(n - 1) * b / nb), 0, 0); };
             IngestStats ist;
             const int got = eng.ingest(ids.data() + from, n, io, &ist);
-            if (got < 0) { drop_state(); return false; }
+            if (got < 0) { drop_state(); if (!sink.cancelled()) no_room(sink, ist.note); return false; }
             if (got == n) {
                 feed_add(held_feed, 'p', n);
                 held.insert(held.end(), ids.begin() + (long long)from, ids.end());
                 from += (size_t)n;
             } else warn_ingest_refused(ist);
         }
+        if (std::string why; !eng.can_hold(total, &why)) { held_sig.assign(held.size(), 0); no_room(sink, why); return false; }
         for (; from < ids.size(); from++) {
             if (sink.cancelled()) { held_sig.assign(held.size(), 0); return false; }
             eng.step(ids[from], false);
@@ -4827,7 +4880,7 @@ struct EngineGenerator : Generator {
                 }
             }
         } else if (!r.forced && !cont_state && !extends && (int)ids.size() < ctx && park_ok && (size_t)park.tokens > from &&
-                   (parked_by_msgs(r) || parked_by_ids(ids, cur_sig))) {
+                   (parked_by_msgs(r) || parked_by_ids(ids, cur_sig)) && eng.can_hold((int)park.tokens)) {
             // the conversation that was put aside for a job (the engine thread is the only writer of park)
             Timer tl;
             const bool by_msgs = parked_by_msgs(r);
@@ -4845,7 +4898,7 @@ struct EngineGenerator : Generator {
             park_drop();
         } else if (!r.forced && !cont_state && !extends && (int)ids.size() < ctx) {
             // A14: a longer prefix of the request on the disk than in the engine
-            if (const CacheHit h = find_cached(r, ids, cur_sig, from); h.ok) {
+            if (const CacheHit h = find_cached(r, ids, cur_sig, from); h.ok && eng.can_hold((int)h.e.tokens)) {
                 Timer tl;
                 if (const std::string e = load_state(cache.path(h.e.key), false, h.e.key, h.conv); e.empty()) {
                     if (h.by_msgs) render_after(h.conv.msgs.size());
@@ -4886,6 +4939,12 @@ struct EngineGenerator : Generator {
             if (!iw) return sink.error(st, msg, st == 507 ? "storage_quota" : st == 501 ? "not_implemented" : "");
         }
         if (from == 0) { eng.reset(); drop_state(); }
+        // no VRAM for this prompt: refused before the state is touched (a prompt for the ingestion pass is checked by the pass)
+        std::string no_vram;
+        if (const int n_pass = (int)(ids.size() - from) - 1; (r.forced || !g_ing.pass_for(n_pass)) && !eng.can_hold((int)ids.size(), &no_vram)) {
+            if (cont_state) cut = prev_cut;
+            return no_room(sink, no_vram);
+        }
         // from here on the state belongs to this request (last.eos comes back when its answer is complete)
         last = SavedConv();
         if (cont_state) last.msgs = prev_cut->msgs;
@@ -4983,7 +5042,8 @@ struct EngineGenerator : Generator {
                 const int got = eng.ingest(ids.data() + from, n_pass, io, &ist, ov);
                 if (got < 0) {
                     drop_state();
-                    if (s.eng->options().verbose)
+                    if (!sink.cancelled()) no_room(sink, ist.note);
+                    else if (s.eng->options().verbose)
                         fprintf(stderr, "serve: %s cancelled during the ingestion pass (%d new tokens, %.2f s; the engine was free %.0f ms after the cancel)\n",
                                 r.id.c_str(), n_pass, ist.sec, ist.sec_cancel * 1e3);
                     return false;
@@ -5006,6 +5066,7 @@ struct EngineGenerator : Generator {
         };
         // token steps up to (not including) token `to`; false: cancelled
         auto run_steps = [&](const size_t to) {
+          if (!eng.can_hold((int)to, &no_vram)) { no_room(sink, no_vram); return false; }
           for (size_t i = from; i < to; i++) {
             if (sink.cancelled()) {             // every token (an atomic read), not every 16: ~0.4 s at 40 tokens/s
                 if (s.eng->options().verbose) fprintf(stderr, "serve: %s cancelled during the prompt (%zu of %zu new tokens fed)\n", r.id.c_str(), i - (size_t)n_cached, ids.size() - (size_t)n_cached);
@@ -5218,6 +5279,7 @@ struct EngineGenerator : Generator {
             if (stopped) { why = FinishReason::Stop; break; }         // A7: a stop string; this token is not fed
             if (!more) { why = p.tool_calls.empty() ? FinishReason::Stop : FinishReason::ToolCalls; break; }   // EOS: not fed (the next prompt contains it)
             if (k + 1 == r.max_tokens || (dg ? dg->pos() : eng.pos()) >= ctx) break;     // the last token is not fed either
+            if (!room_ahead(eng, dg.get(), &no_vram, [] {})) break;                      // cut like by max_tokens: "continue" goes on when there is room
             if (dg) {
                 int budget = r.max_tokens - k - 1;
                 if (r.max_reasoning_tokens > 0 && p.id_end_think >= 0 && p.state == OutputParser::REASONING)      // nothing is drafted past a forced [/THINK]
@@ -5241,7 +5303,8 @@ struct EngineGenerator : Generator {
                     "(%.2f tokens/s)%s; context %d\n", r.id.c_str(), u.prompt_tokens, u.cached_tokens, how, ids.size() - (size_t)u.cached_tokens, s_pf,
                     s_pf > 0 ? (double)(ids.size() - (size_t)u.cached_tokens) / s_pf : 0.0, ing_how, u.completion_tokens, u.reasoning_tokens, s_gen,
                     u.completion_tokens > 1 && s_gen > 0 ? (u.completion_tokens - 1) / s_gen : 0.0,
-                    cancelled ? ", CANCELLED (client gone)" : why == FinishReason::Stop ? ", stop" : why == FinishReason::ToolCalls ? ", tool calls" : ", length", eng.pos());
+                    cancelled ? ", CANCELLED (client gone)" : why == FinishReason::Stop ? ", stop" : why == FinishReason::ToolCalls ? ", tool calls" : no_vram.empty() ? ", length" : ", no VRAM for a longer context", eng.pos());
+        if (!no_vram.empty() && !cancelled) fprintf(stderr, "warning: an answer ended early: %s\n", no_vram.c_str());
         if (cancelled) return;
         // usage.engine: exact figures of this answer (fields absent when not available: --provider direct has no tiers)
         u.engine_json = strf("{\"prompt_ms\":%.1f,\"generation_ms\":%.1f,\"tokens_per_second\":%.2f", s_pf * 1e3, s_gen * 1e3,
@@ -5274,6 +5337,7 @@ struct EngineGenerator : Generator {
                                   (unsigned long long)(x.right - sp0.right), (unsigned long long)(kept + drop), (unsigned long long)kept, (unsigned long long)(x.paused - sp0.paused));
         }
         if (!r.session.empty()) { u.engine_json += ",\"session\":"; json_quote(u.engine_json, r.session); u.engine_json += strf(",\"session_load_ms\":%.0f", session_ms); }
+        if (!no_vram.empty()) u.engine_json += ",\"stopped_by\":\"vram\"";
         if (!ing_note.empty()) { u.engine_json += ",\"ingest_note\":"; json_quote(u.engine_json, ing_note); }
         if (s.tiers && st1[0] >= st0[0] && st1[1] >= st0[1] && st1[2] >= st0[2] && st1[3] >= st0[3] && st1[4] >= st0[4]) {
             u.engine_json += strf(",\"expert_lookups\":%llu,\"vram_hits\":%llu,\"ram_hits\":%llu,\"ssd_loads\":%llu,\"ssd_bytes_read\":%llu",
@@ -5292,6 +5356,10 @@ struct EngineGenerator : Generator {
         const OutputParser p_cut = p;      // A11: before the flush, so that a character split by the cut can still complete
         p.finish(&d);
         emit();
+        if (!stopped) {      // before the answer is remembered: the characters held back by the stop matcher belong to it
+            announce((int)p.tool_calls.size() - 1);      // a call cut before its [ARGS] (length) is still reported
+            flush_stop();
+        }
         // the answer as a whole (A11: a continue extends the partial answer it was given, or the cut one)
         std::string full_content = content, full_reasoning = reasoning;
         bool hidden = !r.include_reasoning;
@@ -5326,10 +5394,6 @@ struct EngineGenerator : Generator {
             c->seeded = seeded;
             c->reproducible = repro;
             cut = std::move(c);
-        }
-        if (!stopped) {
-            announce((int)p.tool_calls.size() - 1);      // a call cut before its [ARGS] (length) is still reported
-            flush_stop();
         }
         // A7: after a stop string the engine state holds text the client never sees: no message-level continuation
         // (last.eos stays false; the held ids can still match as a token prefix, which is exact)
@@ -5454,6 +5518,7 @@ static int cmd_serve(const Args& a) {
             const bool in_build = http::iequals(leaf, "build");
             data = (in_build ? parent : d) + "\\data";
         }
+        data = full_path(data);
         data_dir = data;
         // A13 snapshots, A14 prompt cache (off by default)
         const double sgb = a.num("sessions-gb", 64), cgb = a.num("prompt-cache-gb", 0);
@@ -5482,7 +5547,7 @@ static int cmd_serve(const Args& a) {
         }
         std::string wd = a.str("workspace-dir");
         if (wd.empty()) wd = data + "\\workspace";
-        if (!http::iequals(wd, "off") && !http::iequals(wd, "none")) o.workspace_dir = wd;
+        if (!http::iequals(wd, "off") && !http::iequals(wd, "none")) o.workspace_dir = full_path(wd);
     }
     o.api_key = api_key;
     o.door = door;
@@ -5610,7 +5675,7 @@ static int cmd_tokens(const Args& a) {
     printf("%s\n", s.c_str());
     fprintf(stderr, "%zu tokens: %s\n", ids.size(), tok.decode(ids, true).c_str());
     if (a.has("out")) {
-        FILE* f = fopen(a.str("out").c_str(), "wb");
+        FILE* f = open_path(a.str("out"), L"wb");
         if (!f) die("cannot write %s", a.str("out").c_str());
         fputs(s.c_str(), f);
         fclose(f);
@@ -5619,6 +5684,7 @@ static int cmd_tokens(const Args& a) {
 }
 
 int main() {
+    pin_start_dir();
     g_t_start = std::chrono::steady_clock::now();
     g_c_start = cpu_snap();                  // run.json: load window and free RAM before any allocation
     g_ram_free_start = ram_free_gib();

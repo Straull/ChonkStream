@@ -34,6 +34,28 @@ int main() {
     EXPECT(eq(auto_decide(u, true, 0, false, false), ""));
     EXPECT(!u.engaged);
 
+    // the full-screen program ends while the request for the reduced mode still waits for the running answer: the release asks for
+    // "normal", which takes its place in the queue, and nothing is left behind (a manual request in between is still respected)
+    {
+        AutoState a;
+        AutoOwner o;
+        EXPECT(eq(auto_decide(a, true, 0, true, o.mine()), "reduced"));
+        o.asked(true);
+        EXPECT(eq(auto_decide(a, false, 29000, true, o.mine()), ""));
+        EXPECT(eq(auto_decide(a, false, 30000, true, o.mine()), "normal"));
+        o.asked(false);
+        EXPECT(o.waits.load());                     // a "floor" request must not replace it
+        o.ran(false);
+        EXPECT(!o.waits.load() && !o.mine());
+        EXPECT(eq(auto_decide(a, true, 40000, true, o.mine()), "reduced"));       // the next program works as the first
+        o.asked(true);
+        o.ran(true);
+        EXPECT(o.mine());
+        o.ran(true);                                // a manual "reduced"
+        EXPECT(!o.mine());
+        EXPECT(eq(auto_decide(a, false, 80000, false, o.mine()), ""));
+    }
+
     // plan parser
     std::vector<PlanStep> p;
     std::string err;

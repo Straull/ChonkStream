@@ -1322,6 +1322,25 @@ static void test_timeouts(Fixture& f) {
         double ms = ms_since(t);
         CHECK(r.status == 408 && ms > 1300 && ms < 3000, "slow body: %d after %.0f ms", r.status, ms);
     }
+    for (int way = 0; way < 3; way++) {
+        // a slow link: the body takes longer than the 1500 ms of the option. It is read while it goes on arriving (with a length, in
+        // chunks); after a pause of more than 1500 ms, or with a few bytes at a time, it is cut
+        Cli c(P);
+        auto t = Clock::now();
+        const std::string head = "{\"messages\":[{\"role\":\"user\",\"content\":\"", tail = "\"}]}";
+        const std::string body = head + std::string(10 * 12000 - head.size() - tail.size(), 'a') + tail;
+        c.send_all(std::string("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n") +
+                   (way == 1 ? "Transfer-Encoding: chunked\r\n\r\n" : "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n"));
+        for (size_t k = 0; k < (way == 2 ? 3 : 10); k++) {
+            sleep_ms(250);
+            if (!c.send_all(way == 1 ? strf("%x\r\n", 12000) + body.substr(k * 12000, 12000) + "\r\n" : body.substr(k * 12000, 12000))) break;
+        }
+        if (way == 1) c.send_all("0\r\n\r\n");
+        Resp r = c.read(8000);
+        double ms = ms_since(t);
+        if (way < 2) CHECK(r.status == 200 && ms > 2400, "steady body, way %d: %d after %.0f ms", way, r.status, ms);
+        else CHECK(r.status == 408 && ms > 2000 && ms < 5000, "a body that stops: %d after %.0f ms", r.status, ms);
+    }
     {
         Cli c(P);
         auto t = Clock::now();
@@ -2909,7 +2928,17 @@ static void test_night_sessions() {
     CHECK(l.find("\"name\":\"one\"") != std::string::npos && l.find("\"compatible\":true") != std::string::npos && st.list_json(b2).find("\"compatible\":false") != std::string::npos &&
               st.used() > 3 && st.used("one") == 0, "list: %s", l.c_str());
     bool existed = false;
-    CHECK(st.remove("one", existed) && existed && !st.exists("one") && st.used() == 0, "remove");
+    write_file_atomic(st.path("one") + ".tmp", "a second save was interrupted");
+    CHECK(st.remove("one", existed) && existed && !st.exists("one") && st.used() == 0 && !file_exists(st.path("one") + ".tmp"), "remove");
+    {   // what an interrupted save leaves goes at the next start; what somebody else put there stays
+        const std::string left[4] = {st.path("doc-1") + ".tmp", st.path("doc-1") + ".json.tmp", st.path("two"), dir + "\\s\\notes.tmp"};
+        for (const std::string& f : left) write_file_atomic(f, "x");
+        SnapshotStore s2;
+        s2.open(dir + "\\s", 1000);
+        CHECK(!file_exists(left[0]) && !file_exists(left[1]) && file_exists(left[2]) && file_exists(left[3]), "leftovers of an interrupted save");
+        CHECK(s2.remove("two", existed) && existed, "remove two");
+        DeleteFileA(left[3].c_str());
+    }
     {
         PromptCache pc;
         pc.open(dir + "\\p", 100, 4);

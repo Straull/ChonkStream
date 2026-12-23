@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "../load/json.h"      // widen_path
 #include "../model/provider.h"
 #include "tier.h"
 
@@ -473,7 +474,7 @@ class TierProvider : public ExpertProvider {
 
   private:
     void write_heat_snapshot(int n) const {
-        FILE* f = fopen(o_.heat_snapshot.c_str(), "wb");
+        FILE* f = _wfopen(widen_path(o_.heat_snapshot).c_str(), L"wb");
         if (!f) die("cannot write the heat snapshot %s", o_.heat_snapshot.c_str());
         fprintf(f, "CHS1 %d %d %d %d %.17g\n", n, t_.n_managed(), t_.n_vram_slots(), t_.n_ram_slots(), t_.half_life_tokens());
         for (int g = 0; g < t_.n_managed(); g++) {

@@ -29,7 +29,7 @@ features: [USAGE.md](USAGE.md#tools). How to report a problem: [SECURITY.md](../
 - Programs the model writes, and every local MCP server, run in a sandbox. By default they have no network, cannot
   write anywhere and cannot read your files. If the sandbox cannot be set up, the program does not run.
 - Every web request of the built-in tools goes through one checked exit. It refuses addresses of this computer and of
-  your local network, and it asks you before contacting a site you have not allowed.
+  your local network ([with one exception](#web-pages-web_fetch): the public address of your router), and it asks you before contacting a site you have not allowed.
 - A web page open in your browser cannot use the local server: it is refused by its address, its origin and a missing
   token.
 - Once a conversation holds text from outside (a page, a file, a tool result, an attachment), **every tool call in it
@@ -303,7 +303,10 @@ IP address or a full name).
 ### Web pages (`web_fetch`)
 
 - Private, local and reserved addresses are refused, whether typed, hidden behind a public name, or reached by a
-  redirect. The check is made on the address really connected.
+  redirect. The check is made on the address really connected. With IPv6 the devices of a home have addresses that look
+  public: those of this computer, and of the networks that its network cards are on, are refused too.
+- **What cannot be seen:** the public IPv4 address of your router, which this computer does not know. Some routers answer
+  on it from inside. A site that you allow could point there, so protect the pages of your router with a password.
 - A site that is not in your list asks you, with the full address. "Allow once" is for one call. A redirect to another
   site asks again.
 - Inside a project, "always allow" is for that project only (`web.project_hosts` in `tools.json`).
@@ -340,7 +343,8 @@ description of an MCP tool, a passage of an index, an attached document or image
   record of a conversation cannot be read, the conversation is treated as strict. If it cannot be written, it is kept
   in memory until the server stops, and the server log says so.
 - **The card shows the sources**, and quotes the sentences that look like an order to the model. When the arguments
-  are too long for the summary, the card says how much is left out and opens the full arguments.
+  are too long for the summary, the card says how much is left out and opens the full arguments. Invisible characters and
+  those that reorder a line are written out (`[U+202E]`), and the card says so.
 
 With MCP servers turned on, every conversation that uses tools is strict (the calculator still does not ask), because
 the descriptions of their tools are text written by others. "Always allow" does not exist for MCP tools; names in
@@ -399,7 +403,8 @@ not a question per step but a place it cannot leave:
   memory, processes, output and disk end a program.
 - **The page** shows everything that the model, a file or a program says as plain text, and writes out invisible characters and
   those that reorder a line (`[U+202E]`). Accepting several changes at once leaves out deletions, scripts, settings, changed
-  tests, files changed in the meantime, and every change that is not shown in full (not text, too large, a very long line):
+  tests, files changed in the meantime, and every change that is not shown in full (not text, bytes that are not UTF-8,
+  other line ends, too large, a very long line):
   these are decided one by one.
 - **The review.** Every change is shown in parts, and each file is accepted or refused. Accepting writes only when the
   original is still exactly what was copied, keeps a backup first, and refuses a link, a hard link, a file that another
@@ -439,6 +444,8 @@ for it could keep the server busy for ever. The registry (above) remains.
   this computer, give its path on the drive.
 - A link inside a folder that leads out of it is refused before it is opened, so a link to a network share contacts
   nobody.
+- `fs_write` refuses a name with characters that turn the direction of the text (`photo<U+202E>gpj.bat` looks like a picture).
+  When the text of any call holds such characters, or others that cannot be seen, its card says so.
 - `fs_write` refuses a file that has a second name on the disk (a hard link), because the other name may be outside the
   folder. Names that Windows keeps for devices (`CON`, `NUL`, `COM1`...) are refused.
 - `nc mcp`, which lets another program use the model, opens a file only when its path lies in a folder of

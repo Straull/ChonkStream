@@ -361,6 +361,80 @@ static void test_backup(const std::wstring& base) {
     for (auto& w : {wa, wb, wc}) rm_tree(w);
 }
 
+// ---------------------------------------------------------------------------------------------- large chats, held files, long names
+static HANDLE hold(const std::wstring& p) { return CreateFileW(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); }      // shares nothing
+static void test_files(const std::wstring& base) {
+    printf("[7] chats with very many values, files that another program holds, long names\n");
+    const std::wstring w = base + L"_files";
+    rm_tree(w);
+    WorkspaceStore st(utf8(w));
+    WorkspaceBackup bk(st);
+    auto id_of = [](const StoreResult& r) { CHECK(r.status == 201, "made: %d %s", r.status, r.body.substr(0, 200).c_str()); return J(r.body).string_or("id", ""); };
+    auto parse = [](const std::string& s) { return Json::parse(s.data(), s.size()); };
+    const std::string file = id_of(st.upload_file(J("{\"name\":\"a.txt\",\"text\":\"A\"}")));
+    const std::string with = "{\"role\":\"user\",\"content\":\"q\",\"attachments\":[{\"id\":\"" + file + "\",\"name\":\"a.txt\"}]}";
+    auto there = [&] { return st.get_file_meta(file).status == 200; };
+
+    // just under the limit of 1.3.0: the lists that the server adds made its own file unreadable
+    std::string big = "{\"title\":\"big\",\"messages\":[" + with;
+    for (int k = 0; k < 20; k++) big += ",{\"role\":\"tool\",\"name\":\"t\",\"content\":\"r\"}";
+    big += "],\"settings\":{\"x\":[0";
+    for (int k = 0; k < 199900; k++) big += ",1";
+    const std::string c1 = id_of(st.create_conversation(parse(big + "]}}")));
+    CHECK(J(st.list_conversations().body).at("conversations").size() == 1, "it is in the list");
+    CHECK(st.update_conversation(c1, J("{\"title\":\"renamed\"}")).status == 200, "and can be renamed");
+    std::string out;
+    CHECK(bk.write([&](std::string_view s) { out += s; return true; }) && out.find("\"left_out\":[]") != std::string::npos, "and is in the backup");
+    {
+        WorkspaceStore other(utf8(w + L"2"));
+        WorkspaceBackup bo(other);
+        CHECK(restore(bo, out, (size_t)1 << 20).status == 200 && J(other.list_conversations().body).at("conversations").size() == 1, "which can be restored");
+        rm_tree(w + L"2");
+    }
+    // what cannot be read again is not written
+    const StoreResult no = st.update_conversation(c1, parse("{\"settings\":{\"x\":" + std::string(70, '[') + std::string(70, ']') + "}}"));
+    CHECK(no.status == 413 && no.body.find("too_large") != std::string::npos && J(st.get_conversation(c1).body).string_or("title", "") == "renamed", "a file that could not be read: %d %s", no.status, no.body.substr(0, 200).c_str());
+
+    // a fork is deleted while another program holds the original: the shared attachment stays
+    auto fork = [&] { return id_of(st.create_conversation(parse("{\"title\":\"fork\",\"messages\":[" + with + "]}"))); };
+    std::string f = fork();
+    HANDLE h = hold(w + L"\\conversations\\" + std::wstring(c1.begin(), c1.end()) + L".json");
+    CHECK(h != INVALID_HANDLE_VALUE, "held");
+    StoreResult r = st.update_conversation(c1, J("{\"title\":\"x\"}"));
+    CHECK(r.status == 503 && r.body.find("file_busy") != std::string::npos && st.get_conversation(c1).status == 503, "held is not deleted: %d %s", r.status, r.body.c_str());
+    bool all = true;
+    CHECK(st.unused_files(INT64_MAX, all).empty() && !all, "nobody knows what is unused");
+    out.clear();
+    CHECK(bk.write([&](std::string_view s) { out += s; return true; }) && out.find("another program holds the file") != std::string::npos, "the backup says what it left out");
+    CHECK(st.delete_conversation(f).body.find("\"files_deleted\":0") != std::string::npos && there(), "the attachment stays");
+    CloseHandle(h);
+    CHECK(st.update_conversation("conv_none", J("{\"title\":\"x\"}")).status == 404, "a chat that is not there");
+    // held for a moment only: nobody notices
+    h = hold(w + L"\\conversations\\" + std::wstring(c1.begin(), c1.end()) + L".json");
+    std::thread t([&] { Sleep(100); CloseHandle(h); });
+    r = st.update_conversation(c1, J("{\"title\":\"after a moment\"}"));
+    t.join();
+    CHECK(r.status == 200, "after a moment: %d %s", r.status, r.body.substr(0, 200).c_str());
+    // the same with a chat whose file is damaged
+    f = fork();
+    const std::wstring bad = w + L"\\conversations\\conv_bad.json";
+    if (FILE* x = _wfopen(bad.c_str(), L"wb")) { fputs("{\"id\":", x); fclose(x); }
+    CHECK(st.delete_conversation(f).status == 200 && st.delete_conversation(c1).status == 200 && there(), "a damaged chat: nothing is deleted");
+    DeleteFileW(bad.c_str());
+    CHECK(st.delete_conversation(fork()).body.find("\"files_deleted\":1") != std::string::npos && !there(), "else the attachment goes with its last chat");
+
+    // names are cut between two characters, and keep their extension
+    std::string e, ja;
+    for (int k = 0; k < 100; k++) { e += "\xC3\xA9"; ja += "\xE6\x97\xA5"; }
+    auto name_of = [&](const std::string& n) { return J(st.upload_file(parse("{\"text\":\"x\",\"name\":\"" + n + "\"}")).body).string_or("name", ""); };
+    for (const std::string& n : {name_of(e + ".txt"), name_of(ja + ".docx"), name_of(ja)}) CHECK(n.size() <= 180 && n.size() > 170 && n.find("\xEF\xBF\xBD") == std::string::npos && utf8_valid(n), "%s", n.c_str());
+    CHECK(name_of(e + ".txt").ends_with("\xA9.txt") && name_of(ja + ".docx").ends_with("\xA5.docx") && name_of("short.txt") == "short.txt", "extensions");
+    const Json c = J(st.create_conversation(parse("{\"title\":\"a" + e + "\",\"messages\":[{\"role\":\"user\",\"content\":\"a" + e + "\"}]}")).body), p = J(st.create_project(parse("{\"name\":\"" + ja + "\"}")).body);
+    CHECK(c.string_or("title", "").size() == 199 && p.string_or("name", "").size() == 159 && (c.string_or("title", "") + p.string_or("name", "") + st.list_conversations().body).find("\xEF\xBF\xBD") == std::string::npos,
+          "%s %s", c.string_or("title", "").c_str(), p.string_or("name", "").c_str());
+    rm_tree(w);
+}
+
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -625,6 +699,19 @@ int main() {
     }
 
     test_backup(wdir);
+    test_files(wdir);
+    {   // the size of a chat with the Uncertainty view on: more than the 200,000 values of the other routes
+        std::string v = "{\"title\":\"many\",\"messages\":[],\"settings\":{\"x\":[0";
+        for (int k = 0; k < 600000; k++) v += ",1";
+        r = http_call(P, "POST", "/api/conversations", v + "]}}", auth);
+        CHECK(r.status == 201, "600,000 values: %d %s", r.status, r.body.substr(0, 200).c_str());
+        const std::string id = J(r.body).string_or("id", "");
+        r = http_call(P, "PUT", "/api/conversations/" + id, v + ",2]}}", auth);
+        CHECK(r.status == 200 && http_call(P, "DELETE", "/api/conversations/" + id, "", auth).status == 200, "saved again: %d %s", r.status, r.body.substr(0, 200).c_str());
+        for (int k = 0; k < 3500000; k++) v += ",1";
+        r = http_call(P, "POST", "/api/conversations", v + "]}}", auth);
+        CHECK(r.status == 413 && r.body.find("too_large") != std::string::npos && r.body.find("malformed") == std::string::npos, "too many: %d %s", r.status, r.body.substr(0, 200).c_str());
+    }
     // the same through the routes
     {
         r = http_call(P, "POST", "/api/files", "{\"name\":\"big.txt\",\"text\":\"" + std::string(3000000, 'q') + "\"}", auth);

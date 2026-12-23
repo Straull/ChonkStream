@@ -180,12 +180,18 @@ struct Prefill::Impl {
         if (st->vram_min_free == 0 || fr < st->vram_min_free) st->vram_min_free = fr;
         st->vram_peak = std::max(st->vram_peak, tot - fr);
     }
+    size_t free_now() const { const size_t f = gpu::mem_free(); return f > o.debug_vram_taken ? f - o.debug_vram_taken : 0; }
+    // 0 when it does not fit any more (another program took memory after the plan): Stats::no_room, and the pass stops before it
+    // has queued anything
     dptr alloc(size_t bytes, const char* what) {
         bytes = al256(std::max<size_t>(bytes, 256));
-        const size_t fr = gpu::mem_free();
-        if (fr < bytes + o.vram_reserve)
-            die("prefill: allocating %s (%.1f MB) would leave %.1f MB of free VRAM, less than the reserve of %.0f MB (free now %.1f MB)", what,
-                bytes / 1048576.0, (double)(fr > bytes ? fr - bytes : 0) / 1048576.0, o.vram_reserve / 1048576.0, fr / 1048576.0);
+        if (!st->no_room.empty()) return 0;
+        const size_t fr = free_now();
+        if (fr < bytes + o.vram_reserve) {
+            st->no_room = strf("free VRAM: allocating %s (%.1f MB) would leave %.1f MB, less than the reserve of %.0f MB (free now %.1f MB)", what,
+                               bytes / 1048576.0, (double)(fr > bytes ? fr - bytes : 0) / 1048576.0, o.vram_reserve / 1048576.0, fr / 1048576.0);
+            return 0;
+        }
         dptr p = gpu::alloc(bytes);
         owned.push_back({p, bytes});
         owned_bytes += bytes;
@@ -740,9 +746,9 @@ void Prefill::Impl::run(const Request& rq) {
     }
     sets = pl.bank_sets;
     st->bank_sets = sets;
-    if (has_moe) {
-        const size_t need = gpu::pexp_device_bytes_for(L, F, sets * E, K * C);
-        if (gpu::mem_free() < need + o.vram_reserve) die("prefill: the expert bank needs %.1f MB, %.1f MB free, reserve %.0f MB", need / 1048576.0, gpu::mem_free() / 1048576.0, o.vram_reserve / 1048576.0);
+    if (const size_t need = has_moe ? gpu::pexp_device_bytes_for(L, F, sets * E, K * C) : 0; st->no_room.empty() && need && free_now() < need + o.vram_reserve)
+        st->no_room = strf("free VRAM: the expert bank needs %.1f MB, %.1f MB free, reserve %.0f MB", need / 1048576.0, free_now() / 1048576.0, o.vram_reserve / 1048576.0);
+    if (has_moe && st->no_room.empty()) {
         gpu::PexpTune tune;
         // an expert keeps its slot for the T / C chunks of the segment: from three on, turning its W2 always pays
         tune.flip_rows = T > 2 * C ? 1 : std::max(8, (int)(128LL * C / T));
@@ -798,7 +804,7 @@ void Prefill::Impl::run(const Request& rq) {
                     if (rb && !rb->empty()) memcpy(bias.data() + (size_t)i * E, rb->data(), (size_t)E * 4);
                 }
                 rank_bias = alloc(bias.size() * 4, "router biases");
-                gpu::upload(rank_bias, bias.data(), bias.size() * 4);
+                if (rank_bias) gpu::upload(rank_bias, bias.data(), bias.size() * 4);
                 rank_d = alloc((size_t)E * 4, "margins of the early router");
                 rank_h = (int*)gpu::alloc_pinned((size_t)E * 4);
                 rank_ev = gpu::event_create();
@@ -811,9 +817,9 @@ void Prefill::Impl::run(const Request& rq) {
         size_t brick = 0;
         for (const BlockRef& k : M.blk) if (k.gdp) { brick += std::min<size_t>((size_t)1024 * gpu::gdp_prefill_bytes_per_token(k.gdp), (size_t)256 << 20); break; }
         for (const BlockRef& k : M.blk) if (k.att) { brick += gpu::attnb_scratch_bytes(k.att); break; }
-        if (gpu::mem_free() < brick + o.vram_reserve)
-            die("prefill: the scratch of gdp_prefill / attn_prefill (%.1f MB) would leave less than the reserve of %.0f MB of free VRAM (free now %.1f MB)", brick / 1048576.0,
-                o.vram_reserve / 1048576.0, gpu::mem_free() / 1048576.0);
+        if (st->no_room.empty() && free_now() < brick + o.vram_reserve)
+            st->no_room = strf("free VRAM: the scratch of gdp_prefill / attn_prefill (%.1f MB) would leave less than the reserve of %.0f MB (free now %.1f MB)", brick / 1048576.0,
+                               o.vram_reserve / 1048576.0, free_now() / 1048576.0);
     }
     emb_pin = (f32*)gpu::alloc_pinned((size_t)m * H * 4);
     ev.resize((size_t)o.inflight_mb);
@@ -829,7 +835,7 @@ void Prefill::Impl::run(const Request& rq) {
     const int n_seg = (rq.n + T - 1) / T;
     st->segments = n_seg;
     // cancellation: polled before every block; once seen, nothing more is queued or read
-    bool stop = false;
+    bool stop = !st->no_room.empty();
     Timer t_cancel;
     auto cancelled = [&]() {
         if (!stop && rq.cancel && rq.cancel()) {
