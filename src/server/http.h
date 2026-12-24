@@ -45,7 +45,7 @@
 //     failed send reveals the disconnect). A client that half-closes (FIN) after its request counts as gone, as in
 //     most servers: with no response bytes flowing, a FIN is the only sign a non-streaming client gives.
 //   * a connection closed after an error response is shut down gracefully (send side first, then the remaining input
-//     is drained for up to one second) so that the client can read the response.
+//     is read and dropped while it goes on arriving, at most 10 s and 256 MB) so that the client can read the response.
 #pragma once
 #include <atomic>
 #include <cstddef>

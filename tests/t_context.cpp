@@ -60,6 +60,8 @@ static std::string field(const std::string& json, const char* k) {
 static void put_file(const std::string& path, const std::string& text) { tools::atomic_write_file(path, text); }
 static std::string sha(const std::string& s) { return mcp::sha256_hex(s.data(), s.size()); }
 
+static HANDLE hold(const std::string& path) { return CreateFileW(tools::widen(path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); }
+
 static void test_reading() {
     printf("[reading] chapters, position, the text after it\n");
     std::string body;
@@ -93,6 +95,13 @@ static void test_reading() {
     CHECK(call("PUT", b, "{\"finished\":1}").status == 409 && call("PUT", b, "{\"finished\":1,\"restart\":true}").status == 200, "going back is asked");
     CHECK(call("PUT", b, "{\"after_text\":\"a place 3\"}").status == 200 && has(call("GET", b).body, "\"in_chapter\":3"), "the last words read");
     CHECK(call("PUT", b, "{\"after_text\":\"not in this book\"}").status == 404, "words that are not there");
+    {   // another program holds the file: "later", not "there is no such book"
+        const HANDLE h = hold(tools::data_dir() + "\\workspace\\books\\" + id + ".json");
+        r = call("GET", b);
+        CHECK(h != INVALID_HANDLE_VALUE && r.status == 503 && has(r.body, "file_busy") && call("PUT", b, "{\"finished\":3}").status == 503, "a held book: %d %s", r.status, r.body.c_str());
+        CHECK(has(call("GET", "/api/books").body, "\"unreadable\":1"), "the list says that one is missing");
+        CloseHandle(h);
+    }
     CHECK(has(call("GET", "/api/books").body, "\"title\":\"Road\"") && call("DELETE", b).status == 200 && call("GET", b).status == 404, "list, delete");
 }
 
@@ -200,6 +209,17 @@ static void test_forget(const std::string& data) {
     }
     Sleep(200);                              // the log has a writer thread
     privacy::start(&snaps, &cache, &log);
+
+    {   // the rules of the person are held at the first read: unknown is not "none", and nothing is written over them
+        const std::string p = data + "\\retention.json", rules = "\xEF\xBB\xBF{\"days\":{\"snapshot\":3000},\"keep_pinned\":true}";
+        put_file(p, rules);
+        const HANDLE h = hold(p);
+        CHECK(h != INVALID_HANDLE_VALUE && call("GET", "/api/privacy/retention").status == 503 && call("POST", "/api/privacy/retention/run").status == 503 &&
+              call("PUT", "/api/privacy/retention", "{\"days\":{\"snapshot\":1}}").status == 503, "held rules");
+        CloseHandle(h);
+        CHECK(has(call("GET", "/api/privacy/retention").body, "\"snapshot\":3000"), "read when it is free again, with its byte order mark");
+        CHECK(call("PUT", "/api/privacy/retention", "{\"days\":{}}").status == 200, "no rules");
+    }
 
     // ---- retention: nothing without rules; a dry run touches nothing
     CHECK(has(call("POST", "/api/privacy/retention/run").body, "\"kinds\":[]"), "no rule, nothing to do");

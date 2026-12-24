@@ -99,7 +99,7 @@ Invoke-RestMethod "$($s.url)/api/tools" -Headers @{ $s.header = $s.token }
 | `GET /api/internals`, `GET`, `DELETE /api/internals/<id>` | [recordings](#internals) |
 | `POST /api/pdf/render` | 501 `not_implemented`: this build cannot render PDF pages |
 
-Errors are `{"error":{"message","type","param","code"}}`. A prompt longer than the context gives 400
+Errors are `{"error":{"message","type","param","code"}}`, `code` a word or null. A prompt longer than the context gives 400
 `context_length_exceeded`.
 
 **While the model loads** the port is already open. `/health`, the page and the workspace routes answer; `/v1/` routes
@@ -112,8 +112,8 @@ model is ready.
 
 | Field | Accepted |
 |---|---|
-| `messages` | required; roles `system` (or `developer`), `user`, `assistant`, `tool`. `content` is a string, null, or an array of text and [image](#images) parts. An assistant message may carry `reasoning_content` and `tool_calls`. An empty one is accepted, except as the last message: an answer that reached `max_tokens` while thinking has no text |
-| `max_tokens`, `max_completion_tokens` | integer >= 1; capped by the context |
+| `messages` | required; roles `system` (or `developer`), `user`, `assistant`, `tool`. `content` is a string, null, or an array of text and [image](#images) parts. An assistant message may carry `reasoning_content` and `tool_calls`. An empty one is accepted, except as the last message: an answer that reached `max_tokens` while thinking has no text. The order is fixed, see below |
+| `max_tokens`, `max_completion_tokens` | integer >= 1; capped by the context. **Default 2,048** (`--max-tokens`), reasoning included: an answer cut while the model still thinks has an empty `content` and `finish_reason` `length` |
 | `temperature`, `top_p`, `min_p`, `top_k` | 0 to 2 (default 1.0); above 0 up to 1 (1.0); `min_p` (0.005) and `top_k` (0 = off) are extensions |
 | `seed` | integer (64 bits). Without it the server draws one and reports it in the [recipe](#the-recipe) |
 | `stream`, `stream_options.include_usage` | booleans |
@@ -135,6 +135,14 @@ model is ready.
 | `internals` | [records what the engine chose](#internals) | no |
 | `incognito` | `true`: nothing about the request is written to the disk | no |
 | `conversation` | names the conversation in what is saved from it, so that "forget this" finds it | no |
+
+**The order of the messages** is that of the model's chat template; anything else gives 400, most often `invalid_conversation`:
+
+- at most one `system` (or `developer`) message, the first one;
+- then `user` and `assistant` in turn. Two user messages in a row are refused: put the texts into one message;
+- `assistant` messages with `tool_calls` and the `tool` messages after them do not count for the turn. A user message may follow tool
+  results, or calls without results, directly: the server then writes an empty answer in between, as the template needs it;
+- the last message is from `user` or `tool`. A conversation that ends with an answer needs [`"continue": true`](#continue-a-cut-answer).
 
 ## The answer
 
@@ -159,11 +167,15 @@ Windows PowerShell 5.1 misreads accents with `Invoke-RestMethod`; decode the byt
 ## Reuse of a conversation
 
 The server keeps the state of the last conversation. A request that extends it pays only for the new tokens. The state
-of the recurrent layers cannot be rolled back, so there are exactly two cases:
+of the recurrent layers cannot be rolled back step by step, so there are two cases:
 
 - the token ids that the engine holds are a prefix of the new prompt, or
 - the request is the previous conversation, then the answer the server gave, then one user message or one or more tool
   messages.
+
+The server also keeps the state from before the last answer (about 32 MB of RAM, for prompts of 256 tokens or more). When an answer was
+stopped, or ended at a stop string, the next request goes back to that state and reads only what comes after the question. Another try of
+the same question reads one token.
 
 For the second case the client must send back `reasoning_content` and `tool_calls` unchanged, with the same `tools` and
 `reasoning_effort`. Call ids are not compared. A client that drops the reasoning, or edits an earlier message, gets a
@@ -197,7 +209,7 @@ A user message may hold parts `{"type":"image_url","image_url":{"url":"data:imag
 are accepted: nothing is fetched from the network.
 
 - PNG, JPEG, GIF, BMP and WebP, recognised by their first bytes and decoded by Windows. At most 24 MB per image and 16
-  images per request.
+  images per request. The whole request is limited to 64 MB, and base64 adds a third: about 48 MB of pictures together.
 - A JPEG or WebP that says how the camera was held (EXIF orientation) is turned upright first, as a browser shows it.
 - An image is resized to at most 1540 pixels a side. It costs 272 tokens at 448 pixels and 3,080 at 1540 pixels.
 - Encoding takes about 1 to 2 s at 448 pixels and about 45 s at 1540 pixels on the test machine, plus the reading of the
@@ -214,8 +226,9 @@ A request without an image does not use any of this.
 - The answer ends just before the earliest match. `finish_reason` is `stop` and the choice has
   `"stop_reason":"<matched string>"` (null when the answer ended another way; absent when the request had no `stop`).
 - Text that could be the start of a stop string is held back until this is clear, so a stop string is never streamed.
-- After a match the engine holds text that the client never saw. The next request reads the conversation again unless
-  the prompt cache holds the state after the prompt, which such a request saves by itself.
+- After a match the engine holds text that the client never saw. The next request goes back to the state before the answer
+  ([reuse](#reuse-of-a-conversation)); with the prompt cache on, such a request also saves that state to the disk.
+- With `continue`, a stop string that began before the cut is recognised too; the part of it that was sent stays sent.
 
 ## Log probabilities
 
@@ -259,7 +272,8 @@ An answer that stopped at a stop string or inside a tool call cannot use the sta
 gives 400 `not_supported`.
 
 An answer also ends with `length` when the context has to grow and other programs hold the VRAM; `usage.engine.stopped_by`
-is then `vram`. A prompt that finds no room gets 503 `context_vram_unavailable`. The server goes on in both cases.
+is then `vram`. A prompt that finds no room gets 503 `context_vram_unavailable`. The server goes on in both cases. It is `context` when
+the conversation fills the context: a continue would be refused, only a shorter conversation goes on.
 
 ## The recipe
 
@@ -353,8 +367,9 @@ The engine works on one request at a time; `--queue` limits how many may wait. `
 `session_load`, `vram`, `replay` or `job`.
 
 `POST /v1/requests/<id>/cancel` removes a waiting request or stops the running one before its next token. Its client
-gets 409 `cancelled`, or an error event on a stream that has begun. Closing the connection cancels too, before the
-next token or the next block of an ingestion. A cancelled ingestion resets the conversation state.
+gets 409 `cancelled` (with `x-should-retry: false`, so that the OpenAI libraries do not send it again), or an error event on a stream that has begun. Closing the connection cancels too, before the
+next token or the next block of an ingestion. A cancelled ingestion resets the conversation state; an answer that is stopped does not
+([reuse](#reuse-of-a-conversation)).
 
 ## Health and live statistics
 
@@ -379,7 +394,8 @@ next token or the next block of an ingestion. A cancelled ingestion resets the c
 
 `usage.engine` of an answer has `prompt_ms`, `generation_ms`, `tokens_per_second` (completion tokens minus one,
 divided by the generation time), `ingest` (`pass`, `token_steps` or `not_run`, the last with `ingest_note`),
-`stopped_by` `vram` when other programs left no VRAM for a longer context (`finish_reason` is then `length`), the
+`stopped_by` when an answer with `finish_reason` `length` was not ended by `max_tokens`: `vram` (other programs left no VRAM for a
+longer context) or `context` (the context is full), the
 expert counters of this generation and the sizes of the tiers. Depending on the request it also has `session`,
 `prompt_cache`, `prompt_state`, `continue`, `vision_ms` and `vision_images`. With
 [`--mtp-spec on`](USAGE.md#the-speculative-head) it has `mtp`: `guesses`, `right`, `steps_two` (steps of two tokens), `kept`
@@ -461,7 +477,7 @@ changed since the build are left out and counted in `stale`.
 |---|---|
 | `GET`, `DELETE /api/runs` | the recorded runs, newest first; deletes all |
 | `GET`, `DELETE /api/runs/<id>`; `GET /api/runs/<id>/steps/<n>` | the steps; one step with all its messages |
-| `POST /api/runs/<id>/fork` | `{"step":2,"edits":[{"index":2,"content":"..."}],"seed"?,"title"?,"allow"?,"window"?,"limits"?}`: a job that goes on from there |
+| `POST /api/runs/<id>/fork` | `{"step":2,"edits":[{"index":2,"content":"..."}],"seed"?,"title"?,"allow"?,"window"?,"limits"?}`: a job that goes on from there; 409 for a run of the agent mode |
 | `POST /api/replay` `{"run","from"?,"to"?}` | generates the steps again and compares; `GET` shows the progress and the result, `DELETE` stops it |
 | `GET`, `POST /api/jobs`; `GET`, `DELETE /api/jobs/<id>` | the jobs; a new job or a batch; one job with its open question |
 | `POST /api/jobs/<id>/pause`, `/cancel`, `/resume` | `resume` takes new limits `{"steps"?,"minutes"?}` |
@@ -476,7 +492,8 @@ changed since the build are left out and counted in `stale`.
 
 `"prompts":["..",".."]` makes one job for each; `messages` starts from a conversation of texts. The states are
 `queued`, `running`, `waiting`, `paused`, `stopped` (a limit), `done`, `failed` and `cancelled`; `reason` and
-`blocked` say why.
+`blocked` say why. When other programs hold the VRAM, a job or a task waits and makes the step again, after one minute at first and at
+most 15.
 
 ## Agent mode
 
@@ -514,12 +531,12 @@ Only `goal` and `folder` are needed; the sampling fields and `window` of a job a
 | `POST /api/privacy/forget` `{"conversation":ID}` | lists everything made from the conversation; with `"delete":true` deletes it. `skip` and `also` are lists of item keys. A `delete`, `skip`, `also` or `dry_run` of another type is refused with 400 |
 | `POST /api/privacy/release` `{}` | the engine drops an incognito conversation now |
 | `GET`, `PUT /api/privacy/retention`, `POST /api/privacy/retention/run` | the retention rules; `{"dry_run":true}` deletes nothing. `job` leaves tasks of the agent mode alone until their review has ended, and 30 days longer while an accepted change can be undone |
-| `/api/books`, `/api/books/<id>`, `/api/books/<id>/text?from=&to=` | books, the reader's position, the text up to it (403 `after_position` beyond) |
+| `/api/books`, `/api/books/<id>`, `/api/books/<id>/text?from=&to=` | books, the reader's position, the text up to it (403 `after_position` beyond). `unreadable` in the list counts the books whose file is damaged or held by another program |
 | `POST /api/context/locate`, `check`, `read` | loaded files compared with the folders of the tool settings |
 
 `DELETE /api/conversations/<id>` deletes only the conversation and those of its attachments that no other conversation or project
 uses. While the file of a conversation or project cannot be read (damaged, or held by another program) nobody knows what it uses:
-no attachment is deleted then. A file that another program holds gives 503 `file_busy`; 404 means that it is not there. A `POST` or `PUT` to `/api/projects`,
+no attachment is deleted then. A file that another program holds (also of a book, or `retention.json`) gives 503 `file_busy`; 404 means that it is not there. A `POST` or `PUT` to `/api/projects`,
 `/api/conversations` or `/api/files` with a known field of the wrong type is refused with 400, and nothing is written (new in
 1.3.0; before, it could end the server).
 
@@ -529,7 +546,8 @@ no attachment is deleted then. A file that another program holds gives 503 `file
 version 1.2 or before has none, which counts as 0. A `PUT` that sends the `rev` it was made from is refused with 409
 (`revision_conflict`) when the conversation has changed since; the file stays as it was. A `PUT` without `rev` is
 accepted, so a script that wants to be safe sends it. A request with only `title`, `pinned` or `project_id` needs no number
-and does not change it.
+and does not change it. Projects, prompts and presets have the same number and the same rule (new in 1.4.0; what
+was written before counts as 0).
 
 ### Backup
 

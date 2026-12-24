@@ -12,6 +12,7 @@ and how to measure your own machine. Why a miss costs what it costs is explained
 - [RAM given to the experts](#ram-given-to-the-experts)
 - [How often the SSD is needed](#how-often-the-ssd-is-needed)
 - [Fresh installation, learnt statistics and new topics](#fresh-installation-learnt-statistics-and-new-topics)
+- [The library of routings](#the-library-of-routings)
 - [Prompt ingestion](#prompt-ingestion)
 - [Context length](#context-length)
 - [Contexts beyond 262,144 tokens](#contexts-beyond-262144-tokens)
@@ -20,6 +21,7 @@ and how to measure your own machine. Why a miss costs what it costs is explained
 - [Thread placement and live statistics](#thread-placement-and-live-statistics)
 - [Development measurements](#development-measurements)
 - [The speculative head](#the-speculative-head)
+- [What the changes of 1.4.0 were worth](#what-the-changes-of-140-were-worth)
 - [What the changes of 1.3.0 were worth](#what-the-changes-of-130-were-worth)
 - [What the changes of 1.2.0 were worth](#what-the-changes-of-120-were-worth)
 - [What makes the numbers vary](#what-makes-the-numbers-vary)
@@ -31,13 +33,23 @@ and how to measure your own machine. Why a miss costs what it costs is explained
 
 The results table of the [README](../README.md#benchmarks) is the reference. The tables below are the full results of
 the same benchmark runs, plus a few measurements made beside them on the same binary. Each table says which version it
-measured: **1.3.0** rows come from the 1.3.0 benchmark runs, unless they name an earlier build; **1.2.0** rows come from the 1.2.0 benchmark runs; **1.1.0** rows come from the 1.1.0 benchmark runs;
+measured: **1.4.0** rows come from the 1.4.0 benchmark runs and include the [library of routings](#the-library-of-routings) unless
+they say otherwise; **1.3.0** rows come from the 1.3.0 benchmark runs, unless they name an earlier build; **1.2.0** rows come from the 1.2.0 benchmark runs; **1.1.0** rows come from the 1.1.0 benchmark runs;
 **1.0.1** rows and sections were not measured again and are kept for comparison or because nothing replaced them.
 Unless a section says otherwise:
 
 - **Machine:** NVIDIA GeForce RTX 5070 Ti 16 GB (15.9 GiB reported, PCIe gen 5 x16; it also drives
   the display), AMD Ryzen 7 9800X3D (8 cores / 16 threads, Zen 5, AVX-512), 32 GB DDR5-6000 (31.1 GiB usable),
   Sandisk PC SN5100S 1 TB NVMe SSD holding the model and the expert files, Windows 11, default power plan.
+- **Binary, 1.4.0:** `nc.exe` 1.4.0, the default build, both expert files, the library of routings and the guess map in use, every
+  option at its default except `--ram-gb`, `--vram-reserve-mb` and, where a table says so, `--mtp-spec on` or `--topics off`; the
+  same learnt statistics file as before (SHA-256 of the measured binary `1801b38b8bb7c04f...`, driver 621.47). The published program
+  is built again from the same engine sources after the documents were completed, so its SHA-256 is another one. 24 December 2026; RAM available at
+  the start of a run: 23.7 to 24.1 GiB at 20 GiB, 23.6 to 24.4 at default settings, 23.0 to 23.5 at 17 GiB. 14 runs were left out
+  because other programs used more than one core, all of them at 17 GiB. The rows of 8 runs have 2 per prompt, those of 12 have 3.
+- **Not measured with 1.4.0:** 21.5, 12 and 6 GiB, `code` with the default VRAM reserve (the memory chart), the
+  503-token, 128K and 256K prompts, a fresh installation, the domains, the held-out prompts, the cold and warm starts. Their
+  earlier figures are kept, labelled with their version. None of them includes the library of routings.
 - **Binary, 1.3.0:** `nc.exe` 1.3.0, the default build, both expert files in use, every option at its default except
   `--ram-gb`, `--vram-reserve-mb` and, where a table says so, `--mtp-spec on`; the same learnt statistics file as before
   (SHA-256 of the measured binary `9ad503a862461ee4...`, driver 621.47). The published program is built again from the same
@@ -79,10 +91,10 @@ Unless a section says otherwise:
 - **Binary, 1.0.1:** `nc.exe` 1.0.1, release build (SHA-256 `b4f13c3a15b0a3b0...`), driver 621.47, with the expert
   file `data\experts.ncx` in use in every run.
 - **Two configurations.** **Maximum**: `--ram-gb 21 --vram-reserve-mb 256` for 1.0.1 and 1.1.0, `--ram-gb 20
-  --vram-reserve-mb 256` for 1.2.0 and 1.3.0: a fixed arena and 256 MB of VRAM left to the desktop (with 1.3.0 the experts
+  --vram-reserve-mb 256` for 1.2.0 to 1.4.0: a fixed arena and 256 MB of VRAM left to the desktop (since 1.3.0 the experts
   also fill the card up to 512 MB of physically free memory). To compare the versions, use
   the 1.1.0 rows at 20 GiB. **Default settings**: no option; the engine sizes the arena itself (about the available
-  RAM minus 3 GiB: 21.2 to 21.3 GiB in the 1.3.0 runs, 20.1 to 20.8 GiB in the 1.2.0 runs, 20.5 to 21.1 GiB in the
+  RAM minus 3 GiB: 20.3 to 21.0 GiB in the 1.4.0 runs, 21.2 to 21.3 GiB in the 1.3.0 runs, 20.1 to 20.8 GiB in the 1.2.0 runs, 20.5 to 21.1 GiB in the
   1.1.0 runs, 21.1 to 21.5 GiB in the 1.0.1 runs) and leaves 1024 MB of VRAM.
 - **1.0.1 suite runs, 20 and 21 December 2026** (`bench\run_bench.ps1 -Profile standard`): at the maximum configuration,
   scenarios generation, request shapes, held-out prompts, domains, cold / warm and determinism, 55 runs, 1 flagged
@@ -130,8 +142,35 @@ mixed.
 
 ## Generation
 
-256 generated tokens, 3 runs per prompt (1.2.0 and 1.3.0 at default settings, 1.3.0 at 12, 17 and 21.5 GiB: 2), each prompt
+256 generated tokens, 3 runs per prompt unless a row says otherwise (1.2.0 and 1.3.0 at default settings, 1.3.0 at 12, 17 and 21.5 GiB: 2), each prompt
 with its fixed seed, learnt statistics.
+
+**Version 1.4.0**, VRAM reserve 256 MB except at default settings (1024 MB). "Speculative head" = `--mtp-spec on`, which is off by default:
+
+| Setting | Tokens/s, all prompts | By prompt | 99th percentile of the time between two tokens, ms |
+|---|---|---|---|
+| 20 GiB, the maximum (8 runs) | **118.24** | code 112.53 / French 117.54 / story 128.84 / mathematics 118.99; all runs 112.22 to 128.91 | 44 |
+| 20 GiB, **without the library of routings** (12 runs) | 117.55 | code 107.82 / French 117.59 / story 127.92 / mathematics 117.45; all runs 107.64 to 127.96 | 44 |
+| 20 GiB, speculative head (8 runs) | 127.40 | code 123.11 / French 122.15 / story 138.45 / mathematics 131.34; all runs 121.78 to 138.60 | 48 |
+| 17 GiB (12 runs) | 108.16 | code 99.23 / French 106.10 / story 122.84 / mathematics 111.29; all runs 99.09 to 123.03 | 58 |
+| 17 GiB, speculative head (8 runs) | 108.46 | code 101.24 / French 104.22 / story 127.19 / mathematics 113.60; all runs 101.18 to 127.79 | 62 |
+| default settings (8 runs) | 117.41 | code 111.36 / French 117.01 / story 127.24 / mathematics 118.08; all runs 110.64 to 127.44 | 45 |
+| default settings, speculative head (8 runs) | 124.38 | code 118.93 / French 119.19 / story 136.04 / mathematics 128.50; all runs 117.34 to 136.09 | 50 |
+
+- **The published speeds of 1.4.0 include the statistics that come with the engine**, the
+  [library of routings](#the-library-of-routings). The second row is the same series without them.
+- **Against 1.3.0** at the same setting: +12 % with 20 GiB (105.36), +15 % with the speculative head
+  (110.50), +12 % with 17 GiB (96.38), +12 % at default settings (105.11). Without the library at 20 GiB: +12 %.
+- **At default settings** the engine took 20.3 to 21.0 GiB for the experts, a little less than in the runs of 1.3.0 (21.2 to 21.3).
+- **21.5 and 12 GiB were not measured again.** The rows of 1.3.0 below are the latest figures for them.
+
+**Longer answers.** The four 500-token reference conversations, which are the texts that the development used, at 20 GiB with a
+256 MB reserve, tokens/s (2 runs per text):
+
+| Speculative head | code / French / story / mathematics | Mean |
+|---|---|---|
+| off | 111.6 / 117.7 / 131.5 / 119.5 | 120.1 |
+| on | 118.2 / 125.7 / 145.1 / 132.3 | 130.3 |
 
 **Version 1.3.0**, maximum = 20 GiB arena and 256 MB VRAM reserve. "Speculative head" = `--mtp-spec on`, which is off by
 default:
@@ -225,19 +264,23 @@ The four prompts at every measured setting (all prompts, 12 runs each unless sta
 | 17 GiB, VRAM reserve 256 MB (8 runs) | 1.3.0 | 96.38 [87.22-108.53] | 87.59 / 95.03 / 108.48 / 97.64 | not comparable |
 | 20 GiB, VRAM reserve 256 MB | 1.3.0 | **105.36** [96.79-114.89] | 97.16 / 104.97 / 114.78 / 105.73 | not comparable |
 | 21.5 GiB, VRAM reserve 256 MB (8 runs; tight) | 1.3.0 | 108.19 [98.30-115.62] | 99.24 / 107.96 / 115.62 / 108.40 | not comparable |
+| 17 GiB, VRAM reserve 256 MB (12 runs) | 1.4.0 | 108.16 | 99.23 / 106.10 / 122.84 / 111.29 | not comparable |
+| default settings (8 runs) | 1.4.0 | 117.41 | 111.36 / 117.01 / 127.24 / 118.08 | not comparable |
+| 20 GiB, VRAM reserve 256 MB, without the library | 1.4.0 | 117.55 | 107.82 / 117.59 / 127.92 / 117.45 | not comparable |
+| 20 GiB, VRAM reserve 256 MB (8 runs) | 1.4.0 | **118.24** | 112.53 / 117.54 / 128.84 / 118.99 | not comparable |
 
 With 1.0.1, 22 GiB was faster still but is not a recommended setting: see [the trade-off](#ram-given-to-the-experts).
-22 GiB was not measured for 1.1.0, 21 and 22 GiB not for 1.2.0 and 1.3.0. The 17 GiB row of 1.0 and the 21 GiB rows differ
+22 GiB was not measured for 1.1.0, 21 and 22 GiB not for 1.2.0 to 1.4.0. The 17 GiB row of 1.0 and the 21 GiB rows differ
 by two settings at once (4 GiB more arena, 768 MB less VRAM reserve) and by the binary.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/chart-domain-dark.svg"> <img alt="Generation speed by kind
-  of prompt, version 1.3.0, at 20 GiB with a 256 MB VRAM reserve and learnt statistics, speculative head off, median of 3
-  runs: code 97.16, French 104.97, story 114.78, mathematics 105.73 tokens/s; all prompts 105.36" src="img/chart-domain-light.svg"
+  of prompt, version 1.4.0, at 20 GiB with a 256 MB VRAM reserve, learnt statistics and the library of routings, speculative head
+  off, median of the runs of each prompt, tokens/s: code 112.53, French 117.54, story 128.84, mathematics 118.99; all prompts 118.24" src="img/chart-domain-light.svg"
   width="100%">
 </picture>
 
-The chart shows the 1.3.0 runs at the maximum configuration. **Domains** (1.0.1, not measured again: every prompt of the 21 GiB run grouped by
+The chart shows the 1.4.0 runs at the maximum configuration. **Domains** (1.0.1, not measured again: every prompt of the 21 GiB run grouped by
 kind; learnt statistics / fresh installation, tokens/s):
 code 67.42 / 61.64, mathematics 72.22 / 63.49, conversation 75.22 / 64.22, French 72.50 / 60.96, creative writing
 78.13 / 63.90, science explanation 72.03 / 62.00, summarisation 66.79 / 53.69, structured output (JSON) 64.93 /
@@ -260,6 +303,8 @@ same arena holds more experts.
 | 12 | 256 MB | 1.3.0 | 12.9 GB | 4,022 / 2,907 | 67.35 [67.27-67.43] (2 runs) | 9.5 |
 | 17 | 256 MB | 1.3.0 | 18.3 GB | 5,698 / 2,907 | 87.59 [87.22-87.96] (2 runs) | 5.1 |
 | 20 | 256 MB | 1.3.0 | 21.5 GB | 6,704 / 2,907 | 97.16 [96.79-97.22] | 3.7 |
+| 17 | 256 MB | 1.4.0 | 18.3 GB | 5,829 / 2,895 | 99.23 | not kept |
+| 20 | 256 MB | 1.4.0 | 21.5 GB | 6,843 / 2,900 | 112.53 | not kept |
 | 21.5 (tight) | 256 MB | 1.3.0 | 23.1 GB | 7,207 / 2,907 | 99.24 [98.30-100.17] (2 runs) | 3.1 |
 | 12 | 1024 MB | 1.2.0 | 12.9 GB | 4,022 / 2,496 | 54.97 (1 run) | 11.4 |
 | 17 | 1024 MB | 1.2.0 | 18.3 GB | 5,698 / 2,496 | 73.62 (1 run) | 5.4 |
@@ -286,7 +331,7 @@ smaller. On this 32 GB machine a 6 GiB arena makes generation about 47 % slower 
 against 65.44 tokens/s, about 48 %); between 17 GiB and the
 default arena of version 1.0, each GiB was worth about 0.4 ms per token. The 1.1.0 engine-default row rests on 2
 runs (the third was flagged by the suite and left out: 71.80 tokens/s, 20.34 GiB arena). 22 GiB was not measured for
-1.1.0. The chart below shows only the points with the default 1024 MB reserve, the last of each line at default settings, so
+1.1.0. The chart below shows only the points with the default 1024 MB reserve (not measured with 1.4.0), the last of each line at default settings, so
 that the lines can be compared; the points with a 256 MB reserve are in the table. 1.2.0
 gained less with a small arena (5 % at 12 GiB, one run) than with a large one (12 to 13 % at 17 and 20 GiB). 1.3.0 gains 13 %
 over 1.2.0 at 12 GiB, 14 % at 17 GiB (1024 MB reserve) and 17 % at 20 GiB (256 MB).
@@ -309,7 +354,7 @@ and 1.94 GB at the lowest (1.0.1). With a little less free RAM, or a longer prom
 pass and fed the prompt token by token, about ten times slower; 1.1.0 first tries smaller readers ([graded ingestion
 reader](HOW-IT-WORKS.md#the-graded-ingestion-reader)), which need less RAM, and feeds the prompt token by token only
 when even the smallest does not fit. Longer prompts at 22 GiB were not tried. 21 GiB is the largest setting measured
-with every feature working (1.1.0); with 1.2.0 and 1.3.0 it is 20 GiB. With 1.2.0 a 66,066-token prompt had 3.74 GB
+with every feature working (1.1.0); with 1.2.0 to 1.4.0 it is 20 GiB. With 1.2.0 a 66,066-token prompt had 3.74 GB
 available before the pass and at least 2.94 GB during it; with 1.3.0, which started with more free RAM, 4.05 and 3.15 GB.
 21.5 GiB was used with 1.3.0 for short prompts only.
 
@@ -335,11 +380,13 @@ the display: when and when not to lower the reserve is in [USAGE.md](USAGE.md#us
 
 A token routes 280 experts (28 layers x 10). The engine counts, for every routed expert lookup of the generation,
 where it was found. Pooled over the 12 runs of each generation set (856,800 lookups per set, learnt statistics; 1.1.0
-at default settings: the 10 runs kept, 714,000 lookups; 1.2.0 at default settings and 1.3.0 except at 20 GiB: 8 runs, 571,200
-lookups; speculative head off):
+at default settings: the 10 runs kept, 714,000 lookups; 1.2.0 at default settings, 1.3.0 except at 20 GiB and 1.4.0: 8 runs,
+571,200 lookups; speculative head off):
 
 | Setting | Experts held in VRAM and RAM (of 14,336) | VRAM | RAM | SSD, demand read | SSD, read already in flight (lookahead) | Without a demand read | Misses per token |
 |---|---|---|---|---|---|---|---|
+| 20 GiB, reserve 256 MB (1.4.0) | 9,743 = 67.96 % | 65.5 % | 33.9 % | 0.6 % | 0.0 % | **99.38 %** | 1.73 |
+| default settings (1.4.0) | median 9,670 = 67.45 % (9,577 to 9,708) | 62.9 % | 36.4 % | 0.6 % | 0.0 % | 99.36 % | 1.80 |
 | 20 GiB, reserve 256 MB (1.3.0) | 9,611 = 67.04 % | **65.72 %** | **33.42 %** | **0.85 %** | 0.01 % | **99.15 %** | 2.38 |
 | default settings (1.3.0) | median 9,692 = 67.61 % (9,663 to 9,702) | 63.29 % | 35.88 % | 0.82 % | 0.01 % | 99.18 % | 2.31 |
 | 21.5 GiB, reserve 256 MB (1.3.0) | 10,114 = 70.55 % | 65.72 % | 33.57 % | 0.71 % | 0.00 % | 99.29 % | 1.99 |
@@ -364,6 +411,10 @@ four prompts from a fresh installation (1 run each): 52.38 / 45.46 / 1.76 / 0.40
 With 1.2.0 at 20 GiB: `code` 61.16 / 37.25 / 1.54 / 0.05 %, `fr` 62.25 / 36.61 / 1.14 / 0.00 %, `math` 63.73 / 35.13 /
 1.13 / 0.02 %, `story` 70.92 / 28.39 / 0.69 / 0.00 %. Fewer lookups find their expert in VRAM than with 1.1.0 (the
 draft head takes some of the slots and promotions are rarer), and fewer still go to the SSD.
+
+**With 1.4.0 at 20 GiB:** 99.38 % of the lookups need no on-demand read (1.73 misses per token), with 2,900 experts in VRAM and 6,843 in RAM. With the speculative head on, where the lookups of the second token are counted too:
+99.24 % of the lookups need no on-demand read (2.36 misses per token), with 2,688 experts in VRAM and 6,848 in RAM. RAM holds more experts than with 1.3.0 because the arena has [slots of several
+sizes](HOW-IT-WORKS.md#compact-expert-records).
 
 **With 1.3.0 at 20 GiB:** 99.15 % of the lookups need no on-demand read (2.38 misses per token), with 2,907 experts in VRAM and
 6,704 in RAM. With the speculative head on: 99.00 % and 3.04 misses per token, with 2,723 experts in VRAM; the lookups of the
@@ -402,6 +453,25 @@ The first 100 tokens of a new topic are the slow ones: misses concentrate there,
 the conversation (the engine promotes the hottest experts from RAM to VRAM as it runs, 2 per token, 4 when many
 experts come from the SSD).
 
+## The library of routings
+
+Since 1.4.0 the engine comes with a file of statistics, `experts-topics.bin` (2 MB), and uses it by default: how often each
+expert was used while the model read and answered 143 prompts. It helps to keep the right experts in RAM
+([how](HOW-IT-WORKS.md#what-moves-between-the-tiers)). What this means for the figures:
+
+- **The speeds published for 1.4.0 include it.** Those of 1.3.1 and earlier were measured without it.
+- **What it was worth** on the four benchmark prompts at 20 GiB, speculative head off: 118.24 tokens/s with it,
+  117.55 without it (+1 %).
+- **It is made from recordings of the model at work**, on prompts written for this purpose (`tools\topics\prompts.txt`). It holds
+  counts only: no weight and no text. It changes where an expert is held, never a token.
+- **Most of the published benchmark prompts were known when the library's prompts were written.** None of them is in the
+  library, but the choice of its subjects is not independent of them. The ten held-out prompts of `bench\prompts` were not known
+  then, and they were measured apart.
+- **A subject that no recorded text resembles** gains less, and can lose a little.
+- **After a prompt of 1,024 tokens or more it takes no part**: the prompt says more about the text than the library, which made
+  the answers after such prompts slower.
+- **To measure without it:** `--topics off`, in `bench\run_bench.ps1` as `-EngineArgs '--topics off'`.
+
 ## Prompt ingestion
 
 Prompts of 150 tokens or more go through the layer-major pass inside the engine (`--ingest auto`, the default of
@@ -417,6 +487,10 @@ first start from a new folder.
 
 | Prompt | Setting | Ingestion | Tokens/s | Time to first token | Generation right after | Runs | Source |
 |---:|---|---|---:|---:|---:|---|---|
+| 4,113 tokens | 20 GiB, 256 MB (1.4.0) | layer-major pass | 1,171 | 3.60 s | 85.10 (256 tokens) | 2 | suite, request shape |
+| 16,394 tokens | 20 GiB, 256 MB (1.4.0) | layer-major pass | 2,020 | 8.21 s | 83.16 (256 tokens) | 2 | suite, request shape |
+| 66,066 tokens | 20 GiB, 256 MB (1.4.0) | layer-major pass | 2,081 | 31.84 s | 79.51 (256 tokens) | 2 | suite, request shape |
+| 1,045,097 tokens | 17 GiB, 256 MB (1.4.0) | layer-major pass, in one process | 2,004 | 521.4 s | 28.5 (44 tokens) | 1 | `nc run`, beside the suite ([below](#contexts-beyond-262144-tokens)) |
 | 503 tokens | 20 GiB, 256 MB (1.3.0) | layer-major pass | 226.5 [222.8-230.2] | 2.29 s [2.25-2.32] | 68.38 tokens/s (128 tokens) | 2 | suite, request shape |
 | 4,113 tokens | 20 GiB, 256 MB (1.3.0) | layer-major pass | 1,163.5 | 3.60 s [3.59-3.60] | 66.50 [66.35-66.66] (128 tokens) | 2 | suite, request shape |
 | 16,394 tokens | 20 GiB, 256 MB (1.3.0) | layer-major pass | 1,927.6 | 8.57 s [8.57-8.58] | 88.94 (512 tokens) | 2 | suite, request shape |
@@ -457,19 +531,27 @@ first start from a new folder.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/chart-ingestion-dark.svg"> <img alt="Prompt ingestion speed
-  inside the engine against prompt length, logarithmic axis, three lines of the layer-major pass, all at 20 GiB with a
-  256 MB VRAM reserve: version 1.3.0, 226 tokens/s at 503 tokens, 1,164 at 4K, 1,928 at 16K, 2,006 at 64K, 1,941 at a
-  million tokens (one process); version 1.2.0, 735 at 4K, 1,572 at 16K, 1,624 at 64K, 1,602 at 256K, 1,448 at a million
-  tokens (four processes); version 1.1.0, 603 at 4K, 1,206 at 16K" src="img/chart-ingestion-light.svg"
+  inside the engine against prompt length, logarithmic axis, three lines of the layer-major pass, at 20 GiB with a
+  256 MB VRAM reserve: version 1.4.0, 1,171 tokens/s at 4K, 2,020 at 16K, 2,081 at 64K, 2,004 at
+  a million tokens (17 GiB); version 1.3.0, 226 at 503 tokens, 1,164 at 4K, 1,928 at 16K, 2,006 at 64K, 1,941 at a million tokens;
+  version 1.2.0, 735 at 4K, 1,572 at 16K, 1,624 at 64K, 1,602 at 256K, 1,448 at a million tokens (four processes)" src="img/chart-ingestion-light.svg"
   width="100%">
 </picture>
 
-The chart shows only rows at 20 GiB with a 256 MB reserve, so that the lines can be compared; the table above has the
-others. Its 1.2.0 point at 256K is the first quarter of the million-token prompt (261,272 tokens in 163.1 s, one process). The
-1.1.0 row of 4,113 tokens at 21 GiB is one run: two more runs were flagged as disturbed and left out (their ingestion rates, 633.8 and
+The chart shows only rows at 20 GiB with a 256 MB reserve, so that the lines can be compared, with one exception: 1.4.0 read the
+million tokens with 17 GiB (dashed). For 1.3.0 that made no difference (538.6 s with 20 GiB, 539.4 s with 17). The table above has
+the others. Its 1.2.0 point at 256K is the first quarter of the million-token prompt (261,272 tokens in 163.1 s, one process). The points of 1.1.0 are only in the table. Its
+row of 4,113 tokens at 21 GiB is one run: two more runs were flagged as disturbed and left out (their ingestion rates, 633.8 and
 634.3 tokens/s, agree with it).
 
-- **Where 1.3.0 is faster:** up to about 8,000 tokens the SSD decides, and the checkpoint is now read without the Windows
+- **Where 1.4.0 is faster:** on long prompts, where the graphics card decides: the first token comes 3 to 4 % earlier after 16K
+  and 64K tokens and after a million ([what each change was worth](#what-the-changes-of-140-were-worth)). A 4K prompt still waits
+  for the SSD and takes as long as with 1.3.0.
+- **Right after a long prompt, 1.4.0** (20 GiB, tokens/s): 85.10 after 4K (over 256 tokens; 1.3.0 gave 66.50 over 128 tokens, which is not the same measurement), 83.16 after 16K
+  (over 256 tokens; 1.3.0 gave 88.94 over 512 tokens, which is not the same measurement), 79.51 after 64K (1.3.0: 75.73). After a prompt of 1,024 tokens or more the library of routings takes no
+  part, so these figures do not include it.
+- **With the speculative head on:** 96.97 after 4K, 88.41 after 16K, 83.91 after 64K, over as many tokens.
+- **Where 1.3.0 is faster than 1.2.0:** up to about 8,000 tokens the SSD decides, and the checkpoint is now read without the Windows
   file cache and in a better order; above that the graphics card decides, and the dense products, the attention and the
   experts of the pass are faster ([what each change was worth](#what-the-changes-of-130-were-worth)).
 - **Right after a long prompt** the first tokens are still slower than the rest, less than with 1.2.0. At 20 GiB: 66.50 tokens/s
@@ -495,7 +577,7 @@ others. Its 1.2.0 point at 256K is the first quarter of the million-token prompt
   pass, at least 2.18 GB during it. The pass shrank the expert slab from 2,784 to 896 (first 256K process) and 704
   slots (second), and the slab grew back to 2,592 and 2,400 after it. The smallest free VRAM the engine saw was 0.28
   to 0.51 GB; `nvidia-smi`, sampled every 0.7 s, never showed less than 955 MiB. No display or driver event.
-- **The kernel compile of 1.3.0**, once after installation or an update: with an empty kernel cache the engine was ready
+- **The kernel compile of 1.3.0** (not measured again for 1.4.0), once after installation or an update: with an empty kernel cache the engine was ready
   after 20.2 s instead of about 14, and the first 4K prompt took 18.6 s instead of 4.2 (one run, 17 GiB, a build with
   nearly the final rule). With `--mtp-spec on` the start took 33 s (one run).
 - **The kernel compile, once after installation (1.1.0).** The engine compiles its GPU kernels at run time and keeps
@@ -558,6 +640,13 @@ The slab grows back at the next conversation.
 ## Contexts beyond 262,144 tokens
 
 `--ctx` accepts up to 1,048,576 tokens, the number of positions of the model's configuration.
+
+**Version 1.4.0** read a prompt of 1,045,097 tokens in one go, in one process, in **521.4 s** (8.7 minutes,
+2,004 tokens/s) with `--ctx 1048576 --ram-gb 17 --vram-reserve-mb 256` and the speculative head off. 1.3.0 took 538.6 s with
+20 GiB, and an earlier build of it 539.4 s with 17. The
+five planted numbers came back right, and the 44 tokens of the answer are those of the earlier versions, at 28.5
+tokens/s (31.9 with 1.3.0, which had 3 GiB more for the experts). One run. **It leaves little memory free**: 5.3 GB of RAM at the
+lowest, 23.4 GiB having been available before the start. Not tried with 1.4.0: the same with 20 GiB.
 
 **Version 1.3.0** read a prompt of 1,045,097 tokens in one go, in one process, in **538.6 s** (just under 9 minutes, 1,941
 tokens/s) with `--ctx 1048576 --ram-gb 20 --vram-reserve-mb 256` and the speculative head off; 16 segments of 65,319 tokens,
@@ -672,6 +761,12 @@ before a prompt of 32K tokens or more.
 
 ## Determinism and sessions
 
+**1.4.0 against the versions before.** The same token ids: the four 500-token conversations and the answers after 4K, 16K and 64K
+tokens, with the head off and on, the answer after 1,045,097 tokens with the head off, all runs of the benchmark series, and one text
+at default settings without a statistics file. Against a development build of 1.4.0 from before the last changes to the step and to
+the prompt pass, also the same: 2,011 rows of logits of the four conversations bit for bit, saved sessions exchanged between the two
+programs, a picture, and chats through the server with the game mode switched in between.
+
 **1.3.0 against 1.2.0.** The four 500-token reference conversations give the same token ids with the speculative head off
 and on, and so do the answers after prompts of 4K and 16K tokens (off and on), 64K and 1,045,097 tokens (off). All 100 runs of
 the 1.3.0 benchmark series at 12, 17, 20 and 21.5 GiB and at default settings, with the head off and on, gave the token ids
@@ -743,8 +838,13 @@ about 0.2 ms per token.
 ## The speculative head
 
 `--mtp-spec on` ([how to use it](USAGE.md#the-speculative-head), [how it works](HOW-IT-WORKS.md#the-speculative-head)) is
-experimental and off by default. The figures of the finished version are in [Generation](#generation). In short, what turning
-it on changes:
+experimental and off by default. **With 1.4.0** turning it on gave at 20 GiB (256 MB reserve) 127.40 against 118.24
+tokens/s (+8 %): code +9 %, French +4 %, the story +7 %, mathematics +10 %; the 99th percentile
+between two tokens is 48 against 44 ms. At default settings: 124.38 against 117.41 (+6 %). **With 17 GiB it gains nothing**: 108.46
+against 108.16, and French is 2 % slower. After a long chat turn about 18 MB of VRAM, the room of 5 or 6
+experts, stay in use with it (seen on a build before the release; the answers are the same).
+
+**With 1.3.0**, at more settings ([Generation](#generation)), turning it on changed:
 
 | Setting | All prompts | code | French | story | mathematics | 99th percentile between two tokens, ms |
 |---|---|---|---|---|---|---|
@@ -754,7 +854,7 @@ it on changes:
 | 17 GiB, 256 MB | +3 % | +9 % | **-2 %** | +2 % | +5 % | 60 to 62 |
 | 12 GiB, 256 MB | +1 % | +2 % | **-4 %** | **-2 %** | +5 % | 79 to 87 |
 
-**So it is worth turning on from about 20 GiB for the experts**: there each of the four prompts is at least as fast, French only
+**So it is worth turning on from about 20 GiB for the experts**: there, with 1.3.0, each of the four prompts is at least as fast, French only
 just. With less, it depends on the text. The longest waits get a little longer at every size. Other texts can differ: on the
 four 500-token texts of the development, at 17 GiB, the measured release program was faster with it on all four (97.6 to 103.4
 tokens/s on average, 2 runs each).
@@ -779,6 +879,28 @@ The figures below were measured while it was built, at 17 GiB with 500 tokens pe
 - **What a step costs.** On code a step of two tokens took 20 to 22 ms, against 14 for one token; most of the difference
   is the waiting for the second token's experts.
 - **Number of experts.** All 512 at 2 bits give no more than 256; 128 at 4 bits gave 1 to 3 % less for the same memory.
+
+## What the changes of 1.4.0 were worth
+
+Measured during development on an RTX 5070 Ti, with the same tokens on both sides. As in the tables below, these are differences
+between two builds, made to choose the defaults: **they do not add up, and they are not the speed of the release**. A negative
+time is faster. "Pairs" are pairs of runs, one of each build, mostly in mirrored order.
+
+| Change | Speculative head off | on | Conditions |
+|---|---|---|---|
+| Work of up to four layers queued ahead (`--chain-gates`), the late look-ahead (`--late-lookahead`) and the cheaper guess, together, ms per token | -0.63 | -0.41 | 500 tokens, 20 GiB, 8 pairs each |
+| of these, the guess that reads a quarter of the vocabulary, ms per token | no part | -0.06 | the same |
+| Experts guessed on the processor (`--warm-guess`) also in steps of two tokens, ms per token | no part | -0.23 | 20 GiB, 8 pairs |
+| Prompt pass: second matrices, two streams, larger submissions, first token after 16K | -6 % | not measured | 17 GiB, 8 pairs |
+| the same after 64K | -4.5 % | not measured | 17 GiB, 4 pairs |
+
+- The [library of routings](#the-library-of-routings) was measured in the final series, with and without it.
+- **The cost of the faster prompt pass:** the first 100 tokens after a prompt were about 1 % slower, 10 to 25 ms in all.
+- Smaller gains, measured on other builds: the dense layers in two launches (`--ffn-cols`), the kernel that reads the next weights
+  (`--gpu-reader`), the guess on the processor (`--warm-guess`) and the slot sizes in RAM (`--ram-classes`).
+
+Tried and left out of 1.4.0: a third token per step, loading experts from the SSD on the word of the guess, a larger table of
+embedding rows, and the 1-bit ranking by groups for the main output head.
 
 ## What the changes of 1.3.0 were worth
 
@@ -821,8 +943,9 @@ GiB.
 The four texts at 17 GiB, after the changes were joined: 91.6 tokens/s without the graphs and the experts beside the mixer,
 95.9 with them, 97.0 with the VRAM floor and the rest (means).
 
-Tried and left out: converting the experts on the graphics card while a prompt is read (0.12 s at 4K for 320 MB of VRAM), a
-library of routings on by default (`--topics`: it helps on familiar topics and costs a little on others), the shared expert
+Tried and left out of 1.3.0: converting the experts on the graphics card while a prompt is read (0.12 s at 4K for 320 MB of
+VRAM), a library of routings on by default (`--topics`: a small one helped on familiar topics and cost a little on others; 1.4.0
+has [a broader one](#the-library-of-routings)), the shared expert
 and the GPU experts at the same time, a router product that raises the flag itself, and weights of the speculative head at 4
 bits.
 
@@ -863,14 +986,15 @@ have unrelated keys).
 ## What makes the numbers vary
 
 - **Free RAM.** See [above](#ram-given-to-the-experts): the default arena follows the free RAM, and the maximum
-  configuration needs an empty machine. For 1.3.0 the idle memory of the other programs was taken back first
+  configuration needs an empty machine. For 1.3.0 and 1.4.0 the idle memory of the other programs was taken back first
   ([the reference](#the-reference)).
 - **Other programs.** Anything using the CPU, the SSD or the GPU slows the engine. During development one run of a
   conversation disturbed by other SSD activity fell to 48 tokens/s, against 64 to 67 undisturbed. A game or a video
   editor also takes VRAM, and the engine then has fewer expert slots from the start.
-- **The text itself.** The four reference prompts range from 96.79 to 114.89 tokens/s at the maximum configuration
-  with 1.3.0 (1.2.0: 82.97 to 96.19; 1.1.0: 74.30 to 84.68; 1.0.1: 66.26 to 78.27):
+- **The text itself.** The four reference prompts range from 112.22 to 128.91 tokens/s at the maximum configuration
+  with 1.4.0 (1.3.0: 96.79 to 114.89; 1.2.0: 82.97 to 96.19; 1.1.0: 74.30 to 84.68; 1.0.1: 66.26 to 78.27):
   some topics use a smaller set of experts.
+- **The library of routings** helps most on subjects that its 143 texts cover ([above](#the-library-of-routings)).
 - **The usage file**, and the first tokens of a new topic: see
   [above](#fresh-installation-learnt-statistics-and-new-topics).
 - **Context length** and the tokens right after a long prompt: see [Prompt ingestion](#prompt-ingestion) and
@@ -882,6 +1006,10 @@ have unrelated keys).
 
 ## Open points
 
+- 1.4.0 was measured at 20 GiB, 17 GiB and default settings only, with 2 or 3 runs per prompt, 2 for each long prompt and one for
+  the million tokens; everything named under
+  [the reference](#the-reference) as not measured is open. What the library of routings is worth on texts unlike its own was only
+  tried on a few prompts during development.
 - 1.3.0 rests on 2 runs per prompt except at 20 GiB (3), on 2 runs for each long prompt and on one for the million tokens, all
   within one day ([the reference](#the-reference)).
 - One machine. No other GPU, CPU, amount of RAM or SSD was measured; thread placement was measured on one 8-core
@@ -920,6 +1048,12 @@ root, each starting from the same learnt statistics (`work\usage_warm.bin` of a 
 scenario; the 21 GiB run rebuilds a byte-identical file):
 
 ```powershell
+# 1.4.0: the maximum configuration; more folders with '--vram-reserve-mb 256 --mtp-spec on', with '--vram-reserve-mb 256 --topics off'
+# and with -RamGb 17; the default settings with -RamGb default and no -EngineArgs; the request shapes with -Scenarios shapes -Shapes 4096x256,16384x256,65536x256
+powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Profile standard -Engine dist\nc.exe `
+    -Checkpoint D:\models\nano -RamGb 20 -EngineArgs '--vram-reserve-mb 256' -RamMarginGb 1.9 -Scenarios gen `
+    -UsageFile C:\nc-bench\usage_warm.bin -OutDir bench\results\v140-max-20
+
 # 1.3.0: the maximum configuration and the request shapes; a second folder with '--vram-reserve-mb 256 --mtp-spec on' and
 # -Scenarios gen; the default settings with -RamGb default as below, without and with -EngineArgs '--mtp-spec on';
 # -RamGb 12, 17 and 21.5 with -Scenarios gen -Repeats 2
@@ -958,7 +1092,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Profile
 ```
 
 Close every program first: the maximum configuration was measured with 23.3 GiB or more available (1.1.0 at 21 GiB:
-24.6 GiB or more; 1.2.0 and 1.3.0 at 20 GiB: 23.7 GiB or more; 1.3.0 at 21.5 GiB: 24.4 GiB). The 1.0.1 runs above also passed
+24.6 GiB or more; 1.2.0 to 1.4.0 at 20 GiB: about 23.5 GiB or more; 1.3.0 at 21.5 GiB: 24.4 GiB). The 1.0.1 runs above also passed
 `-ExpertFile` with the path of the expert file (the default `auto` finds the same `data\experts.ncx`), the 1.1.0 runs
 `-ExpertFile` and `-ExpertFile2` with the paths of both files (the defaults find the same files in `data\`), one
 scenario per suite. The 1.0.1 runs passed `-GpuLockScript` (one GPU job at a time on the development machine); each
@@ -1045,6 +1179,4 @@ dist\nc.exe run --prompt-file bench\prompts\code.txt --seed 1101 --effort high -
 
 ## Being studied
 
-None of these is in this release and none has a measured gain; they are not promises: a routing prediction of its own for
-the second token of the speculative head, so that its experts are read earlier; a cheaper routing prediction that can stay
-on for every text; the VRAM refill after a long prompt spread over several tokens.
+Not in this release, without a measured gain, and no promise: the VRAM refill after a long prompt spread over several tokens.

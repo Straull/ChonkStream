@@ -197,12 +197,13 @@ struct Tiers::Impl {
         std::copy(total.begin(), total.begin() + n, prior.start.begin());
         prior.routed = 0;
         prior.next = 0;
+        prior.long_prompt = false;
         if (topic) topic->cancel();
         if (prior0.empty() || !back_any()) return;
         prior.scale = inc;
         prior.put(use, prior0);
     }
-    bool back_any() const { return opt.evict_by_use && (topic || opt.renew_prior); }     // read_back: any expert, not only the victims
+    bool back_any() const { return opt.evict_by_use && ((topic && !prior.long_prompt) || opt.renew_prior); }     // read_back: any expert, not only the victims
 
     // ---- RAM tier
     u8* arena = nullptr;
@@ -290,6 +291,21 @@ struct Tiers::Impl {
     std::vector<int> warm_g;
     int warm_ord = -1;
     bool warm_set = false;                                  // the pool has the list
+    // the at most k (<= kMaxWarmHint) RAM residents of an ordinal with the highest score[e] not under `least`, best first
+    template <class F> void best_in_ram(int moe_ord, const f32* score, int k, f32 least, F f) {
+        const size_t g0 = (size_t)moe_ord * (size_t)n_exp;
+        f32 v[kMaxWarmHint];
+        int id[kMaxWarmHint], m = 0;
+        for (int e = 0; e < n_exp; e++) {
+            const f32 x = score[e];
+            if (!(x >= least) || (m == k && !(x > v[m - 1])) || tier[g0 + (size_t)e] != RAM) continue;
+            int i = m < k ? m++ : k - 1;
+            for (; i > 0 && x > v[i - 1]; i--) { v[i] = v[i - 1]; id[i] = id[i - 1]; }
+            v[i] = x;
+            id[i] = e;
+        }
+        for (int i = 0; i < m; i++) f((int)g0 + id[i]);
+    }
     void warm_go() {
         if (warm_g.empty()) return;
         if (warm_set) { cpu.warm_resume(); return; }
@@ -511,13 +527,23 @@ struct Tiers::Impl {
     size_t slot_bytes(int g) const { return gcls.empty() ? stride : csize[gcls[(size_t)g]]; }
     bool fits(int g, int s) const { return gcls.empty() || scls[(size_t)s] <= gcls[(size_t)g]; }
     size_t slot_end(int s) const { return gcls.empty() ? (size_t)(s + 1) * stride : soff[(size_t)s] + csize[scls[(size_t)s]]; }
-    // Chooses the sizes that minimise the mean slot over all managed experts, and as many slots of each as that population
-    // asks for. Leaves one class when it cannot gain or when a class would be too small to be evicted from safely.
+    // Chooses the sizes that minimise the mean slot over the experts that will probably live in the arena (those that follow the
+    // VRAM's in the order of the usage history, a little more than fit), and as many slots of each as they ask for. The largest
+    // class takes the records of every expert, so it keeps enough slots to be evicted from safely. Leaves one class when it
+    // cannot gain, or while the history has seen too few experts (one conversation is enough): shares taken from all experts
+    // have too few large slots for those in use, and cost 0.15 ms per token instead of saving 0.1.
     void make_classes(int want, size_t budget) {
-        if (want <= 1 || !cx) return;
+        if (want <= 1 || !cx || !usage_ok) return;
         std::vector<size_t> sz((size_t)n);
         for (int g = 0; g < n; g++) sz[(size_t)g] = xf2.read_bytes(g);
-        std::vector<size_t> pop = sz, v;
+        std::vector<size_t> pop{*std::max_element(sz.begin(), sz.end())}, v;
+        const std::vector<int> o = usage_order();
+        const int hi = (int)std::min<i64>(n, (i64)n_vram + n_ram + n_ram * 3ll / 20);
+        for (int i = n_vram; i < hi && total[(size_t)o[(size_t)i]]; i++) pop.push_back(sz[(size_t)o[(size_t)i]]);
+        if (pop.size() < (size_t)n_ram * 3 / 4) return;
+        const double np = (double)pop.size();
+        const int least = 8 * step_k + opt.promote_jobs;                       // slots of the largest class
+        const double top = (double)(least + 1) / std::max(1, n_ram) * np;      // the same as a part of the population (at least n_ram slots in all)
         std::sort(pop.begin(), pop.end());
         std::vector<double> cum{0.0};                    // cum[j]: experts with one of the j smallest sizes
         for (size_t i = 0; i < pop.size(); i++) {
@@ -531,34 +557,36 @@ struct Tiers::Impl {
         for (int k = 1; k <= K; k++)
             for (int j = k; j <= m; j++)
                 for (int i = k - 1; i < j; i++) {
+                    if (k == K && j == m && cum[(size_t)j] - cum[(size_t)i] < top) break;
                     const double x = d[(size_t)k - 1][(size_t)i] + (double)v[(size_t)j - 1] * (cum[(size_t)j] - cum[(size_t)i]);
                     if (x < d[(size_t)k][(size_t)j]) { d[(size_t)k][(size_t)j] = x; from[(size_t)k][(size_t)j] = i; }
                 }
+        if (d[(size_t)K][(size_t)m] >= 1e300) return;
         std::vector<size_t> cs;
         std::vector<double> share;
         for (int k = K, j = m; k > 0; k--) {
             const int i = from[(size_t)k][(size_t)j];
             cs.push_back(v[(size_t)j - 1]);
-            share.push_back((cum[(size_t)j] - cum[(size_t)i]) / (double)n);
+            share.push_back((cum[(size_t)j] - cum[(size_t)i]) / np);
             j = i;
         }
-        const int total = (int)((double)budget / (d[(size_t)K][(size_t)m] / (double)n));
+        const int total = (int)((double)budget / (d[(size_t)K][(size_t)m] / np));
         std::vector<int> cnt((size_t)K);
         size_t used = 0;
         for (int k = 1; k < K; k++) { cnt[(size_t)k] = (int)(share[(size_t)k] * total); used += (size_t)cnt[(size_t)k] * cs[(size_t)k]; }
         cnt[0] = (int)((budget - used) / cs[0]);
         int sum = 0;
         for (int k : cnt) sum += k;
-        if (sum <= n_ram || sum >= n - n_vram || cnt[0] < 8 * step_k + opt.promote_jobs) return;
+        if (sum <= n_ram || sum >= n - n_vram || cnt[0] < least) return;
         csize = cs;
         gcls.assign((size_t)n, 0);
         for (int g = 0; g < n; g++)
             for (int k = K - 1; k > 0; k--) if (sz[(size_t)g] <= cs[(size_t)k]) { gcls[(size_t)g] = (u8)k; break; }
-        size_t o = 0;
+        size_t at = 0;
         for (int k = 0; k < K; k++)
-            for (int i = 0; i < cnt[(size_t)k]; i++) { scls.push_back((u8)k); soff.push_back(o); o += cs[(size_t)k]; }
+            for (int i = 0; i < cnt[(size_t)k]; i++) { scls.push_back((u8)k); soff.push_back(at); at += cs[(size_t)k]; }
         n_ram = sum;
-        arena_bytes = o;
+        arena_bytes = at;
     }
     // a free slot that takes expert g's record, the most recently freed first; -1 = none
     int pop_free(int g) {
@@ -1044,7 +1072,10 @@ struct Tiers::Impl {
     }
 
     // Blocks until at least one non-speculative request has completed; returns the list (linked by next).
-    Req* wait_done() {
+    // idle: Tiers::set_waiting is asked meanwhile
+    bool (*waiting)(void*) = nullptr;
+    void* waiting_arg = nullptr;
+    Req* wait_done(bool idle = false) {
         Req* l = take_ready();
         if (l) return l;
         const i64 t0 = qpc();
@@ -1055,6 +1086,7 @@ struct Tiers::Impl {
             for (int i = 0; i < 64 && !done.load(std::memory_order_relaxed); i++) _mm_pause();
             l = take_ready();
             if (l) break;
+            if (idle && waiting && waiting(waiting_arg)) idle = false;
             if (qpc() - t0 > spin) WaitForSingleObject(ev, ring_out > 0 ? 20 : INFINITE);      // (the ring signals ev too)
         }
         st.ms_wait += ticks_ms(qpc() - t0);
@@ -1062,6 +1094,18 @@ struct Tiers::Impl {
     }
 
     // ------------------------------------------------------------------------------------------ usage
+    // the managed experts, descending total; ties (all of them without a usage file): ascending id, or with TierOptions::interleave
+    // interleaved across the ordinals: ascending (e, ordinal). With enough conversations: those that used the expert first, then raw uses
+    std::vector<int> usage_order() {
+        std::vector<int> o((size_t)n);
+        for (int g = 0; g < n; g++) o[(size_t)g] = opt.interleave ? (g % n_ord) * n_exp + g / n_ord : g;
+        conv_placed = opt.place_by_conv && n_conv >= (u64)std::max(1, opt.conv_min);
+        std::stable_sort(o.begin(), o.end(), [&](int a, int b) {
+            if (conv_placed && conv[(size_t)a] != conv[(size_t)b]) return conv[(size_t)a] > conv[(size_t)b];
+            return total[(size_t)a] > total[(size_t)b];
+        });
+        return o;
+    }
     void heat_prior() {
         const double tau = opt.half_life_tokens / 0.6931471805599453;
         for (int o = 0; o < n_ord; o++) {
@@ -1449,9 +1493,25 @@ struct Tiers::Impl {
         j->state = PR_FREE;
     }
     // Moves issued / converting promotions forward. block: wait for them (drain, settle).
-    void promo_poll(bool block) {
+    bool hold_promoted = false;              // Tiers::hold_promoted
+    std::vector<int> unturned;               // slots filled on the promotion stream: their second matrix is not by columns yet
+    // turns them, when there are at least `least`, and those written on the default stream (gpu::slab_turn); false: nothing queued
+    bool turn_filled(int least) {
+        int n = 0;
+        if ((int)unturned.size() >= least) {
+            size_t k = 0;                                 // (without an owner: given up, or the next copy into it is on its way)
+            for (int s : unturned) if (s < n_vram && vram_owner[(size_t)s] >= 0) unturned[k++] = s;
+            gpu::slab_turn(slab, unturned.data(), (int)k);
+            n = (int)k;
+            unturned.clear();
+        }
+        return gpu::slab_turn(slab, least) + n > 0;
+    }
+    // swap: also those held back (Tiers::swap_promoted)
+    void promo_poll(bool block, bool swap = false) {
         for (auto& jp : promos) {
             Promo* j = jp.get();
+            if (j->state == PR_COPY && hold_promoted && !block && !swap) continue;
             if (j->state == PR_COPY) {                    // promote_stream: P moves in once its copy is seen complete
                 if (block) gpu::event_wait(j->ev);
                 else if (!gpu::event_done(j->ev)) continue;
@@ -1463,6 +1523,7 @@ struct Tiers::Impl {
                 ram_free.push_back(ps);
                 promo_busy--;
                 tier[(size_t)p] = VRAM; slot[(size_t)p] = j->vs; vram_owner[(size_t)j->vs] = p;
+                unturned.push_back(j->vs);
                 j->state = PR_FREE;
                 continue;
             }
@@ -1685,8 +1746,10 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
         die("Tiers: ram_bytes = %zu holds %d record(s) of %zu bytes; at least top_k * rows = %d are required (a step may consist of misses only)",
             opt.ram_bytes, I.n_ram, I.stride, I.step_k);
     I.arena_bytes = (size_t)I.n_ram * I.stride;
-    if (opt.ram_classes < 1 || opt.ram_classes > 8) die("Tiers: ram_classes = %d out of range [1, 8]", opt.ram_classes);
+    if (opt.ram_classes < 1 || opt.ram_classes > 16) die("Tiers: ram_classes = %d out of range [1, 16]", opt.ram_classes);
     if (opt.promote_jobs < 1 || opt.promote_jobs > 256) die("Tiers: promote_jobs = %d out of range [1, 256]", opt.promote_jobs);
+    const bool early = opt.ram_classes > 1 && I.cx;       // make_classes looks at the usage history (the identity is complete: the compact file needed it)
+    if (early) I.load_usage();
     for (int tries = 0;; tries++) {
         const int one = I.n_ram;
         I.make_classes(opt.ram_classes, ram);
@@ -1803,11 +1866,12 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     if (!opt.usage_path.empty() || !opt.topics_path.empty()) {
         if (!I.content_done) I.add_content_identity();       // else computed with the expert file's identity
         I.content_done = true;
-        I.load_usage();
+        if (!early) I.load_usage();
     }
     if (!opt.topics_path.empty()) {
         const std::string s = open_topics(opt.topics_path);
-        if (opt.verbose) fprintf(stderr, "tiers: %s\n", s.c_str());
+        if (!I.topic) fprintf(stderr, "warning: %s\n", s.c_str());
+        else if (opt.verbose) fprintf(stderr, "tiers: %s\n", s.c_str());
     }
     std::copy(I.total.begin(), I.total.begin() + I.n, I.prior.start.begin());
 }
@@ -1858,16 +1922,7 @@ void Tiers::load_initial() {
     if (I.began || I.pf_any) die("Tiers::load_initial must be called before the first begin() / prefetch()");
     I.loaded = true;
 
-    // descending total; ties (all of them without a usage file): ascending id, or with TierOptions::interleave
-    // interleaved across the ordinals: ascending (e, ordinal)
-    std::vector<int> order((size_t)I.n);
-    for (int g = 0; g < I.n; g++) order[(size_t)g] = I.opt.interleave ? (g % I.n_ord) * I.n_exp + g / I.n_ord : g;
-    I.conv_placed = I.opt.place_by_conv && I.n_conv >= (u64)std::max(1, I.opt.conv_min);
-    if (I.conv_placed)             // conversations that used the expert first, then raw uses
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            return I.conv[(size_t)a] != I.conv[(size_t)b] ? I.conv[(size_t)a] > I.conv[(size_t)b] : I.total[(size_t)a] > I.total[(size_t)b];
-        });
-    else std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return I.total[(size_t)a] > I.total[(size_t)b]; });
+    std::vector<int> order = I.usage_order();
     if (I.topic && !I.n_conv && std::all_of(I.total.begin(), I.total.end(), [](u64 x) { return x == 0; })) {
         // no usage history at all: the experts that the texts of the library use most, on average
         const topics::Model& m = I.topic->model();
@@ -2338,7 +2393,7 @@ void Tiers::finish_y_(const f32* r, const f32* r1, f32* y) {
         I.warm_go();                                        // the helpers have nothing to do until a read ends
         I.ev_rec.clear();
         I.ev_out.clear();
-        for (Req* q = I.wait_done(); q;) {
+        for (Req* q = I.wait_done(true); q;) {
             Req* nx = q->next;
             const Impl::Miss& m = I.miss[(size_t)q->user];
             if (q->kind != K_RAM || q->g != m.g || q->slot != m.slot) die("tier: internal error: stray completion for expert %d", q->g);
@@ -2542,6 +2597,44 @@ void Tiers::prefetch(int moe_ord, const int* ids, int n) {
     I.pump();
     if (next && !I.pending) I.warm_go();                    // no CPU work in this step: finish_y() will not come
     I.st.ms_prefetch += ticks_ms(qpc() - t0);
+}
+
+void Tiers::warm_hint(int moe_ord, const f32* score, int k) {
+    Impl& I = *im;
+    if (moe_ord < 0 || moe_ord >= I.n_ord) die("Tiers::warm_hint: MoE ordinal %d is not managed (0..%d)", moe_ord, I.n_ord - 1);
+    k = std::min(k, kMaxWarmHint);
+    if (!I.opt.warm || k < 1) return;
+    if (I.warm_ord != moe_ord) I.warm_g.clear();            // what prefetch() listed for this ordinal stays in front
+    I.warm_ord = moe_ord;
+    I.warm_set = false;
+    I.best_in_ram(moe_ord, score, k, -INFINITY, [&](int g) {
+        if (std::find(I.warm_g.begin(), I.warm_g.end(), g) == I.warm_g.end()) { I.warm_g.push_back(g); I.st.warm_ids++; }
+    });
+    if (!I.pending) I.warm_go();
+}
+
+void Tiers::warm_renew(int moe_ord, const f32* score, int k, f32 least) {
+    Impl& I = *im;
+    if (moe_ord < 0 || moe_ord >= I.n_ord) die("Tiers::warm_renew: MoE ordinal %d is not managed (0..%d)", moe_ord, I.n_ord - 1);
+    if (!I.opt.warm || k < 1) return;
+    I.warm_ord = moe_ord;
+    I.warm_g.clear();
+    I.warm_set = false;
+    I.best_in_ram(moe_ord, score, std::min(k, kMaxWarmHint), least, [&](int g) { I.warm_g.push_back(g); });
+    I.st.warm_ids += I.warm_g.size();
+    if (I.warm_g.empty()) I.cpu.warm_stop();
+    else I.warm_go();
+}
+
+void Tiers::warm_stop() { im->cpu.warm_stop(); }
+void Tiers::set_waiting(bool (*f)(void*), void* arg) { im->waiting = f; im->waiting_arg = arg; }
+void Tiers::hold_promoted(bool on) { im->hold_promoted = on; }
+void Tiers::swap_promoted() {
+    Impl& I = *im;
+    if (!I.hold_promoted) I.unturned.clear();               // their matrix is turned at the first use
+    if (!I.hold_promoted || I.pending || !I.slab) return;
+    if (I.promo_busy > 0) I.promo_poll(false, true);
+    if (I.turn_filled(1)) gpu::flush();
 }
 
 void Tiers::prefetch_wait() {
@@ -2918,10 +3011,10 @@ int Tiers::refill_step(RefillPlan& p) {
             started += r > 0;
             ++*k;
         }
-    gpu::slab_turn(I.slab, 64);                                 // (a slab with W2 by columns: the GPU has nothing else to do now)
+    I.turn_filled(64);                                          // (a slab with W2 by columns: the GPU has nothing else to do now)
     return started;
 }
-void Tiers::refill_done() { if (im->slab) gpu::slab_turn(im->slab); }
+void Tiers::refill_done() { if (im->slab) im->turn_filled(1); }
 
 int Tiers::grow_vram(int n) {
     Impl& I = *im;
@@ -2945,13 +3038,13 @@ void Tiers::add_counts(const u32* counts, int tokens, bool conversation) {
     I.inc *= std::pow(I.growth, (double)tokens * (double)I.n_ord);
     if (I.inc > 1e12) I.renorm();
     const f32 finc = (f32)I.inc;
+    I.prior.routed += (u64)tokens * (u64)(I.top_k * I.n_ord);
     for (int g = 0; g < I.n; g++) {
         const u32 c = counts[g];
         if (!c) continue;
         I.total[(size_t)g] += c;
         I.heat[(size_t)g] += (f32)c * finc;
         I.use[(size_t)g] += (f32)c * finc;
-        I.prior.routed += c;
         if (conversation) I.conv_use((size_t)g);      // part of the CURRENT conversation, like begin()
     }
 }
@@ -3010,14 +3103,19 @@ std::string Tiers::open_topics(const std::string& path) {
     return strf("library of routings %s in use: %d texts", path.c_str(), l->rows);
 }
 bool Tiers::topics_active() const { return im->topic != nullptr; }
+bool Tiers::long_prompt() const { return im->prior.long_prompt; }
 void Tiers::set_renew_prior(bool on) { im->opt.renew_prior = on; }
 
 void Tiers::topic_step(bool ingested) {
     Impl& I = *im;
-    if (!I.topic || !I.opt.evict_by_use || I.pending || I.pair_undo) return;
+    const u64 t = I.prior.routed / (u64)(I.top_k * I.n_ord);
+    if (ingested && t + 1 >= topics::LONG_PROMPT && !I.prior.long_prompt) {      // (the last token of a prompt is a step of its own)
+        I.prior.long_prompt = true;
+        if (I.topic) I.topic->cancel();
+    }
+    if (!I.topic || I.prior.long_prompt || !I.opt.evict_by_use || I.pending || I.pair_undo) return;
     std::vector<f32> p;
     if (I.topic->take(p)) I.prior.put(I.use, p);
-    const u64 t = I.prior.routed / (u64)(I.top_k * I.n_ord);
     if (!ingested && (I.prior.next >= topics::UPDATES || t < (u64)topics::UPDATE_AT[I.prior.next])) return;
     while (I.prior.next < topics::UPDATES && (u64)topics::UPDATE_AT[I.prior.next] <= t) I.prior.next++;
     if (ingested) I.prior.scale = I.inc;                      // the prompt has faded what the conversation started with

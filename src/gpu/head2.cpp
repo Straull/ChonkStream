@@ -255,7 +255,8 @@ extern "C" __global__ void h2w(const u64* __restrict__ part2, int n2, float wind
 }
 
 // selection: every row with U >= thr appends its index to the pair list (order of the atomics)
-extern "C" __global__ void h2s(const float* __restrict__ U, int rows, Scal* __restrict__ sc, u32* __restrict__ pairs, int cap) {
+extern "C" __global__ void h2s(const float* __restrict__ U, int rows, Scal* __restrict__ sc, u32* __restrict__ pairs, int cap,
+                               const u32* __restrict__ perm, const u32* __restrict__ list) {      // perm, list: head2.h RankOrder
     if (sc->flag) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
     const bool sel = i < rows && (double)U[i] >= sc->thr;
@@ -266,7 +267,7 @@ extern "C" __global__ void h2s(const float* __restrict__ U, int rows, Scal* __re
     base = __shfl_sync(0xffffffffu, base, __ffs(m) - 1);
     if (sel) {
         const u32 idx = base + (u32)__popc(m & ((1u << lane) - 1u));
-        if (idx < (u32)cap) pairs[2 * (size_t)idx] = (u32)i;
+        if (idx < (u32)cap) pairs[2 * (size_t)idx] = !perm ? (u32)i : perm[list ? 64u * list[i >> 6] + (u32)(i & 63) : (u32)i];
     }
 }
 
@@ -517,7 +518,7 @@ void head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, in
     head2_tail(m, x, delta, 0.0f, U, part, (int)part_count(m.rows), scratch, cap2, out, cap);
 }
 
-void head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr part, int np, dptr scratch, int cap2, dptr out, int cap) {
+void head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr part, int np, dptr scratch, int cap2, dptr out, int cap, const RankOrder& order) {
     h2_init();
     dptr sc = scratch, part2 = scratch + 64, list = part2 + 8 * (dptr)kRedBlocks + 8 * (dptr)part_count(m.rows);
     int per = (np + kRedBlocks - 1) / kRedBlocks;
@@ -530,7 +531,9 @@ void head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr p
         void* args[] = {&H, &L, &XP, &XE, &x, &part2, &n2, &nb, &hb, &lb, &delta, &sc};
         launch(g_h2t, 1, 1, 1, T, 1, 1, 0, args);
     }
-    launch1(g_h2s, (u32)((rows + 255) / 256), 256, U, rows, sc, list, cap2);
+    int nu = order.perm ? order.n : rows;
+    dptr perm = order.perm, groups = order.list;
+    launch1(g_h2s, (u32)((nu + 255) / 256), 256, U, nu, sc, list, cap2, perm, groups);
     {
         void* args[] = {&H, &L, &XP, &XE, &x, &nb, &hb, &lb, &sc, &list, &cap2};
         launch(g_h2g, (u32)std::min(cap2, kGatherBlocks), 1, 1, T, 1, 1, 0, args);

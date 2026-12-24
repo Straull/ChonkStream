@@ -3,6 +3,7 @@
 // 127.0.0.1, nothing downloaded.
 //
 //   * stdio server 1: tests/mcp_test_server.ps1 (Windows PowerShell), two pages of tools, an error result, an image part;
+//   * the same script as a server that hangs, that ends by itself, and one started by a .cmd with spaces in its path and arguments;
 //   * HTTP server: a streamable-HTTP MCP endpoint served here (JSON and SSE answers, Mcp-Session-Id, a forgotten session);
 //   * this program itself as a local server: refused, its folder is the engine folder (never opened to a sandbox);
 //   * nc mcp called directly, forwarding to a mock nc serve served here.
@@ -307,6 +308,24 @@ int main(int argc, char** argv) {
             d.set("sandbox", J(std::string(n) == "dir" ? "{\"folders\":[" + tj::quoted(allowed) + "]}" : "{}"));
             ms.set(n, d);
         }
+        tj::Value odd = ps;
+        odd.get("args")->push(tj::Value::string("-Odd"));
+        odd.set("timeout_s", tj::Value::integer(8));
+        ms.set("odd", odd);
+        const std::string dir = scratch + "\\my srv";
+        tools::make_dirs(dir);
+        CopyFileW(tools::widen(script).c_str(), tools::widen(dir + "\\mcp_test_server.ps1").c_str(), FALSE);
+        CopyFileW(tools::widen(script).c_str(), tools::widen(srv + "\\copy.ps1").c_str(), FALSE);
+        write_file(dir + "\\start.cmd", "@powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0mcp_test_server.ps1\" -Odd %*\r\n");
+        write_file(srv + "\\start.cmd", "@powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0copy.ps1\" -Odd %*\r\n");
+        for (auto& [n, cmd] : std::vector<std::pair<std::string, std::string>>{{"batch", dir + "\\start.cmd"}, {"batch2", srv + "\\start.cmd"}}) {
+            tj::Value b = tj::Value::object(), a = tj::Value::array();
+            b.set("command", tj::Value::string(cmd));
+            a.push(tj::Value::string("-Label"));
+            a.push(tj::Value::string(" two words & 50% more"));
+            b.set("args", a);
+            ms.set(n, b);
+        }
         ms.set("off", J(R"({"command":"powershell","enabled":false})"));
         ms.set("bad", J(R"({"command":"no-such-program-here"})"));
     }
@@ -351,7 +370,7 @@ int main(int argc, char** argv) {
         d = server_entry(list, "undeclared");
         CHECK(d->str_or("state", "") == "failed" && d->str_or("error", "").find("sandbox") != std::string::npos, "%s", d->dump().c_str());
     }
-    for (const char* n : {"ps", "web", "dir"}) {
+    for (const char* n : {"ps", "web", "dir", "odd", "batch", "batch2"}) {
         const tj::Value* rv = server_entry(list, n)->get("review");
         std::string id = rv ? rv->str_or("approval_id", "") : "";
         CHECK(route("POST", "/api/mcp/approvals/" + id, "{\"decision\":\"approve\"}").status == 200, "%s", n);
@@ -407,6 +426,34 @@ int main(int argc, char** argv) {
         tj::Value pend = call("mcp__ps__echo", "{\"text\":\"no\"}");
         r = decide(pend, "deny");
         CHECK(r.str_or("status", "") == "denied", "%s", r.dump().c_str());
+    }
+
+    printf("--- a server started by a .cmd, one that ends, one that hangs and reads nothing more\n");
+    {
+        for (const char* n : {"mcp__batch__echo", "mcp__batch2__echo"}) {
+            const std::string t = inner(call_approved(n, "{\"text\":\"hi\"}"));
+            CHECK(t == "echo: hi (env ) two words & 50% more", "%s: %s", n, t.c_str());
+        }
+        auto ready = [&] {
+            for (int k = 0; k < 150; k++) { if (server_entry(J(route("GET", "/api/mcp/servers").body), "odd")->str_or("state", "") == "ready") return true; Sleep(200); }
+            return false;
+        };
+        tj::Value r = call_approved("mcp__odd__die", "{}");
+        CHECK(r.bool_or("is_error", false) && r.str_or("content", "").find("exit code 3") != std::string::npos, "%s", r.dump().c_str());
+        Sleep(700);
+        list = J(route("GET", "/api/mcp/servers").body);
+        CHECK(server_entry(list, "odd")->str_or("state", "") != "ready" || server_entry(list, "odd")->str_or("error", "").empty(), "%s", list.dump().c_str());
+        CHECK(ready(), "started again");
+        const std::string big = "{\"text\":\"" + std::string(300000, 'x') + "\"}";
+        CHECK(!call_approved("mcp__odd__echo", big).bool_or("is_error", true), "300 KB");
+        auto t0 = std::chrono::steady_clock::now();
+        auto took = [&] { const auto n = std::chrono::steady_clock::now(); const double s = std::chrono::duration<double>(n - t0).count(); t0 = n; return s; };
+        r = call_approved("mcp__odd__hang", "{}");
+        CHECK(r.str_or("content", "").find("did not answer within 8 s") != std::string::npos && took() < 12, "%s", r.dump().c_str());
+        r = call_approved("mcp__odd__echo", big);
+        CHECK(r.str_or("content", "").find("did not read what was sent to it for 8 s and was ended") != std::string::npos && took() < 14, "%s", r.dump().c_str());
+        Sleep(700);
+        CHECK(ready() && !call_approved("mcp__odd__echo", "{\"text\":\"a\"}").bool_or("is_error", true), "started again after it was ended");
     }
 
     printf("--- HTTP calls\n");
@@ -519,8 +566,20 @@ int main(int argc, char** argv) {
         CHECK(echo_once == 1 && deny == 1 && trusted == 2, "%d %d %d", echo_once, deny, trusted);
     }
 
-    printf("--- stop\n");
+    printf("--- stop, while a server hangs with a full pipe\n");
+    std::thread stuck([] {
+        tj::Value a = tj::Value::object();
+        std::thread h([] { mcp::call_tool("odd", "hang", tj::Value::object()); });
+        Sleep(500);
+        a.set("text", tj::Value::string(std::string(300000, 'x')));
+        mcp::call_tool("odd", "echo", a);
+        h.join();
+    });
+    Sleep(1500);
+    const auto stop0 = std::chrono::steady_clock::now();
     caps::stop_mcp();
+    stuck.join();
+    CHECK(std::chrono::steady_clock::now() - stop0 < std::chrono::seconds(45), "the stop took too long");
     list = J(route("GET", "/api/mcp/servers").body);
     CHECK(server_entry(list, "ps")->str_or("state", "") == "failed" && server_entry(list, "ps")->str_or("error", "") == "stopped", "%s", list.dump().c_str());
     CHECK(J(route("GET", "/api/tools").body).get("meta")->get("mcp__ps__echo") == nullptr, "tools gone after stop");

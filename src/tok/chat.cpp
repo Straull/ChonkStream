@@ -11,6 +11,13 @@ namespace nc {
 
 static bool effort_ok(const std::string& e) { return e == "low" || e == "high" || e == "max"; }
 
+bool chat_implied_turn(const std::vector<ChatMessage>& messages, size_t i) {
+    if (messages[i].role != "user") return false;
+    size_t k = i;
+    while (k > 0 && (messages[k - 1].role == "tool" || (messages[k - 1].role == "assistant" && !messages[k - 1].tool_calls.empty()))) k--;
+    return k < i && k > 0 && messages[k - 1].role == "user";
+}
+
 std::string chat_error(const std::vector<ChatMessage>& messages, const std::string& effort) {
     if (!effort_ok(effort)) return "reasoning_effort should be one of low, high, max, got '" + effort + "'";
     int index = 0;                                  // counts user messages and assistant messages without tool calls
@@ -33,10 +40,11 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
             for (const ToolCall& c : m.tool_calls)
                 if (c.name.empty()) return strf("message %zu: tool call without a name", i);
         }
+        if (chat_implied_turn(messages, i)) index++;
         if (m.role == "user" || (m.role == "assistant" && m.tool_calls.empty())) {
             if ((m.role == "user") != (index % 2 == 0))
                 return strf("message %zu: after the optional system message, roles must alternate user and assistant "
-                            "(tool calls and tool results excepted)", i);
+                            "(tool calls and tool results excepted); put texts that follow each other into one message", i);
             index++;
         }
     }
@@ -134,6 +142,7 @@ std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessag
     int img_cursor = 0;
     for (size_t i = first; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
+        if (chat_implied_turn(messages, i)) ids.push_back(tok.eos);
         if (m.role == "user") chat_user_mm(tok, m, img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
         else if (m.role == "assistant") chat_assistant(tok, m, ids);
         else chat_tool_result(tok, m.content, ids);
@@ -185,6 +194,7 @@ std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>&
     } else chat_begin(tok, nullptr, effort, tools_json, ids);
     for (size_t i = first; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
+        if (chat_implied_turn(messages, i)) ids.push_back(tok.eos);
         if (m.role == "user") chat_user(tok, m.content, ids);
         else if (m.role == "assistant") chat_assistant(tok, m, ids);
         else chat_tool_result(tok, m.content, ids);
@@ -233,6 +243,7 @@ std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatM
         e.index = (int)i;
         e.role = m.role;
         const size_t a = ids.size();
+        if (chat_implied_turn(messages, i)) ids.push_back(tok.eos);
         if (m.role == "user") {
             const int c0 = img_cursor;
             chat_user_mm(tok, m, img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);

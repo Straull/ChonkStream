@@ -83,7 +83,7 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         }
     };
     const bool bl = opt_.bell && opt_.flush;
-    auto u2_of = [&](const Blk& k) -> dptr { return bl && (k.spec.moe_ord & 1) ? m.u2b : m.u2; };
+    auto u2_of = [&](const Blk& k) -> dptr { return bl ? m.u2_at(k.spec.moe_ord, H) : m.u2; };
     auto queue_plain = [&](int b) {
         Blk& k = m.blk[(size_t)b];
         queue_mixer(b);

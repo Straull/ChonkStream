@@ -1,10 +1,10 @@
 # update.ps1 - ChonkStream: updates this installation from a release ZIP, keeps the previous version for a rollback.
 # It never downloads anything by itself: you give the ZIP, or you ask for a download explicitly with -Fetch.
 #
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip -DryRun
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip -DryRun
 #   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.3.1      downloads that release, then updates
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.4.0      downloads that release, then updates
 #
 # What it does, in order:
 #  1. checks the ZIP against a checksum file when there is one: -Sums FILE, else SHA256SUMS (or SHA256SUMS.txt) in the
@@ -25,7 +25,8 @@
 # -Fetch        downloads ChonkStream-<Version>-win-x64.zip and its .sha256 from the project's GitHub releases into
 #               data\downloads\ (asks first; -Repo OWNER/NAME for a fork), then updates from it. -Version is required.
 # An update that was cut (power, closed window) leaves files of both versions: the next run says so, and with the same ZIP
-# it finishes the copy and keeps the first backup.
+# it finishes the copy and keeps the first backup. A -Rollback that was cut, or could not put every file back, has to be
+# finished (-Rollback again) before anything else: the backup is not touched until then.
 # -DryRun       shows the plan and the rebuild notes, changes nothing. -Yes answers yes to every question.
 # -Force        allows the same version again, an older version, a git checkout, or a checksum file without the ZIP.
 # -Root DIR     the installation to update (default: the folder of this script).
@@ -45,6 +46,8 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 if (-not $Root) { $Root = $PSScriptRoot }
+# (.NET alone does not know the current folder of PowerShell)
+try { $Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root) } catch { }
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 $DataDir = Join-Path $Root 'data'
 $Staging = Join-Path $DataDir 'update-staging'
@@ -84,6 +87,12 @@ function Get-TreeVersion([string]$Dir) {
     if (Test-Path -LiteralPath $cl) {
         foreach ($l in (Get-Content -LiteralPath $cl -TotalCount 200)) { if ($l -match '^##\s+v?(\d+(\.\d+){1,3}[A-Za-z0-9.-]*)') { return $Matches[1] } }
     }
+    return ''
+}
+# the version of the sources in a folder ('' without sources): a release ZIP over them renews CHANGELOG.md, not them
+function Get-SourceVersion([string]$Dir) {
+    $h = Join-Path $Dir 'src\common\version.h'
+    if ((Test-Path -LiteralPath $h) -and (Get-Content -LiteralPath $h -Raw) -match '#define\s+NC_VERSION\s+"([^"]+)"') { return $Matches[1] }
     return ''
 }
 function Compare-Version([string]$A, [string]$B) {
@@ -164,6 +173,10 @@ function Get-RebuildNotes([string]$NewTree, [string]$Kind) {
     $saved = $null
     if (Test-Path -LiteralPath $SettingsFile) { try { $saved = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json } catch {} }
     if ($Kind -eq 'source') { $n.Add('Engine: this is a source release. Rebuild it: .\start.bat -Rebuild (needs the toolchain; about 30 s).') }
+    if ($Kind -eq 'prebuilt' -and (Test-Path -LiteralPath (Join-Path $Root 'build.ps1')) -and (Test-Path -LiteralPath (Join-Path $Root 'src'))) {
+        $sv = Get-SourceVersion $Root
+        $n.Add("Sources: this folder also holds the sources$(if ($sv) { " of $sv" }), and this ZIP has none: src\ and build.ps1 stay as they are. If you build the engine yourself, use the source ZIP of the new version instead (Code > Download ZIP). Do not run .\start.bat -Rebuild before that: it would bring the old engine back.")
+    }
     # NVRTC: the DLL names the new installer expects, next to dist\nc.exe
     $newInst = Join-Path $NewTree 'install.ps1'
     $dll = Get-PsVar $newInst 'NvrtcDlls'
@@ -196,7 +209,7 @@ function Get-RebuildNotes([string]$NewTree, [string]$Kind) {
         else { $n.Add("Second expert file: format $($h2.Format), still valid ($($x2.From)); kept.") }
     }
     $n.Add('Kernel cache: the first start after the update compiles the GPU kernels once (a few seconds more); nothing to do.')
-    $n.Add('Chat page: its settings and the saved conversation live in your browser and are not affected.')
+    $n.Add('Your chats: they are in dist\data\ (data\ with build\nc.exe) and are not touched; the settings of the chat page are in your browser.')
     return $n
 }
 
@@ -287,6 +300,8 @@ function Invoke-Rollback {
     if ($DryRun) { foreach ($f in $back) { Write-Say "  restore $f" 'DarkGray' }; foreach ($f in $added) { Write-Say "  remove  $f" 'DarkGray' }; Write-Say 'Dry run: nothing changed.' 'Cyan'; exit 0 }
     if (Test-EngineRunning) { exit 1 }
     if (-not (Confirm-Step 'Roll back now?')) { Write-Say 'Nothing changed.'; exit 0 }
+    # announced before the first file changes: if this is cut, start.ps1 and the next run say so, and the backup stays
+    [IO.File]::WriteAllText($Marker, ([ordered]@{ rollback = $true; from = $rb.from; to = $rb.to; zip = '' } | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
     $bad = 0
     foreach ($f in $added) {
         if (Test-Protected $f) { continue }
@@ -354,17 +369,21 @@ function Invoke-Update([string]$ZipPath) {
         $kind = if (Test-Path -LiteralPath (Join-Path $Staging 'dist\nc.exe')) { 'prebuilt' } elseif ((Test-Path -LiteralPath (Join-Path $Staging 'build.ps1')) -and (Test-Path -LiteralPath (Join-Path $Staging 'src'))) { 'source' } else { '' }
         if (-not $kind -or -not (Test-Path -LiteralPath (Join-Path $Staging 'start.ps1'))) { Write-Say 'This ZIP is not a ChonkStream release (no start.ps1 with dist\nc.exe or with the sources).' 'Red'; exit 1 }
         $old = Get-TreeVersion $Root; $new = Get-TreeVersion $Staging
+        if ($kind -eq 'source') { $sv = Get-SourceVersion $Root; if ($sv -and $old -and $sv -ne $old) { Write-Say "(the scripts here are of $old, the sources still of $sv)" 'Yellow'; $old = $sv } }
         Write-Say ("Installed: {0}   new: {1} ({2} release)" -f $(if ($old) { $old } else { 'unknown' }), $(if ($new) { $new } else { 'unknown' }), $kind)
         # an update that did not finish: only the same ZIP can go on, and the backup made then is the one to keep
         $resume = $false
         if (Test-Path -LiteralPath $Marker) {
             $mk = $null; try { $mk = Get-Content -LiteralPath $Marker -Raw | ConvertFrom-Json } catch { }
             if (Test-Path -LiteralPath (Join-Path $Backup 'rollback.json')) {
-                Write-Say ("The last update ({0} to {1}) did not finish: this folder holds files of both versions." -f $(if ($mk) { $mk.from }), $(if ($mk) { $mk.to })) 'Yellow'
-                if (-not $mk -or $mk.zip -ne (Get-Sha $ZipPath)) { Write-Say 'This is not the ZIP of that update. Go back first with .\update.ps1 -Rollback, or finish with that ZIP.' 'Red'; exit 1 }
-                Write-Say 'This run finishes it and keeps the backup made then. To go back instead: .\update.ps1 -Rollback' 'Yellow'
+                if ($mk -and $mk.rollback -and -not $Force) { Write-Say ("The last -Rollback (to {0}) did not finish: this folder holds files of both versions. Finish it first with .\update.ps1 -Rollback, then update. If it cannot finish, this ZIP with -Force replaces what is there." -f $mk.from) 'Red'; exit 1 }
+                if (-not ($mk -and $mk.rollback)) {
+                    Write-Say ("The last update ({0} to {1}) did not finish: this folder holds files of both versions." -f $(if ($mk) { $mk.from }), $(if ($mk) { $mk.to })) 'Yellow'
+                    if (-not $mk -or $mk.zip -ne (Get-Sha $ZipPath)) { Write-Say 'This is not the ZIP of that update. Go back first with .\update.ps1 -Rollback, or finish with that ZIP.' 'Red'; exit 1 }
+                    Write-Say 'This run finishes it and keeps the backup made then. To go back instead: .\update.ps1 -Rollback' 'Yellow'
+                }
             }
-            $resume = $true
+            $resume = -not ($mk -and $mk.rollback)
         }
         if ($old -and $new -and -not $resume) {
             $c = Compare-Version $new $old

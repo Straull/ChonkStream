@@ -14,7 +14,8 @@
 #   Toolchain    the build tools (only present when built from source): llvm-mingw, nvrtc and the venv made by
 #                tools\setup_toolchain.ps1, not the rest of the toolchain folder
 #   KernelCache  the compiled GPU kernels (compiled again at the next start)
-#   ExpertFiles  data\experts.ncx and data\experts2.ncx (or where start.settings.json says), with their hash lists
+#   ExpertFiles  data\experts.ncx and data\experts2.ncx (or where start.settings.json says), with their hash lists, and a map of
+#                the expert guess that you made yourself (data\experts-guess.bin; the one of the release goes with Engine)
 #   Sessions     the data folder of nc serve (data\ next to nc.exe or in the project folder: chats, attachments, snapshots,
 #                recorded runs, jobs, recordings, logs, tool and MCP settings), your saved session files (*.ses, *.nses in the
 #                project folder and sessions\) and the learnt usage statistics (usage.bin). Kept unless named. A data folder
@@ -28,8 +29,8 @@
 # -DryRun        shows what would be deleted, deletes nothing.  -List  shows every file of each group with -DryRun,
 #                and every item that stays because it is not ChonkStream's.
 # Other options: -ModelDir, -ExpertFile, -ExpertFile2, -ToolchainDir (as for doctor.ps1), -Root DIR (advanced).
-# The chat page keeps its conversation in your browser: delete it there (Settings > Delete the saved conversation), or
-# clear the site data of 127.0.0.1 in the browser.
+# Your chats are files in the data folder (group Sessions). The browser holds the settings of the chat page and, from 1.1.0 and
+# earlier, one conversation: clear the site data of 127.0.0.1 there.
 [CmdletBinding()]
 param(
     [string[]]$Remove = @(),
@@ -44,8 +45,14 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
+# -ModelDir "D:\my models\" -DryRun: Windows reads \" as a quote inside the name and swallows the options behind it
+foreach ($p in @($ModelDir, $ToolchainDir, $ExpertFile, $ExpertFile2, $Root)) {
+    if ($p.Contains('"')) { Write-Host "This path holds a double quote: $p" -ForegroundColor Red; Write-Host 'Write it without a backslash before the closing quote, for example "D:\my models". Nothing was deleted.' -ForegroundColor Yellow; exit 1 }
+}
+# a relative path is meant from the current folder of PowerShell, which .NET does not know
+function Get-FullPath([string]$p) { try { $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) } catch { }; return [IO.Path]::GetFullPath($p) }
 if (-not $Root) { $Root = $PSScriptRoot }
-$Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+$Root = (Get-FullPath $Root).TrimEnd('\')
 $SettingsFile = Join-Path $Root 'start.settings.json'
 
 # ---------------------------------------------------------------------------------------------- where things are
@@ -59,7 +66,7 @@ $e1 = if ($env:NC_EXPFILE -and $env:NC_EXPFILE -ne 'off') { $env:NC_EXPFILE } el
 $e2 = if ($env:NC_EXPFILE2 -and $env:NC_EXPFILE2 -ne 'off') { $env:NC_EXPFILE2 } else { '' }
 $ExpertFile = Select-First @($ExpertFile, $(if ($saved) { $saved.ExpertFile }), $e1, (Join-Path $Root 'data\experts.ncx'))
 $ExpertFile2 = Select-First @($ExpertFile2, $(if ($saved) { $saved.ExpertFile2 }), $e2, (Join-Path $Root 'data\experts2.ncx'))
-function Get-Full([string]$p) { if (-not $p) { return '' }; try { return [IO.Path]::GetFullPath($p).TrimEnd('\') } catch { return '' } }
+function Get-Full([string]$p) { if (-not $p) { return '' }; try { return (Get-FullPath $p).TrimEnd('\') } catch { return '' } }
 $ModelDir = Get-Full $ModelDir; $ToolchainDir = Get-Full $ToolchainDir; $ExpertFile = Get-Full $ExpertFile; $ExpertFile2 = Get-Full $ExpertFile2
 $IsGit = Test-Path -LiteralPath (Join-Path $Root '.git')
 # a folder with the sources: a git checkout, or the repository ZIP
@@ -92,7 +99,7 @@ $ReleaseText = @('install.ps1', 'start.bat', 'start.ps1', 'doctor.ps1', 'update.
     'docs\INSTALL.md', 'docs\USAGE.md', 'docs\API.md', 'docs\SECURITY-MODEL.md', 'docs\PERFORMANCE.md', 'docs\TROUBLESHOOTING.md', 'docs\HOW-IT-WORKS.md', 'docs\CORRECTNESS.md', 'docs\EXPFILE.md',
     'python\README.md', 'python\pyproject.toml', 'python\chonkstream\__init__.py', 'python\chonkstream\client.py', 'python\chonkstream\internals.py',
     'python\examples\attention.py', 'python\examples\chat.py', 'python\examples\experts.py', 'python\examples\tools.py', 'python\tests\mock_server.py', 'python\tests\test_chonkstream.py')
-$ReleaseOther = @('dist\nc.exe', 'dist\nc-sandbox.exe', 'dist\xf_expfile.exe', 'dist\xf_expfile2.exe',
+$ReleaseOther = @('dist\nc.exe', 'dist\nc-sandbox.exe', 'dist\xf_expfile.exe', 'dist\xf_expfile2.exe', 'dist\experts-guess.bin', 'dist\experts-topics.bin',
     'licenses\COPYING.MinGW-w64-runtime.txt', 'licenses\COPYING.winpthreads.txt', 'licenses\LLVM-LICENSE.TXT')
 # Each text of a release names the project or one of its scripts. A README.md or LICENSE without that is somebody else's.
 $TextMark = '(?i)chonkstream|start\.ps1|expert file|expert-record|Straull'
@@ -122,7 +129,7 @@ $PatternFolders += if ($HasSources) { @('build', 'build\\(obj|xf)', 'bench', 'be
                    else { @('web', 'docs', 'tools', 'licenses', 'python(\\(chonkstream|examples|tests)(\\__pycache__)?)?') }
 function Join-Rx([string[]]$a) { return New-Object regex(('^(?:' + ($a -join '|') + ')$'), 'IgnoreCase') }
 $RxEngine = Join-Rx $PatternEngine; $RxSessions = Join-Rx $PatternSessions; $RxFolders = Join-Rx $PatternFolders
-$RxCache = Join-Rx @("(dist|build)\\kernel-cache\\$CacheFile"); $RxCacheAlone = Join-Rx @($CacheFile); $RxExperts = Join-Rx @('data\\experts2?\.ncx(\.part|\.sha256\.json(\.tmp)?)?')
+$RxCache = Join-Rx @("(dist|build)\\kernel-cache\\$CacheFile"); $RxCacheAlone = Join-Rx @($CacheFile); $RxExperts = Join-Rx @('data\\experts2?\.ncx(\.part|\.sha256\.json(\.tmp)?)?', '(dist\\)?data\\experts-guess\.bin(\.part)?')
 $RxOwnTree = Join-Rx @('(dist|build)\\kernel-cache(\\.+)?', 'data\\(previous-version|update-staging)(\\.+)?', "$DataBase\\$DataFolders(\\.+)?")   # empty folders in here are ours too
 
 function Test-Link([string]$Path) { try { return [bool]([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) } catch { return $true } }
@@ -173,7 +180,7 @@ function Get-ToolchainParts([string]$Dir) {
         $n = Split-Path $e -Leaf
         if (Test-Link $e) { $left.Add($e); continue }
         if ([IO.File]::Exists($e)) { if ($n -match '^llvm-mingw-\d{8}-ucrt-x86_64\.zip(\.part)?$') { $files.Add($e) } else { $left.Add($e) }; continue }
-        if ($n -match '^llvm-mingw(-\d{8}-ucrt-x86_64)?$') {
+        if ($n -match '^llvm-mingw(-\d{8}-ucrt-x86_64(\.part)?)?$') {
             $dirs.Add($e)
             foreach ($x in @([IO.Directory]::GetFileSystemEntries($e))) {
                 if ((Split-Path $x -Leaf) -notmatch '^(LICENSE\.TXT|bin|include|lib|share|python|busybox|[a-z0-9_]+-w64-mingw32(uwp)?)$' -or (Test-Link $x)) { $left.Add($x) }
@@ -195,7 +202,7 @@ function Get-ToolchainParts([string]$Dir) {
 
 $groups = [ordered]@{}
 $groups.Engine = New-Group 'Engine' 'Engine (project folder)' $true $(if ($IsGit) { 'a git checkout: only build outputs and local files; the sources stay' } elseif ($HasSources) { 'only build outputs and local files; the sources stay' } else { 'the files of the release ZIP and what the scripts wrote; other files in the folder stay' })
-$groups.Toolchain = New-Group 'Toolchain' 'Toolchain' $true 'install.ps1 downloads it again (about 1 GB); only needed to build the engine'
+$groups.Toolchain = New-Group 'Toolchain' 'Toolchain' $true 'tools\setup_toolchain.ps1 -NoPython downloads it again (about 1 GB); only needed to build the engine'
 $groups.KernelCache = New-Group 'KernelCache' 'Kernel cache' $true 'compiled again at the next start (a few seconds)'
 $groups.ExpertFiles = New-Group 'ExpertFiles' 'Expert files' $true 'install.ps1 builds them again from the model (several minutes each)'
 $groups.Sessions = New-Group 'Sessions' 'Sessions and conversations' $false 'your chats, recorded runs, settings, saved sessions and the learnt usage statistics: NOT regenerable'
@@ -242,7 +249,7 @@ if ($env:LOCALAPPDATA) {
 $release = @{}
 if (-not $HasSources) { foreach ($r in $ReleaseText + $ReleaseOther) { $release[$r.ToLowerInvariant()] = $true } }
 foreach ($r in $ReleaseText + $ReleaseOther) { if ($r -like 'python\*') { $release["dist\$r".ToLowerInvariant()] = $true } }        # tools\make_dist.ps1
-foreach ($r in @('dist\nc.exe', 'dist\nc-sandbox.exe', 'dist\xf_expfile.exe', 'dist\xf_expfile2.exe')) { $release[$r] = $true }
+foreach ($r in @('dist\nc.exe', 'dist\nc-sandbox.exe', 'dist\xf_expfile.exe', 'dist\xf_expfile2.exe', 'dist\experts-guess.bin', 'dist\experts-topics.bin')) { $release[$r] = $true }
 $manifest = Join-Path $Root 'data\installed-files.json'
 if (-not $IsGit -and (Test-Path -LiteralPath $manifest)) {
     try {
@@ -328,7 +335,8 @@ if ($others.Count) {
     if ($others.Count -gt $show) { Write-Host ("    and {0} more (-List names them all)" -f ($others.Count - $show)) }
 }
 Write-Host ''
-Write-Host '  The chat page keeps its conversation in your browser: delete it there (Settings > Delete the saved conversation).' -ForegroundColor DarkGray
+Write-Host '  Your chats are files in the data folder: they go only with the group Sessions. The browser keeps the settings of the chat' -ForegroundColor DarkGray
+Write-Host '  page and, from version 1.1.0 and earlier, one conversation: clear the site data of 127.0.0.1 there.' -ForegroundColor DarkGray
 
 # which groups
 $want = New-Object System.Collections.Generic.List[string]

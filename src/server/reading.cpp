@@ -246,20 +246,18 @@ long long now_ms() { return (long long)std::chrono::duration_cast<std::chrono::m
 std::string dir() { WorkspaceStore* st = hooks::workspace(); return st ? st->root() + "\\books" : std::string(); }
 std::string path_of(const std::string& id, const char* ext) { return dir() + "\\" + id + ext; }
 
-bool read_text(const std::string& path, std::string& out) {
-    HANDLE h = CreateFileW(tools::widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    out.clear();
-    char b[65536];
-    DWORD n = 0;
-    while (ReadFile(h, b, sizeof b, &n, nullptr) && n) out.append(b, n);
-    CloseHandle(h);
-    return true;
+enum class Got { Ok, Missing, Busy, Damaged };
+Got read_text(const std::string& path, std::string& out) {
+    bool missing = false;
+    if (tools::read_whole_file(path, out, missing)) return Got::Ok;
+    return missing ? Got::Missing : Got::Busy;
 }
-bool load(const std::string& id, Book& b) {
+Got load(const std::string& id, Book& b) {
     std::string t, err;
     tj::Value j;
-    if (dir().empty() || !WorkspaceStore::valid_id(id) || !read_text(path_of(id, ".json"), t) || !tj::parse(t, j, err) || !j.is_obj()) return false;
+    if (dir().empty() || !WorkspaceStore::valid_id(id)) return Got::Missing;
+    if (const Got g = read_text(path_of(id, ".json"), t); g != Got::Ok) return g;
+    if (!tj::parse(t, j, err) || !j.is_obj()) return Got::Damaged;
     b.id = id;
     b.title = j.str_or("title", id);
     b.bytes = (size_t)std::max<int64_t>(0, j.int_or("bytes", 0));
@@ -270,7 +268,19 @@ bool load(const std::string& id, Book& b) {
     if (const tj::Value* c = j.get("chapters"); c && c->is_arr())
         for (const tj::Value& x : c->a) b.ch.push_back({x.str_or("title", ""), (size_t)std::max<int64_t>(0, x.int_or("start", 0))});
     if (b.ch.empty()) b.ch.push_back({"", 0});
-    return true;
+    return Got::Ok;
+}
+hooks::HttpReply no_book(Got g) {
+    if (g == Got::Busy) return hooks::error_reply(503, "another program holds the file of this book: try again in a moment", "file_busy");
+    if (g == Got::Damaged) return hooks::error_reply(500, "the file of this book is damaged");
+    return hooks::error_reply(404, "no book has this id", "not_found");
+}
+// the text of a book that load() has found
+bool text_of(const Book& b, std::string& t, hooks::HttpReply& r) {
+    const Got g = read_text(path_of(b.id, ".txt"), t);
+    if (g == Got::Ok) return true;
+    r = g == Got::Busy ? no_book(g) : hooks::error_reply(500, "the text of the book cannot be read");
+    return false;
 }
 bool save(const Book& b) {
     std::string o = "{\"id\":" + tj::quoted(b.id) + ",\"title\":" + tj::quoted(b.title) + ",\"bytes\":" + std::to_string(b.bytes) + ",\"position\":" +
@@ -319,13 +329,13 @@ hooks::HttpReply put(Book& b, const tj::Value& j) {
     } else if (v = j.get("after_text"); v && !v->is_null()) {
         std::string t;
         if (!v->is_str() || v->s.empty() || v->s.size() > 4000) return hooks::error_reply(400, "'after_text' must be a text of at most 4000 bytes");
-        if (!read_text(path_of(b.id, ".txt"), t)) return hooks::error_reply(500, "the text of the book cannot be read");
+        if (hooks::HttpReply no; !text_of(b, t, no)) return no;
         pos = find_quote(t, v->s, b.position, several);
         if (pos == std::string::npos) return hooks::error_reply(404, "these words are not in the book", "not_found");
     } else if (v = j.get("position"); v && !v->is_null()) {
         std::string t;
         if (!v->is_int || v->i < 0 || v->i > (int64_t)b.bytes) return hooks::error_reply(400, "'position' must be a byte offset in the book");
-        if (!read_text(path_of(b.id, ".txt"), t)) return hooks::error_reply(500, "the text of the book cannot be read");
+        if (hooks::HttpReply no; !text_of(b, t, no)) return no;
         pos = (size_t)v->i;
         while (!boundary(t, pos)) pos++;
     }
@@ -351,19 +361,23 @@ bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
     if (c.path.size() <= 11) {                       // the collection
         if (get) {
             std::vector<Book> v;
+            int unreadable = 0;
             WIN32_FIND_DATAW fd;
             HANDLE h = FindFirstFileW(tools::widen(dir() + "\\*.json").c_str(), &fd);
             if (h != INVALID_HANDLE_VALUE) {
                 do {
                     const std::string n = tools::narrow(fd.cFileName);
                     Book b;
-                    if (n.size() > 5 && load(n.substr(0, n.size() - 5), b)) v.push_back(std::move(b));
+                    if (n.size() <= 5) continue;
+                    const Got g = load(n.substr(0, n.size() - 5), b);
+                    if (g == Got::Ok) v.push_back(std::move(b));
+                    else if (g != Got::Missing) unreadable++;
                 } while (FindNextFileW(h, &fd));
                 FindClose(h);
             }
             std::sort(v.begin(), v.end(), [](const Book& a, const Book& b) { return a.updated > b.updated; });
             for (const Book& b : v) r.body += (r.body.empty() ? "" : ",") + json_of(b, false, false);
-            r.body = "{\"object\":\"list\",\"data\":[" + r.body + "]}";
+            r.body = "{\"object\":\"list\",\"data\":[" + r.body + "],\"unreadable\":" + std::to_string(unreadable) + "}";
             return true;
         }
         if (c.method != "POST") return not_allowed("GET, POST");
@@ -396,14 +410,14 @@ bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
     const bool text = id.size() > 5 && id.compare(id.size() - 5, 5, "/text") == 0;
     if (text) id.resize(id.size() - 5);
     Book b;
-    if (!load(id, b)) { r = hooks::error_reply(404, "no book has this id", "not_found"); return true; }
+    if (const Got g = load(id, b); g != Got::Ok && !(g == Got::Damaged && c.method == "DELETE")) { r = no_book(g); return true; }
     if (text) {
         if (!get) return not_allowed("GET");
         const std::string qf = query(c.query, "from"), qt = query(c.query, "to");
         size_t from = strtoull(qf.c_str(), nullptr, 10), to = qt.empty() ? b.position : strtoull(qt.c_str(), nullptr, 10);
         if (to > b.position) { r = hooks::error_reply(403, "this part comes after the reader's position", "after_position"); return true; }
         std::string t;
-        if (!read_text(path_of(id, ".txt"), t)) { r = hooks::error_reply(500, "the text of the book cannot be read"); return true; }
+        if (!text_of(b, t, r)) return true;
         to = std::min(to, t.size());
         while (from < to && !boundary(t, from)) from++;
         while (to > from && !boundary(t, to)) to--;
@@ -429,7 +443,7 @@ bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
 std::string book_title(const std::string& id, unsigned long long& bytes) {
     std::lock_guard<std::mutex> g(g_mu);
     Book b;
-    if (!load(id, b)) return "";
+    if (load(id, b) != Got::Ok) return "";
     bytes = b.bytes;
     return b.title;
 }

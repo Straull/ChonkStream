@@ -3,7 +3,9 @@
 # Not a product: it exists only to exercise the MCP client of nc serve without any third-party server.
 # With -Root DIR it behaves like a server that serves a folder: it refuses to start without that folder, and the tool "add" is
 # replaced by "count" (the number of entries of the folder).
-param([string]$Root = '')
+# With -Odd it has only "echo" and two tools that go wrong: "die" ends the server with the code 3, "hang" never answers and reads
+# nothing more. -Label TEXT: "echo" adds that text.
+param([string]$Root = '', [switch]$Odd, [string]$Label = '')
 $ErrorActionPreference = 'Stop'
 if ($Root) {
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) { [Console]::Error.WriteLine("no such folder: $Root"); exit 1 }
@@ -32,6 +34,8 @@ while ($null -ne ($line = $reader.ReadLine())) {
         'tools/list' {
             if ($Root) {
                 Send @{ jsonrpc = '2.0'; id = $m.id; result = @{ tools = @(@{ name = 'count'; description = 'Counts the entries of the folder.'; inputSchema = @{ type = 'object' } }) } }
+            } elseif ($Odd) {
+                Send @{ jsonrpc = '2.0'; id = $m.id; result = @{ tools = @(foreach ($n in 'echo', 'die', 'hang') { @{ name = $n; description = $n; inputSchema = @{ type = 'object' } } }) } }
             } elseif ($null -eq $m.params.cursor) {
                 Send @{ jsonrpc = '2.0'; id = $m.id; result = @{ nextCursor = 'page2'; tools = @(
                     @{ name = 'echo'; description = 'Echo a text.'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } }; required = @('text') } },
@@ -45,7 +49,9 @@ while ($null -ne ($line = $reader.ReadLine())) {
         'tools/call' {
             $a = $m.params.arguments
             switch ($m.params.name) {
-                'echo' { Text $m.id ("echo: " + $a.text + " (env " + $env:NC_TEST_VAR + ")") }
+                'die' { exit 3 }
+                'hang' { while ($true) { Start-Sleep 60 } }
+                'echo' { Text $m.id ("echo: " + $a.text + " (env " + $env:NC_TEST_VAR + ")" + $Label) }
                 'add' { Text $m.id ([string]([double]$a.a + [double]$a.b)) }
                 'count' { Text $m.id ([string]@(Get-ChildItem -LiteralPath $Root).Count) }
                 'fail' { Text $m.id 'it failed' $true }

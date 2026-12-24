@@ -2,6 +2,9 @@
 // ELT_SRC add2 / sinit): same per-thread channel ownership (thread t owns c = t + k*T), same fmaf expressions, same
 // two-level warp-shuffle reduction, same final expressions, so the outputs are bit-identical.
 #include "small.h"
+#include "graph.h"
+#include <cmath>
+#include <cstring>
 #include <vector>
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -311,6 +314,134 @@ extern "C" __global__ void __launch_bounds__(1024) moeg(const float* yg, const f
 }
 )KS";
 
+// moeg for a gate that is queued before its block is routed (small.h moe_sum_rmsnorm_chained): the mask and the weights come from host
+// memory, read behind the acquire of the bell together with all the CPU rows, so that the bus is crossed once.
+const char* MOEC_SRC = R"KS(
+#define WARPSUM(t) for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+typedef unsigned long long u64;
+__device__ __forceinline__ u64 gtime() { u64 t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ unsigned ld_acq_sys(const unsigned* p) { unsigned v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ unsigned ldu_sys(const unsigned* p) { unsigned v; asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ float ld_sys(const float* p) { float v; asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void st_rlx_sys(unsigned* p, unsigned v) { asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+extern "C" __global__ void __launch_bounds__(1024) moec(const float* yg, const float* yc, const unsigned* args, const float* g, float* y, int n, float eps,
+                                                        const unsigned* bell, unsigned want, u64 limit_ns, int sleep_ns, unsigned* run, unsigned* res, unsigned* spin) {
+    __shared__ float red[32];
+    __shared__ float tot;
+    __shared__ unsigned ok, ma[1 + K];                     // mask, weights
+    const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5, nw = T >> 5;
+    if (tid == 0) {
+        unsigned r = 0;
+        if (*(volatile unsigned*)run == 1u) {              // else the gate before gave up, and the host has heard it from that one
+            const u64 t0 = gtime();
+            u64 t = t0;
+            for (;;) {
+                const unsigned v = ld_acq_sys(bell);
+                if (v == want) { r = 1; break; }
+                if ((int)(v - want) > 0) break;            // the host went on without this gate
+                t = gtime();
+                if (t - t0 >= limit_ns) break;
+                if (sleep_ns > 0) __nanosleep((unsigned)sleep_ns);
+            }
+            t = gtime();
+            *(volatile unsigned*)run = r;
+            const u64 us = (t - t0) / 1000;                // (relaxed stores: see moeg)
+            if (spin) st_rlx_sys(spin, us > 0xFFFFFFFEull ? 0xFFFFFFFEu : (unsigned)us);
+            st_rlx_sys(res, 2u * want + (r ? 0u : 1u));
+        }
+        ok = r;
+    }
+    __syncthreads();
+    if (!ok) return;
+    if (tid <= K) ma[tid] = ldu_sys(args + tid);
+    float h[PER][K];
+    for (int kk = 0; kk < PER; ++kk) { const int c = tid + kk * T; for (int i = 0; i < K; ++i) h[kk][i] = c < n ? ld_sys(yc + (size_t)i * n + c) : 0.0f; }
+    __syncthreads();
+    const unsigned mask = ma[0];
+    float v[PER], q[PER];
+    for (int kk = 0; kk < PER; ++kk) {
+        const int c = tid + kk * T;
+        if (c < n) {
+            float t = 0.0f;
+            for (int i = 0; i < K; ++i) {
+                const float x = ((mask >> i) & 1u) ? yg[(size_t)i * n + c] : h[kk][i];
+                t = __fadd_rn(t, __fmul_rn(__uint_as_float(ma[1 + i]), x));
+            }
+            v[kk] = t;
+            q[kk] = g ? g[c] : 1.0f;
+        } else { v[kk] = 0.f; q[kk] = 0.f; }
+    }
+    float ss = 0.f;
+    for (int kk = 0; kk < PER; ++kk) ss = fmaf(v[kk], v[kk], ss);
+    WARPSUM(ss)
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < nw ? red[lane] : 0.f;
+        WARPSUM(t)
+        if (lane == 0) tot = t;
+    }
+    __syncthreads();
+    const float kk2 = 1.0f / sqrtf(tot / (float)n + eps);
+    for (int kk = 0; kk < PER; ++kk) {
+        const int c = tid + kk * T;
+        if (c < n) y[c] = v[kk] * kk2 * q[kk];
+    }
+}
+)KS";
+
+// a product with weights of 4 bits (small.h hint_mv): codes [rows][cols / 2], low nibble = even column, value = code - 8, then one
+// float per row. x goes to 8 bits of its largest element, the sums are whole numbers.
+const char* HINT_SRC = R"KS(
+typedef unsigned int u32;
+#define RB 8
+#define NW (COLS / 1024)
+extern "C" __global__ void __launch_bounds__(COLS / 32) hint4(const unsigned char* __restrict__ W, const float* __restrict__ sc, const float* __restrict__ x,
+                                                             float* __restrict__ y, int B, int rows) {
+    __shared__ float mx[NW];
+    __shared__ int red[RB][NW];
+    const int t = threadIdx.x, w = t >> 5, lane = t & 31, r0 = blockIdx.x * RB;
+    uint4 a[RB];
+#pragma unroll
+    for (int r = 0; r < RB; ++r) a[r] = *(const uint4*)(W + (size_t)(r0 + r) * (COLS / 2) + 16 * t);
+    for (int b = 0; b < B; ++b) {
+        float v[32], m = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { const float4 q = *(const float4*)(x + (size_t)b * COLS + 32 * t + 4 * i); v[4 * i] = q.x; v[4 * i + 1] = q.y; v[4 * i + 2] = q.z; v[4 * i + 3] = q.w; }
+#pragma unroll
+        for (int i = 0; i < 32; ++i) m = fmaxf(m, fabsf(v[i]));
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) mx[w] = m;
+        __syncthreads();
+        m = 0.f;
+        for (int i = 0; i < NW; ++i) m = fmaxf(m, mx[i]);
+        const float s = m > 0.f ? 127.f / m : 0.f;
+        u32 even[4], odd[4]; int all = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            even[k] = odd[k] = 0u;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int p = (int)rintf(v[8 * k + 2 * i] * s), q = (int)rintf(v[8 * k + 2 * i + 1] * s);
+                even[k] |= (u32)(p & 255) << (8 * i); odd[k] |= (u32)(q & 255) << (8 * i); all += p + q;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            const u32 c[4] = {a[r].x, a[r].y, a[r].z, a[r].w};
+            int d = -8 * all;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) { d = __dp4a((int)(c[k] & 0x0F0F0F0Fu), (int)even[k], d); d = __dp4a((int)((c[k] >> 4) & 0x0F0F0F0Fu), (int)odd[k], d); }
+            for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            if (lane == 0) red[r][w] = d;
+        }
+        __syncthreads();
+        if (t < RB) { int d = 0; for (int i = 0; i < NW; ++i) d += red[t][i]; y[(size_t)b * rows + r0 + t] = (float)d * sc[r0 + t] / (s > 0.f ? s : 1.f); }
+        __syncthreads();
+    }
+}
+)KS";
+
 const char* HOST_SRC = R"KS(
 extern "C" __global__ void tohost(const float* __restrict__ src, float* dst, unsigned* flag, int n, unsigned seq, const unsigned* run_if, AheadArg ah) {
     if (ahead_block(ah)) return;
@@ -325,6 +456,25 @@ extern "C" __global__ void copyf(const float* __restrict__ src, float* __restric
     if (i < n) dst[i] = src[i];
 }
 extern "C" __global__ void nop() {}
+struct L2Arg { unsigned long long p[4]; unsigned n[4], piece[4], step[4]; };        // n and piece in sectors of 32 bytes, step in bytes
+__device__ unsigned l2_sink;
+extern "C" __global__ void readl2(L2Arg a, int loads) {
+    const unsigned stride = gridDim.x * blockDim.x;
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, acc = 0;
+    int r = 0;
+    while (r < 4) {
+        for (int j = 0; j < loads; ++j) {
+            while (r < 4 && i >= a.n[r]) { i -= a.n[r]; ++r; }
+            if (r >= 4) break;
+            const unsigned k = i / a.piece[r];
+            unsigned v;
+            asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(a.p[r] + (unsigned long long)k * a.step[r] + 32ull * (i - k * a.piece[r])));
+            acc ^= v;
+            i += stride;
+        }
+        if (acc == 0x9E3779B9u) *(volatile unsigned*)&l2_sink = acc;      // makes a thread wait for its loads, a few at a time
+    }
+}
 extern "C" __global__ void sighost(unsigned* flag, unsigned seq) {
     __threadfence_system();
     *(volatile unsigned*)flag = seq;
@@ -425,7 +575,7 @@ int func_max_threads(Fn f) {
 
 struct KeyFn { int a, b, c, d; Fn f; int maxt; };
 std::vector<KeyFn> g_resn, g_addn;
-Fn g_tohost = nullptr, g_sighost = nullptr, g_nop = nullptr, g_copyf = nullptr;
+Fn g_tohost = nullptr, g_sighost = nullptr, g_nop = nullptr, g_copyf = nullptr, g_readl2 = nullptr;
 
 const int kAheadKey = 1 << 20;     // added to the key's d: the variant whose extra thread blocks prefetch weights (cuda.h "WEIGHT RUN-AHEAD")
 // defs() and name() build the strings of a kernel that is not compiled yet: called once per key, not once per launch
@@ -589,6 +739,7 @@ static void host_init() {
     Module* m = compile("small_host", (std::string(AHEAD_KSRC) + HOST_SRC).c_str());
     g_nop = function(m, "nop");
     g_copyf = function(m, "copyf");
+    g_readl2 = function(m, "readl2");
     g_tohost = function(m, "tohost");
     g_sighost = function(m, "sighost");
 }
@@ -602,6 +753,76 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq) {
     const int extra = ahead_take(&ah, 1, 1024);
     if (!extra) ah.first = 1;
     launch1(g_tohost, (u32)(1 + extra), 1024, src, dst_dev, flag_dev, n, seq, ri, ah);
+}
+
+void read_aside(const L2Range* r, int n, bool behind, int blocks, int loads) {
+    if (n < 0 || n > 4) die("read_aside: %d ranges (0..4)", n);
+    if (blocks < 1 || loads < 1) die("read_aside: %d blocks, %d loads", blocks, loads);
+    struct { u64 p[4]; u32 n[4], piece[4], step[4]; } a{};
+    size_t all = 0;
+    for (int i = 0; i < n; i++) {
+        const L2Range& q = r[i];
+        if (!q.p || !q.piece || (q.p | q.n | q.piece | q.step) & 31 || q.n > (size_t)1 << 30) die("read_aside: range %d: address, bytes, piece and step must be multiples of 32", i);
+        a.p[i] = q.p;
+        a.n[i] = (u32)(q.n / 32);
+        a.piece[i] = q.piece / 32;
+        a.step[i] = q.step;
+        all += q.n;
+    }
+    if (!all || !graph_open()) return;
+    host_init();
+    GraphAside apart(behind);
+    launch1(g_readl2, (u32)blocks, 1024, a, loads);
+}
+
+static void host_row(const HostMat& W, int r, f32* v) {
+    const size_t C = (size_t)W.cols;
+    if (W.kind == MatKind::FP8) {
+        static const std::vector<f32> code = [] { std::vector<f32> t(256); for (int b = 0; b < 256; b++) t[(size_t)b] = e4m3_to_f32((u8)b); return t; }();
+        const u8 *w = W.w.data() + (size_t)r * C, *s = W.s.data() + (size_t)r * (C / 32);
+        for (size_t g = 0; g < C / 32; g++) {
+            const f32 k = std::ldexp(1.0f, (int)s[g] - 127);
+            for (size_t c = 32 * g; c < 32 * g + 32; c++) v[c] = code[w[c]] * k;
+        }
+        return;
+    }
+    const u16* w = (const u16*)W.w.data() + (size_t)r * C;
+    for (size_t c = 0; c < C; c++) v[c] = bf16_to_f32(w[c]);
+}
+size_t hint_bytes(int rows, int cols) { return ((size_t)rows * (size_t)cols / 2 + (size_t)rows * 4 + 15) & ~(size_t)15; }
+bool hint_pack(const HostMat& W, int rows, std::vector<u8>& out) {
+    const int C = W.cols;
+    if (C < 1024 || C % 1024 || C > 32768 || rows < 8 || rows % 8 || rows > W.rows) return false;
+    const size_t at = out.size();
+    out.resize(at + hint_bytes(rows, C), 0);
+    u8* codes = out.data() + at;
+    u8* steps = codes + (size_t)rows * C / 2;
+    std::vector<f32> v((size_t)C);
+    for (int r = 0; r < rows; r++) {
+        double e = 0;
+        host_row(W, r, v.data());
+        for (int c = 0; c < C; c++) e += (double)v[(size_t)c] * v[(size_t)c];
+        const f32 st = (f32)(std::sqrt(e / C) * 0.35), k = st > 0 ? 1.0f / st : 0.0f;     // steps of 0.35 standard deviations, 2.6 of them each side
+        for (int c = 0; c < C; c++) {
+            const int q = std::max(0, std::min(15, (int)std::floor(v[(size_t)c] * k + 8.5f)));
+            codes[(size_t)r * (C / 2) + c / 2] |= (u8)(c & 1 ? q << 4 : q);
+        }
+        memcpy(steps + 4 * (size_t)r, &st, 4);
+    }
+    return true;
+}
+static std::vector<std::pair<int, Fn>> g_hint;                // by columns
+static Fn hint_fn(int cols) {
+    for (auto& p : g_hint) if (p.first == cols) return p.second;
+    g_hint.push_back({cols, function(compile("small_hint", HINT_SRC, {strf("COLS=%d", cols)}), "hint4")});
+    return g_hint.back().second;
+}
+void hint_prepare(int cols) { hint_fn(cols); }
+void hint_mv(dptr h, int rows, int cols, dptr x, dptr y, int B) {
+    if (!h || !x || !y || (h & 15) || (x & 15) || B < 1 || rows % 8 || cols % 1024) die("hint_mv: bad argument");
+    const Fn f = hint_fn(cols);
+    const dptr sc = h + (dptr)((size_t)rows * cols / 2);
+    launch1(f, (u32)(rows / 8), (u32)(cols / 32), h, sc, x, y, B, rows);
 }
 
 void copy_floats(dptr src, dptr dst, int n) {
@@ -752,6 +973,29 @@ extern "C" __global__ void __launch_bounds__(1024) moe2(const float* yg, const f
     }
 }
 )KS";
+
+static std::vector<KeyFn> g_moec;
+static const KeyFn& moec_fn(int k, int n) {
+    const int T = nominal_threads(n), per = (n + T - 1) / T;
+    return get_fn(g_moec, MOEC_SRC, "moec", per, k, 0, 0, [&] { return std::vector<std::string>{strf("PER=%d", per), strf("K=%d", k)}; }, [&] { return strf("small_moec_p%d_k%d", per, k); });
+}
+void moe_sum_rmsnorm_chained_prepare(int k, int n) { moec_fn(k, n); }
+void moe_sum_rmsnorm_chained(dptr yg, dptr yc, dptr args_d, int k, dptr gain, dptr y, int n, f32 eps, const Bell& bell, u32 want, dptr spin) {
+    if (n < 1 || n > kMaxWidth) die("moe_sum_rmsnorm_chained: n = %d outside 1..%d", n, kMaxWidth);
+    if (k < 1 || k > 16) die("moe_sum_rmsnorm_chained: k = %d outside 1..16", k);
+    if (!yg || !yc || !args_d || !y || !bell.bell_d || !bell.run_d || !bell.res_d) die("moe_sum_rmsnorm_chained: null argument");
+    if (bell.limit_us < 1 || bell.limit_us > 100000) die("moe_sum_rmsnorm_chained: limit %u us outside 1..100000", bell.limit_us);
+    const size_t rows = (size_t)k * n * sizeof(f32), row = (size_t)n * sizeof(f32);
+    if (overlaps(y, row, yg, rows) || overlaps(y, row, yc, rows) || overlaps(y, row, gain, row)) die("moe_sum_rmsnorm_chained: the output overlaps an input");
+    const int T = nominal_threads(n);
+    const KeyFn& kf = moec_fn(k, n);
+    if (kf.maxt < T || T <= k) die("moe_sum_rmsnorm_chained: the kernel cannot launch %d threads (limit %d) for width %d", T, kf.maxt, n);
+    unsigned long long limit_ns = (unsigned long long)bell.limit_us * 1000ull;
+    int sleep_ns = bell.sleep_ns;
+    dptr bd = bell.bell_d, rd = bell.run_d, sd = bell.res_d;
+    void* args[] = {&yg, &yc, &args_d, &gain, &y, &n, &eps, &bd, &want, &limit_ns, &sleep_ns, &rd, &sd, &spin};
+    launch(kf.f, 1, 1, 1, (u32)T, 1, 1, 0, args);
+}
 
 static std::vector<KeyFn> g_moe2;
 void moe_sum_rmsnorm_pair(dptr yg, dptr yc, const u32* gpu_mask, const f32* w, int k, dptr gain, dptr y, int n, f32 eps, const Bell* bell, u32 want, dptr spin) {

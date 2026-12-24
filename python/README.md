@@ -31,7 +31,8 @@ stream.answer                                      # the complete answer
 ```
 
 Every field of the server's API can be given as a keyword: `temperature`, `stop`, `reasoning_effort`, `max_reasoning_tokens`, ...
-Errors of the server are raised as `ChonkStreamError` with `status` and `code`.
+Errors of the server are raised as `ChonkStreamError` with `status` and `code`; so is a connection that ends in the middle of an answer
+(`status` is then 0). Without `max_tokens` an answer ends after 2,048 tokens, reasoning included.
 
 ## Tools
 
@@ -46,6 +47,9 @@ answer, messages = client.run_tools("What is 1234 + 4321?", [add], approve=lambd
 The functions run in your program with your rights, and the model decides when. What a tool reads (a web page, a file from
 somebody else) can influence the calls after it. Give only functions whose worst use you accept, or ask in `approve`.
 `client.chat(..., tools=[add])` returns the calls in `answer.tool_calls` and runs nothing.
+
+A result that is not a text is sent as JSON, a date and the like as its `str()`. To tell the model about a mistake, raise
+`chonkstream.ToolError("...")`.
 
 When `run_tools` fails (an error of the server, too many rounds, an exception of your function), the conversation so far is
 in the exception, so that nothing has to be run twice:

@@ -1,12 +1,14 @@
 """The ChonkStream architecture diagram of the README, as two hand-placed SVG files (light and dark page).
 
-    python -I make_architecture.py [--out DIR]
+    python -I make_architecture.py [--figures FILE] [--out DIR]
 
 Writes DIR/architecture-light.svg and DIR/architecture-dark.svg (default DIR: ../docs/img next to this script).
-Every figure in the drawing comes from README.md ("Architecture") and docs/HOW-IT-WORKS.md; change them here, not in
-the SVG files. Python standard library only; no font, link or path is embedded.
+The version, the experts in VRAM and RAM, the misses and the share of the lookups come from FILE (its layout: the top of
+plot.py), by default figures.json beside this script, else from the newest version of published.json. Every other figure
+comes from README.md ("Architecture") and docs/HOW-IT-WORKS.md; change it here, not in the SVG files. Python standard library only; no font, link or path is embedded.
 """
 import argparse
+import json
 import os
 import sys
 
@@ -32,10 +34,26 @@ THEMES = {
     },
 }
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+EXPERTS = 14336            # routed experts of the model
+EXPERT_GB = 3.342e-3       # one full record, 10^9 bytes
+
+
+def figures(path=None):
+    """version, experts in VRAM and RAM, share of the lookups served without a demand read (%), misses per token"""
+    own = os.path.join(HERE, "figures.json")
+    if path or os.path.exists(own):
+        with open(path or own, "r", encoding="utf-8-sig") as fh:
+            return json.load(fh)
+    with open(os.path.join(HERE, "published.json"), "r", encoding="utf-8") as fh:
+        ver, d = next(iter(json.load(fh)["versions"].items()))
+    return dict(d, version=ver)
+
+
 TITLE = "ChonkStream: how a 63 GB model runs in 16 GB of VRAM and 32 GB of RAM"
-DESC = ("Diagram. Top: where the weights live. The graphics card (16 GB) holds the dense weights (6.1 GB), an expert "
-        "slab of 2,907 experts (9.7 GB) evaluated on the GPU, and room for the driver and the desktop, of which at least "
-        "0.5 GB stays free; attention caches grow into the slab. The RAM (32 GB) holds a pinned arena of 6,704 experts at 20 GiB, stored as compact records and evaluated "
+DESC_TEXT = ("Diagram. Top: where the weights live. The graphics card (16 GB) holds the dense weights (6.1 GB), an expert "
+        "slab of %(vram)s experts (%(slab)s GB) evaluated on the GPU, and room for the driver and the desktop, of which at least "
+        "0.5 GB stays free; attention caches grow into the slab. The RAM (32 GB) holds a pinned arena of %(ram)s experts at 20 GiB, stored as compact records and evaluated "
         "by an AVX-512 kernel on the processor, and the 1.6 GB embedding table. The NVMe SSD holds the two expert files "
         "with every expert: 46.5 GB of compact records and 49.6 GB of full records. "
         "A miss reads one expert of 3.3 MB or less in about 1 ms into a free RAM slot or the slot of the least used RAM expert; between tokens "
@@ -43,17 +61,25 @@ DESC = ("Diagram. Top: where the weights live. The graphics card (16 GB) holds t
         "expert is evicted and read back from the SSD into RAM when no step waits for it. Bottom: in each of the 28 mixture-of-experts blocks, the GPU "
         "computes router scores, the processor picks 10 of 512 experts and splits them by tier, VRAM experts run on the "
         "GPU, RAM experts and misses on the processor while the GPU runs the mixer and shared expert, and one kernel "
-        "adds the 10 outputs in router order. 280 experts per token, 2.38 misses on average at a 20 GiB arena with a 256 MB "
-        "VRAM reserve (version 1.3.0): 99.15 % of the expert lookups are served without a demand read from the SSD.")
+        "adds the 10 outputs in router order. 280 experts per token, %(misses)s misses on average at a 20 GiB arena with a 256 MB "
+        "VRAM reserve (version %(version)s): %(served)s %% of the expert lookups are served without a demand read from the SSD.")
 
 
 def esc(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def texts(fig):
+    held = 100.0 * (fig["experts_vram"] + fig["experts_ram"]) / EXPERTS
+    return {"version": fig["version"], "vram": "{:,}".format(fig["experts_vram"]), "ram": "{:,}".format(fig["experts_ram"]),
+            "slab": "%.1f" % (fig["experts_vram"] * EXPERT_GB), "misses": "%.2f" % fig["misses"], "served": "%.2f" % fig["served"],
+            "held": "%.2f" % held}
+
+
 class D:
-    def __init__(self, theme):
+    def __init__(self, theme, desc):
         self.c = THEMES[theme]
+        self.desc = desc
         self.p = []
 
     def rect(self, x, y, w, h, fill, stroke=None, r=6, sw=1.5, dash=None):
@@ -82,7 +108,7 @@ class D:
             '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" '
             'aria-labelledby="title desc" font-family="%s">' % (W, H, W, H, esc(FONT).replace("'", "&apos;")),
             '<title id="title">%s</title>' % esc(TITLE),
-            '<desc id="desc">%s</desc>' % esc(DESC),
+            '<desc id="desc">%s</desc>' % esc(self.desc),
             '<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" '
             'orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="%s"/></marker></defs>' % self.c["arrow"],
             '<rect width="%d" height="%d" fill="%s"/>' % (W, H, self.c["bg"]),
@@ -90,8 +116,9 @@ class D:
         return "\n".join(head + self.p + ["</svg>", ""])
 
 
-def draw(theme):
-    d = D(theme)
+def draw(theme, fig):
+    v = texts(fig)
+    d = D(theme, DESC_TEXT % v)
     d.text(40, 44, TITLE, 24, bold=True)
     d.text(40, 72, "Dense weights stay on the graphics card. The 14,336 routed experts are spread over three tiers, "
                    "by how often they are used.", 16, "ink2")
@@ -108,12 +135,13 @@ def draw(theme):
     d.rect(x, y, 6.1 * s, 48, "dense_f", "dense_s", r=4)
     d.text(x + 10, y + 30, "dense weights 6.1 GB", 16)
     x += 6.1 * s
-    d.rect(x + 2, y, 9.7 * s - 2, 48, "vram_f", "vram_s", r=4)
-    d.text(x + 12, y + 30, "expert slab: 2,907 experts", 16, bold=True)
-    x += 9.7 * s
+    slab = float(v["slab"])
+    d.rect(x + 2, y, slab * s - 2, 48, "vram_f", "vram_s", r=4)
+    d.text(x + 12, y + 30, "expert slab: %s experts" % v["vram"], 16, bold=True)
+    x += slab * s
     d.rect(x + 2, y, BX + BW - x - 2, 48, "free_f", "dense_s", r=4, dash="3 3")
     d.lines(BX, y + 74, ["Dense weights: 40 blocks, output head and its 1-bit copy, used",
-                         "by every token. Slab: 9.7 GB. Attention caches (FP8) grow into",
+                         "by every token. Slab: %s GB. Attention caches (FP8) grow into" % v["slab"],
                          "the slab. Dashed: driver and desktop; at least 0.5 GB stays free."], N, "ink2", lh=20)
 
     # ---------------------------------------------------------------- RAM row
@@ -124,7 +152,7 @@ def draw(theme):
     x = BX
     arena = 20 * 1.073741824
     d.rect(x, y, arena * s, 48, "ram_f", "ram_s", r=4)
-    d.text(x + 10, y + 30, "arena 20 GiB: 6,704 experts", 16, bold=True)
+    d.text(x + 10, y + 30, "arena 20 GiB: %s experts" % v["ram"], 16, bold=True)
     x += arena * s
     d.rect(x + 2, y, 1.6 * s - 2, 48, "dense_f", "dense_s", r=4)
     x += 1.6 * s
@@ -158,7 +186,7 @@ def draw(theme):
     d.text(ex - 12, 104 + 15, "read back into RAM when the SSD is idle", N, "ink", anchor="end")
 
     d.lines(40, 604, ["Bars are to scale within each device; the SSD bar shows the expert files only. At 20 GiB, VRAM and RAM",
-                      "hold 67.04 % of the experts and serve 99.15 % of the expert lookups without a demand read."], N, "ink2", lh=20)
+                      "hold %(held)s %% of the experts and serve %(served)s %% of the expert lookups without a demand read." % v], N, "ink2", lh=20)
     d.p.append('<line x1="40" y1="642" x2="1160" y2="642" stroke="%s" stroke-width="1"/>' % d.c["line"])
 
     # ---------------------------------------------------------------- one token
@@ -193,20 +221,22 @@ def draw(theme):
     d.arrow([(bx4 + 180, by + 56), (bx4 + 204, by + 56)])
     d.lines(bx4 + 210, by + 28, ["after 28", "blocks: output", "head, sampling"], 16, lh=22)
 
-    d.lines(40, 912, ["Per token: 28 x 10 = 280 experts (0.94 GB). At a 20 GiB arena 2.38 of them are misses on average:",
-                      "99.15 % of the lookups need no demand read from the SSD (version 1.3.0)."], 16, "ink", lh=22)
+    d.lines(40, 912, ["Per token: 28 x 10 = 280 experts (0.94 GB). At a 20 GiB arena %s of them are misses on average:" % v["misses"],
+                      "%(served)s %% of the lookups need no demand read from the SSD (version %(version)s)." % v], 16, "ink", lh=22)
     return d.svg()
 
 
 def main():
     ap = argparse.ArgumentParser(description="write architecture-light.svg and architecture-dark.svg")
-    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "img"))
+    ap.add_argument("--out", default=os.path.join(HERE, "..", "docs", "img"))
+    ap.add_argument("--figures", help="the measured values of a release (default: figures.json beside this script, else published.json)")
     a = ap.parse_args()
+    fig = figures(a.figures)
     os.makedirs(a.out, exist_ok=True)
     for theme in ("light", "dark"):
         name = "architecture-%s.svg" % theme
         with open(os.path.join(a.out, name), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(draw(theme))
+            fh.write(draw(theme, fig))
         print("wrote %s" % name)
     return 0
 

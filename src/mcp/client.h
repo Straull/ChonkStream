@@ -8,6 +8,8 @@
 //     configuration changed, runs once in quarantine (sandbox level 0, no network, none of its folders: an empty temporary
 //     folder takes the place of each folder argument), lists its tools and is stopped; it waits in state "new" or "changed", its tools hidden from the model, until the user approves
 //     what the review shows. A server whose tools changed is stopped the same way, also while nc serve runs;
+//   * a server that ends by itself is started again, three times at most, and compared again each time; one that does not
+//     read what it is sent is ended at the time limit of the call;
 //   * a command that downloads code when it starts (npx, uvx ...) is refused, with an explanation of how to pin it;
 //   * every call of an MCP tool asks the user (risk "mcp"); "always allow" is never offered for one, because the text of its
 //     server is in the conversation (taint.h);

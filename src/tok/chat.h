@@ -64,6 +64,11 @@ bool chat_has_images(const std::vector<ChatMessage>& messages);
 // otherwise the reason.
 std::string chat_error(const std::vector<ChatMessage>& messages, const std::string& reasoning_effort);
 
+// messages[i] is a user message that follows tool results, or calls without results, while the user's turn before them has no
+// answer yet (the tool loop was given up). The template wants an answer there: an empty one is rendered, its EOS alone, in front of the
+// user message. It is what the chat page sends for this case.
+bool chat_implied_turn(const std::vector<ChatMessage>& messages, size_t i);
+
 // Exactly {"reasoning_effort": "<effort>"} (one space after the colon). Dies unless effort is low, high or max.
 std::string model_settings_json(const std::string& reasoning_effort);
 

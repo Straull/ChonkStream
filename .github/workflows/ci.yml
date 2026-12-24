@@ -6,6 +6,7 @@
 #   - runs the numpy reference (ref/ncref.py --selftest) and the tiny synthetic checkpoint (ref/make_tiny.py)
 #   - runs the chat-page relay against the mock engine (tests/test_relay.py)
 #   - runs the page's own functions on hostile text in the installed browser, without a network (tests/test_page_untrusted.py)
+#   - runs the page against a stand-in server in the same browser (tests/test_page_details.py)
 #   - runs the installer against a small local server that cuts the connection (tests/test_install.py; no download)
 #   - runs uninstall, update, storage and start on invented folders (tests/test_scripts.py): what is not ours stays
 #   - builds a small program in a folder without .git whose path has a space, as from the repository ZIP
@@ -108,7 +109,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $targets = @('nc', 'xf_expfile2', 't_cpucheck', 't_tok', 't_npzw', 't_server', 't_remote', 't_vision', 't_workspace', 't_load', 't_placement', 't_avx2', 't_compact', 't_ops_game')
+          $targets = @('nc', 'xf_expfile2', 't_cpucheck', 't_tok', 't_npzw', 't_server', 't_remote', 't_vision', 't_workspace', 't_context', 't_runs', 't_load', 't_placement', 't_avx2', 't_compact', 't_ops_game', 't_topics')
           & .\build.ps1 @targets -Jobs 4
 
       - name: Run the tests that need neither a GPU nor the model
@@ -136,7 +137,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "make_tiny.py failed ($LASTEXITCODE)" }
 
           # the CPU part of "build.ps1 check", with the same arguments, plus t_placement
-          $list = @(@('t_tok'), @('t_npzw', $scratch), @('t_server'), @('t_remote'), @('t_vision'), @('t_workspace'), @('t_load', '--no-real'), @('t_placement'), @('t_avx2'), @('t_compact', '--no-real'), @('t_ops_game'))
+          $list = @(@('t_tok'), @('t_npzw', $scratch), @('t_server'), @('t_remote'), @('t_vision'), @('t_workspace'), @('t_context', $scratch), @('t_runs', "$scratch\runs"), @('t_load', '--no-real'), @('t_placement'), @('t_avx2'), @('t_compact', '--no-real'), @('t_ops_game'), @('t_topics', "$scratch\topics"))
           $failed = @()
           foreach ($c in $list) {
             $exe = Join-Path $PWD "build\$($c[0]).exe"
@@ -212,6 +213,12 @@ jobs:
         run: |
           python -I tests\test_page_untrusted.py $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { throw "test_page_untrusted.py failed ($LASTEXITCODE; 2 = no browser)" }
+
+      - name: Small things of the chat page that go wrong without a word (headless browser, stand-in server)
+        shell: pwsh
+        run: |
+          python -I tests\test_page_details.py $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "test_page_details.py failed ($LASTEXITCODE; 2 = no browser)" }
 
       - name: Installer against a server that cuts the connection
         shell: pwsh

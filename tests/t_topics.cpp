@@ -1,8 +1,10 @@
 // t_topics - the library of expert routings (src/tier/topics.h, topics_make.h): file, refusals, scoring, worker, prior.
+// Then the shipped library, assets\experts-topics.bin beside the folder of this program, and where nc looks for it.
 // Needs neither the model nor a GPU. t_topics.exe [scratch folder]. Its use by the tier manager: tests/t_tier.cpp G6.
 #define NOMINMAX
 #include <windows.h>
 
+#include "../src/tier/program_file.h"
 #include "../src/tier/topics_make.h"
 
 #include <algorithm>
@@ -168,6 +170,47 @@ int main(int argc, char** argv) {
     if (ok) for (int r = 0; r < 2; r++) for (int o = 0; o < 2; o++) for (int e = 0; e < 16; e++)
         ok &= k->q[(size_t)(r * 32 + o * 16 + e)] == (e == o || e == 10 ? 255 : e >= 5 && e <= 8 ? 128 : 0);        // every token; one token of four: sqrt = 0.5
     report("T7: recorded routing becomes a row, without its first token", ok);
+
+    // ---- the shipped library: Mistral 5 Nano, 143 texts; damaged or cut it is refused, and so by another checkpoint
+    char me[MAX_PATH] = "";
+    GetModuleFileNameA(nullptr, me, MAX_PATH);
+    std::string root = me;
+    for (int i = 0; i < 2; i++) root = root.substr(0, root.find_last_of("\\/"));
+    const std::string shipped = root + "\\assets\\experts-topics.bin";
+    const u64 nano = 0x47fbbe6b05bf0f99ull;                              // Tiers::identity() of the official checkpoint
+    k = load(shipped, 28, 512, nano, &why);
+    ok = k && k->rows == 143;
+    if (ok) {
+        const std::vector<u8> file = read_all(shipped);
+        std::string w[4];
+        auto cut = file;
+        cut.resize(file.size() / 2);
+        write_all(bad, cut);
+        ok = !load(bad, 28, 512, nano, &w[0]);
+        auto dam = file;
+        dam[file.size() / 2] ^= 1;
+        write_all(bad, dam);
+        ok = ok && !load(bad, 28, 512, nano, &w[1]) && !load(shipped, 28, 512, nano + 1, &w[2]) && !load(shipped + ".none", 28, 512, nano, &w[3]);
+        why = w[0] + "; " + w[1] + "; " + w[2] + "; " + w[3];
+        // a rate per text: no row is empty, and ten experts per token and block were used
+        for (int r = 0; r < k->rows; r++) for (int o = 0; o < 28; o++) {
+            double sum = 0;
+            for (int e = 0; e < 512; e++) sum += std::pow(k->q[((size_t)r * 28 + (size_t)o) * 512 + (size_t)e] / 255.0, 2);
+            ok &= std::fabs(sum - 10) < 0.2;
+        }
+    }
+    report("T8: the shipped library is whole; cut, damaged, foreign or missing it is refused", ok, "(" + why + ")");
+
+    // ---- where nc looks for it: beside nc.exe, assets\, data\ of the project folder, data\ beside nc.exe
+    const std::string base = dir + "\\place", exe = base + "\\dist", name = "experts-topics.bin";
+    const std::string at[4] = {exe + "\\" + name, base + "\\assets\\" + name, base + "\\data\\" + name, exe + "\\data\\" + name};
+    for (const std::string& d : {base, exe, base + "\\assets", base + "\\data", exe + "\\data"}) CreateDirectoryA(d.c_str(), nullptr);
+    for (const std::string& f : at) write_all(f, {1});
+    ok = program_file(exe, "off", name).empty() && program_file(exe, "D:\\my.bin", name) == "D:\\my.bin";
+    for (const std::string& f : at) { ok &= program_file(exe, "auto", name) == f; DeleteFileA(f.c_str()); }
+    ok &= program_file(exe, "auto", name).empty();
+    for (const std::string& d : {exe + "\\data", base + "\\data", base + "\\assets", exe, base}) RemoveDirectoryA(d.c_str());
+    report("T9: found beside nc.exe first, then in assets, then in data; off and a path of one's own", ok);
     for (const std::string& f : {path, bad, dir + "/t_topics.rlog"}) DeleteFileA(f.c_str());
     printf(g_fails ? "ALL: FAIL (%d)\n" : "ALL: PASS\n", g_fails);
     return g_fails ? 1 : 0;

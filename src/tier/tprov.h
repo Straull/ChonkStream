@@ -159,12 +159,19 @@ class TierProvider : public ExpertProvider {
         if (keep) { gate(0.5 * pair_loads_); gate(0.5 * pair_loads_); }
         else gate(pair_loads_);
         save_step();
+        t_.swap_promoted();
     }
     void prefetch(int moe_ord, const int* ids, int n) override { used_ = true; t_.prefetch(moe_ord, ids, n); }
+    void warm_hint(int moe_ord, const f32* score, int k) override { t_.warm_hint(moe_ord, score, k); }
+    void warm_stop() override { t_.warm_stop(); }
+    void warm_renew(int moe_ord, const f32* score, int k, f32 least) override { t_.warm_renew(moe_ord, score, k, least); }
+    void set_waiting(bool (*f)(void*), void* arg) override { t_.set_waiting(f, arg); }
+    void swap_between_steps(bool on) override { t_.hold_promoted(on); hold_ = on; }
     bool has_cpu_work() const override { return t_.has_cpu_work(); }
     int pending_misses() const override { return t_.pending_misses(); }
     bool miss_ranks(u32* mask) const override { *mask = t_.miss_ranks(); return true; }
     bool wants_prefetch() const override { return want_; }
+    bool long_prompt() const override { return t_.long_prompt(); }
     void moe_done() override {
         if (!o_.promote_tail) return;
         promote_step(tokens_ + 1);
@@ -174,6 +181,7 @@ class TierProvider : public ExpertProvider {
         tokens_++;
         if (!promoted_) promote_step(tokens_);
         promoted_ = false;
+        if (!pair_) t_.swap_promoted();           // (two rows: in pair_done, behind the second one's head)
         end_token_rest();
     }
 
@@ -417,6 +425,7 @@ class TierProvider : public ExpertProvider {
         int iters = 0, started_all = 0;
         Tiers::RefillPlan plan = t_.refill_plan(o_.ingest_refill_ssd >= 0 ? o_.ingest_refill_ssd : free_vram() / 3);
         const u64 fills0 = t_.stats().fills;
+        t_.hold_promoted(false);                  // here every copy is taken over as soon as it is complete
         for (;;) {
             // issue / complete what is ready first, then start new fills: a round that found every promotion job busy
             // must not end the loop when those jobs complete in the same round
@@ -431,6 +440,7 @@ class TierProvider : public ExpertProvider {
             if (started == 0 && issued == 0) std::this_thread::yield();      // (a 1 ms sleep is 1-16 ms on Windows)
         }
         t_.refill_done();
+        t_.hold_promoted(hold_);
         last_ingest_refill_ms_ = t.ms();
         if (o_.verbose) {
             int in_vram = 0;
@@ -496,6 +506,7 @@ class TierProvider : public ExpertProvider {
     // lookahead gate
     bool want_ = true, used_ = false;
     bool pair_ = false;                // a two-row step whose second row is undecided (pair_done)
+    bool hold_ = false;                // swap_between_steps
     double pair_loads_ = 0;
     u64 saved_ = 0;                    // periodic saves of the usage file so far (tokens / save_every)
     bool promoted_ = false;            // moe_done() did this token's promotion work

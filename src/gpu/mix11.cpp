@@ -13,6 +13,12 @@ const char* DEC_SRC = R"KS(
 typedef unsigned int u32;
 #define ALL 0xffffffffu
 struct Row { uint4 a, b; uint2 g; u32 g2, t; };
+// The rows are read once per product, so their lines leave the L2 first: what was read ahead for the kernels behind the product stays.
+typedef unsigned long long Policy;
+__device__ __forceinline__ Policy evict_first() { Policy p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
+__device__ __forceinline__ uint4 ld4(const void* q, Policy p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
+__device__ __forceinline__ uint2 ld2(const void* q, Policy p) { uint2 v; asm("ld.global.L2::cache_hint.v2.b32 {%0,%1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(q), "l"(p)); return v; }
+__device__ __forceinline__ u32 ld1(const void* q, Policy p) { u32 v; asm("ld.global.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(v) : "l"(q), "l"(p)); return v; }
 __device__ __forceinline__ u32 nib15(u32 v) { v &= v >> 1; v &= v >> 2; return v; }    // bit 4k set iff nibble k == 15
 __device__ __forceinline__ int scan(int v, int lane) {                                 // exclusive prefix sum over the warp
     int s = v;
@@ -20,13 +26,13 @@ __device__ __forceinline__ int scan(int v, int lane) {                          
     for (int o = 1; o < 32; o <<= 1) { const int t = __shfl_up_sync(ALL, s, o); if (lane >= o) s += t; }
     return s - v;
 }
-__device__ __forceinline__ Row load11(const unsigned char* w, int cols, int nb, int nw, int pw, int tid, int lane, int warp) {
+__device__ __forceinline__ Row load11(const unsigned char* w, int cols, int nb, int nw, int pw, int tid, int lane, int warp, Policy p) {
     Row q;
-    q.a = *(const uint4*)(w + 32 * tid); q.b = *(const uint4*)(w + 32 * tid + 16);
-    q.g = *(const uint2*)(w + cols + 8 * tid); q.g2 = *(const u32*)(w + cols + 8 * nb + 4 * tid);
+    q.a = ld4(w + 32 * tid, p); q.b = ld4(w + 32 * tid + 16, p);
+    q.g = ld2(w + cols + 8 * tid, p); q.g2 = ld1(w + cols + 8 * nb + 4 * tid, p);
     q.t = 0;
-    if (lane < 4 + pw) q.t = *(const u32*)(w + cols + 12 * nb + 4 * ((4 + pw) * warp + lane));
-    else if (lane == 31) q.t = *(const u32*)(w + cols + 12 * nb + 4 * (4 + pw) * nw);
+    if (lane < 4 + pw) q.t = ld1(w + cols + 12 * nb + 4 * ((4 + pw) * warp + lane), p);
+    else if (lane == 31) q.t = ld1(w + cols + 12 * nb + 4 * (4 + pw) * nw, p);
     return q;
 }
 // the 32 deltas of the block as nibbles, and its exponent
@@ -76,7 +82,8 @@ extern "C" __global__ void mv11(const unsigned char* __restrict__ W, const u32* 
     u32 e0 = 0, e1 = 0;
     if (XP && tid < rn) { e0 = XP[r0 + tid]; e1 = XP[r0 + tid + 1]; }
     const unsigned char* w0 = W + (size_t)r0 * rb;
-    Row cur = load11(w0, cols, nb, nw, pw, tid, lane, warp);
+    const Policy pol = evict_first();
+    Row cur = load11(w0, cols, nb, nw, pw, tid, lane, warp, pol);
     for (int rl = 0; rl < rn; ++rl) {
         u32 Eb;
         const uint4 n = deltas(cur, lane, warp, Eb);
@@ -93,7 +100,7 @@ extern "C" __global__ void mv11(const unsigned char* __restrict__ W, const u32* 
             for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(ALL, t, o);
             if (lane == 0) red[bb * RR + rl][warp] = t;
         }
-        if (rl + 1 < rn) cur = load11(w0 + (size_t)(rl + 1) * rb, cols, nb, nw, pw, tid, lane, warp);
+        if (rl + 1 < rn) cur = load11(w0 + (size_t)(rl + 1) * rb, cols, nb, nw, pw, tid, lane, warp, pol);
     }
     __syncthreads();
     if (tid < rn) {
@@ -171,7 +178,7 @@ extern "C" __global__ void m11_pack(const unsigned char* __restrict__ W, unsigne
 extern "C" __global__ void m11_open(const unsigned char* __restrict__ W, unsigned char* __restrict__ D, int rows, int nb, int rb12, int rb11, int pw) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5, cols = nb * 32, used = cols + cols / 2 + nb;
     for (int r = blockIdx.x * RP; r < min((int)(blockIdx.x + 1) * RP, rows); ++r) {
-        const Row q = load11(W + (size_t)r * rb11, cols, nb, nw, pw, tid, lane, warp);
+        const Row q = load11(W + (size_t)r * rb11, cols, nb, nw, pw, tid, lane, warp, evict_first());
         u32 E; const uint4 n = deltas(q, lane, warp, E);
         unsigned char* d = D + (size_t)r * rb12;
         *(uint4*)(d + 32 * tid) = q.a; *(uint4*)(d + 32 * tid + 16) = q.b; *(uint4*)(d + cols + 16 * tid) = n;

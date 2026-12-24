@@ -92,7 +92,10 @@ if ($smi) {
     $out = & $smi --query-gpu=name,memory.total,memory.used,memory.free,driver_version --format=csv,noheader,nounits 2>$null
     if ($LASTEXITCODE -eq 0 -and $out) {
         $f = (@($out)[0] -split ',') | ForEach-Object { $_.Trim() }
-        $gpu = [pscustomobject]@{ Name = $f[0]; TotalMiB = [double]$f[1]; UsedMiB = [double]$f[2]; FreeMiB = [double]$f[3]; Driver = $f[4]; Count = @($out).Count }
+        $gpu = [pscustomobject]@{ Name = $f[0]; TotalMiB = [double]$f[1]; UsedMiB = [double]$f[2]; FreeMiB = [double]$f[3]; Driver = $f[4]; Count = @($out).Count; Cap = 0.0 }
+        # asked alone: an old driver does not know this field. 0 = not known. The engine refuses less than 8.0 (src\gpu\cuda.h)
+        $cap = [string]@(& $smi --query-gpu=compute_cap --format=csv,noheader 2>$null)[0]
+        if ($cap -match '^\s*(\d+\.\d+)\s*$') { $gpu.Cap = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
     }
 }
 if (-not $gpu) {
@@ -100,13 +103,14 @@ if (-not $gpu) {
     if ($vc.Count -gt 0) {
         Add-Check 'WARNING' 'NVIDIA GPU' "$($vc[0].Name), driver $($vc[0].DriverVersion); nvidia-smi did not answer, so the VRAM cannot be read" 'Install the current NVIDIA driver from nvidia.com (it provides nvidia-smi), then run the doctor again.' 1
     } else {
-        Add-Check 'MISSING' 'NVIDIA GPU' 'no NVIDIA graphics card found' 'ChonkStream needs an NVIDIA GPU with 16 GB of VRAM and its driver.' 0
+        Add-Check 'MISSING' 'NVIDIA GPU' 'no NVIDIA graphics card found' 'ChonkStream needs an NVIDIA GPU (RTX 30 series or newer) with 16 GB of VRAM and its driver.' 0
     }
 } else {
     $tot = $gpu.TotalMiB / 1024
     $line = '{0}, {1:N1} GB VRAM' -f $gpu.Name, $tot
     if ($gpu.Count -gt 1) { $line += " (first of $($gpu.Count) GPUs: the engine uses GPU 0)" }
-    if ($tot -ge 15) { Add-Check 'OK' 'NVIDIA GPU' $line }
+    if ($gpu.Cap -gt 0 -and $gpu.Cap -lt 8) { Add-Check 'MISSING' 'NVIDIA GPU' ("$line; too old: compute capability {0}" -f $gpu.Cap.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) 'ChonkStream needs compute capability 8.0 or higher: GeForce RTX 30 series, RTX A series, or newer. A newer driver does not help.' 0 }
+    elseif ($tot -ge 15) { Add-Check 'OK' 'NVIDIA GPU' $line }
     elseif ($tot -ge 12) { Add-Check 'WARNING' 'NVIDIA GPU' "$line; only 16 GB cards were tried" 'It will probably fail with "GPU out of memory"; 16 GB is the tested size.' }
     else { Add-Check 'MISSING' 'NVIDIA GPU' "$line; less than 12 GB" 'ChonkStream needs a GPU with 16 GB of VRAM.' 0 }
     $usedGB = $gpu.UsedMiB / 1024
@@ -239,6 +243,9 @@ if (-not $ModelDir) {
         elseif ($len -ne $CkptFiles[$k]) { $warn += ('{0} has {1} bytes, the tested release {2}' -f $k, $len, $CkptFiles[$k]) }
     }
     $ckptMissingBytes = $CkptBytes - $have
+    # the engine reads every .safetensors file of the folder and stops when the same tensor is in two of them (start.ps1 says it itself)
+    $extra = @(Get-ChildItem -LiteralPath $ModelDir -File -Filter '*.safetensors' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^consolidated-\d+-of-\d+\.safetensors$' } | ForEach-Object { $_.Name })
+    if ($extra.Count -and -not $Quick) { Add-Check 'WARNING' 'Other weights in the model folder' "$(($extra | Select-Object -First 5) -join ', ')$(if ($extra.Count -gt 5) { " and $($extra.Count - 5) more" })" 'The engine reads every .safetensors file there and stops with "appears twice" when they hold the same tensors: move them to another folder.' }
     if ($bad.Count -gt 0) {
         Add-Check 'MISSING' 'Model files' ("$ModelDir : " + ($bad -join '; ')) 'Download the missing or incomplete files again (same names, same folder).' 2
     } elseif ($warn.Count -gt 0) {
@@ -335,15 +342,16 @@ $tcNvrtcDirect = Join-Path $ToolchainDir 'nvrtc\nvrtc64_120_0.dll'
 $tcNvrtcVenv = Join-Path $ToolchainDir 'venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll'
 $haveClang = Test-Path -LiteralPath $clang
 $haveNvrtcTc = (Test-Path -LiteralPath $tcNvrtcDirect) -or (Test-Path -LiteralPath $tcNvrtcVenv)
+$zipBroken = -not $engine -and -not (Test-Path -LiteralPath (Join-Path $Root 'build.ps1'))      # a release folder without its nc.exe: nothing to build it from
 if (-not $Quick) {
     if ($haveClang -and $haveNvrtcTc) {
         $tcDesc = if (Test-Path -LiteralPath $tcPy) { "$ToolchainDir (compiler, NVRTC, Python)" } else { "$ToolchainDir (compiler, NVRTC)" }
         Add-Check 'OK' 'Toolchain' $tcDesc
     }
     elseif ($engine) { Add-Check 'OK' 'Toolchain' "not needed (engine already present: $engine)" }
-    else {
+    elseif (-not $zipBroken) {
         $miss = @(); if (-not $haveClang) { $miss += 'compiler' }; if (-not $haveNvrtcTc) { $miss += 'NVRTC library' }
-        Add-Check 'MISSING' 'Toolchain' ("{0} not found in {1}" -f ($miss -join ', '), $ToolchainDir) 'Run .\install.ps1, or set up the toolchain manually (tools\setup_toolchain.ps1).' 3
+        Add-Check 'MISSING' 'Toolchain' ("{0} not found in {1}" -f ($miss -join ', '), $ToolchainDir) 'Run .\install.ps1, or set up the toolchain manually (tools\setup_toolchain.ps1 -NoPython).' 3
     }
     $py = $null
     foreach ($cand in @($tcPy)) { if (Test-Path -LiteralPath $cand) { $py = $cand } }
@@ -358,6 +366,8 @@ if ($engine) {
     elseif ($haveNvrtcTc -or $env:NC_NVRTC) { if (-not $Quick) { Add-Check 'OK' 'Engine' "$engine (NVRTC from the toolchain)" } }
     else { Add-Check 'MISSING' 'Engine' "$engine has no NVRTC DLL next to it and no toolchain was found" 'Run .\install.ps1 (or tools\get_nvrtc.ps1 -OutDir dist) to fetch NVIDIA''s NVRTC DLLs.' 4 }
     if (-not $Quick -and -not (Test-Path -LiteralPath (Join-Path $dir 'nc-sandbox.exe'))) { Add-Check 'WARNING' 'Tool sandbox' "no nc-sandbox.exe next to $engine`: scripts of the model, local MCP servers and programs of the agent mode are refused" 'Run .\install.ps1 again: it puts the missing program there.' }
+} elseif ($zipBroken) {
+    if (-not $Quick) { Add-Check 'MISSING' 'Engine' "dist\nc.exe is missing from this release folder" "Unpack the ZIP again into $Root, and look into the quarantine of your antivirus: it may have taken the file." 1 }
 } elseif (-not $Quick) {
     Add-Check 'MISSING' 'Engine' 'not built yet (no dist\nc.exe or build\nc.exe)' 'Run .\install.ps1, or build it manually (start.ps1 also builds it if the toolchain is present).' 4
 }
@@ -383,8 +393,8 @@ if (-not $Quick) {
         if ($sameDrive -and -not $expOk) { Add-Need $ExpertFile2 $Exp2Reserve 'second expert file (49.7 GB while building, 46.5 GB when complete)' }
         else { Add-Need $ExpertFile2 $Exp2BuildFree 'second expert file (49.7 GB while building, 46.5 GB when complete, + the builder''s 60 GB margin)' }
     }
-    if (-not $haveClang -and -not $engine) { Add-Need $ToolchainDir $ToolchainBytes 'toolchain' }
-    if (-not $engine) { Add-Need $Root $BuildBytes 'engine build' }
+    if (-not $haveClang -and -not $engine -and -not $zipBroken) { Add-Need $ToolchainDir $ToolchainBytes 'toolchain' }
+    if (-not $engine -and -not $zipBroken) { Add-Need $Root $BuildBytes 'engine build' }
     if ($need.Count -eq 0) {
         Add-Check 'OK' 'Disk space' 'nothing large left to download or build'
     } else {
@@ -429,8 +439,9 @@ $firstStep = 99
 foreach ($r in $results) { if ($r.Status -eq 'MISSING' -and $r.Step -gt 0 -and $r.Step -lt $firstStep) { $firstStep = $r.Step } }
 if ($firstStep -eq 99 -and -not $expOk -and $ckptOk) { $firstStep = 5 }
 switch ($firstStep) {
+    1 { $next = $(if ($zipBroken) { 'unpack the release ZIP again: dist\nc.exe is missing' } else { "see the MISSING line above ($Install)" }) }
     2 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun      (single-command setup; $Install)" }
-    3 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or tools\setup_toolchain.ps1 -Dir $tcArg)" }
+    3 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or tools\setup_toolchain.ps1 -Dir $tcArg -NoPython)" }
     4 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or .\start.ps1)" }
     5 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (builds data\experts.ncx and data\experts2.ncx; or run .\start.ps1 to skip them)" }
     default { $next = '.\start.ps1      (or double-click start.bat)' }

@@ -62,7 +62,7 @@ static void vfree(void* p) { if (p) VirtualFree(p, 0, MEM_RELEASE); }
 
 static std::string root_dir() {
     const std::string r = env_utf8("NC_ROOT");
-    return r.empty() ? "<NC_ROOT not set>" : r;
+    return r.empty() ? "." : r;                             // as in xf_expfile2: started from the project folder
 }
 static std::string ckpt_dir() {
     const std::string d = env_utf8("NC_CKPT");

@@ -213,6 +213,7 @@ void CpuExperts::evaluate_pair_start(const f32* r0, const f32* r1, const u8* con
     started_ = true;
 }
 void CpuExperts::warm(const ek::WarmRange* r, int n) { if (fast_) impl_->pool->warm(r, n); }
+void CpuExperts::warm_stop() { if (fast_) impl_->pool->warm_stop(); }
 void CpuExperts::warm_quiesce() { if (fast_) impl_->pool->warm_quiesce(); }
 void CpuExperts::warm_resume() { if (fast_) impl_->pool->warm_resume(); }
 void CpuExperts::evaluate_each_join() {

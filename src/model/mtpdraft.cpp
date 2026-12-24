@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "../gpu/gemm.h"
+#include "../gpu/graph.h"
 #include "engine.h"
 #include "mtpset.h"
 
@@ -272,9 +273,15 @@ void MtpDraft::run_(bool full, const gpu::MtpGate* gate) {
     else gpu::mtp_in2(k_, e[0], h[0], e[1], h[1], g_e_, g_h_, zn_);
     gpu::mv(lin_, zn_, x_, B);
     gpu::mtp_split(k_, x_, g_mix_, g_sc_, ain_, full ? sin_ : 0, B);
-    if (full) {
+    if (full) {                                     // the routed experts: beside the attention and the shared expert when the launches go out as a graph
+        gpu::graph_fork();
+        gpu::GraphSide side;
         gpu::mv(gate_down_, sin_, gd_, 1);
         if (list_) gpu::mtp_route(k_, gd_, rbias_, rec_, list_);
+        if (slab_) gpu::experts_run_listed(slab_, gd_ + (dptr)c.n_experts * F, z_, c.act_clamp);
+        else if (list_) gpu::dx_run(dx_, list_, gd_ + (dptr)c.n_experts * F, z_, c.act_clamp);
+        gpu::rmsnorm(z_, lnorm_, zl_, 1, c.latent, c.norm_eps);
+        gpu::mv(up_, zl_, routed_, 1);
     }
     // K, V and indexer key of every pair
     const int store = full ? B - 1 : B;             // rows that are only stored
@@ -305,10 +312,7 @@ void MtpDraft::run_(bool full, const gpu::MtpGate* gate) {
     gpu::mv(wo_, o_, a_, 1);
     gpu::mtp_add_norm(k_, x, a_, g_ffn_, r_, f_);
     gpu::ffn(sw1_, sw2_, f_, ftmp_, shared_, 1, c.act_clamp);
-    if (slab_) gpu::experts_run_listed(slab_, gd_ + (dptr)c.n_experts * F, z_, c.act_clamp);
-    else if (list_) gpu::dx_run(dx_, list_, gd_ + (dptr)c.n_experts * F, z_, c.act_clamp);
-    gpu::rmsnorm(z_, lnorm_, zl_, 1, c.latent, c.norm_eps);
-    gpu::mv(up_, zl_, routed_, 1);
+    gpu::graph_join();
     gpu::mtp_out(k_, routed_, shared_, r_, g_out_, m_);
 }
 

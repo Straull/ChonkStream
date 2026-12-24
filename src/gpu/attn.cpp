@@ -354,6 +354,99 @@ extern "C" __global__ void attn_part(const float* __restrict__ qkv, const float*
     }
 }
 
+#if WIDE
+// attn_part with 1024 threads and all loads of the block in flight at once: warp jj reads the K and V codes of context row jj together
+// and leaves the V codes in shared memory; the heads of the last phase are split over the four groups of 256 threads. The sums and their
+// order are attn_part's.
+#define VH ((NH + 3) / 4)
+extern "C" __global__ void __launch_bounds__(1024) attn_part_wide(const float* __restrict__ qkv, cache_t* __restrict__ K, const int* __restrict__ sel, float* __restrict__ part,
+                                          int pos0, int J)
+{
+    const int i = blockIdx.y, c = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int L = pos0 + i + 1;
+    const int n = sel ? (L < TOPK ? L : TOPK) : L;
+    const int j0 = c * J;
+    if (j0 >= n) return;
+    const int cnt = (n - j0 < J) ? n - j0 : J;
+    __shared__ float sLg[NH * JMAX];                     // logits, then softmax weights, [h][jj]
+    __shared__ float sQ[NH * HD];
+    __shared__ unsigned sV[JMAX][HD4 / 4];               // V codes
+    __shared__ float sS[JMAX][NG];                       // V scales
+    const float* qrow = qkv + (size_t)i * QSTR;
+    unsigned kw[DPL / 4];
+    float ks[DPL / 4];
+#pragma unroll
+    for (int w = 0; w < DPL / 4; w++) { kw[w] = 0u; ks[w] = 0.0f; }
+    if (warp < cnt) {
+        const int r = sel ? sel[(size_t)i * TOPK + j0 + warp] : j0 + warp;
+        const u8* rp = K + (size_t)r * KVSTR;
+#pragma unroll
+        for (int w = 0; w < DPL / 4; w++) {
+            const int x = lane + 32 * w;
+            if (4 * x < HD4) { kw[w] = *(const unsigned*)(rp + 4 * x); ks[w] = scale_of(rp[2 * HD4 + w]); sV[warp][x] = *(const unsigned*)(rp + HD4 + 4 * x); }
+        }
+        if (lane < NG) sS[warp][lane] = scale_of(rp[2 * HD4 + NG + lane]);
+    }
+#pragma unroll
+    for (int x = t; x < NH * HD; x += 1024) sQ[x] = qrow[x];
+    __syncthreads();
+
+    // ---- logits: one warp per context row, all heads
+    if (warp < cnt) {
+        const float scale = 1.0f / sqrtf((float)HD);
+        float kv[DPL];
+        for (int w = 0; w < DPL / 4; w++) for (int b = 0; b < 4; b++) kv[4 * w + b] = dec8(kw[w] >> (8 * b)) * ks[w];
+        float s[NH];
+#pragma unroll
+        for (int h = 0; h < NH; h++) {
+            s[h] = 0.0f;
+#pragma unroll
+            for (int e = 0; e < DPL; e++) { const int d = KDIM(lane, e); if (d < HD) s[h] += kv[e] * sQ[h * HD + d]; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int h = 0; h < NH; h++) s[h] += __shfl_xor_sync(0xffffffffu, s[h], o);
+        if (lane == 0)
+#pragma unroll
+            for (int h = 0; h < NH; h++) sLg[h * JMAX + warp] = s[h] * scale;
+    }
+    __syncthreads();
+
+    // ---- block-local softmax pieces: one warp per head
+    float* P = part + ((size_t)i * NBLKMAX + c) * PSTR;
+    for (int h = warp; h < NH; h += 32) {
+        float m = -3.0e38f;
+        for (int jj = lane; jj < cnt; jj += 32) m = fmaxf(m, sLg[h * JMAX + jj]);
+        m = wmax(m);
+        float s = 0.0f;
+        for (int jj = lane; jj < cnt; jj += 32) {
+            const float w = expf(sLg[h * JMAX + jj] - m);
+            sLg[h * JMAX + jj] = w;
+            s += w;
+        }
+        s = wsum(s);
+        if (lane == 0) { P[h] = m; P[NH + h] = s; }
+    }
+    __syncthreads();
+
+    // ---- acc_h[d] = sum_jj w[h][jj] * V[row jj][d]
+    const int d = t & 255, h0 = (t >> 8) * VH;
+    if (d < HD) {
+        float acc[VH];
+#pragma unroll
+        for (int h = 0; h < VH; h++) acc[h] = 0.0f;
+        for (int jj = 0; jj < cnt; jj++) {
+            const float v = dec8(sV[jj][d >> 2] >> (8 * (d & 3))) * sS[jj][d >> 7];
+#pragma unroll
+            for (int h = 0; h < VH; h++) if (h0 + h < NH) acc[h] += sLg[(h0 + h) * JMAX + jj] * v;
+        }
+#pragma unroll
+        for (int h = 0; h < VH; h++) if (h0 + h < NH) P[2 * NH + (h0 + h) * HD + d] = acc[h];
+    }
+}
+#endif
+
 // Block (h, i): combine the ceil(n/J) partial records of head h of batch row i into the softmax-weighted sum.
 extern "C" __global__ void attn_comb(const float* __restrict__ part, float* __restrict__ o, int pos0, int J, int use_topk)
 {
@@ -758,6 +851,7 @@ static const size_t CHUNK_DEFAULT = 2u << 20;   // default growth step of one ca
 
 // compiled module + scratch buffers, shared by all cores of the same shape (kernels run in launch order on one stream)
 struct AttShared {
+    Fn wide = nullptr;                                          // attn_part_wide, where the shape allows it
     Fn part = nullptr, comb = nullptr, append = nullptr, score = nullptr, select = nullptr;
     Fn sel_hist = nullptr, sel_count = nullptr, sel_write = nullptr;
     int jmax = 0, nblkmax = 0;
@@ -921,8 +1015,12 @@ static AttShared* get_shared(const AttDims& d, int max_ctx, const AttOpts& o) {
     AttShared* s = new AttShared;
     s->key = key;
     std::string src = std::string(COMMON_SRC) + ATT_SRC;
-    Module* m = compile("attn", src.c_str(), defs);
+    const bool wide = o.fp8 && jmax <= 32 && d.head_dim % 4 == 0 && d.head_dim <= 256 && d.heads * d.head_dim <= 4096;
+    std::vector<std::string> mdefs = defs;
+    mdefs.push_back(strf("WIDE=%d", wide ? 1 : 0));
+    Module* m = compile("attn", src.c_str(), mdefs);
     s->part = function(m, "attn_part");
+    if (wide) s->wide = function(m, "attn_part_wide");
     s->comb = function(m, "attn_comb");
     s->append = function(m, "attn_append");
     s->score = function(m, "attn_score");
@@ -1085,6 +1183,20 @@ static int att_split(const AttCore* a, int L) {
     return std::min(std::max(J, 8), a->sh->jmax);
 }
 
+// the partial attentions of rows that all lie in the cache (FP8 caches, sparse steps)
+static void part_cached(AttCore* a, dptr qkv, dptr ikw, dptr sel, int nblk, int B, int pos0, int J) {
+    AttShared* s = a->sh;
+    if (s->wide) {
+        void* args[] = {&qkv, &a->K, &sel, &s->dpart, &pos0, &J};
+        launch(s->wide, (u32)nblk, (u32)B, 1, 1024, 1, 1, 0, args);
+        return;
+    }
+    int pos_cache = INT_MAX;
+    f32 eps = a->d.idx_eps;
+    void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0, &pos_cache, &J, &nblk, &eps};
+    launch(s->part, (u32)nblk, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
+}
+
 void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0) {
     if (a->lent) die("attn_step: the core uses lent cache memory (attn_lend)");
     const AttDims& d = a->d;
@@ -1114,15 +1226,14 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
     dptr nohist = 0;
     if (!sparse) {
         dptr sel = 0;
-        int pos_cache = pos0;
-        u32 gx = (u32)nblk + 1;                         // the extra block of each row appends it
         if (a->o.fp8) {                                 // FP8: quantise first, then every row is read from the cache
             launch1(s->append, (u32)B, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, nohist, pos0, eps);
-            pos_cache = INT_MAX;
-            gx = (u32)nblk;
+            part_cached(a, qkv, ikw, 0, nblk, B, pos0, J);
+        } else {                                        // the extra block of each row appends it
+            int pos_cache = pos0;
+            void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0, &pos_cache, &J, (void*)&nblk, &eps};
+            launch(s->part, (u32)nblk + 1, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
         }
-        void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0, &pos_cache, &J, (void*)&nblk, &eps};
-        launch(s->part, gx, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
         int use_topk = 0;
         void* cargs[] = {&s->dpart, &o, &pos0, &J, &use_topk};
         launch(s->comb, (u32)d.heads, (u32)B, 1, ATT_THREADS, 1, 1, 0, cargs);
@@ -1150,9 +1261,7 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
             void* wargs[] = {&s->dscore, &s->dst, &s->dcnt, &s->dsel, &pos0, &maxctx, &SJ};
             launch(s->sel_write, nsb, (u32)B, 1, ATT_THREADS, 1, 1, 0, wargs);
         }
-        int pos_cache = INT_MAX;
-        void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &s->dsel, &s->dpart, &pos0, &pos_cache, &J, (void*)&nblk, &eps};
-        launch(s->part, (u32)nblk, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
+        part_cached(a, qkv, ikw, s->dsel, nblk, B, pos0, J);
         int use_topk = 1;
         void* cargs[] = {&s->dpart, &o, &pos0, &J, &use_topk};
         launch(s->comb, (u32)d.heads, (u32)B, 1, ATT_THREADS, 1, 1, 0, cargs);

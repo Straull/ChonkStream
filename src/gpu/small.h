@@ -62,6 +62,13 @@ struct Bell {
 void moe_sum_rmsnorm_gated(dptr yg, dptr yc, u32 gpu_mask, const f32* w, int k, dptr gain, dptr z_out, dptr y, int n, f32 eps, const Bell& bell,
                            u32 want, dptr spin);
 
+// moe_sum_rmsnorm_gated whose mask and weights are not known at the launch: args_d (device address of host-mapped memory) holds
+// {u32 mask; f32 w[k]}, which the host writes before it rings. It stands behind another gate with the same run_d (its number is higher)
+// and what that one let pass; when that gate gave up, this one gives up at once, without a word in res_d. It also gives up when the
+// bell holds a higher number than its own: the host goes on without it. 1 <= k <= 16.
+void moe_sum_rmsnorm_chained(dptr yg, dptr yc, dptr args_d, int k, dptr gain, dptr y, int n, f32 eps, const Bell& bell, u32 want, dptr spin);
+void moe_sum_rmsnorm_chained_prepare(int k, int n);        // compiles it now: not while a gate waits
+
 // Two rows (two consecutive tokens) in one launch: row b is moe_sum_rmsnorm of yg / yc rows [b * k, b * k + k), gpu_mask[b] and
 // w[b * k ..], written to y + b * n, bit for bit. bell != nullptr: behind ONE gate for both rows, as
 // moe_sum_rmsnorm_gated (which describes want, spin and the outcome words); nullptr: no gate. 1 <= k <= 32.
@@ -93,6 +100,22 @@ void to_host(dptr src, dptr dst_dev, int n, dptr flag_dev, u32 seq);
 // Writes seq to the host-mapped flag after everything queued before it on the stream (a 1-thread kernel with
 // __threadfence_system()): a host-pollable completion marker that needs no driver call to observe.
 void signal_host(dptr flag_dev, u32 seq);
+
+// Reads memory into the L2 beside the kernels of the open graph (graph.h GraphAside): nothing waits for it and nothing is written.
+// n bytes of each range, in pieces of `piece` bytes that begin `step` bytes apart; all four in multiples of 32. At most four
+// ranges, read in their order by `blocks` thread blocks with `loads` loads in flight per thread. behind: begins when the last launch of
+// the main sequence is done, else with the graph. Outside a GraphScope, or when the batch does not go out as a graph: nothing.
+struct L2Range { dptr p; size_t n; u32 piece, step; };
+void read_aside(const L2Range* r, int n, bool behind = false, int blocks = 12, int loads = 4);
+
+// A copy of the first rows of a matrix in 4 bits per weight, for products that only serve as hints (the routing of a block that has
+// not come yet). hint_pack: the host bytes of the copy, hint_bytes(rows, cols) of them, appended to `out`; false = not a shape of the
+// kernel (cols a multiple of 1024 and at most 32768, rows a multiple of 8). hint_mv: y[b][r] ~ sum_c W[r][c] x[b][c], from the bytes
+// at h (16-byte aligned) in device memory.
+size_t hint_bytes(int rows, int cols);
+bool   hint_pack(const HostMat& W, int rows, std::vector<u8>& out);
+void   hint_mv(dptr h, int rows, int cols, dptr x, dptr y, int B);
+void   hint_prepare(int cols);                             // compiles it now
 
 // dst[0, n) = src[0, n) (floats), by a kernel: also from or to host-mapped memory (cuda.h alloc_mapped), in stream order and
 // without the hand-over to the copy engine of an upload_async.

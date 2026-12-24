@@ -1190,10 +1190,13 @@ interfaces and the rules that later changes must keep.
   about 4 GB/s), and closing the handle restores only part of it. An unbuffered read always costs a request to the SSD, so
   rows of the token embedding stay in memory (`EmbeddingRows`, `--emb-cache`).
 - **Device memory goes through `alloc`, `try_alloc` or `vmm_commit`**, or is reported with `gpu::device_note(bytes)`: the
-  ledger that the slab's floor relies on (`gpu/vram.h`) counts them, and the graphs with 128 KB each. Room is judged with
+  ledger that the slab's floor relies on (`gpu/vram.h`) counts them, and the graphs by their kernels (`graph_bytes`). Room is judged with
   `vram_free()`, not `mem_free()`, outside the ingestion pass and borrowed VRAM.
 - **A direct driver call that touches a stream needs `gpu::graph_cut()` first.** Code that unloads kernel modules calls
-  `graphs_clear()`. At most `GraphTune::max_graphs` (384) graphs exist; the one not launched for longest makes room.
+  `graphs_clear()`. At most `GraphTune::max_graphs` (384) graphs and `max_bytes` (64 MB) exist; the one not launched for longest makes room.
+- **While gates are queued ahead (`EngineOptions::chain_gates`) nothing on the default stream may be waited for** except what
+  comes before the first of them: they wait for the host. Copies into slots and turned matrices belong between two steps
+  (`Tiers::swap_promoted`), and a kernel that a chain needs is compiled before the first gate is queued.
 - **Whoever frees or unmaps the RAM arena calls `CpuExperts::warm_quiesce()` first** (`--warm`).
 - **Kernels of the ingestion pass are listed in `prefill::load_kernels`**, or the first prompt of a process pays for them.
   `Engine::load_pass_kernels` starts the side thread; a thread that compiles calls `gpu::use_context()` first, and a

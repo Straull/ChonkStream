@@ -984,3 +984,20 @@ reads, segment planning at the end of a long prompt), each checked by an indepen
 and is wired into the engine as `Engine::ingest` (`nc --ingest auto|layer|steps`). How the engine uses it, the
 measured speed and the differences from the token path are in docs/DESIGN.md, "The layer-major ingestion pass wired
 into the engine". Sections 1 to 8 above are the design as it was written before the code; the code decides.
+
+Changed since, where sections 1 to 3 say otherwise:
+
+- **Streams.** `pexp_run` gives every other chunk of 8,192 rows to a second stream of the bank (`PexpTune::streams`, from
+  `Options::two_streams_min` tokens per segment on), each stream with its own half of H (128 MB more). The bank's stream waits
+  for the default one at the start of a run, and the default one for the bank's before the reduction, so a caller still sees one
+  stream, and `pexp_run` still refuses to run a bank from two. WDDM runs two streams side by side only within one submission:
+  eight chunks go into each, and nothing between them may submit (no wait, query or event that yields the processor).
+- **Pacing.** The unit is a submission of `Options::submit_mb` micro-batches (2), at most `inflight_mb` (2) of them ahead.
+  P1 queues the first submission of a GDP mixer before the host routes the last micro-batch, once nothing in P1 reads the
+  streams any more.
+- **Last block.** A micro-batch computes nothing past the mixer's state when neither it nor one before it holds a wanted row.
+  When the same goes for the next one, which must fill the whole convolution history (`conv` rows or more), the queries and the
+  output gate are left out too: the state depends on neither, and the history they enter is written anew.
+- **Second FFN matrices** take `GEMM_TINY` (gemm.h): block scales apart from the decoded weights, right for every input. A
+  column-stored one above `col_cap` is decoded as a whole through copies of a few rows (`gemm_mv_parts`), in the memory
+  lent for the decoded weights of the mixers, when that is large enough (it is on the Nano model); else by row ranges as before.

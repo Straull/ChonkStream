@@ -12,26 +12,23 @@ a results folder of the benchmark suite (`bench\results\<date-time>\summary.json
 |---|---|---|
 | `demo-light.gif`, `demo-dark.gif` | The chat page of 1.3.0 answering a question in real time: the empty page, the question typed, the folded thinking, the answer streaming with its formula, and the statistics strip (memory, where the experts came from, speed). 1180 x 750 pixels, 13.6 s each (the last picture stays 3 s), about 11 pictures a second, about 140 KB each; no cut, nothing edited. Default settings: 20.7 GiB of RAM for the experts in the light one, 21.2 in the dark one, speculative head off | Start ChonkStream with `.\start.ps1 -NoBrowser` and wait until it is ready. Ask it one question that is not recorded, so that the first answer after the start is not the one you film; then record: `python tools\demo\record_demo.py --url http://127.0.0.1:8080/ --prompt "Why is the sky blue? Two sentences, the formula, then three short facts." --theme light --out docs\img\demo-light.gif --png docs\img\chat.png`, and the same with `--theme dark --out docs\img\demo-dark.gif` without `--png` ([tools/demo/README.md](../../tools/demo/README.md)). The page must have no saved chat: see "Before you record" there |
 | `chat.png` | The page at the end of the light recording, 1180 x 750 pixels: the finished answer and its figures | Written by the same command (`--png`), as the browser drew it, nothing edited |
-| `architecture-light.svg`, `architecture-dark.svg` | Where the weights live (dense weights and expert slab in VRAM, the pinned RAM arena of compact records, the two expert files on the SSD), how experts move between the tiers (miss, promotion, eviction), and the path of one token through a mixture-of-experts block | `python -I bench/make_architecture.py --out docs/img`. Its figures are written in the script; change them there when the README's figures change |
+| `architecture-light.svg`, `architecture-dark.svg` | Where the weights live (dense weights and expert slab in VRAM, the pinned RAM arena of compact records, the two expert files on the SSD), how experts move between the tiers (miss, promotion, eviction), and the path of one token through a mixture-of-experts block | `python -I bench/make_architecture.py --out docs/img`. The counts of experts, the misses and the version come from `bench/figures.json`; the other figures are written in the script |
 | `chart-memory-*.svg` | Generation speed against the RAM given to the experts (`--ram-gb`), one series per VRAM reserve, with default settings as their own point (the published chart: one series per version, all with the default 1024 MB reserve, the run at default settings as the last point of each line) | `python -I bench/plot.py SUMMARY_JSON --out docs/img` on a summary of the `standard` profile (the memory sweep needs at least two points) |
-| `chart-domain-*.svg` | Generation speed by kind of prompt (code, French, story, mathematics) | same command |
-| `chart-ingestion-*.svg` | Prompt ingestion speed inside the engine against prompt length (logarithmic axis), layer-major pass and token steps (the published chart: three series of the pass, by version, all at 20 GiB with a 256 MB reserve) | same command for the profile's sizes (1K to 16K in `standard`). The published chart takes the request shapes (503 to 66,066 tokens) and the million-token prompt, measured beside the suite: each was appended to the summary's `context` list as one more entry (its `target`, `prompt_tokens` and `ingest_tps` read from the run's JSON report, and a `source` naming the command), and the caption was replaced through the summary's optional `plot.captions` key before running the same command |
+| `chart-domain-*.svg` | Generation speed by kind of prompt (code, French, story, mathematics) | same command; the published one: `python -I bench/plot.py --figures bench/figures.json --out docs/img` |
+| `chart-ingestion-*.svg` | Prompt ingestion speed inside the engine against prompt length (logarithmic axis), layer-major pass and token steps (the published chart: three series of the pass, by version, at 20 GiB with a 256 MB reserve; the million tokens of 1.4.0 at 17 GiB) | same command for the profile's sizes (1K to 16K in `standard`). The published chart: `python -I bench/plot.py --figures bench/figures.json --out docs/img`; its points are the request shapes and the million-token prompt, which was measured beside the suite |
 
-The published charts combine several results folders of 21 to 23 December 2026 (for 1.3.0: the generation scenario and the
-request shapes at 20 GiB with a 256 MB VRAM reserve, the generation scenario at default settings, `code` at 12 and 17 GiB
-with the default reserve and the report of the million-token prompt; for 1.2.0: the same; for 1.1.0: the generation scenario
-at default settings, the memory sweep at 6, 12 and 17 GiB and the request shapes at 20 GiB), so their inputs were assembled
-by hand from those folders' `summary.json`, with the optional `plot` keys and per-point keys that `bench/plot.py`
-documents at its top (series and their legends, label placement, the decimals, the axis start of the memory chart),
-then drawn with the same command. The README's benchmark block is a hand-trimmed version of the generated block. A chart whose scenario is missing from the summary, or has fewer than two measured points,
+**The published charts.** `bench/figures.json` holds the measured values of 1.4.0, and `bench/published.json` the points of the
+versions before; one command draws the domain and the ingestion chart from them, another the architecture figure. The memory chart
+is still the one of 1.3.0: its input was put together by hand from the `summary.json` of several results folders of 21 to 23
+December 2026, with the optional `plot` keys and per-point keys that `bench/plot.py` documents at its top. The README's benchmark
+block is written by hand from the generated blocks. A chart whose scenario is missing from the summary, or has fewer than two measured points,
 is skipped with a message and its old files are left untouched: delete them if they no longer apply.
 
-**Which version the images show.** The memory chart shows 1.3.0, 1.2.0 and 1.1.0 (`code`, speculative head off, 1024 MB VRAM
+**Which version the images show.** The memory chart shows 1.3.0, 1.2.0 and 1.1.0 (1.4.0 was not measured with these settings; `code`, speculative head off, 1024 MB VRAM
 reserve everywhere); the points with a 256 MB reserve, the headline setting included, are only in the tables, so that no
-line mixes two settings. The domain chart shows 1.3.0 only; the ingestion chart 1.3.0, 1.2.0 and 1.1.0, all at 20 GiB with a
-256 MB reserve. Points that were not measured for a version are left out. The architecture figure shows the 1.3.0 tiers at 20
-GiB, with the counts of experts per tier, misses and lookup shares of the 1.3.0 generation runs written in
-`bench/make_architecture.py`. The recordings
+line mixes two settings. The domain chart shows 1.4.0 only, with the library of routings; the ingestion chart 1.4.0, 1.3.0 and 1.2.0 at 20 GiB with a
+256 MB reserve, except the million tokens of 1.4.0, read with 17 GiB (dashed). Points that were not measured for a version are left out. The architecture figure shows the 1.4.0 tiers at 20 GiB,
+speculative head off. The recordings
 (`demo-*.gif`, `chat.png`) show the chat page of 1.3.0 and were made on 23 December 2026 with the program of the release, a
 new, empty data folder and a new browser profile. Before each start Windows was asked to take back the idle memory of the
 other programs, as for the benchmarks. One question ("What is a lighthouse for?") was asked first over the API and

@@ -21,6 +21,8 @@
 *.jpeg binary
 *.webp binary
 *.ico  binary
+assets/experts-guess.bin binary
+assets/experts-topics.bin binary
 
 # texts and token ids that the fidelity benchmark checks by SHA-256: stored and checked out byte for byte
 bench/fidelity/texts/** -text

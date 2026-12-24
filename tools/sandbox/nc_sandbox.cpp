@@ -43,7 +43,7 @@
 
 #include "common/winpath.h"
 
-#define NC_SANDBOX_VERSION "1.3.1-sandbox.1"
+#define NC_SANDBOX_VERSION "1.4.0-sandbox.1"
 
 // ------------------------------------------------------------------------------------------------ small helpers
 static std::string w2u(const std::wstring& w) {

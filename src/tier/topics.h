@@ -93,6 +93,7 @@ struct Prior {
     double scale = 1.0;                                 // raw units of 1.0 when the conversation began
     u64 routed = 0;                                     // routed (token, ordinal, rank) entries of the conversation
     int next = 0;                                       // updates done
+    bool long_prompt = false;                           // a prompt of LONG_PROMPT tokens or more was read in this conversation
     bool operator==(const Prior&) const = default;
     void put(std::vector<f32>& use, const std::vector<f32>& p) {
         for (size_t g = 0; g < held.size(); g++) {
@@ -105,5 +106,10 @@ struct Prior {
 // tokens of the conversation after which the prior is computed again
 inline constexpr int UPDATE_AT[] = {20, 40, 60, 100, 200, 350};
 inline constexpr int UPDATES = (int)(sizeof UPDATE_AT / sizeof UPDATE_AT[0]);
+
+// From a prompt of this many tokens on (what the conversation already held included) the library stays out until the next
+// conversation: the prompt has shown which experts the text uses, and the library would push them out of the RAM for its own.
+// With it the tokens after prompts of 4K and 16K were slower than without.
+inline constexpr u64 LONG_PROMPT = 1024;
 
 } // namespace nc::topics

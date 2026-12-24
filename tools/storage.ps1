@@ -18,7 +18,7 @@
 # -Reclaim      deletes regenerable parts: KernelCache, Logs, BenchResults (these three = Safe), Build, ExpertFile2,
 #               ExpertFile, Toolchain. Never the model, usage.bin, session files or the remembered settings.
 # -MoveData     moves the expert files (and their hash lists) to -Destination, and with -IncludeModel the model files to
-#               <Destination>\model; then updates start.settings.json. Another drive: copied, checked, then the
+#               <Destination>\model (only the model: other files of that folder stay and are named); then updates start.settings.json. Another drive: copied, checked, then the
 #               original is deleted. -Copy does the same on one drive (keeps the original until the copy is checked).
 # Every deletion and move asks first (answer Y / A / N); -WhatIf shows what would happen and does nothing;
 # -Yes skips the questions (scripts). The engine must not be running for -Reclaim and -MoveData.
@@ -47,7 +47,9 @@ if ($Yes) { $ConfirmPreference = 'None' }      # -Yes: no questions (scripts; -C
 $ErrorActionPreference = 'Continue'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 if (-not $Root) { $Root = Split-Path $PSScriptRoot }      # the repository root (this script lives in tools\)
-$Root = [IO.Path]::GetFullPath($Root)
+# a relative path is meant from the current folder of PowerShell, which .NET does not know
+function Get-FullPath([string]$p) { if (-not $p) { return $p }; try { $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) } catch { }; try { return [IO.Path]::GetFullPath($p) } catch { return $p } }
+$Root = Get-FullPath $Root
 $SettingsFile = Join-Path $Root 'start.settings.json'
 $ChunkBytes = [long]1GB
 
@@ -61,6 +63,7 @@ $e1 = if ($env:NC_EXPFILE -and $env:NC_EXPFILE -ne 'off') { $env:NC_EXPFILE } el
 $e2 = if ($env:NC_EXPFILE2 -and $env:NC_EXPFILE2 -ne 'off') { $env:NC_EXPFILE2 } else { '' }
 $ExpertFile = Select-First @($ExpertFile, $(if ($saved) { $saved.ExpertFile }), $e1, (Join-Path $Root 'data\experts.ncx'))
 $ExpertFile2 = Select-First @($ExpertFile2, $(if ($saved) { $saved.ExpertFile2 }), $e2, (Join-Path $Root 'data\experts2.ncx'))
+$ModelDir = Get-FullPath $ModelDir; $ToolchainDir = Get-FullPath $ToolchainDir; $ExpertFile = Get-FullPath $ExpertFile; $ExpertFile2 = Get-FullPath $ExpertFile2
 $ModelHashList = Join-Path $Root 'data\model.sha256.json'
 
 # the model files as released, with their pinned SHA-256 (read from install.ps1, so that both stay in step)
@@ -117,7 +120,7 @@ function Get-ToolchainParts([string]$Dir) {
         $n = Split-Path $e -Leaf
         if (Test-Link $e) { $left.Add($e); continue }
         if ([IO.File]::Exists($e)) { if ($n -match '^llvm-mingw-\d{8}-ucrt-x86_64\.zip(\.part)?$') { $files.Add($e) } else { $left.Add($e) }; continue }
-        if ($n -match '^llvm-mingw(-\d{8}-ucrt-x86_64)?$') {
+        if ($n -match '^llvm-mingw(-\d{8}-ucrt-x86_64(\.part)?)?$') {
             $dirs.Add($e)
             foreach ($x in @([IO.Directory]::GetFileSystemEntries($e))) {
                 if ((Split-Path $x -Leaf) -notmatch '^(LICENSE\.TXT|bin|include|lib|share|python|busybox|[a-z0-9_]+-w64-mingw32(uwp)?)$' -or (Test-Link $x)) { $left.Add($x) }
@@ -175,7 +178,7 @@ function Get-Inventory {
     }
     Add-Inv 'Engine build' $build 'yes' 'start.ps1 -Rebuild (about 30 s with the toolchain)' 'Build'
     Add-Inv 'Engine (dist)' @((Join-Path $Root 'dist')) 'partly' 'part of the release zip, or tools\make_dist.ps1 after a build; not deleted here'
-    Add-Inv 'Toolchain' $tc 'yes' 'install.ps1 downloads it again (about 1 GB); only needed to build the engine' 'Toolchain'
+    Add-Inv 'Toolchain' $tc 'yes' 'tools\setup_toolchain.ps1 -NoPython downloads it again (about 1 GB); only needed to build the engine' 'Toolchain'
     $us = @((Join-Path $Root 'dist\usage.bin'), (Join-Path $Root 'build\usage.bin'))
     Add-Inv 'Usage statistics' $us 'by use only' 'relearned over many conversations (slower until then); never deleted here'
     $ses = @()
@@ -496,7 +499,7 @@ function Test-ExpertHeader([string]$Path, [string]$Setting) {
 }
 function Invoke-Move {
     if (Test-EngineRunning) { exit 1 }
-    $dest = [IO.Path]::GetFullPath($Destination)
+    $dest = Get-FullPath $Destination
     $moved = @{}
     $plan = New-Object System.Collections.Generic.List[object]
     foreach ($pair in @(@('ExpertFile', $ExpertFile), @('ExpertFile2', $ExpertFile2))) {
@@ -519,7 +522,14 @@ function Invoke-Move {
         $md = [IO.Path]::GetFullPath($ModelDir).TrimEnd('\')
         $newModel = Join-Path $dest 'model'
         if ($md -ieq $newModel) { $newModel = '' }
-        else { foreach ($f in @(Get-ChildItem -LiteralPath $md -File)) { $plan.Add([pscustomobject]@{ Src = $f.FullName; Dst = (Join-Path $newModel $f.Name); Setting = '' }) } }
+        else {
+            # only the model and its unfinished downloads: the folder may hold models of other programs
+            $mine = @(Get-ModelFiles) + @($Pinned.Keys | ForEach-Object { Join-Path $md "$_.part" } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+            foreach ($f in $mine) { $plan.Add([pscustomobject]@{ Src = [IO.Path]::GetFullPath($f); Dst = (Join-Path $newModel (Split-Path $f -Leaf)); Setting = '' }) }
+            $names = @($mine | ForEach-Object { Split-Path $_ -Leaf })
+            $stay = @(Get-ChildItem -LiteralPath $md -Force -ErrorAction SilentlyContinue | Where-Object { $names -notcontains $_.Name } | ForEach-Object { $_.Name })
+            if ($stay.Count) { Write-Host ('  Not part of the model, stays in {0}: {1}{2}' -f $md, (($stay | Select-Object -First 10) -join ', '), $(if ($stay.Count -gt 10) { " and $($stay.Count - 10) more" } else { '' })) -ForegroundColor Cyan }
+        }
     }
     if ($plan.Count -eq 0) { Save-MovedSettings $moved ''; if (-not $moved.Count) { Write-Host 'Nothing to move.' }; exit 0 }
     foreach ($p in $plan) { if (Test-Path -LiteralPath $p.Dst) { Write-Host "$($p.Dst) already exists; nothing was moved." -ForegroundColor Red; exit 1 } }

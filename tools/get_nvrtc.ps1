@@ -28,6 +28,8 @@ $NeedDlls     = @('nvrtc64_120_0.dll', 'nvrtc-builtins64_129.dll')
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $OutDir) { $OutDir = Join-Path $Root 'dist' }
 if (-not $CacheDir) { $CacheDir = $OutDir }
+# full paths: the .NET calls below do not know the current folder of PowerShell (cd)
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir); $CacheDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir)
 
 function Test-NvrtcPresent([string]$Dir) {
     foreach ($d in $NeedDlls) {

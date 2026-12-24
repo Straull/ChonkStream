@@ -16,6 +16,7 @@ of every scenario. It ends with `summary.md`, a set of tables in the new folder 
 | `summarize.py` | turns a results folder into `summary.md` / `summary.json`, and can update the README's table block |
 | `longctx.py` | assembles the long prompts (and their token ids) from the repository's own source files |
 | `chatids.py` | turns a multi-turn conversation prompt into token ids in the engine's own chat format |
+| `plot.py`, `make_architecture.py`, `figures.json`, `published.json` | draw the charts and the architecture figure of the documents; `figures.json` holds the measured values of this version, `published.json` the points of earlier ones |
 | `prompts/` | the short prompts (original texts, MIT, see `prompts/README.md`), their seeds, sets and domains |
 
 ## 1. What is measured, and why

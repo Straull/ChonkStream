@@ -370,11 +370,30 @@ std::vector<std::string> WorkspaceStore::list_json_ids(const std::string& subdir
     return ids;
 }
 
+// The revision number of a conversation, a project, a prompt or a preset: 1 when it is made, one more at every save (of a
+// conversation: at every save that changes more than its name, star or project). 0: a file of 1.2 or before (projects, prompts and
+// presets: of 1.3.1 or before), which has none. A save that says which revision it was made from ("rev") is refused when the file
+// has moved on, so two open pages cannot overwrite each other.
+static i64 stored_rev(const Json& j) {
+    const Json* r = j.find("rev");
+    return r && r->is_int() && r->as_i64() > 0 ? r->as_i64() : 0;
+}
+// false: the save is refused, and no says why
+static bool rev_fits(const Json& body, i64 rev, const char* what, StoreResult& no) {
+    const Json* r = body.find("rev");
+    if (!r || r->is_null()) return true;
+    if (!r->is_int() || r->as_i64() < 0) { no = err_res(400, "'rev' must be a whole number from 0"); return false; }
+    if (r->as_i64() == rev) return true;
+    no = err_res(409, strf("this %s was changed elsewhere: the save was made from revision %lld, the file is at %lld", what, (long long)r->as_i64(), (long long)rev),
+                 "revision_conflict");
+    return false;
+}
+
 // ================================================================================================ Projects
-static std::string serialize_project(const std::string& id, const std::string& name, const std::string& desc,
+static std::string serialize_project(const std::string& id, i64 rev, const std::string& name, const std::string& desc,
                                      const std::string& sys, const std::string& color,
                                      const std::vector<std::string>& file_ids, i64 created_at, i64 updated_at) {
-    std::string s = "{\"id\":" + jq(id) + ",\"name\":" + jq(name) + ",\"description\":" + jq(desc) +
+    std::string s = "{\"id\":" + jq(id) + ",\"rev\":" + std::to_string(rev) + ",\"name\":" + jq(name) + ",\"description\":" + jq(desc) +
                     ",\"system_prompt\":" + jq(sys) + ",\"color\":" + jq(color) + ",\"file_ids\":[";
     for (size_t i = 0; i < file_ids.size(); i++) {
         if (i) s.push_back(',');
@@ -453,7 +472,7 @@ StoreResult WorkspaceStore::new_project(const std::string& id, const Json& body,
         if (!extract_string_array(f, fids)) return err_res(400, "'file_ids' must be an array of file ids");
     }
     if (std::string e = project_limits(desc, sys, color, fids); !e.empty()) return err_res(400, e);
-    std::string raw = serialize_project(id, name, desc, sys, color, fids, created, updated);
+    std::string raw = serialize_project(id, 1, name, desc, sys, color, fids, created, updated);
     if (!atomic_write(proj_path(id), raw.data(), raw.size()))
         return err_res(500, "failed to write project to disk");
     return {201, "application/json", std::move(raw), ""};
@@ -468,6 +487,8 @@ StoreResult WorkspaceStore::update_project(std::string_view id, const Json& body
     if (!read_one(proj_path(id), cur_raw, "project", no)) return no;
     Json cur;
     if (!safe_parse_json(cur_raw, cur) || !cur.is_object()) return err_res(500, "corrupted project file");
+    const i64 rev = stored_rev(cur);
+    if (!rev_fits(body, rev, "project", no)) return no;
 
     std::string name = body.has("name") ? body.string_or("name", "") : cur.string_or("name", "");
     if (name.empty()) return err_res(400, "project 'name' cannot be empty");
@@ -484,7 +505,7 @@ StoreResult WorkspaceStore::update_project(std::string_view id, const Json& body
     if (std::string e = project_limits(desc, sys, color, fids); !e.empty()) return err_res(400, e);
     const i64 created_at = cur.i64_or("created_at", now_ms());
     const i64 updated_at = now_ms();
-    std::string raw = serialize_project(std::string(id), name, desc, sys, color, fids, created_at, updated_at);
+    std::string raw = serialize_project(std::string(id), rev + 1, name, desc, sys, color, fids, created_at, updated_at);
     std::vector<std::string> old_fids;
     extract_string_array(cur.find("file_ids"), old_fids);
     if (!atomic_write(proj_path(id), raw.data(), raw.size()))
@@ -547,14 +568,8 @@ static std::string serialize_conversation(const std::string& id, const std::stri
     return s;
 }
 
-// The revision number of a conversation: 1 when it is made, one more at every save that changes more than its name, star or
-// project (0: a file of 1.2 or before, which has none). A save that says which revision it was made from ("rev") is refused
-// when the file has moved on, so two open pages cannot overwrite each other. Name, star and project never conflict: a
-// request with only these needs no number and leaves it as it is.
-static i64 conv_rev(const Json& j) {
-    const Json* r = j.find("rev");
-    return r && r->is_int() && r->as_i64() > 0 ? r->as_i64() : 0;
-}
+// The name, the star and the project of a conversation never conflict: a request with only these needs no revision number (stored_rev)
+// and leaves it as it is.
 static bool only_labels(const Json& body) {
     for (size_t i = 0; i < body.size(); i++)
         if (body.key(i) != "title" && body.key(i) != "pinned" && body.key(i) != "project_id") return false;
@@ -883,13 +898,8 @@ StoreResult WorkspaceStore::update_conversation(std::string_view id, const Json&
     if (!read_one(conv_path(id), cur_raw, "conversation", no)) return no;
     Json cur;
     if (!safe_parse_json(cur_raw, cur) || !cur.is_object()) return err_res(500, "corrupted conversation file");
-    const i64 rev = conv_rev(cur);
-    if (const Json* r = body.find("rev"); r && !r->is_null()) {
-        if (!r->is_int() || r->as_i64() < 0) return err_res(400, "'rev' must be a whole number from 0");
-        if (r->as_i64() != rev)
-            return err_res(409, strf("this conversation was changed elsewhere: the save was made from revision %lld, the file is at %lld", (long long)r->as_i64(), (long long)rev),
-                           "revision_conflict");
-    }
+    const i64 rev = stored_rev(cur);
+    if (!rev_fits(body, rev, "conversation", no)) return no;
 
     std::string title = body.has("title") ? body.string_or("title", "") : cur.string_or("title", "New chat");
     if (title.empty()) title = "New chat";
@@ -1185,7 +1195,7 @@ bool valid_command(const std::string& c) {
 
 // Builds the stored object of a prompt or preset from a request body (cur: the stored object on update, fields absent
 // from the body are kept). Returns "" or an error message.
-std::string build_item(const std::string& kind, const Json& body, const Json* cur, const std::string& id, i64 created,
+std::string build_item(const std::string& kind, const Json& body, const Json* cur, const std::string& id, i64 rev, i64 created,
                        i64 updated, std::string& out) {
     auto pick = [&](const char* k) -> const Json* {
         const Json* v = body.find(k);
@@ -1195,7 +1205,7 @@ std::string build_item(const std::string& kind, const Json& body, const Json* cu
     const Json* nm = pick("name");
     if (!nm || !nm->is_string() || nm->as_string().empty()) return "'name' is required";
     if (nm->as_string().size() > 160) return "'name' is limited to 160 bytes";
-    out = "{\"id\":" + jq(id) + ",\"name\":" + jq(nm->as_string());
+    out = "{\"id\":" + jq(id) + ",\"rev\":" + std::to_string(rev) + ",\"name\":" + jq(nm->as_string());
     if (kind == "prompts") {
         const Json* cmd = pick("command");
         std::string c = cmd && cmd->is_string() ? cmd->as_string() : "";
@@ -1276,7 +1286,7 @@ StoreResult WorkspaceStore::create_item(const std::string& kind, const Json& bod
     const std::string id = new_id(kind == "prompts" ? "prompt" : "preset");
     const i64 ts = now_ms();
     std::string raw;
-    if (std::string e = build_item(kind, body, nullptr, id, ts, ts, raw); !e.empty()) return err_res(400, e);
+    if (std::string e = build_item(kind, body, nullptr, id, 1, ts, ts, raw); !e.empty()) return err_res(400, e);
     if (!atomic_write(item_path(kind, id), raw.data(), raw.size())) return err_res(500, "failed to write to disk");
     return {201, "application/json", std::move(raw), ""};
 }
@@ -1290,8 +1300,10 @@ StoreResult WorkspaceStore::update_item(const std::string& kind, std::string_vie
     if (!read_one(item_path(kind, id), cur_raw, "entry", no)) return no;
     Json cur;
     if (!safe_parse_json(cur_raw, cur) || !cur.is_object()) return err_res(500, "corrupted file");
+    const i64 rev = stored_rev(cur);
+    if (!rev_fits(body, rev, kind == "prompts" ? "prompt" : "preset", no)) return no;
     std::string raw;
-    if (std::string e = build_item(kind, body, &cur, std::string(id), cur.i64_or("created", now_ms()), now_ms(), raw); !e.empty())
+    if (std::string e = build_item(kind, body, &cur, std::string(id), rev + 1, cur.i64_or("created", now_ms()), now_ms(), raw); !e.empty())
         return err_res(400, e);
     if (!atomic_write(item_path(kind, id), raw.data(), raw.size())) return err_res(500, "failed to write to disk");
     return {200, "application/json", std::move(raw), ""};

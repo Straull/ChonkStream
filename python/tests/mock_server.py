@@ -1,6 +1,7 @@
 """A stand-in for nc serve with the routes the package uses (no model). It answers from fixed rules."""
 import base64
 import json
+import socket
 import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -91,8 +92,17 @@ class Handler(BaseHTTPRequestHandler):
         text, reasoning, calls, fin = "Caf\u00e9 " + str(last["content"]), "hm", [], "stop"
         if last["content"] == "fail":
             return self.fail(400, "context_length_exceeded", "too long")
+        if last["content"] == "hang up":                      # a part of the answer, then the connection is reset
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"data: {}\n\n")
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))
+            self.close_connection = True
+            self.connection.close()
+            return None
         if body.get("tools") and last["role"] == "user":
-            text, fin = "", "tool_calls"
+            text, fin = "", "length" if last["content"] == "cut" else "tool_calls"
             calls = [("call_1", "add", '{"a": 2, "b": 3}'), ("call_2", "add", '{"a": "x", "b": 3}'), ("call_3", "nope", "{}")]
         elif last["role"] == "tool":
             text = "|".join(m["content"] for m in body["messages"] if m["role"] == "tool")

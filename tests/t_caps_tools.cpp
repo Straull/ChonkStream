@@ -10,6 +10,7 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <windows.h>
+#include <winioctl.h>
 
 #include <cstdio>
 #include <cstring>
@@ -242,6 +243,59 @@ int main(int argc, char** argv) {
         r = call("fs_search", R"({"query":"^h.l+o","regex":true,"glob":"*.md"})");
         c = r.str_or("content", "");
         CHECK(c.find("notes/a.md:2:") != std::string::npos && c.find("b.txt") == std::string::npos, "%s", c.c_str());
+    }
+
+    printf("--- other encodings, and what a search did not look at\n");
+    {
+        const std::string old = "Un caf\xE9 tr\xE8s chaud \x80\r\nDeuxi\xE8me ligne.\r\n";
+        write_file(out + "\\old.txt", old);
+        write_file(out + "\\wide.txt", std::string("\xFF\xFE") + std::string("\xE9\0t\0\xE9\0\n\0", 8));
+        write_file(out + "\\one.json", "{\"a\":\"" + std::string(5000, 'x') + "NEEDLE42\"}");
+        write_file(out + "\\pic.bin", std::string("\0\1", 2));
+        auto text = [](const tj::Value& r) { return r.str_or("content", ""); };
+        auto in = [&](const tj::Value& r, const char* s) { return text(r).find(s) != std::string::npos; };
+        tj::Value r = call("fs_read", R"({"path":"out/old.txt"})");
+        CHECK(in(r, "Un caf\xC3\xA9 tr\xC3\xA8s chaud \xE2\x82\xAC") && in(r, "[This file is not UTF-8 text."), "%s", r.dump().c_str());
+        r = call("fs_read", R"({"path":"out/wide.txt"})");
+        CHECK(in(r, "\xC3\xA9t\xC3\xA9") && in(r, "UTF-16"), "%s", r.dump().c_str());
+        r = call("fs_read", R"({"path":"notes/a.md","offset":1})");
+        CHECK(!in(r, "[This file"), "%s", r.dump().c_str());
+        r = call("fs_search", R"({"query":"CAF\u00c9 TR"})");
+        CHECK(in(r, "out/old.txt:1: Un caf\xC3\xA9") && in(r, "[not searched: 1 file not plain text: out/pic.bin]"), "%s", r.dump().c_str());
+        r = call("fs_search", R"({"query":"\u00e9t\u00e9"})");
+        CHECK(in(r, "out/wide.txt:1: \xC3\xA9t\xC3\xA9"), "%s", r.dump().c_str());
+        r = call("fs_search", R"({"query":"NEEDLE[0-9]+","regex":true,"path":"out/one.json"})");
+        CHECK(in(r, "no match\n[1 file with lines of which"), "%s", r.dump().c_str());
+        HANDLE held = CreateFileW(tools::widen(notes + "\\a.md").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        r = call("fs_search", R"({"query":"hello"})");
+        CHECK(in(r, "[not searched: 1 file could not be opened (in use, or no permission): notes/a.md]") && in(r, "b.txt:2"), "%s", r.dump().c_str());
+        CloseHandle(held);
+        {   // larger than what is searched: a sparse file of 65 MB
+            HANDLE h = CreateFileW(tools::widen(out + "\\big.log").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            DWORD n = 0;
+            DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &n, nullptr);
+            LARGE_INTEGER z;
+            z.QuadPart = 65ll << 20;
+            SetFilePointerEx(h, z, nullptr, FILE_BEGIN);
+            SetEndOfFile(h);
+            CloseHandle(h);
+            r = call("fs_search", R"({"query":"x","path":"out/big.log"})");
+            CHECK(r.bool_or("is_error", false) && in(r, "out/big.log was not searched: larger than 64 MB"), "%s", r.dump().c_str());
+            DeleteFileW(tools::widen(out + "\\big.log").c_str());
+        }
+        int st = 0;
+        r = call("fs_write", R"({"path":"out/old.txt","content":"\u00e9","mode":"append"})");
+        CHECK(r.bool_or("is_error", false) && in(r, "not UTF-8") && read_file_s(out + "\\old.txt") == old, "two encodings in one file: %s", r.dump().c_str());
+        r = call("fs_write", R"({"path":"out/old.txt","content":"Un caf\ufffd\n","mode":"overwrite"})");
+        CHECK(r.get("warnings") && r.get("warnings")->dump().find("older encoding") != std::string::npos && r.get("warnings")->dump().find("U+FFFD") != std::string::npos, "the card: %s", r.dump().c_str());
+        decide(r.str_or("approval_id", ""), "deny", &st);
+        r = call("fs_write", R"({"path":"out/old.txt","content":"Un caf\u00e9\nfroid\n","mode":"overwrite"})");
+        decide(r.str_or("approval_id", ""), "allow_once", &st);
+        CHECK(read_file_s(out + "\\old.txt") == "Un caf\xC3\xA9\r\nfroid\r\n", "its line ends stay: %s", read_file_s(out + "\\old.txt").c_str());
+        r = call("fs_write", R"({"path":"out/old.txt","content":"x\n","mode":"append"})");
+        CHECK(r.get("warnings") && r.get("warnings")->a.empty(), "%s", r.dump().c_str());
+        decide(r.str_or("approval_id", ""), "deny", &st);
+        for (const char* n : {"\\old.txt", "\\wide.txt", "\\one.json", "\\pic.bin"}) DeleteFileW(tools::widen(out + n).c_str());
     }
 
     printf("--- fs_write and approvals\n");

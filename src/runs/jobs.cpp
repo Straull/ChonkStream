@@ -119,6 +119,7 @@ struct Job {
     std::shared_ptr<nc::agent::Work> work;              // agent mode: the copy
     std::string want, blocked;                          // want: "pause" | "cancel" | "stop" (agent mode), from a route
     bool busy = false;                                  // the thread works on it
+    long long not_before = 0, wait_ms = 0;              // other programs hold the VRAM: when the step is tried again (ticks), and the last pause
     int p_prompt = 0, p_fed = 0, p_generated = 0;
 };
 
@@ -150,6 +151,7 @@ void drop_state_file(const std::string& name) {
     if (name.empty()) return;
     for (const char* e : {"", ".json"}) DeleteFileW(widen_path(state_path(name) + e).c_str());
 }
+const char* const kNoVram = "other programs use the graphics memory; the step is done again when there is room";
 bool finished(const Job& j) { return j.state == "done" || j.state == "failed" || j.state == "cancelled"; }
 
 Value str(const std::string& s) { return Value::string(s); }
@@ -475,6 +477,19 @@ bool step_model(Job& j) {
     std::lock_guard<std::mutex> g(g_mu);
     if (a.outcome == "busy") { j.blocked = "another request has the engine"; return false; }
     j.active_ms += ticks() - t0;
+    // Cut, or refused, because other programs hold the VRAM: half an answer is no result. The step is done again later, after 1 minute,
+    // then 2, 4, ... at most 15; a job with a limit of minutes counts what it worked.
+    if ((a.outcome == "completed" && a.usage.stopped_by == "vram") || (a.outcome == "error" && a.code == "context_vram_unavailable")) {
+        if (j.blocked != kNoVram) fprintf(stderr, "%s waits: %s\n", j.id.c_str(), kNoVram);
+        j.wait_ms = std::min(900000ll, std::max(60000ll, j.wait_ms * 2));
+        j.not_before = ticks() + (g_host.now ? 100 : j.wait_ms);        // (the tests give the time themselves)
+        j.blocked = kNoVram;
+        j.attempts = 0;
+        if (a.outcome == "completed" && a.usage.trace && a.usage.trace->saved) drop_state_file(next);
+        save(j);
+        return false;
+    }
+    j.wait_ms = 0;
     if (a.outcome == "completed") {
         Value m = Value::object();
         m.set("role", str("assistant"));
@@ -505,7 +520,7 @@ bool step_model(Job& j) {
         else if (calls) {
             for (const StepCall& c : a.calls) { Call x; x.id = c.id; x.name = c.name; x.arguments = c.arguments; j.calls.push_back(std::move(x)); }
             save(j);
-        } else set_state(j, "done", a.finish == "length" ? "the answer reached max_tokens" : "");
+        } else set_state(j, "done", a.finish != "length" ? "" : a.usage.stopped_by == "context" ? "the conversation fills the context" : "the answer reached max_tokens");
         if (used != j.snapshot) drop_state_file(used);
         return true;
     }
@@ -631,6 +646,7 @@ void work() {
             });
             for (auto& x : v) {
                 x->blocked = window_closed(x->window, now);
+                if (x->blocked.empty() && ticks() < x->not_before) x->blocked = kNoVram;
                 if (x->blocked.empty()) { j = x; break; }
             }
             if (j) {

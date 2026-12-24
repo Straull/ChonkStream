@@ -46,6 +46,13 @@ class WarmList {
         open_.store(0);
         while (busy_.load() != 0) _mm_pause();
     }
+    // writer, after stop(): the bytes at the front of entry p that have been read or are being read
+    size_t warmed(const uint8_t* p) const {
+        const int32_t k = next_.load(std::memory_order_relaxed);
+        for (int i = 0, first = 0; i < n_; first = end_[i++])
+            if (at_[i].p == p) return k <= first ? 0 : std::min(at_[i].bytes, (size_t)(k - first) * PIECE);
+        return 0;
+    }
     void resume() { open_.store(total_, std::memory_order_release); }
 
     // reader, from its spin loop: one piece, false when there is nothing to do

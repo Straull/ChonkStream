@@ -227,6 +227,11 @@ static void draft_module(double frac_exc, bool big) {
     const u16* W = (const u16*)P.host.w.data();
     long long low = 0, diff = 0, voids = 0, n = 0;
     double least = 1e30;
+    gpu::dptr word_d = 0, what = gpu::alloc(16);
+    u64* word = (u64*)gpu::alloc_mapped(64, &word_d);
+    word[0] = word[1] = 0;
+    u32 asked = 0;
+    int late_bad = 0;
     for (int rep = 0; rep < 6; rep++) {
         std::vector<std::vector<f32>> xs;
         for (int v = 0; v < 4; v++) {
@@ -243,7 +248,21 @@ static void draft_module(double frac_exc, bool big) {
             gpu::draft_prepare(d, D.x, X4 + 4 * (gpu::dptr)C * v, hn + 4 * (gpu::dptr)v);
         }
         gpu::draft_rank(d, D.U, gpu::head2_part(D.scr));    // must launch; its values carry no promise
-        for (int i = 8; i >= 0; i--) gpu::cert_piece(P.h2, d, X4, hn, U4, part4, i, 9);
+        if (rep % 2) for (int i = 8; i >= 0; i--) gpu::cert_piece(P.h2, d, X4, hn, U4, part4, i, 9);
+        else {                                              // chosen after the launch: 2, 0, 3 and 1 of them, then one launch without a word, then the rest
+            gpu::fill8(U4, 0xC5, 16 * V);
+            int from = 0;
+            for (int n : {2, 0, 3, 1, -1, 3}) {
+                const u32 want = ++asked;
+                gpu::cert_pieces_asked(P.h2, d, X4, hn, U4, part4, 9, 3, word_d, want, what, word_d + 8);
+                gpu::flush();
+                if (n >= 0) { *(volatile u64*)word = (u64)want << 32 | (u64)n << 8 | (u64)from; from += n; }
+                gpu::sync();
+                late_bad += *(volatile u32*)(word + 1) != (n < 0);
+                *(volatile u32*)(word + 1) = 0;
+            }
+            late_bad += from != 9;
+        }
         const std::vector<f32> u = gpu::download_vec<f32>(U4, 4 * (size_t)V);
         for (int v = 0; v < 4; v++) {
             gpu::upload(D.x, xs[(size_t)v].data(), (size_t)C * 4);
@@ -268,6 +287,9 @@ static void draft_module(double frac_exc, bool big) {
     }
     check(low == 0, "S5 exceptions %g: four-state bound >= exact logit on every row (%lld violations, least margin %.4g)", frac_exc, low, least);
     check(diff == 0 && voids == 3, "S5 candidates of the four-state pass = head2_select on %lld cases (%lld differ); NaN state void %lld of 3", n, diff, voids);
+    check(late_bad == 0, "S5 pieces chosen by a word after the launch; without a word none runs and the host is told");
+    gpu::release(what);
+    gpu::free_pinned(word);
     // checkpoints
     std::vector<u8> a(300000), b(48);
     for (size_t i = 0; i < a.size(); i++) a[i] = (u8)(i * 7 + (i >> 9));
@@ -283,6 +305,72 @@ static void draft_module(double frac_exc, bool big) {
     check(gpu::download_vec<u8>(da, a.size()) == a && gpu::download_vec<u8>(db, b.size()) == b, "S5 state copy: saved and restored %zu bytes in %d chunks", sc.bytes, sc.chunks);
     gpu::state_copy_release(sc);
     for (gpu::dptr p : {X4, hn, U4, part4, da, db, blk}) gpu::release(p);
+    gpu::draft_release(d);
+    D.free();
+    release(P);
+}
+
+// the rows in groups of similar ones: 256 clusters of 64 rows, shuffled
+static void draft_groups() {
+    const int V = 16384, C = 3072, G = V / 64, cap = 4096;
+    HostMat h = rand_mat(V, C, 5, 0.02f, 0.0005, false);
+    const HostMat cen = rand_mat(G, C, 6, 0.02f, 0.0, false);
+    std::vector<int> cl((size_t)V);
+    for (int r = 0; r < V; r++) cl[(size_t)r] = r % G;
+    std::shuffle(cl.begin(), cl.end(), std::mt19937(7));
+    u16* w = (u16*)h.w.data();
+    for (int r = 0; r < V; r++) for (int c = 0; c < C; c++) {
+        u16& b = w[(size_t)r * C + c];
+        if (b & 0x7fff) b = (u16)(fb(bf((u32)b << 16) + bf((u32)((const u16*)cen.w.data())[(size_t)cl[(size_t)r] * C + c] << 16)) >> 16);
+    }
+    Pair P;
+    std::string why;
+    gpu::DraftMat d;
+    if (!make(h, P, &why) || !gpu::draft_upload(P.host, P.h2, d, &why, true)) { check(false, "S6 upload: %s", why.c_str()); return; }
+    std::vector<int> seen((size_t)V, 0);
+    int pure = 0;
+    if (d.groups) {
+        const std::vector<u32> perm = gpu::download_vec<u32>(d.perm, (size_t)V);
+        for (u32 r : perm) if (r < (u32)V) seen[r]++;
+        for (int g = 0; g < G; g++) {                      // rows of the most frequent cluster in the group
+            std::vector<int> n((size_t)G, 0);
+            for (int i = 0; i < 64; i++) n[(size_t)cl[perm[(size_t)(64 * g + i)] % V]]++;
+            pure += *std::max_element(n.begin(), n.end());
+        }
+    }
+    check(d.groups == G && std::count(seen.begin(), seen.end(), 1) == V, "S6 %d groups, every row in one of them; %.1f %% of the rows with their own cluster; %.2f s", d.groups, 100.0 * pure / V, d.sec);
+    Dev D;
+    D.init(V, C, cap);
+    const gpu::dptr xs = gpu::alloc(4 * C), hn = gpu::alloc(4), part = gpu::head2_part(D.scr);
+    int n = 0, differ = 0, best = 0, values = 0;
+    for (int rep = 0; rep < 40; rep++) {
+        std::vector<f32> x = rand_x(C, 900u + (u32)rep, 1.0f, 0);
+        const int r0 = (rep * 911) % V;                    // a state that points at one row
+        for (int c = 0; c < C; c++) x[(size_t)c] += 20.0f * bf((u32)w[(size_t)r0 * C + c] << 16);
+        gpu::upload(D.x, x.data(), x.size() * 4);
+        gpu::head2_full(P.h2, D.x, D.z);
+        const std::vector<f32> z = gpu::download_vec<f32>(D.z, V);
+        gpu::draft_prepare(d, D.x, xs, hn);
+        std::vector<std::pair<u32, u32>> q[3];
+        for (int k = 0; k < 3; k++) {                      // all rows; all groups by their list; the best quarter
+            const int g = k == 1 ? G : G / 4;
+            gpu::fill8(D.U, 0x7E, 4 * V);
+            if (k) gpu::draft_rank_some(d, g, D.U, part);
+            else gpu::draft_rank(d, D.U, part);
+            gpu::head2_tail(P.h2, D.x, -3.0f, 6.0f, D.U, part, k ? g / 2 : gpu::draft_parts(V), D.scr, D.cap2, D.out, cap, k ? gpu::draft_order_some(d, g) : gpu::draft_order(d));
+            const std::vector<u32> o = gpu::download_vec<u32>(D.out, gpu::cand_out_bytes(cap) / 4);
+            for (u32 i = 0; i < std::min(o[0], (u32)cap); i++) q[k].push_back({o[4 + 2 * i], o[5 + 2 * i]});
+            std::sort(q[k].begin(), q[k].end());
+            for (auto& e : q[k]) values += e.first >= (u32)V || fb(z[e.first]) != e.second;
+        }
+        const u32 top = (u32)(std::max_element(z.begin(), z.end()) - z.begin());
+        n++;
+        differ += q[0] != q[1];
+        best += std::any_of(q[2].begin(), q[2].end(), [&](auto& e) { return e.first == top; });
+    }
+    check(!values && !differ, "S6 %d states: every value is the row's exact logit; all groups by their list = all rows (%d differ)", n, differ);
+    check(best >= n - 2, "S6 the best quarter of the groups holds the best row for %d of %d states", best, n);
+    for (gpu::dptr p : {xs, hn}) gpu::release(p);
     gpu::draft_release(d);
     D.free();
     release(P);
@@ -477,6 +565,7 @@ int main(int argc, char** argv) {
     }
     draft_module(0.0, false);
     draft_module(0.01, true);
+    draft_groups();
     printf("\n%d passed, %d failed\nALL: %s\n", g_pass, g_fail, g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

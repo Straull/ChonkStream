@@ -1,5 +1,6 @@
 """test_page_details.py - small things of the chat page that go wrong without a word: old text files, cells pasted from Excel, more than
 16 pictures, the unsent message and the settings of each chat, stopped tool calls, deleted questions, attachments that are not ready,
+projects and prompts changed in two tabs, dialogs left by accident, what moves while an answer is written, files held by another program,
 chats kept in the browser only, French. Runs the page against the stand-in server (page_browser.py)
 in a headless Edge or Chrome. No model, no GPU, no network.
 
@@ -18,12 +19,15 @@ import page_browser
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 CHECKS = [0, 0]
-# the stand-in model for "!deep": it thinks for a long time, and calls a tool when its thinking is ended
+# the stand-in model for "!deep": it thinks for a long time, and calls a tool when its thinking is ended; "!coded": a block of code, then
+# words for some seconds; "!full": an answer that ends with the context
 DEEP = r"""
 import json, time
 first = m.H.chat
 def chat(self, b):
     said = [m.part_text(x.get("content"))[0] for x in b["messages"] if x.get("role") == "user"]
+    if said and ("!coded" in said[-1] or "!full" in said[-1]) and not m.order_error(b["messages"]):
+        return coded(self, "!full" in said[-1])
     if not said or "!deep" not in said[-1] or b["messages"][-1]["role"] == "tool" or m.order_error(b["messages"]):
         return first(self, b)
     self.send_response(200)
@@ -41,8 +45,34 @@ def chat(self, b):
         self.wfile.write(b"data: [DONE]\n\n")
     except OSError:
         pass
+def coded(self, full):
+    self.send_response(200)
+    self.send_header("Content-Type", "text/event-stream")
+    self.end_headers()
+    def w(delta, fin=None, usage=None):
+        j = {"id": "chatcmpl-coded", "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}
+        if usage:
+            j["usage"] = usage
+        self.wfile.write(("data: " + json.dumps(j) + "\n\n").encode())
+        self.wfile.flush()
+    try:
+        w({"reasoning_content": "a thought"})
+        w({"content": "First words.\n\n```python\nx = 1  # " + "wide " * 80 + "\n```\n\nThen "})
+        for k in range(2 if full else 160):
+            w({"content": "word "})
+            time.sleep(0.02)
+        w({}, "length" if full else "stop", {"prompt_tokens": 262100 if full else 10, "completion_tokens": 44, "engine": {"prompt_ms": 1}})
+        self.wfile.write(b"data: [DONE]\n\n")
+    except OSError:
+        pass
 m.H.chat = chat
 """
+# runs before the page: the newest chat cannot be read, the list of chats is slow, and the user is fast
+EARLY = """if (location.hostname === "127.0.0.1") { const real = window.fetch; window.fetch = async (u, o) => {
+    if (String(u) === "/api/conversations") await new Promise(r => setTimeout(r, 900));
+    if (%BUSY% && /^\\/api\\/conversations\\/.+/.test(String(u)) && (!o || !o.method || o.method === "GET")) return new Response(JSON.stringify({ error: { message: "another program holds the file", code: "file_busy" } }), { status: 503 });
+    return real(u, o); };
+  addEventListener("DOMContentLoaded", () => setTimeout(() => { document.getElementById("input").value = "typed early"; attachFiles([new File(["early text"], "early.txt")]); }, 200)); }"""
 
 
 def check(ok, what, more=""):
@@ -200,6 +230,124 @@ def broken(p):
     check(r[2] == "u ac t a" and r[3] == "The tool returned" and r[4] == "tool_calls" and r[5] is None, "a call made after Stop thinking is run, and the next answer may think again", r)
 
 
+def mouse(p, what, x, y, n=1):
+    p.cmd("Input.dispatchMouseEvent", type=what, x=x, y=y, button="left", buttons=0 if what == "mouseReleased" else 1, clickCount=n)
+
+
+def shared(p):
+    print("[shared] projects and prompts changed in two tabs, uploads into a project")
+    p.js("""(() => { window.asked = []; window.answer = true; window.wasConfirm = window.confirm; window.confirm = m => { asked.push(m); return answer; };
+      window.put = (path, b) => apiReq("PUT", path, b); window.proj = async () => apiReq("GET", "/api/projects/" + P.id); })()""")
+    r = p.js("""(async () => { const out = []; window.P = await storeCreateProject({ name: "Shared", description: "", system_prompt: "old instructions", color: COLORS[0], file_ids: [] }); state.projects = await storeListProjects(); const path = "/api/projects/" + P.id;
+      await put(path, { system_prompt: "new instructions" }); await openProjectModal(findProject(P.id)); out.push($("pm-sys").value);
+      const f = await storeUploadBrowserFile(new File(["x"], "added.txt"), undefined, true); await put(path, { system_prompt: "newer", file_ids: [f.id] }); $("pm-desc").value = "only this"; await saveProjectModal();
+      let q = await proj(); out.push(q.system_prompt, q.file_ids.length, q.description, asked.length, (await storeListFiles()).some(x => x.id === f.id), $("proj-modal").classList.contains("show"));
+      await openProjectModal(P); await put(path, { system_prompt: "theirs" }); $("pm-sys").value = "mine"; answer = false; await saveProjectModal(); out.push((await proj()).system_prompt, $("pm-sys").value, asked.length, $("proj-modal").classList.contains("show"));
+      answer = true; await saveProjectModal(); out.push((await proj()).system_prompt); await put(path, { system_prompt: "from there" }); await refreshShared(); out.push(findProject(P.id).system_prompt); return out; })()""")
+    check(r[0] == "new instructions", "the dialog shows the project as it is now", r)
+    check(r[1:7] == ["newer", 1, "only this", 0, True, False], "only what was changed here is saved; the file that was added elsewhere stays", r)
+    check(r[7:11] == ["theirs", "mine", 1, True], "the same text changed twice: asked, and nothing is saved without a yes", r)
+    check(r[11] == "mine" and r[12] == "from there", "replaced after a yes; read again when the window gets the focus", r)
+    r = p.js("""(async () => { const out = [], real = storeUploadBrowserFile, Q = await storeCreateProject({ name: "Other", file_ids: [] }), choose = n => { const d = new DataTransfer(); d.items.add(new File(["private"], n)); $("pm-file-picker").files = d.files; $("pm-file-picker").dispatchEvent(new Event("change")); };
+      storeUploadBrowserFile = async (...a) => { const m = await real(...a); await sleep(400); return m; }; await openProjectModal(P); choose("late.txt"); await sleep(50); out.push($("pm-save").disabled, $("pm-save").textContent); closeProjectModal(); await openProjectModal(Q); out.push($("pm-save").disabled);
+      await sleep(600); out.push(state.editingProjFiles.length, (await storeListFiles()).some(f => f.name === "late.txt")); choose("right.txt"); await until(() => state.editingProjFiles.length === 1); await until(() => !$("pm-save").disabled); await saveProjectModal(); out.push((await apiReq("GET", "/api/projects/" + Q.id)).file_ids.length);
+      storeUploadBrowserFile = real; return out; })()""")
+    check(r == [True, "Uploading...", False, 0, False, 1], "a file that is ready late does not come into another project, and Save waits for it", r)
+    r = p.js("""(async () => { const out = [], add = async (n, c, t) => { await openLibrary(""); $("lp-name").value = n; $("lp-cmd").value = c; $("lp-text").value = t; await libSave(); return $("lp-err").textContent; }; asked.length = 0;
+      out.push(await add("\u603b\u7ed3", "", "a"), await add("\u7ffb\u8bd1", "", "b"), await add("R\u00e9sum\u00e9", "", "Pour {{pr\u00e9nom}} : {{\u00e9l\u00e8ve}}")); const x = state.prompts.find(q => q.name[0] === "R"); out.push(x.command, promptVars(x.text).join());
+      $("input").value = "/r\u00e9s"; slashUpdate(); out.push(state.slash && state.slash.items.some(i => i.cmd === "resume")); $("input").value = ""; slashClose();
+      libEdit(x.id); await put("/api/prompts/" + x.id, { text: "theirs" }); $("lp-name").value = "Bilan"; await libSave(); let q = await apiReq("GET", "/api/prompts/" + x.id); out.push(q.name, q.text, asked.length);
+      libEdit(x.id); await put("/api/prompts/" + x.id, { text: "again" }); $("lp-text").value = "mine"; answer = false; await libSave(); out.push((await apiReq("GET", "/api/prompts/" + x.id)).text, $("lib-editor").hidden, asked.length); answer = true; $("lib-editor").hidden = true; closeModal("lib-modal"); return out; })()""")
+    check(r[0:3] == ["", "", ""] and r[3] == "resume", "names without Latin letters, and with accents", r)
+    check(r[4] == "prénom,élève" and r[5] is True, "variables and commands with accents", r)
+    check(r[6:9] == ["Bilan", "theirs", 0] and r[9:12] == ["again", False, 1], "a prompt changed elsewhere is not overwritten either", r)
+    p.js("window.confirm = wasConfirm; void 0")
+    p.log[:] = [x for x in p.log if " 409 " not in x]          # the refusals above
+
+
+def by_hand(p):
+    print("[hand] a selection that ends outside a dialog, a click on Copy while the answer is written, dropped text, typed text")
+    box = "(() => { const b = $('%s').getBoundingClientRect(); return [b.left + 20, b.top + 15]; })()"
+    p.js("(async () => { await openLibrary(''); $('lp-name').value = 'Long'; $('lp-text').value = 'a long prompt that was not saved'; })()")
+    x, y = p.js(box % "lp-text")
+    mouse(p, "mousePressed", x, y); mouse(p, "mouseMoved", 200, y); mouse(p, "mouseMoved", 4, 300); mouse(p, "mouseReleased", 4, 300)
+    check(p.js("$('lib-modal').classList.contains('show')"), "let go outside: the dialog stays")
+    mouse(p, "mousePressed", 4, 300); mouse(p, "mouseReleased", 4, 300)
+    r = p.js("(async () => { const shut = !$('lib-modal').classList.contains('show'); await openLibrary(); const t = [$('lib-editor').hidden, $('lp-text').value]; $('lib-editor').hidden = true; closeModal('lib-modal'); return [shut, ...t]; })()")
+    check(r == [True, False, "a long prompt that was not saved"], "a click outside closes it, and the text is still there", r)
+    p.js("(async () => { window.copied = []; window.realClip = clipWrite; clipWrite = t => { copied.push(t); return Promise.resolve(); }; await startNewChat(); $('input').value = '!coded'; send(); await until(() => document.querySelector('#log .md p + .code-blk + p')); })()")
+    p.js("(() => { const s = document.querySelector('#log .code-blk pre'); s.scrollLeft = 100; getSelection().selectAllChildren(document.querySelector('#log .md p')); $('log').querySelector('details.reason').open = true; openKeys(); closeModal('keys-modal'); })()")
+    p.js("sleep(300)")
+    x, y = p.js("(() => { const h = document.querySelector('#log .code-head button').getBoundingClientRect(); return [h.left + 5, h.top + 5]; })()")
+    kept = p.js("[document.querySelector('#log .code-blk pre').scrollLeft, String(getSelection())]")
+    mouse(p, "mousePressed", x, y)
+    p.js("sleep(150)")
+    mouse(p, "mouseReleased", x, y)
+    r = p.js("(async () => { const out = [copied.length, isBusy()]; openKeys(); await idle(); out.push(document.activeElement.id, $('log').querySelector('details.reason').open); closeModal('keys-modal'); clipWrite = realClip; return out; })()")
+    check(kept == [100, "First words."], "a scrolled block keeps its place, a selection stays", kept)
+    check(r[0] == 1 and r[1] is True, "Copy works while the answer goes on", r)
+    check(r[2] == "keys-close" and r[3] is True, "the end of an answer takes no focus from a dialog, and an opened thought stays open", r)
+    r = p.js("""(() => { const drop = (where, file) => { const d = new DataTransfer(); if (file) d.items.add(new File(["x"], "x.txt")); else d.setData("text/plain", "dragged"); const e = new DragEvent("drop", { dataTransfer: d, bubbles: true, cancelable: true }), was = attachFiles; let got = 0; attachFiles = () => { got++; };
+      where.dispatchEvent(e); attachFiles = was; return [e.defaultPrevented, got]; }; return [drop($("input")), drop($("log")), drop($("input"), true)]; })()""")
+    check(r == [[False, 0], [True, 0], [True, 1]], "text goes into the field, a file is attached", r)
+    r = p.js("""(async () => { const leaves = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })), out = [leaves()]; $("input").value = "long message"; out.push(leaves()); $("s-lang").value = "fr"; $("s-lang").onchange(); await sleep(200); out.push($("input").value, $("comp-status").textContent); $("s-lang").value = "auto"; localStorage.removeItem("nc.lang");
+      $("input").value = ""; await attachFiles([new File(["x"], "x.txt")]); out.push(leaves()); discardPending(); return out; })()""")
+    check(r[0] is False and r[1] is True and r[4] is True, "closing the page asks when the message field or its attachments are not empty", r)
+    check(r[2] == "long message" and "when the page is reloaded" in r[3], "another language does not cost the message", r)
+
+
+def rounds(p):
+    print("[rounds] results saved one by one, what is known of a call, the view, the end of the context")
+    r = p.js("""(async () => { const out = [], stored = async () => (await apiReq("GET", "/api/conversations/" + state.activeConv.id)).messages.map(m => m.role[0]).join(""), tools = async () => (await sent()).filter(m => m.role === "tool").map(m => m.content); state.toolsOn = true;
+      await startNewChat(); $("input").value = "!tool !web"; send(); await until(() => state.aprResolve); await until(() => !state.saving.size); out.push(await stored()); stopAnswer(); await idle(); await ask("go on"); out.push((await tools())[1]);
+      const slow = toolCall; toolCall = (c, v, ctl) => c.function.name === "web_fetch" ? new Promise(r => ctl.signal.addEventListener("abort", () => r({ aborted: true }))) : slow(c, v, ctl);
+      await startNewChat(); $("input").value = "!tool !web"; send(); await until(() => roles() === "u ac t"); await sleep(100); stopAnswer(); await idle(); await ask("go on"); out.push((await tools())[1]); toolCall = slow; return out; })()""")
+    check(r[0] == "uat", "a result is saved before the next call asks", r)
+    check(r[1] == "This call was not run." and r[2].startswith("No result was recorded"), "the prompt says only what is known of a stopped call", r)
+    r = p.js("""(async () => { const out = [], slow = toolCall, l = $("log"); toolCall = async (...a) => { await sleep(250); return slow(...a); }; await startNewChat(); await ask("!rich"); await ask("!rich"); const yes = setInterval(() => { if (state.aprResolve) state.aprResolve("allow_once"); }, 50);
+      for (const freeze of [false, true]) { $("input").value = "!tool x"; send(); await until(() => state.ctl && last().role === "assistant" && hasCalls(last())); setFreeze(freeze); l.scrollTop = 100; await idle(); out.push(l.scrollTop, l.scrollHeight > 1500); } clearInterval(yes); setFreeze(false); toolCall = slow; state.toolsOn = false; out.push(isBusy()); return out; })()""")
+    check(r == [100, True, 100, True, False], "a reader further up stays there through the rounds of tools", r)
+    r = p.js("""(async () => { await startNewChat(); await ask("!full"); const w = Array.from(document.querySelectorAll("#log .msg-wrap.assistant")).pop(), out = [last().finish, last().note, !!w.querySelector(".cont")]; LANG = "fr"; out.push(tNote(last().note)); LANG = "en"; await ask("!length " + "word ".repeat(12)); out.push(!!document.querySelector("#log .cont")); return out; })()""")
+    check(r[0] == "length" and "fills the context" in r[1] and r[2] is False and r[4] is True, "the end of the context is not the length limit: no Continue", r)
+    check(r[3].startswith("La conversation remplit") and "Utilisez Compacter" in r[3], "in French too", r)
+
+
+def held(p):
+    print("[held] a stored file that another program holds, an export with branches")
+    r = p.js("""(async () => { const out = [], real = window.fetch; await startNewChat(); await attachFiles([new File(["the number is 4711"], "notes.txt")]); await ask("read"); const id = state.activeConv.messages[0].attachments[0].id; let left = 99, code = 503;
+      window.fetch = async (u, o) => String(u) === "/api/files/" + id && left-- > 0 ? new Response(JSON.stringify({ error: { message: "held", code: "x" } }), { status: code }) : real(u, o);
+      const before = JSON.stringify(await sent()); state.fileTextCache.clear(); await ask("held file"); out.push(note(), JSON.stringify(await sent()) === before); left = 2; await regenerateLast(); await idle(); out.push(JSON.stringify(await sent()).includes("4711"));
+      left = 99; code = 404; state.fileTextCache.clear(); await ask("gone file"); out.push(JSON.stringify(await sent()).includes("is no longer available")); window.fetch = real; return out; })()""")
+    check("notes.txt" in r[0] and "nothing was sent" in r[0] and "Retry" in r[0] and r[1] is True, "a held file stops the request, with a reason", r)
+    check(r[2] is True and r[3] is True, "it is tried again for a moment; only a file that is not there is gone", r)
+    r = p.js("""(async () => { await startNewChat(); await ask("one"); await submitEdit(state.activeConv.messages[0], "one, edited"); await idle(); await ask("two"); await regenerateLast(); await idle(); const c = state.activeConv; c.messages[0].retrieval = { index: "docs", context: "<sources>x</sources>", results: [] };
+      const js = JSON.stringify(Object.assign({}, c, { session: "not-here", project_id: "proj_gone" })); await importFile(new File([js], "x.json")); const d = state.activeConv, shape = x => x.nodes.map(n => [n.role, n.content, n.parent ? x.nodes.findIndex(y => y.id === n.parent) : -1]);
+      return [d !== c && JSON.stringify(shape(d)) === JSON.stringify(shape(c)), d.messages.map(m => m.content).join("|") === c.messages.map(m => m.content).join("|"), d.nodes.length, d.messages[0].retrieval && d.messages[0].retrieval.context, d.session || ""]; })()""")
+    check(r == [True, True, 7, "<sources>x</sources>", ""], "an exported chat comes back with its branches and sources", r)
+    check("not-here" in p.dialogs[-1] and "project" in p.dialogs[-1], "and the page says what it had to leave out", p.dialogs[-1:])
+    p.log[:] = [x for x in p.log if "/api/sessions/not-here" not in x]
+
+
+def early(p):
+    print("[early] the page is slow to start, the newest chat cannot be read")
+    for busy in (False, True):
+        i = p.cmd("Page.addScriptToEvaluateOnNewDocument", source=EARLY.replace("%BUSY%", str(busy).lower()))["identifier"]
+        p.open()
+        r = p.js("(async () => { for (let k = 0; k < 100 && !state.pendingAtts.length; k++) await new Promise(r => setTimeout(r, 50)); return [!!state.activeConv, state.activeConv && !!state.activeConv.id, $('input').value, state.pendingAtts.map(a => a.name).join(), $('log').textContent.length > 0]; })()")
+        check(r == [True, not busy, "typed early", "early.txt", True], "typed and attached before the page was ready" + (", the chat is held" if busy else ""), r)
+        p.js("discardPending(); $('input').value = ''")
+        p.cmd("Page.removeScriptToEvaluateOnNewDocument", identifier=i)
+    check(any("could not load" in d.lower() for d in p.dialogs), "said", p.dialogs[-2:])
+    p.log[:] = [x for x in p.log if " 503 " not in x]
+    p.open()
+    p.js(HELP)
+    p.js("(async () => { await startNewChat(); await ask('!coded'); })()")
+    p.cmd("Emulation.setEmulatedMedia", media="print")
+    r = p.js("(() => { const s = document.querySelector('#log .code-blk pre'), v = e => getComputedStyle(e).display; return [s.scrollWidth <= s.clientWidth + 1, v($('settings-drawer')), v(document.querySelector('#log .code-head button')), Math.abs(document.body.getBoundingClientRect().bottom - document.querySelector('#log').lastElementChild.getBoundingClientRect().bottom) < 1]; })()")
+    p.cmd("Emulation.setEmulatedMedia", media="")
+    check(r == [True, "none", "none", True], "on paper: no line is cut, no buttons, no edge of the closed settings, no room after the last message (it can make an empty page)", r)
+
+
 def crossed(p):
     print("[crossed] what comes late stays with its chat")
     r = p.js("""(async () => { const out = [], real = window.fetch, gone = []; window.confirm = () => true; await startNewChat(); await ask("chat A"); const A = state.activeConv; await startNewChat(); await ask("chat B"); const B = state.activeConv;
@@ -345,6 +493,11 @@ def main():
         settings(p)
         broken(p)
         crossed(p)
+        shared(p)
+        by_hand(p)
+        rounds(p)
+        held(p)
+        early(p)
         still(p)
         french(p)
         errors = [x for x in p.errors() if "/api/privacy/release" not in x and "/chatcmpl-deep/cancel" not in x]      # what the stand-in server does not have

@@ -1648,11 +1648,13 @@ static void wide_case(const char* name, const HostMat& H, bool p12, int M, size_
 }
 // the wide form with decoded weights (gemm_mv_weights) against the plain mat-vec-order kernel: formats, passes of a row (whole
 // warps, 8, 16 and 24 blocks more), row counts, flags, ranges, a matrix that takes the address of another, a full memory;
-// FP8 inputs on both sides of the bounds inside which the block scale may be multiplied into the weights
-static void decoded_case(const char* name, const HostMat& H, bool p12, int M, int xmode = 0) {
+// FP8 inputs on both sides of the bounds inside which the block scale may be multiplied into the weights; tiny: with GEMM_TINY,
+// which must never need the kernel behind (every scale byte and inputs down to the smallest subnormal numbers are its business)
+static void decoded_case(const char* name, const HostMat& H, bool p12, int M, int xmode = 0, bool tiny = false) {
     Mat W = upload_as(H, p12);
     const int N = H.rows, K = H.cols, ldx = K + 4, ldy = N + 3, Kt = (K + 1023) / 1024 * 1024;
-    const size_t cap = gemm_mv_weights_bytes(W), scr = (size_t)M / 256 * 256 + 256;
+    const size_t cap = gemm_mv_weights_bytes(W, tiny), scr = (size_t)M / 256 * 256 + 256;
+    const unsigned ft = tiny ? GEMM_TINY : 0u;
     std::vector<f32> X = rand_vec((size_t)M * ldx, 199 + N + K, 1.0f);
     const std::vector<f32> Y0 = rand_vec((size_t)M * ldy, 7, 1.0f);
     Rng r(5);
@@ -1661,10 +1663,11 @@ static void decoded_case(const char* name, const HostMat& H, bool p12, int M, in
         if (c < 3) X[i] = 0.0f;                                                    // as behind the activation
         else if (xmode == 2 && c == 3) X[i] = std::ldexp(X[i], -r.range(60, 140));  // underflows once multiplied
         else if (xmode == 3 && c == 3) X[i] = std::ldexp(X[i], r.range(90, 118));
+        else if (xmode == 4 && c < 8) X[i] = std::ldexp(X[i], -r.range(100, 150));  // 2^-150: half of the smallest number
         else if (xmode == 1) X[i] *= X[i] * 1e-6f;
     }
     const dptr dX = upload_new(X), dY = alloc((size_t)M * ldy * 4), dS = alloc(scr * Kt * 4), dW = alloc(cap);
-    long long bad = 0; int up = 0;
+    long long bad = 0, runs = 0; int up = 0;
     for (unsigned f : {0u, (unsigned)GEMM_ACCUM, (unsigned)GEMM_ACT, (unsigned)(GEMM_ACCUM | GEMM_ACT)}) {
         std::vector<f32> y[2];
         for (int w = 0; w < 2; w++) {
@@ -1672,7 +1675,9 @@ static void decoded_case(const char* name, const HostMat& H, bool p12, int M, in
             gemm_mv_weights(w ? dW : 0, w ? cap : 0);
             for (int again = 0; again < 1 + w; again++) {                          // the second time from the decoded copy
                 upload(dY, Y0.data(), Y0.size() * 4);
-                gemm_ex(W, dX, ldx, dY, ldy, M, GEMM_MV | f, 4.0f);
+                const long long l0 = gemm_launch_count();
+                gemm_ex(W, dX, ldx, dY, ldy, M, GEMM_MV | f | ft, 4.0f);
+                if (again) runs = gemm_launch_count() - l0;
             }
             y[w] = download_vec<f32>(dY, Y0.size());
             if (w && W.kind == MatKind::FP8) { int v = 0; download(&v, dW + 8, 4); up |= v; }
@@ -1686,8 +1691,8 @@ static void decoded_case(const char* name, const HostMat& H, bool p12, int M, in
             gemm_mv_weights(w ? dW : 0, w ? cap : 0);
             upload(dY, Y0.data(), Y0.size() * 4);
             for (int again = 0; again < 1 + w; again++) {
-                gemm_range(W, 0, 288, dX, ldx, dY, ldy, M, GEMM_MV);
-                gemm_range(W, 288, N - 288, dX, ldx, dY + 288 * 4, ldy, M, GEMM_MV | GEMM_SAME_X);
+                gemm_range(W, 0, 288, dX, ldx, dY, ldy, M, GEMM_MV | ft);
+                gemm_range(W, 288, N - 288, dX, ldx, dY + 288 * 4, ldy, M, GEMM_MV | GEMM_SAME_X | ft);
             }
             y[w] = download_vec<f32>(dY, Y0.size());
         }
@@ -1695,9 +1700,11 @@ static void decoded_case(const char* name, const HostMat& H, bool p12, int M, in
     }
     gemm_mv_scratch(0, 0);
     gemm_mv_weights(0, 0);
-    const bool want_up = xmode >= 2;
-    printf("  decoded %-14s %-4s %5d x %-5d M=%-4d: %lld outputs differ from the plain kernel; FP8 inputs %s the bounds\n", name, kname(H, p12), N, K, M, bad, up ? "outside" : "inside");
-    if (bad || (up != 0) != want_up) { printf("FAIL decoded %s\n", name); fails++; }
+    const bool want_up = xmode >= 2 && !tiny;
+    const int per = std::max(256, M / 256 * 256);                                  // rows of a launch; one launch and its input each
+    printf("  decoded %-14s %-4s %5d x %-5d M=%-4d: %lld outputs differ from the plain kernel; %s, %lld launches\n", name, kname(H, p12), N, K, M, bad,
+           tiny ? "scales apart" : up ? "FP8 inputs outside the bounds" : "FP8 inputs inside the bounds", runs);
+    if (bad || (up != 0) != want_up || (tiny && runs != 2 * ((M + per - 1) / per))) { printf("FAIL decoded %s\n", name); fails++; }
     for (dptr p : {dX, dY, dS, dW}) release(p);
     mat_release(W);
 }
@@ -1722,6 +1729,44 @@ static void decoded_forget() {                                                  
     for (dptr p : {dX, dY, dS, dW}) release(p);
     mat_release(W); mat_release(V);
 }
+// a matrix stored by columns, decoded as a whole from copies of `part` rows at a time (gemm_mv_parts), against the plain kernel on
+// the matrix stored by rows; then again after another matrix took the memory, and without enough of it
+static void parts_case(const char* name, const HostMat& H, int M, int part, int xmode) {
+    Mat W = mat_upload(H), V = mat_upload_cols(H);
+    const int N = H.rows, K = H.cols, ldx = K + 4, ldy = N + 3, Kt = (K + 1023) / 1024 * 1024;
+    std::vector<f32> X = rand_vec((size_t)M * ldx, 299 + N, 1.0f);
+    const std::vector<f32> Y0 = rand_vec((size_t)M * ldy, 8, 1.0f);
+    Rng r(6);
+    for (f32& x : X) { const int c = r.range(0, 9); x = c < 3 ? 0.0f : c < 6 && xmode ? std::ldexp(x, -r.range(60, 150)) : x; }
+    const size_t cap = gemm_mv_weights_bytes(V, true), scr = (size_t)256 * Kt * 4;
+    const dptr dX = upload_new(X), dY = alloc(Y0.size() * 4), dS = alloc(scr), dW = alloc(cap), dR = alloc(mat_cols_rows_bytes(V, part));
+    std::vector<f32> want;
+    upload(dY, Y0.data(), Y0.size() * 4);
+    gemm_ex(W, dX, ldx, dY, ldy, M, GEMM_MV);
+    want = download_vec<f32>(dY, Y0.size());
+    long long bad = 0; bool states = gemm_mv_parts(V.w, N, K) == MvParts::None;                       // no memory lent
+    gemm_mv_scratch(dS, scr);
+    gemm_mv_weights(dW, cap - 256);
+    states = states && gemm_mv_parts(V.w, N, K) == MvParts::None;
+    gemm_mv_weights(dW, cap);
+    for (int again = 0; again < 2; again++) {
+        states = states && gemm_mv_parts(V.w, N, K) == MvParts::Empty;
+        for (int r0 = 0; r0 < N; r0 += part) gemm_mv_part(V.w, N, K, mat_cols_to_rows(V, dR, r0, std::min(part, N - r0)), r0);
+        states = states && gemm_mv_parts(V.w, N, K) == MvParts::Ready;
+        for (int k = 0; k < 2; k++) {
+            upload(dY, Y0.data(), Y0.size() * 4);
+            gemm_mv_parts_run(V.w, N, K, dX, ldx, dY, ldy, M);
+            bad += ndiff(download_vec<f32>(dY, Y0.size()), want);
+        }
+        gemm_ex(W, dX, ldx, dY, ldy, M, GEMM_MV | GEMM_TINY);                                        // takes the memory
+        bad += ndiff(download_vec<f32>(dY, Y0.size()), want);
+    }
+    gemm_mv_scratch(0, 0); gemm_mv_weights(0, 0);
+    printf("  parts   %-14s FP8  %5d x %-5d M=%-4d, %d rows at a time: %lld outputs differ from the plain kernel%s\n", name, N, K, M, part, bad, states ? "" : "; WRONG STATES");
+    if (bad || !states) { printf("FAIL parts %s\n", name); fails++; }
+    for (dptr p : {dX, dY, dS, dW, dR}) release(p);
+    mat_release(W); mat_release(V);
+}
 static void decoded(bool quick) {
     printf("[7d] mat-vec order, wide form with decoded weights == plain form\n");
     decoded_case("fp8", narrow_scales(rand_fp8(300, 512, 811)), false, 700);
@@ -1734,7 +1779,17 @@ static void decoded(bool quick) {
     decoded_case("p12 96 blk", p12_bf16_sig(1280, 3072, 818), true, 130);
     decoded_case("one row", narrow_scales(rand_fp8(256, 256, 819)), false, 1);
     decoded_forget();
+    decoded_case("tiny x", narrow_scales(rand_fp8(300, 1024, 825)), false, 300, 2, true);
+    decoded_case("huge x", narrow_scales(rand_fp8(300, 1024, 826)), false, 300, 3, true);
+    decoded_case("to 2^-150", narrow_scales(rand_fp8(300, 512, 827)), false, 700, 4, true);
+    decoded_case("any scale", edge_fp8_mv(700, 1280, 828), false, 300, 4, true);         // 40 blocks: absent ones in the second warp
+    decoded_case("any scale, 1 row", edge_fp8_mv(256, 256, 829), false, 1, 4, true);
+    parts_case("in parts", edge_fp8_mv(700, 1280, 830), 300, 256, 1);
+    parts_case("one part", narrow_scales(rand_fp8(256, 512, 831)), 65, 256, 0);
     if (quick) return;
+    decoded_case("shared w2", narrow_scales(rand_fp8(3072, 4096, 832)), false, 512, 4, true);
+    parts_case("dense w2", narrow_scales(rand_fp8(3072, 12288, 833)), 600, 1280, 1);
+    parts_case("dense, any scale", edge_fp8_mv(3072, 12288, 834), 300, 1280, 1);
     decoded_case("wqkvg", rand_bf16(18432, 3072, 820), true, 300);
     decoded_case("ffn w2", narrow_scales(rand_fp8(3072, 12288, 824)), false, 300, 1);
 }

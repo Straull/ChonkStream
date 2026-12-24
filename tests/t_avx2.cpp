@@ -618,6 +618,7 @@ static void test_start_join() {
             p.evaluate_each_join();
             p.warm_resume();
             for (int i = 0; i < spin[(size_t)(it / 4) % 4]; i++) sink = sink + 1.0;
+            if (it % 3 == 1) { p.warm_stop(); p.warm_resume(); p.warm_stop(); }
             p.warm_quiesce();
             VirtualFree(mem, 0, MEM_RELEASE);
             p.warm_resume();                                          // nothing is left to resume

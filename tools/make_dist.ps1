@@ -1,4 +1,4 @@
-# Assembles the stand-alone engine in dist\ : nc.exe plus the two NVRTC DLLs it loads at start-up.
+# Assembles the stand-alone engine in dist\ : nc.exe, the map of its expert guess, its library of routings, and the two NVRTC DLLs it loads at start-up.
 # The Python package goes along as dist\python (source files only).
 # dist\ needs nothing else (no toolchain, no environment variable): the NVIDIA driver provides nvcuda.dll. The same two DLLs are also put next to build\nc.exe.
 #   & tools\make_dist.ps1
@@ -18,7 +18,14 @@ Copy-Item -LiteralPath $exe $dist -Force
 $sbx = Join-Path $env:NC_ROOT 'build\nc-sandbox.exe'
 if (Test-Path -LiteralPath $sbx) { Copy-Item -LiteralPath $sbx $dist -Force } else { Write-Warning 'build\nc-sandbox.exe not found: the program tools and local MCP servers will be refused' }
 # the DLLs go next to both copies of nc.exe: dist\nc.exe runs anywhere, build\nc.exe runs without NC_NVRTC
-foreach ($d in $dist, (Split-Path $exe)) { foreach ($f in $dlls) { Copy-Item -LiteralPath $f.FullName $d -Force } }
+# (without the toolchain's own copy, env.ps1 names the DLLs of dist\ itself: a file is not copied onto itself)
+foreach ($d in $dist, (Split-Path $exe)) { foreach ($f in $dlls) { if ($f.DirectoryName -ine $d) { Copy-Item -LiteralPath $f.FullName $d -Force } } }
+# the map of the expert guess (nc --warm-guess); the engine works without it, a little slower
+$map = Join-Path $env:NC_ROOT 'assets\experts-guess.bin'
+if (Test-Path -LiteralPath $map) { Copy-Item -LiteralPath $map $dist -Force } else { Write-Warning 'assets\experts-guess.bin not found: the engine will run without its guess of the next experts, a little slower' }
+# the library of expert routings (nc --topics); the same
+$lib = Join-Path $env:NC_ROOT 'assets\experts-topics.bin'
+if (Test-Path -LiteralPath $lib) { Copy-Item -LiteralPath $lib $dist -Force } else { Write-Warning 'assets\experts-topics.bin not found: the engine will run without its library of routings, a little slower' }
 $py = Join-Path $dist 'python'
 if (Test-Path -LiteralPath $py) { Remove-Item -LiteralPath $py -Recurse -Force }
 foreach ($f in Get-ChildItem (Join-Path $env:NC_ROOT 'python') -Recurse -File -Include '*.py', '*.md', '*.toml') {

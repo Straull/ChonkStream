@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <ctime>
 #include <functional>
@@ -33,7 +34,7 @@
 #include "../common/version.h"
 #endif
 #ifndef NC_VERSION
-#define NC_VERSION "1.3.1"
+#define NC_VERSION "1.4.0"
 #endif
 
 namespace nc::mcp {
@@ -73,6 +74,7 @@ struct Transport {
     virtual void notify(const std::string& method, const tj::Value& params) = 0;
     virtual void close() = 0;
     virtual void reset_session() {}
+    virtual std::string ended() { return ""; }   // why a local server is gone; "" while it runs (and for HTTP)
     std::string protocol;                 // negotiated version ("" before initialize)
     std::atomic<bool>* stopping = nullptr;
     std::atomic<bool>* relist = nullptr;  // set when the server says that its tools changed
@@ -127,7 +129,7 @@ bool reserved_env(const std::string& k) {
     std::string K;
     for (char c : k) K += (char)toupper((unsigned char)c);
     for (const char* r : {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "HTTP_PROXY",
-                          "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NC_SANDBOX_LEVEL", "NC_SANDBOX_ISOLATION"})
+                          "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NC_SANDBOX_LEVEL", "NC_SANDBOX_ISOLATION", "NC_MCP_LINE"})
         if (K == r) return true;
     return false;
 }
@@ -224,8 +226,11 @@ bool sandbox_command(const ServerConf& conf, const std::wstring& exe, const std:
         wchar_t sys[MAX_PATH];
         UINT k = GetSystemDirectoryW(sys, MAX_PATH);
         app = std::wstring(sys, k) + L"\\cmd.exe";
-        args = {L"/d", L"/c", exe};
+        // cmd removes the first and the last quote of a line that begins with one, and the broker quotes each argument alone:
+        // the whole line is given in a variable instead, whose text cmd does not look through again
+        args = {L"/d", L"/c", L"%NC_MCP_LINE%"};
     }
+    const bool batch = !args.empty();
     std::string runs = tools::data_dir() + "\\mcp\\run", empty;
     if (c.quarantine) {                                 // empty folders in the scratch folder, which the broker deletes
         std::vector<std::wstring> seen;
@@ -236,7 +241,16 @@ bool sandbox_command(const ServerConf& conf, const std::wstring& exe, const std:
             p = runs + "\\" + call_id + "\\folder" + std::to_string(n + 1);
         });
     }
-    for (auto& a : c.args) args.push_back(tools::widen(a));
+    if (batch) {
+        auto cmd_quote = [](const std::wstring& x) {
+            std::wstring q = quote(x);
+            if (q != x || x.find_first_of(L"&|<>()^") == std::wstring::npos) return q;
+            return L"\"" + x + std::wstring(x.size() - 1 - x.find_last_not_of(L'\\'), L'\\') + L"\"";
+        };
+        std::wstring line = L"\"" + exe + L"\"";              // always quoted: in the sandbox cmd may not look at the folders above it
+        for (auto& a : c.args) line += L" " + cmd_quote(tools::widen(a));
+        extra_env.push_back({L"NC_SBX_ENV_NC_MCP_LINE", line});
+    } else for (auto& a : c.args) args.push_back(tools::widen(a));
     std::string logs = tools::data_dir() + "\\logs";
     tools::make_dirs(runs);
     tools::make_dirs(logs);
@@ -254,6 +268,7 @@ bool sandbox_command(const ServerConf& conf, const std::wstring& exe, const std:
         if (!c.cwd.empty()) fl.push_back(c.cwd);
         for (auto& f : fl) { std::wstring w = slashes(tools::widen(f)); a += L" --grant " + quote(w) + L" --allow-root " + quote(w); }
     }
+    if (batch) a += L" --env-pass NC_MCP_LINE";
     for (auto& [k, v] : c.env) {
         if (reserved_env(k)) { err = "the variable " + k + " cannot be set for a sandboxed server"; return false; }
         a += L" --env-pass " + quote(tools::widen(k));
@@ -314,7 +329,7 @@ class Stdio : public Transport {
             if (tok.empty()) { err = "no secure random number for the proxy token"; return false; }
             proxy = "nc:" + tok + "@127.0.0.1:" + std::to_string(px_->port());
         }
-        std::string id = "mcp-" + safe_file_name(c_.name).substr(0, 24) + "-" + tools::random_id("").substr(0, 8);
+        std::string id = id_ = "mcp-" + safe_file_name(c_.name).substr(0, 24) + "-" + tools::random_id("").substr(0, 8);
         std::wstring app, cmdline;
         std::vector<std::pair<std::wstring, std::wstring>> extra_env;
         if (!sandbox_command(c_, exe, proxy, id, app, cmdline, extra_env, err)) return false;
@@ -372,7 +387,8 @@ class Stdio : public Transport {
         proc_ = pi.hProcess;
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
-        reader_ = std::thread([this] { read_loop(); });
+        writer_ = std::thread([this] { write_loop(); });
+        reader_ = std::thread([this] { read_loop(); });          // it answers a ping: the writer is there before it
         return true;
     }
 
@@ -388,7 +404,8 @@ class Stdio : public Transport {
             if (dead_) { err = dead_why_; return false; }
             waiting_[id] = tj::Value();
         }
-        if (!write_line(m.dump())) {
+        const uint64_t line = write_line(m.dump());
+        if (!line) {
             std::lock_guard<std::mutex> g(mu_);
             waiting_.erase(id);
             err = "cannot write to the MCP server";
@@ -407,8 +424,15 @@ class Stdio : public Transport {
                 return true;
             }
             if (dead_) { waiting_.erase(id); err = dead_why_; return false; }
+            if (broken_ && taken_ < line) { waiting_.erase(id); err = "cannot write to the MCP server"; return false; }
             if ((stopping && stopping->load()) || std::chrono::steady_clock::now() >= until) {
                 waiting_.erase(id);
+                if (!(stopping && stopping->load()) && taken_ < line) {        // it does not read: nothing more can be asked of it
+                    err = killed_ = "the MCP server did not read what was sent to it for " + std::to_string(timeout_ms / 1000) + " s and was ended";
+                    lk.unlock();
+                    end_now();
+                    return false;
+                }
                 lk.unlock();
                 tj::Value p = tj::Value::object();
                 p.set("requestId", tj::Value::integer(id));
@@ -432,28 +456,83 @@ class Stdio : public Transport {
 
     void close() override {
         if (closed_.exchange(true)) return;
-        {
+        {   // the writer gives what still waits, then ends the server's stdin: the polite way to stop
             std::lock_guard<std::mutex> g(wmu_);
-            if (in_w_) { CloseHandle(in_w_); in_w_ = nullptr; }     // EOF on the server's stdin: the polite way to stop
+            w_stop_ = true;
+            if (!writer_.joinable() && in_w_) { CloseHandle(in_w_); in_w_ = nullptr; }
         }
+        wcv_.notify_all();
         // the broker removes its grants after the server exits; if it is ended here instead, the next start's
         // cleanup removes them
         if (proc_ && WaitForSingleObject(proc_, 5000) != WAIT_OBJECT_0 && job_) TerminateJobObject(job_, 1);
         if (job_) TerminateJobObject(job_, 1);        // anything the server started
+        while (writer_.joinable() && !w_done_) { CancelSynchronousIo(writer_.native_handle()); Sleep(10); }     // its pipe may be full
+        if (writer_.joinable()) writer_.join();
         if (reader_.joinable()) reader_.join();
         if (out_r_) { CloseHandle(out_r_); out_r_ = nullptr; }
         if (proc_) { CloseHandle(proc_); proc_ = nullptr; }
-        if (job_) { CloseHandle(job_); job_ = nullptr; }
+        {
+            std::lock_guard<std::mutex> g(wmu_);
+            if (job_) { CloseHandle(job_); job_ = nullptr; }
+        }
         if (px_) px_->stop();
+    }
+    std::string ended() override {
+        std::lock_guard<std::mutex> g(mu_);
+        return dead_ ? dead_why_ : "";
     }
 
   private:
-    bool write_line(const std::string& s) {
+    // Never waits: a server that does not read fills its pipe, and then a write has no end. Returns the number of the line
+    // (see taken_), 0 when it cannot be sent.
+    uint64_t write_line(const std::string& s) {
         std::lock_guard<std::mutex> g(wmu_);
-        if (!in_w_) return false;
-        std::string l = s + "\n";
-        DWORD w = 0;
-        return WriteFile(in_w_, l.data(), (DWORD)l.size(), &w, nullptr) && w == l.size();
+        if (!writer_.joinable() || w_stop_ || broken_ || w_bytes_ + s.size() > (64u << 20)) return 0;
+        w_queue_.push_back(s + "\n");
+        w_bytes_ += w_queue_.back().size();
+        wcv_.notify_all();
+        return ++lines_;
+    }
+    void write_loop() {
+        std::unique_lock<std::mutex> lk(wmu_);
+        while (true) {
+            wcv_.wait(lk, [&] { return w_stop_ || !w_queue_.empty(); });
+            if (w_queue_.empty()) break;
+            const std::string l = std::move(w_queue_.front());
+            w_queue_.pop_front();
+            lk.unlock();
+            DWORD w = 0;
+            const bool ok = WriteFile(in_w_, l.data(), (DWORD)l.size(), &w, nullptr) && w == l.size();
+            lk.lock();
+            w_bytes_ -= l.size();
+            if (!ok) { broken_ = true; break; }
+            taken_++;
+        }
+        CloseHandle(in_w_);
+        in_w_ = nullptr;
+        w_done_ = true;
+    }
+    void end_now() {                                  // the server and its broker; read_loop() then notes the end
+        std::lock_guard<std::mutex> g(wmu_);
+        if (job_) TerminateJobObject(job_, 1);
+    }
+    // The exit code of the server itself: the broker, whose process we started, writes it at the end of the log.
+    std::string server_exit() const {
+        std::string t(1 << 16, '\0');
+        HANDLE h = CreateFileW(tools::widen(tools::data_dir() + "\\logs\\mcp-" + safe_file_name(c_.name) + ".log").c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return "";
+        LARGE_INTEGER z{}, at{};
+        GetFileSizeEx(h, &z);
+        at.QuadPart = std::max<long long>(0, z.QuadPart - (long long)t.size());
+        DWORD n = 0;
+        if (!SetFilePointerEx(h, at, nullptr, FILE_BEGIN) || !ReadFile(h, t.data(), (DWORD)t.size(), &n, nullptr)) n = 0;
+        CloseHandle(h);
+        t.resize(n);
+        const std::string key = "\"exit_code\":";
+        size_t k = t.rfind("\"call_id\":\"" + id_ + "\"");
+        if (k != std::string::npos) k = t.find(key, k);
+        return k == std::string::npos ? "" : std::to_string(atoll(t.c_str() + k + key.size()));
     }
     void reply(const tj::Value& id, const tj::Value* result, int code, const char* msg) {
         tj::Value m = tj::Value::object();
@@ -506,10 +585,12 @@ class Stdio : public Transport {
         }
         DWORD code = 0;
         if (proc_) { WaitForSingleObject(proc_, 1000); GetExitCodeProcess(proc_, &code); }
+        const std::string exit = server_exit();
         std::lock_guard<std::mutex> g(mu_);
         dead_ = true;
-        dead_why_ = code == 2 ? "the sandbox refused to start the MCP server (its reason is the last line of logs\\mcp-" + safe_file_name(c_.name) + ".log)"
-                  : "the MCP server exited" + (code == STILL_ACTIVE ? std::string() : " (exit code " + std::to_string((long)code) + ")") +
+        dead_why_ = !killed_.empty() ? killed_
+                  : code == 2 ? "the sandbox refused to start the MCP server (its reason is the last line of logs\\mcp-" + safe_file_name(c_.name) + ".log)"
+                  : "the MCP server exited" + (exit.empty() ? std::string() : " (exit code " + exit + ")") +
                     "; see logs\\mcp-" + safe_file_name(c_.name) + ".log";
         cv_.notify_all();
     }
@@ -518,9 +599,16 @@ class Stdio : public Transport {
     HANDLE job_ = nullptr, proc_ = nullptr, in_w_ = nullptr, out_r_ = nullptr;
     std::unique_ptr<net::Egress> eg_;      // before px_: the proxy uses it
     std::unique_ptr<net::Proxy> px_;
-    std::thread reader_;
-    std::mutex mu_, wmu_;
-    std::condition_variable cv_;
+    std::thread reader_, writer_;
+    std::mutex mu_, wmu_;                      // wmu_: what waits to be written, and job_ for end_now()
+    std::condition_variable cv_, wcv_;
+    std::deque<std::string> w_queue_;
+    size_t w_bytes_ = 0;                       // in the queue and in the write of this moment
+    uint64_t lines_ = 0;
+    std::atomic<uint64_t> taken_{0};           // lines that are in the pipe or read
+    std::atomic<bool> broken_{false}, w_done_{false};
+    bool w_stop_ = false;
+    std::string id_, killed_;                  // killed_: why we ended it ourselves
     std::map<int64_t, tj::Value> waiting_;     // null until the answer arrives
     bool dead_ = false;
     std::string dead_why_;
@@ -934,10 +1022,30 @@ void start_once(Server& s) {
 
 void run_server(std::shared_ptr<Server> sp) {
     Server& s = *sp;
+    constexpr int kAgain = 3;                    // a server that ended by itself is started again so often, then it stays off
+    int again = 0;
     while (!s.stopping.load()) {
         start_once(s);
+        const auto since = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lk(s.mu);
         while (!s.stopping.load() && !s.resume) {
+            if (const std::string why = s.state == "ready" && s.t ? s.t->ended() : ""; !why.empty()) {
+                if (std::chrono::steady_clock::now() - since > std::chrono::minutes(10)) again = 0;
+                const bool more = again++ < kAgain;
+                s.state = more ? "starting" : "failed";
+                s.error = why + (more ? ". It is started again" : ". It ended " + std::to_string(again) + " times: it stays off until the next start of nc serve");
+                log_line(s.conf.name + ": " + s.error);
+                const std::shared_ptr<Transport> t = std::move(s.t);
+                s.t.reset();
+                lk.unlock();
+                t->close();
+                lk.lock();
+                if (more) {
+                    s.cv.wait_for(lk, std::chrono::seconds(again * again), [&] { return s.stopping.load(); });
+                    s.resume = true;
+                }
+                continue;
+            }
             if (s.relist.load() && s.state == "ready") { lk.unlock(); still_approved(s); lk.lock(); continue; }
             s.cv.wait_for(lk, std::chrono::milliseconds(500));
         }

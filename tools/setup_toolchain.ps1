@@ -20,27 +20,46 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules")) { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }      # started through PowerShell 7: its module folders would hide Get-FileHash
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$Dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir)
+if ($Dir.Length -gt 3) { $Dir = $Dir.TrimEnd('\') }
+# checked before anything is downloaded: a folder of this name that is not the compiler belongs to somebody else
+$haveClang = Test-Path -LiteralPath "$Dir\llvm-mingw\bin\clang++.exe"
+if (-not $haveClang -and (Test-Path -LiteralPath "$Dir\llvm-mingw")) { throw "$Dir\llvm-mingw exists, but holds no bin\clang++.exe. It is left as it is: choose another folder with -Dir, or rename that one." }
+if (-not $NoPython -and -not (Test-Path -LiteralPath "$Dir\venv\Scripts\python.exe") -and -not (Get-Command py -ErrorAction SilentlyContinue)) { throw 'Python with its launcher (py) was not found. Without Python (enough to build and run nc.exe) add -NoPython.' }
 New-Item -ItemType Directory -Force $Dir | Out-Null
 
 $PinnedLlvmSha256 = @{
     '20261215' = '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797'
 }
 
-if (-not (Test-Path "$Dir\llvm-mingw\bin\clang++.exe")) {
+if (-not $haveClang) {
     $zipName = "llvm-mingw-$LlvmMingwTag-ucrt-x86_64"
-    $zip = Join-Path $Dir "$zipName.zip"
-    Write-Host "downloading $zipName.zip (about 191 MB) ..."
-    Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$LlvmMingwTag/$zipName.zip" -OutFile $zip
-    if ($PinnedLlvmSha256.ContainsKey($LlvmMingwTag)) {
-        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-        if ($got -ne $PinnedLlvmSha256[$LlvmMingwTag]) {
-            Remove-Item $zip -Force -ErrorAction SilentlyContinue
-            throw "SHA-256 mismatch for $zipName.zip (expected $($PinnedLlvmSha256[$LlvmMingwTag]), got $got)"
+    $pin = $PinnedLlvmSha256[$LlvmMingwTag]
+    # what this script puts there ends in .part until it is in place (as in install.ps1); a .zip is somebody else's: used when
+    # it is the right file, never deleted. An archive that is there already is not downloaded again.
+    $part = Join-Path $Dir "$zipName.zip.part"
+    $zip = @((Join-Path $Dir "$zipName.zip"), $part | Where-Object { $pin -and (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-FileHash -Algorithm SHA256 -LiteralPath $_).Hash -ieq $pin })[0]
+    if (-not $zip) {
+        $zip = $part
+        Write-Host "downloading $zipName.zip (about 191 MB) ..."
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$LlvmMingwTag/$zipName.zip" -OutFile $zip
+        if ($pin) {
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+            if ($got -ne $pin) {
+                Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+                throw "SHA-256 mismatch for $zipName.zip (expected $pin, got $got)"
+            }
         }
     }
-    tar -xf $zip -C $Dir
-    Rename-Item (Join-Path $Dir $zipName) 'llvm-mingw'
-    Remove-Item $zip -Confirm:$false
+    $unpacked = Join-Path $Dir "$zipName.part"
+    New-Item -ItemType Directory -Force $unpacked | Out-Null
+    # the tar of Windows, not the first one on the PATH: the one of Git reads C: as the name of a computer
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (-not (Test-Path -LiteralPath $tar -PathType Leaf)) { $tar = 'tar' }
+    & $tar -xf $zip -C $unpacked --strip-components 1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$unpacked\bin\clang++.exe" -PathType Leaf)) { throw "$tar could not unpack $zip (exit code $LASTEXITCODE)" }
+    Rename-Item -LiteralPath $unpacked -NewName 'llvm-mingw'
+    if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -Confirm:$false }
 }
 & "$Dir\llvm-mingw\bin\clang++.exe" --version | Select-Object -First 1
 

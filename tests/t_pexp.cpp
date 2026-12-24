@@ -17,7 +17,7 @@
 //    (mxfp4_weight gives 0 * inf = NaN for byte 255), as in expert.h.
 //  * equality with the per-token kernel gpu::experts_run (src/gpu/expert) on the same records, all tokens;
 //  * bitwise determinism: repeated run, records from a foreign device buffer instead of staged slots, groups in another
-//    order, other tile thresholds, rows in flight 1 / 37 / 100 (H chunks; tiles cut at chunk boundaries) -> identical
+//    order, other tile thresholds, rows in flight 1 / 37 / 100 (H chunks; tiles cut at chunk boundaries), chunks on two streams -> identical
 //    bits (each output is one FMA chain, reduction in rank order);
 //  * sub-runs / waves (tiny max_pairs), no ranks, pipelined staging that reuses slots right after the run that reads them
 //    (host and device sources), all within the bound;
@@ -431,6 +431,12 @@ static int die_mode(const char* m) {
     if (!strcmp(m, "unstaged")) { g.slot = 1; g.n = 2; gpu::pexp_run(b, R, Z, 4, &g, 1, 16.f, false); }
     if (!strcmp(m, "range")) { tok[1] = 4; g.n = 2; gpu::pexp_run(b, R, Z, 4, &g, 1, 16.f, false); }
     if (!strcmp(m, "route")) { int n[1] = {2}; int ids[2] = {3, 3}; f32 ww[2] = {1, 1}; gpu::pexp_route(4, 2, 1, n, ids, ww); }
+    if (!strcmp(m, "stream")) {
+        g.n = 2;
+        gpu::pexp_run(b, R, Z, 4, &g, 1, 16.f, false);
+        const gpu::StreamScope other(gpu::stream_create(true));
+        gpu::pexp_run(b, R, Z, 4, &g, 1, 16.f, false);
+    }
     gpu::sync();
     return 0;     // reaching this point is the failure
 }
@@ -957,6 +963,12 @@ static void variants(const char* name, const Prob& p, const std::vector<int>& to
     { Opt o; o.tune.t64 = 1; o.own_stream = true; ok &= same_all("64-row tiles only, own stream", p, Z0, run(p, o)); }
     { Opt o; o.tune.t64 = 64; o.tune.t32 = 0; o.tune.rows_inflight = 100; o.tune.launch_fma = (long long)3 * 32 * p.L * p.H;
       ok &= same_all("32-row tiles, rows 100, 3 tiles per launch", p, Z0, run(p, o)); }
+    // chunks on two streams: many of them (several submissions), a few, waves of several chunks each, from another stream
+    { Opt o; o.tune.streams = 2; o.tune.rows_inflight = 13; ok &= same_all("two streams, rows 13", p, Z0, run(p, o)); }
+    { Opt o; o.tune.streams = 2; o.tune.rows_inflight = P / 2 + 1; o.tune.flip_rows = 1; ok &= same_all("two streams, two chunks, W2 by columns", p, Z0, run(p, o)); }
+    { Opt o; o.tune.streams = 2; o.tune.rows_inflight = 37; o.own_stream = true; o.foreign = true; ok &= same_all("two streams, own stream, foreign records", p, Z0, run(p, o)); }
+    { Opt o; o.tune.streams = 2; o.tune.rows_inflight = 13; o.max_pairs = P / 3 + 1;
+      ok &= same_bits("two streams, 3 waves", p, toks, run(p, o), emulate(p, toks, o.max_pairs, true, nullptr, actmode)); }
     // zero activations skipped, by tile height, and across waves on slots turned by the first of them
     { Opt o; o.tune.flip_rows = 1; ok &= same_all("W2 by columns", p, Z0, run(p, o)); }
     { Opt o; o.tune.flip_rows = 1; o.tune.t64 = 1; ok &= same_all("W2 by columns, 64-row tiles only", p, Z0, run(p, o)); }
@@ -1059,9 +1071,11 @@ static void many_tiles() {
 
 // ONE bank used for a sequence of unrelated calls (other T, other groups, other records in the same slots, waves):
 // host scratch (stamps, counters), the metadata ring, the chunk throttle and the slot events carry over
-static void bank_reuse() {
+static void bank_reuse(int streams) {
     const int L = 96, H = 160, E = 6, MAXP = 64;
-    gpu::PexpBank* b = gpu::pexp_create_dims(L, H, E, MAXP);
+    gpu::PexpTune tune;
+    if (streams == 2) { tune.streams = 2; tune.rows_inflight = 5; }
+    gpu::PexpBank* b = gpu::pexp_create_dims(L, H, E, MAXP, &tune);
     const int Ts[] = {40, 500, 3, 500, 1200, 7, 1200, 1};
     bool ok = true; int ci = 0;
     for (int T : Ts) {
@@ -1082,7 +1096,7 @@ static void bank_reuse() {
         ci++;
     }
     gpu::pexp_free(b);
-    printf("[adv] %-36s 8 calls on one bank (T = 40, 500, 3, 500, 1200, 7, 1200, 1; waves of 64 pairs): %s\n", "bank reuse / carried state", ok ? "bit-exact" : "MISMATCH");
+    printf("[adv] %-36s 8 calls on one bank, %d stream(s) (T = 40, 500, 3, 500, 1200, 7, 1200, 1; waves of 64 pairs): %s\n", "bank reuse / carried state", streams, ok ? "bit-exact" : "MISMATCH");
     fflush(stdout);
 }
 
@@ -1108,15 +1122,17 @@ static void staging_race() {
     gpu::dptr drec = gpu::alloc((size_t)E * rb);
     gpu::upload(drec, p.recs.data(), (size_t)E * rb);
     bool ok = true;
-    for (int variant = 0; variant < 2; variant++) {
-        gpu::PexpBank* b = gpu::pexp_create_dims(L, H, S, S * T);
+    for (int variant = 0; variant < 4; variant++) {
+        gpu::PexpTune tune;
+        if (variant >= 2) { tune.streams = 2; tune.rows_inflight = 256; }
+        gpu::PexpBank* b = gpu::pexp_create_dims(L, H, S, S * T, &tune);
         gpu::dptr dR = gpu::upload_new(p.R), dZ = gpu::alloc((size_t)T * L * 4);
         gpu::sync();
         for (int e0 = 0; e0 < E; e0 += S) {
             std::vector<gpu::PexpGroup> gs(S);
             for (int i = 0; i < S; i++) {
                 const int e = e0 + i;
-                if (variant == 0) gpu::pexp_stage(b, i, pin + (size_t)e * rb);
+                if (variant % 2 == 0) gpu::pexp_stage(b, i, pin + (size_t)e * rb);
                 else gpu::pexp_stage_dev(b, i, drec + (size_t)e * rb);
                 gs[i].slot = i; gs[i].n = T; gs[i].tok = p.gs[e].tok.data(); gs[i].w = p.gs[e].w.data(); gs[i].rank = p.gs[e].rank.data();
             }
@@ -1127,7 +1143,7 @@ static void staging_race() {
         gpu::release(dR); gpu::release(dZ);
         const std::vector<int> toks = {0, 1, 511, 777, T - 1};
         // each call holds exactly S * T pairs = one wave: "call by call, rank order inside a call"
-        ok &= same_bits(variant == 0 ? "staging pipeline (pinned host)" : "staging pipeline (device source)", p, toks, Z, emulate(p, toks, S * T, true, nullptr, ACT_DEVICE));
+        ok &= same_bits(variant % 2 == 0 ? "staging pipeline (pinned host)" : "staging pipeline (device source)", p, toks, Z, emulate(p, toks, S * T, true, nullptr, ACT_DEVICE));
     }
     gpu::free_pinned(pin); gpu::release(drec);
     printf("[adv] %-36s Nano size, 8 experts through 2 slots, 4 runs queued back to back, no sync: %s\n", "staging dependencies", ok ? "bit-exact" : "MISMATCH");
@@ -1203,6 +1219,19 @@ static void big_case(const char* name, int L, int H, int E, int T, int K, int su
     if (!timing_only) {
         const std::vector<float> Za = gpu::download_vec<float>(dZa, (size_t)T * L);
         gpu::pexp_free(A); A = nullptr;
+        gpu::PexpTune ta; ta.streams = 2;                                       // the same call with its chunks on two streams
+        A = gpu::pexp_create_dims(L, H, 0, P, &ta);
+        groups_of(0, T, store, gs);
+        double wall2 = 1e30;
+        for (int r = 0; r < 3; r++) {
+            Timer tm;
+            gpu::pexp_run(A, dR, dZb, T, gs.data(), E, p.clamp, false);
+            gpu::sync();
+            wall2 = std::min(wall2, tm.ms());
+        }
+        gpu::pexp_free(A); A = nullptr;
+        ok &= same_all("two streams", p, Za, gpu::download_vec<float>(dZb, (size_t)T * L));
+        printf("[adv-big] %s: %.1f ms on one stream, %.1f ms on two\n", name, wall, wall2);
         gpu::PexpTune tb; tb.rows_inflight = 3000; tb.t64 = 64;
         gpu::PexpBank* B = gpu::pexp_create_dims(L, H, 0, sub * K, &tb);
         for (int t0 = 0; t0 < T; t0 += sub) {
@@ -1241,7 +1270,8 @@ static void run_all() {
     small_dims();
     nano_dims();
     many_tiles();
-    bank_reuse();
+    bank_reuse(1);
+    bank_reuse(2);
     staging_race();
     printf("[adv] %ld outputs compared bit for bit with the emulation (%ld zero, %ld subnormal, %ld non-finite), %ld device activations checked against double precision\n",
            g_bits_checked, g_zero, g_subnormal, g_nonfinite, g_act_checked);
@@ -1306,7 +1336,7 @@ int main(int argc, char** argv) {
     }
     if (!bench_only) {
         // contract violations
-        for (const char* m : {"dup", "unstaged", "range", "route"}) {
+        for (const char* m : {"dup", "unstaged", "range", "route", "stream"}) {
             char self[MAX_PATH]; GetModuleFileNameA(nullptr, self, MAX_PATH); fflush(stdout);
             const int rc = (int)_spawnl(_P_WAIT, self, "t_pexp", "--die", m, (const char*)nullptr);
             CHECK(rc != 0, "contract violation '%s' did not die", m);

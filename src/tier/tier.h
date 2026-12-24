@@ -345,8 +345,9 @@ struct TierOptions {
     // LIBRARY OF ROUTINGS (topics.h; `nc topics` writes the file). The part of that counter which is not the conversation's own
     // uses (0 .. 0.5 at its start, by placement rank) is computed again after 20, 40, 60, 100, 200 and 350 tokens, and after an
     // ingested prompt, from the recorded texts whose use of the experts resembles the conversation's; read_back() then takes any
-    // expert, not only the victims of promotions. Without usage history the library also gives the initial placement.
-    // "" = none; a missing, damaged or foreign file: one line (verbose), and as without. Needs evict_by_use. Placement only.
+    // expert, not only the victims of promotions. Without usage history the library also gives the initial placement. From a
+    // prompt of topics::LONG_PROMPT tokens on the conversation goes on as without a library.
+    // "" = none; a missing, damaged or foreign file: one warning, and as without. Needs evict_by_use. Placement only.
     std::string topics_path;
     bool renew_prior = false;        // without a library: that part goes back to the placement rank at each new conversation
                                      // (instead of fading for good), and read_back() takes any expert
@@ -381,7 +382,9 @@ struct TierOptions {
     // of the CPU pool (cpu/warmlist.h): while this step waits for the SSD, and until the next call. Time only.
     bool warm = false;
     // compact arena: slots of up to this many sizes instead of one (nc --ram-classes). A record goes into any slot that is
-    // large enough: a miss evicts the coldest resident among those slots. 1 = one size, the global coldest
+    // large enough: a miss evicts the coldest resident among those slots. The sizes and their shares follow the experts that the
+    // usage file expects in the RAM; without a file, or with a very short history, there is one size. 1 .. 16; 1 = one size, the
+    // global coldest
     int ram_classes = 1;
     // promotions into the VRAM are copied on a stream of their own, so that the first kernels of the next token do not
     // wait behind them; the promoted expert stays a RAM resident until the host has seen its copy complete
@@ -495,6 +498,23 @@ class Tiers {
     // Hint: ordinal moe_ord will probably route ids[0..n) soon (most likely first; duplicates and residents are
     // ignored). Never blocks; legal at any time after load_initial(), also between begin() and finish(). See "prefetch".
     void prefetch(int moe_ord, const int* ids, int n);
+    // Hint: score[e] of every expert e of ordinal moe_ord, higher = more likely to be routed soon. The k best RAM residents (at most
+    // kMaxWarmHint) join the list that TierOptions::warm has the idle CPU helpers read ahead; no SSD read. warm_stop() ends the reading.
+    static constexpr int kMaxWarmHint = 24;
+    void warm_hint(int moe_ord, const f32* score, int k);
+    void warm_stop();
+    // A better prediction than what warm_hint() and prefetch() named has come: the k best RAM residents with a score above `least` are the
+    // new list, and the helpers start on it at once. For moments when they have nothing else to do: a wait for the SSD (set_waiting),
+    // or after finish_y() / finish_pair().
+    void warm_renew(int moe_ord, const f32* score, int k, f32 least);
+    // f is called again and again while finish_y() / finish_pair() waits for a read, until it returns true. nullptr: nobody
+    void set_waiting(bool (*f)(void*), void* arg);
+    // on: an expert promoted on the promotion stream is evaluated on the CPU until swap_promoted(), which moves every one whose copy is
+    // complete into the VRAM (between two steps) and turns its second matrix and those of the slots filled since the last call, while
+    // the GPU has nothing else to do. off (default):
+    // begin() moves them, in the middle of a step, and their matrix is turned at the first use.
+    void hold_promoted(bool on);
+    void swap_promoted();
     // Tests / diagnostics: blocks until no prediction is queued and no speculative read is in flight (starts the
     // queued ones). Not allowed between begin() and finish().
     void prefetch_wait();
@@ -617,6 +637,7 @@ class Tiers {
     void topic_step(bool ingested = false);
     std::string open_topics(const std::string& path);      // "": none; returns one line of status. Between tokens
     bool topics_active() const;
+    bool long_prompt() const;            // topics::Prior::long_prompt, also without a library
     void set_renew_prior(bool on);
     u64  identity();                     // of the checkpoint, as in the usage file (reads three experts the first time)
     // ---- layer-major ingestion (Engine::ingest; src/tier/tprov.h "ingestion"). Between steps, after

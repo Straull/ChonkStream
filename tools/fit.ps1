@@ -192,6 +192,8 @@ if ($smi) {
     $out = & $smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits 2>$null
     if ($LASTEXITCODE -eq 0 -and $out) { $parts = (@($out)[0] -split ',') | ForEach-Object { $_.Trim() }; $gpu = [pscustomobject]@{ Name = $parts[0]; TotalGiB = [double]$parts[1] / 1024; FreeGiB = [double]$parts[2] / 1024 } }
 }
+$cap = 0.0      # compute capability, asked alone: an old driver does not know this field (0 = not known)
+if ($gpu -and [string]@(& $smi --query-gpu=compute_cap --format=csv,noheader 2>$null)[0] -match '^\s*(\d+\.\d+)\s*$') { $cap = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
 if ($gpu) { Write-Host ('  GPU        {0}, {1:N1} GiB VRAM ({2:N1} GiB free now)' -f $gpu.Name, $gpu.TotalGiB, $gpu.FreeGiB) }
 else {
     $vc = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' })
@@ -236,6 +238,7 @@ $e2 = if ($saved -and $saved.ExpertFile2) { $saved.ExpertFile2 } else { Join-Pat
 $have1 = Test-Path -LiteralPath $e1; $have2 = Test-Path -LiteralPath $e2
 Write-Host ''
 
+if ($cap -gt 0 -and $cap -lt 8) { Write-Host ("  Verdict: cannot work. This graphics card has compute capability {0}, and ChonkStream needs 8.0 or higher (GeForce RTX 30 series, RTX A series, or newer)." -f $cap.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) -ForegroundColor Red; exit 1 }
 if ($avx2 -eq $false) { Write-Host '  Verdict: cannot work. ChonkStream needs an x86-64-v3 processor (AVX2, FMA, BMI2).' -ForegroundColor Red; exit 1 }
 $vram = if ($gpu) { $gpu.TotalGiB * (16.0 / $F.RefVramGiB) } else { 16 }
 $vramClass = if ($vram -lt 11.5) { $vram } elseif ($vram -lt 14) { 12 } elseif ($vram -lt 20) { 16 } else { [math]::Round($vram) }

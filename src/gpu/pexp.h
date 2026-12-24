@@ -42,6 +42,8 @@
 //  * pexp_run queues its work (one small metadata copy + ~6 kernels per chunk of rows in flight + 1 reduction launch per GiB of slots per sub-run) on the CALLING THREAD's current
 //    stream (gpu::set_stream) and returns without waiting for the GPU. All runs of one bank must use the same stream
 //    (checked). R must be ready on that stream; Z is final once that stream reaches the point of the call.
+//    With PexpTune::streams = 2 every other chunk of a run goes to a stream of the bank, which waits for what the caller's
+//    stream has queued and which the caller's stream waits for before the reduction: the rules for the caller are the same.
 //  * Staging copies run on the bank's own non-blocking COPY STREAM, so that staging the next experts overlaps the
 //    products of the current ones. Ordering is automatic: a run waits (on the device) for the last staging of every
 //    slot it uses; a staging waits (on the device) for the last run that read the slot.
@@ -49,6 +51,7 @@
 //    pinned memory (gpu::alloc_pinned) for truly asynchronous copies at full PCIe rate.
 //  * The host blocks inside pexp_run (yielding the CPU) when it is more than 4 sub-runs or more than 8 chunks of rows
 //    in flight ahead of the GPU: at most ~0.1 s of work (Nano) is ever queued, whatever T (display responsiveness).
+//    With two streams: 16 chunks, in two submissions of 8.
 //  * A bank is NOT thread-safe: the "asynchronous" staging is asynchronous on the DEVICE. All the calls on one bank
 //    (pexp_stage*, pexp_run, pexp_free) must come from one thread or be serialised by the caller (an I/O thread that
 //    stages while another thread is inside pexp_run would race on the slot bookkeeping and on the events).
@@ -68,7 +71,10 @@ struct PexpTune {
     int dec_max = 8;       // mode 1: experts per sub-run (scratch = dec_max * 4 * latent * hidden * 2 bytes)
     int t64 = 48;          // tile choice for the tokens of one expert: 64-row tiles while >= t64 rows remain,
     int t32 = 16;          //   then a 32-row tile while > t32 rows remain, then 16-row tiles
-    int rows_inflight = 0; // H rows in flight (0 = 8192); clamped to pexp_rows_cap and max_pairs. Results do not depend on it.
+    int rows_inflight = 0; // rows of a chunk (0 = 8192); clamped to pexp_rows_cap and max_pairs. Results do not depend on it.
+    int streams = 1;       // 2 = consecutive chunks go to two streams in turn, each with its own H (rows * hidden * 4 more
+                           //     bytes, 128 MiB on Nano): the end of a launch then shares the GPU with the next chunk. Pays for
+                           //     runs of several chunks. Results do not depend on it.
     long long launch_fma = 0; // max multiply-adds of one GEMM launch, counting the PADDED tile rows (0 = 2^35). A launch
                            // always holds at least one tile. Also bounds a reduction launch to launch_fma / latent pairs
                            // (at least one token). Results do not depend on it (tests use tiny values).
@@ -87,8 +93,8 @@ struct PexpTune {
 // The kernels are compiled once per (latent, hidden, mode) and kept for the life of the process (creating a bank per
 // prompt costs no recompilation).
 // The activations H are bounded by the rows in flight: rows = min(tune.rows_inflight (0 = 8192), pexp_rows_cap,
-// max_pairs) rows of [hidden] fp32. Dies on bad dimensions or OOM.
-// DEVICE MEMORY (pexp_device_bytes_for): n_slots * record (256-aligned) + rows * hidden * 4 + max_pairs * latent * 4
+// max_pairs) rows of [hidden] fp32, for each stream. Dies on bad dimensions or OOM.
+// DEVICE MEMORY (pexp_device_bytes_for): n_slots * record (256-aligned) + streams * rows * hidden * 4 + max_pairs * latent * 4
 //   + 4 * max_pairs * 52 (metadata ring; the same amount of pinned host memory) + 8 W2 matrices (13 MB) [+ mode 1 decode buffers].
 //   Nano, max_pairs = 10 T, rows 8192: 128 MiB + T * 32,800 bytes (+ slots: 3.19 MiB each):
 //   T = 4096: 270 MiB, T = 16384: 654 MiB, T = 65536: 2191 MiB (of which 1920 MiB = 1.875 GiB of output slots)

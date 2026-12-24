@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""uninstall.ps1, update.ps1, tools/storage.ps1, tools/fit.ps1 and start.ps1 on invented folders (Windows, standard library only).
+"""uninstall.ps1, update.ps1, start.ps1, doctor.ps1 and the scripts of tools/ for storage and the toolchain on invented folders (Windows, standard library only).
 
     python tests\\test_scripts.py
 
@@ -7,6 +7,7 @@ Everything happens in a temporary folder with small invented files: no engine, n
 uninstall.ps1 and storage.ps1 must NOT delete: the release ZIP has no folder of its own, so it can be unpacked into a folder
 full of other things, and the toolchain can live in a folder with other projects."""
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -126,7 +127,7 @@ def test_uninstall(tmp):
         put(root, "data\\installed-files.json", data=rb'{"files": ["extra\\from-the-list.txt", "..\\elsewhere\\keep.txt", "data\\sheet.xlsx", "C:\\Windows\\win.ini", "start.ps1"]}')
         cache = ["dist\\kernel-cache\\.metadata", "dist\\kernel-cache\\0a\\" + "0123456789abcdef" * 2 + ".bin"]
         put(root, *cache)
-        put(root, "data\\experts.ncx", "data\\experts.ncx.sha256.json")
+        put(root, "data\\experts.ncx", "data\\experts.ncx.sha256.json", "data\\experts-guess.bin", "data\\experts-guess.bin.part", "dist\\data\\experts-guess.bin")
         chats = ["dist\\data\\workspace\\conversations\\c1.json", "dist\\data\\runs\\r.jsonl", "dist\\data\\mcp.json", "dist\\data\\tools.json"]
         put(root, *chats)
         put(root, "saved.ses", data=b"NCSESS1\nabc")
@@ -136,7 +137,7 @@ def test_uninstall(tmp):
         put(out, "keep.txt", "llvm\\keep.c")
         for ln in ("linked", "dist\\data\\workspace\\linked", "docs\\linked"):
             subprocess.run(["cmd", "/c", "mklink", "/J", os.path.join(root, ln), out], check=True, stdout=subprocess.DEVNULL)
-        put(tc, "llvm-mingw\\bin\\clang++.exe", "llvm-mingw\\LICENSE.TXT", "llvm-mingw\\lib\\a\\b.a", "nvrtc\\nvrtc64_120_0.dll", "llvm-mingw-20261215-ucrt-x86_64.zip.part")
+        put(tc, "llvm-mingw\\bin\\clang++.exe", "llvm-mingw\\LICENSE.TXT", "llvm-mingw\\lib\\a\\b.a", "nvrtc\\nvrtc64_120_0.dll", "llvm-mingw-20261215-ucrt-x86_64.zip.part", "llvm-mingw-20261215-ucrt-x86_64.part\\bin\\ld.exe")
         dev = ["my-project\\main.c", "notes.txt", "llvm-mingw\\my-patches\\p.diff", "nvrtc\\mine.dll", "venv\\pyvenv.cfg", "venv\\Lib\\site-packages\\flask-3.dist-info\\RECORD"]
         put(tc, *dev)
         subprocess.run(["cmd", "/c", "mklink", "/J", os.path.join(tc, "llvm-mingw\\lib\\linked"), out], check=True, stdout=subprocess.DEVNULL)
@@ -151,6 +152,7 @@ def test_uninstall(tmp):
     check("yes to every question: exactly the files of others are left", code == 0 and files(root) == theirs, (code, files(root) ^ theirs, o))
     check("the files behind links are left, and the links", files(out) == {"keep.txt", "llvm\\keep.c"} and all(os.path.isjunction(os.path.join(root, x)) for x in ("linked", "dist\\data\\workspace\\linked", "docs\\linked")), o)
     check("the projects beside the toolchain are left", files(tc) == dev, (files(tc) ^ dev, o))
+    check("uninstall.ps1 says where the chats are", "group Sessions" in o and "Delete the saved conversation" not in o, o)
     check("what stays is named", all(w in o for w in ("thesis.docx", "Photos\\", "sheet.xlsx", "my-project", "LICENSE", "linked\\")), o)
 
     base, root, tc, out, theirs, dev, engine, cache, chats = tree("program")
@@ -167,6 +169,9 @@ def test_uninstall(tmp):
     check("a file in use: uninstall.ps1 stays", code == 1 and files(root) == {"dist\\nc.exe", "uninstall.ps1"}, (code, files(root), o))
     code, o = ps(os.path.join(root, "uninstall.ps1"), "-Remove", "Engine", "-Yes", "-ToolchainDir", "'%s'" % os.path.join(tmp, "none"), env=env)
     check("the second run finishes", code == 0 and not files(root), (code, files(root), o))
+
+    code, o = ps(os.path.join(root, "uninstall.ps1") if os.path.exists(os.path.join(root, "uninstall.ps1")) else os.path.join(ROOT, "uninstall.ps1"), "-DryRun", "-ModelDir", "'%s\" -DryRun'" % tmp, env=env)
+    check("a path with a quote in it is refused in plain words", code == 1 and "double quote" in o, (code, o))
 
     # the sources (a checkout or the repository ZIP): only the build outputs
     root = os.path.join(tmp, "sources")
@@ -216,13 +221,24 @@ def test_storage(tmp):
         t = f.read()
     check("the same command again finds the file moved before", code == 0 and "moved\\\\experts.ncx" in t and "moved\\\\experts2.ncx" in t, (code, t, o))
 
+    # -IncludeModel takes the model only; a relative -Destination is meant from the folder of PowerShell, not of the process
+    root, m, home, big = (os.path.join(tmp, x) for x in ("st2", "st2 models", "st2-home", "st2-big"))
+    release_tree(root)
+    put(m, *MODEL, data=b"1234")
+    put(m, MODEL[0] + ".part", "another-model-Q4.gguf", "my thesis.docx", "params.json.old", "sub\\a.txt")
+    os.makedirs(home)
+    os.makedirs(big)
+    code, o = ps(os.path.join(root, "tools\\storage.ps1"), "-MoveData", "-Destination", "nc-data", "-IncludeModel", "-Yes", "-ModelDir", "'%s'" % m, before="Set-Location '%s'; " % big, env=env, cwd=home)
+    check("storage.ps1 -IncludeModel leaves the other files of the folder and names them", code == 0 and files(m) == {"another-model-Q4.gguf", "my thesis.docx", "params.json.old", "sub\\a.txt"} and "my thesis.docx" in o, (code, files(m), o))
+    check("a relative -Destination is meant from the folder of PowerShell", files(big) == {"nc-data\\model\\" + f for f in MODEL + [MODEL[0] + ".part"]} and not files(home), (files(big), files(home), o))
+
 
 def test_update(tmp):
     root, new = os.path.join(tmp, "upd"), os.path.join(tmp, "upd-new")
     for d, v in ((root, "9.0.0"), (new, "9.1.0")):
         release_tree(d)
         put(d, "CHANGELOG.md", data=("# Changelog\n\n## %s\n" % v).encode())
-        put(d, "dist\\nc.exe", "README.md", data=v.encode())
+        put(d, "dist\\nc.exe", "dist\\experts-topics.bin", "README.md", data=v.encode())
     put(new, "tools\\new.txt")
     zp = os.path.join(tmp, "ChonkStream-v9.1.0-win-x64.zip")
     with zipfile.ZipFile(zp, "w") as z:
@@ -241,12 +257,66 @@ def test_update(tmp):
     shutil.copytree(root, save)
     code, o = ps(script, "'%s'" % zp, "-Yes")
     check("the next run says so and finishes it", code == 0 and "did not finish" in o and open(os.path.join(root, "dist\\nc.exe")).read() == "9.1.0" and not os.path.exists(os.path.join(root, "data\\update-in-progress.json")), (code, o))
+    check("the library of routings beside nc.exe is updated with it", open(os.path.join(root, "dist\\experts-topics.bin")).read() == "9.1.0")
     code, o = ps(script, "-Rollback", "-Yes")
     got = {f: open(os.path.join(root, f), "rb").read() for f in files(root)}
     check("and -Rollback still gives the first version back, whole", code == 0 and got == old, (code, {f for f in set(got) | set(old) if got.get(f) != old.get(f)}, o))
     code, o = ps(os.path.join(save, "update.ps1"), "-Rollback", "-Yes")
     got = {f: open(os.path.join(save, f), "rb").read() for f in files(save) if not f.startswith("data\\update-staging")}
     check("-Rollback right after the cut does the same", code == 0 and got == old, (code, {f for f in set(got) | set(old) if got.get(f) != old.get(f)}, o))
+
+    # -Rollback cut just before the engine: announced, no update before it is finished, and nothing is lost
+    code, o = ps(script, "'%s'" % zp, "-Yes")
+    code2, o2 = ps(script, "-Rollback", "-Yes", before=cut.replace("*update-staging*nc.exe", "*previous-version*files*nc.exe"))
+    check("(-Rollback is cut half-way)", code == 0 and code2 == 7 and open(os.path.join(root, "dist\\nc.exe")).read() == "9.1.0" and b"9.0.0" in open(os.path.join(root, "CHANGELOG.md"), "rb").read(), (code, code2, o2))
+    m = os.path.join(tmp, "upd-model")
+    put(m, *MODEL)
+    code, o = ps(os.path.join(root, "start.ps1"), "-PrintOnly", "-ModelDir", "'%s'" % m)
+    check("start.ps1 announces a cut -Rollback", "-Rollback  did not finish" in o, o)
+    code, o = ps(script, "'%s'" % zp, "-Yes")
+    check("no update before the -Rollback is finished", code == 1 and "Finish it first" in o and os.path.exists(os.path.join(root, "data\\previous-version\\rollback.json")), (code, o))
+    code, o = ps(script, "-Rollback", "-Yes")
+    got = {f: open(os.path.join(root, f), "rb").read() for f in files(root)}
+    check("-Rollback again gives the first version back, whole", code == 0 and got == old, (code, {f for f in set(got) | set(old) if got.get(f) != old.get(f)}, o))
+
+    # a -Rollback that can never finish (its backup lost a file): -Force with a ZIP is the way out
+    ps(script, "'%s'" % zp, "-Yes")
+    os.remove(os.path.join(root, "data\\previous-version\\files\\dist\\nc.exe"))
+    code, o = ps(script, "-Rollback", "-Yes")
+    code2, o2 = ps(script, "'%s'" % zp, "-Yes")
+    code3, o3 = ps(script, "'%s'" % zp, "-Yes", "-Force")
+    check("a -Rollback that cannot finish does not close the way for ever: -Force", code == 1 and code2 == 1 and "-Force" in o2 and code3 == 0 and not os.path.exists(os.path.join(root, "data\\update-in-progress.json"))
+          and b"9.1.0" in open(os.path.join(root, "CHANGELOG.md"), "rb").read(), (code, code2, code3, o, o2, o3))
+    shutil.rmtree(root)
+    for f, data in old.items():
+        put(root, f, data=data)
+
+    # a file in use during -Rollback: the same rule
+    ps(script, "'%s'" % zp, "-Yes")
+    used = cut.replace("*update-staging*nc.exe", "*previous-version*files*nc.exe").replace("[Environment]::Exit(7)", "throw 'in use'")
+    code, o = ps(script, "-Rollback", "-Yes", before=used)
+    code2, o2 = ps(script, "'%s'" % zp, "-Yes")
+    check("a -Rollback with a file in use keeps its backup until it is finished", code == 1 and code2 == 1 and "Finish it first" in o2, (code, code2, o, o2))
+    code, o = ps(script, "-Rollback", "-Yes")
+    check("and then succeeds", code == 0 and open(os.path.join(root, "dist\\nc.exe")).read() == "9.0.0", (code, o))
+
+    # an installation from the repository ZIP
+    src, new = os.path.join(tmp, "upd-src"), os.path.join(tmp, "upd-src-new")
+    for d, v in ((src, "9.0.0"), (new, "9.1.0")):
+        release_tree(d)
+        put(d, "CHANGELOG.md", data=("# Changelog\n\n## %s\n" % v).encode())
+        put(d, "src\\common\\version.h", data=('#define NC_VERSION "%s"\n' % v).encode())
+        put(d, "build.ps1")
+    code, o = ps(os.path.join(src, "update.ps1"), "'%s'" % zp, "-DryRun")
+    check("a release ZIP over the sources: the plan says that they stay old", code == 0 and "sources of 9.0.0" in o, (code, o))
+    put(src, "CHANGELOG.md", data=b"# Changelog\n\n## 9.1.0\n")                            # as that update leaves it
+    shutil.rmtree(os.path.join(new, "dist"))
+    zs = os.path.join(tmp, "ChonkStream-9.1.0.zip")
+    with zipfile.ZipFile(zs, "w") as z:
+        for f in files(new):
+            z.write(os.path.join(new, f), "ChonkStream-9.1.0/" + f)
+    code, o = ps(os.path.join(src, "update.ps1"), "'%s'" % zs, "-DryRun")
+    check("then the source ZIP of the same version is taken", code == 0 and "already installed" not in o and "Plan:" in o, (code, o))
 
     # started from PowerShell 7 through start.bat or another program: its module folders come first
     mod = os.path.join(tmp, "PowerShell", "7", "Modules")
@@ -274,7 +344,7 @@ class Engine(BaseHTTPRequestHandler):
     def handle_one(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if self.path == "/health":
-            return self.reply(200, b'{"status": "ok", "busy": false}')
+            return self.reply(200, b'{"status": "ok", "busy": false, "version": {"version": "9.8.7"}}')
         if self.headers.get("Authorization") != "Bearer a-key-of-more-than-20-characters":
             return self.reply(401, b"{}")
         if self.path == "/api/tools":
@@ -288,7 +358,10 @@ class Engine(BaseHTTPRequestHandler):
 def test_start(tmp):
     root = os.path.join(tmp, "start")
     release_tree(root)
-    put(root, "build.ps1", data=b"New-Item -ItemType Directory -Force \"$PSScriptRoot\\build\" | Out-Null; 'new' | Set-Content \"$PSScriptRoot\\build\\nc.exe\"; exit 0")
+    put(root, "build.ps1", data=b"""New-Item -ItemType Directory -Force "$PSScriptRoot\\build" | Out-Null
+if ($args -contains 'clean') { Remove-Item "$PSScriptRoot\\build\\*.exe"; exit 0 }
+foreach ($n in $args) { 'new' | Set-Content "$PSScriptRoot\\build\\$n.exe" }; exit 0""")
+    put(root, "build\\nc_tray.exe", data=b"old")
     put(root, "tools\\make_dist.ps1", data=b"exit 1")
     tc = os.path.join(tmp, "start-tc")
     put(tc, "llvm-mingw\\bin\\clang++.exe")
@@ -297,11 +370,53 @@ def test_start(tmp):
     args = ["-Rebuild", "-NoBrowser", "-ModelDir", "'%s'" % m, "-ToolchainDir", "'%s'" % tc]
     code, o = ps(os.path.join(root, "start.ps1"), *args)
     check("start.ps1 -Rebuild: no silent old engine when dist\\ was not renewed", code == 1 and "could not put it into dist" in o, (code, o))
+    check("start.ps1 -Rebuild builds the tray program again, and only what was there", files(os.path.join(root, "build")) == {"nc.exe", "nc_tray.exe"} and open(os.path.join(root, "build", "nc_tray.exe")).read().strip() == "new", o)
     shutil.rmtree(os.path.join(root, "build"))
     hold = open(os.path.join(root, "dist", "nc.exe"), "rb")
     code, o = ps(os.path.join(root, "start.ps1"), *args)
     hold.close()
     check("start.ps1 -Rebuild stops before the build while the engine runs", code == 1 and "cannot be replaced" in o and not os.path.exists(os.path.join(root, "build")), (code, o))
+    put(root, "data\\installed-files.json", data=b'{"version": "9.1.0", "files": []}')
+    put(root, "src\\common\\version.h", data=b'#define NC_VERSION "9.0.0"\n')
+    code, o = ps(os.path.join(root, "start.ps1"), *args)
+    check("start.ps1 -Rebuild does not bring an older engine back", code == 1 and "sources in this folder are of version 9.0.0" in o and not os.path.exists(os.path.join(root, "build")), (code, o))
+
+    # what is remembered: an expert file that is there, with its full path (every start here ends early: no NVRTC)
+    os.remove(os.path.join(root, "build.ps1"))
+    settings, m2 = os.path.join(root, "start.settings.json"), os.path.join(tmp, "start model")
+    put(m2, *MODEL)
+    put(m2, "model-00001-of-00014.safetensors")
+    put(tmp, "exp drive\\experts.ncx")
+    good = os.path.join(tmp, "exp drive", "experts.ncx")
+    seen = []
+    for given in ("'..\\exp drive\\experts.ncx'", "'%s'" % os.path.join(tmp, "exp drive"), "'C:\\no\\such.ncx'"):
+        code, o = ps(os.path.join(root, "start.ps1"), "-PrintOnly" if "such" in given else "-NoBrowser", "-ModelDir", "'%s\\'" % m2, "-ExpertFile", given, "-ExpertFile2", given, before="Set-Location '%s'; " % root)
+        with open(settings, encoding="utf-8-sig") as f:
+            seen.append(json.load(f))
+    check("a wrong -ExpertFile does not replace the remembered one", all(s["ExpertFile"] == s["ExpertFile2"] == good for s in seen) and "still remembered" in o, (seen, o))
+    check("a model folder is remembered without its final backslash", seen[0]["ModelDir"] == m2, seen)
+    check("other weights in the model folder are named", "model-00001-of-00014.safetensors" in o, o)
+
+    # an engine is running already
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    put(root, "doctor.ps1", data=b"exit 0")
+    put(root, "dist\\nvrtc64_120_0.dll")
+    args = ["-NoBrowser", "-ModelDir", "'%s'" % m2, "-Port", str(srv.server_address[1])]
+    code, o = ps(os.path.join(root, "start.ps1"), "-SelfTest", *args)
+    code2, o2 = ps(os.path.join(root, "start.ps1"), "-EngineArgs", "'--mcp on'", *args)
+    srv.shutdown()
+    check("-SelfTest beside a running engine says that nothing was tested", code == 1 and "nothing was tested" in o and "9.8.7" in o, (code, o))
+    check("options beside a running engine: they are named as without effect", code2 == 0 and "-EngineArgs will count at the next start" in o2, (code2, o2))
+
+    # a release folder whose nc.exe is gone
+    os.remove(os.path.join(root, "dist", "nc.exe"))
+    code, o = ps(os.path.join(root, "start.ps1"), "-NoBrowser", "-ModelDir", "'%s'" % m2)
+    check("a release folder without nc.exe: start.ps1 names the ZIP and the antivirus", code == 1 and "Unpack the ZIP again" in o and "setup_toolchain" not in o, (code, o))
+    shutil.copyfile(os.path.join(ROOT, "doctor.ps1"), os.path.join(root, "doctor.ps1"))
+    code, o = ps(os.path.join(root, "doctor.ps1"), "-ModelDir", "'%s'" % m2)
+    check("and so does doctor.ps1, which also names the other weights", "Unpack the ZIP again" in o and "Other weights in the model folder: model-00001-of-00014.safetensors" in o, (code, o))
 
     # -SelfTest against an engine that asks for a key: the functions of start.ps1, a small server in place of the engine
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
@@ -319,16 +434,81 @@ def test_start(tmp):
     srv.shutdown()
     check("start.ps1 -SelfTest passes with a key set", code == 0 and code2 == 0 and code3 == 1 and "everything works" in o, (code, code2, code3, o, o2))
 
+    # a graphics card of before the RTX 30 series, told by a stand-in for nvidia-smi: said before anything is downloaded
+    smi = os.path.join(tmp, "smi")
+    put(smi, "nvidia-smi.cmd", data=b"@echo off\r\necho %* | %SystemRoot%\\System32\\findstr.exe compute_cap >nul && (echo 7.5) || (echo NVIDIA TITAN RTX, 24576, 500, 24076, 581.10)\r\n")
+    old = {"PATH": smi + ";" + os.environ["PATH"]}
+    code, o = ps(os.path.join(ROOT, "doctor.ps1"), "-Installing", "-ModelDir", "'%s'" % m2, env=old)
+    check("doctor.ps1 refuses a card below compute capability 8.0, also for install.ps1", code == 2 and "too old: compute capability 7.5" in o, (code, o))
+    code, o = ps(os.path.join(ROOT, "tools\\fit.ps1"), env=old)
+    check("and so does fit.ps1", code == 1 and "TITAN RTX" in o and "capability 7.5" in o, (code, o))
     fit = read("tools/fit.ps1")
     check("fit.ps1 compares amounts of RAM as numbers", "[double]$r2.RamGb -lt [double]$r.RamGb" in fit)
+
+
+def test_library():
+    """The shipped library of routings: the one of the release workflow, one row per prompt of tools/topics, nothing but counts."""
+    with open(os.path.join(ROOT, "assets", "experts-topics.bin"), "rb") as f:
+        b = f.read()
+    magic, version, blocks, experts, rows, _, _, zero = struct.unpack("<8s4I3Q", b[:48])
+    prompts = re.findall(r"(?m)^== (\S+) \d+ (?:low|high)$", read("tools/topics/prompts.txt"))
+    check("the library of routings has a row for every prompt of tools/topics", (magic, version, blocks, experts, zero) == (b"NCTOPIC1", 1, 28, 512, 0)
+          and rows == len(prompts) == len(set(prompts)) and len(b) == 48 + rows * blocks * experts, (magic, rows, len(prompts), len(b)))
+    check("and the release workflow asks for that file", hashlib.sha256(b).hexdigest() in read(".github/workflows/release.yml"))
+
+
+def test_toolchain(tmp):
+    # dist\\ holds the only NVRTC DLLs (the toolchain was made again after -Reclaim Toolchain): nothing is copied onto itself
+    root, tc = os.path.join(tmp, "mk"), os.path.join(tmp, "mk-tc")
+    for f in ("env.ps1", "tools\\make_dist.ps1"):
+        put(root, f, data=read(f).encode())
+    put(tc, "llvm-mingw\\bin\\clang++.exe")
+    put(root, "build\\nc.exe", "build\\nc-sandbox.exe", "assets\\experts-guess.bin", "assets\\experts-topics.bin", "python\\chonkstream\\client.py", data=b"new")
+    put(root, "dist\\nc.exe", "dist\\nvrtc64_120_0.dll", "dist\\nvrtc-builtins64_129.dll", data=b"old")
+    code, o = ps(os.path.join(root, "tools\\make_dist.ps1"), env={"NC_TC": tc})
+    d = {f: open(os.path.join(root, "dist", f), "rb").read() for f in files(os.path.join(root, "dist"))}
+    check("make_dist.ps1 with the NVRTC DLLs of dist\\", "itself" not in o and d.get("nc.exe") == b"new" and d.get("python\\chonkstream\\client.py") == b"new" and os.path.exists(os.path.join(root, "build\\nvrtc64_120_0.dll")), (code, d, o))
+    check("and it puts the map of the expert guess and the library of routings beside nc.exe", d.get("experts-guess.bin") == d.get("experts-topics.bin") == b"new", (d, o))
+    os.remove(os.path.join(root, "assets\\experts-topics.bin"))
+    code, o = ps(os.path.join(root, "tools\\make_dist.ps1"), env={"NC_TC": tc})
+    check("without the library make_dist.ps1 warns and goes on", "experts-topics.bin not found" in o and "experts-guess.bin not found" not in o, (code, o))
+    cpp = read("src/main.cpp")
+    check("the engine looks for both where t_topics checks the order, and by default", all('return program_file(exe_dir(), v, "experts-%s.bin")' % n in cpp for n in ("guess", "topics"))
+          and all(re.search(r'%s = "auto";' % n, cpp) for n in ("kDefaultRouteMap", "kDefaultTopics")))
+
+    # tools\\setup_toolchain.ps1 with a stand-in archive that is there already, behind a tar that does not work
+    name, root = "llvm-mingw-20261215-ucrt-x86_64", os.path.join(tmp, "set up")
+    zp = os.path.join(tmp, "llvm.zip")
+    with zipfile.ZipFile(zp, "w") as z:
+        z.write(os.path.join(os.environ["SystemRoot"], "System32", "where.exe"), name + "/bin/clang++.exe")
+    with open(zp, "rb") as f:
+        data = f.read()
+    s, n = re.subn(r"'[0-9a-f]{64}'", "'%s'" % hashlib.sha256(data).hexdigest(), read("tools/setup_toolchain.ps1"))
+    assert n == 1, "setup_toolchain.ps1 changed: adapt this test"
+    put(root, "setup_toolchain.ps1", data=s.replace("https://github.com", "http://127.0.0.1:9").encode())
+    put(root, "get_nvrtc.ps1", data=b"param([string]$OutDir, [switch]$Yes)\nNew-Item -ItemType Directory -Force $OutDir | Out-Null; 'x' | Set-Content \"$OutDir\\nvrtc64_120_0.dll\"")
+    put(root, "bin\\tar.cmd", data=b"@exit /b 1\r\n")
+    env = {"PATH": os.path.join(root, "bin") + ";" + os.environ["PATH"]}
+    dev = os.path.join(tmp, "set-dev")
+    put(dev, "llvm-mingw\\2024-ucrt\\bin\\clang++.exe", "llvm-mingw\\my patches\\work.diff")
+    before = files(dev)
+    code, o = ps(os.path.join(root, "setup_toolchain.ps1"), "-NoPython", "-Dir", "'%s'" % dev, env=env)
+    check("setup_toolchain.ps1 stops before the download at an llvm-mingw of somebody else", "It is left as it is" in o and "downloading" not in o and files(dev) == before, (code, o))
+    for ours in (True, False):
+        tc = os.path.join(tmp, "set-tc%d" % ours)
+        put(tc, name + (".zip.part" if ours else ".zip"), data=data)
+        code, o = ps(os.path.join(root, "setup_toolchain.ps1"), "-NoPython", "-Dir", "'%s'" % tc, env=env)
+        want = {"llvm-mingw\\bin\\clang++.exe", "nvrtc\\nvrtc64_120_0.dll"} | (set() if ours else {name + ".zip"})
+        check("an archive that is there is not downloaded again, and %s" % ("cleared away" if ours else "a .zip of somebody else is kept"), "toolchain ready" in o and "downloading" not in o and files(tc) == want, (code, files(tc), o))
 
 
 def main():
     sys.stdout.reconfigure(errors="replace")
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="nc_scripts_"))
     try:
-        for t in (test_uninstall, test_storage, test_update, test_start):
+        for t in (test_uninstall, test_storage, test_update, test_start, test_toolchain):
             t(tmp)
+        test_library()
     finally:
         # rmtree does not enter junctions
         shutil.rmtree(tmp, ignore_errors=True)

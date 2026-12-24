@@ -1,6 +1,7 @@
 """Charts of a benchmark summary, as SVG, in a light and a dark variant.
 
     python -I plot.py SUMMARY_JSON [--out DIR] [--prefix chart-]
+    python -I plot.py --figures FIGURES_JSON [--out DIR]          the published charts (below)
 
 SUMMARY_JSON is the summary.json that bench/summarize.py writes into a results folder. The charts go to DIR
 (default: the folder of SUMMARY_JSON), two files per chart:
@@ -30,6 +31,13 @@ marker; a legend is drawn when there are two or more series), "label" (the text 
 relative to the marker, instead of the automatic placement). Optional keys of an entry of "context": "label" (true or false: draw the value above that point or not)
 and "label_pos" ("below": under the point; "right": to its right).
 The series of "context" are its "option" values.
+
+With --figures the "domain" and "ingestion" charts of a release are drawn from a small file of its measured values:
+    {"version": "1.4.0",
+     "by_prompt": {"code": X, "fr": X, "story": X, "math": X}, "all_prompts": X, "runs_per_prompt": 3,   tokens/s
+     "ingestion": [[prompt tokens, tokens/s], ...], "ingestion_runs": "median of 2 runs, ...",
+     "experts_vram": N, "experts_ram": N, "served": percent, "misses": per token}     for make_architecture.py
+The lines of the two versions before come from published.json beside this script. The memory chart is not drawn that way.
 """
 import argparse
 import json
@@ -473,24 +481,67 @@ def chart_ingestion(summary, theme):
     return svg.render(), None
 
 
+# ------------------------------------------------------------------ the published charts of a release
+PUBLISHED_HW = "RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; "
+
+
+def published_charts(fig, earlier):
+    """[(chart key, its summary)] from the figures of a release and the points of earlier versions"""
+    ver = fig["version"]
+    same = lambda v: {"median": v, "min": v, "max": v}
+    gen = [{"prompt": p, "gen_tps": same(fig["by_prompt"][p])} for p in PROMPT_ORDER]
+    gen.append({"prompt": "all prompts", "gen_tps": same(fig["all_prompts"])})
+    domain = {"generation": gen, "plot": {"decimals": 2, "decimals_100": 2, "captions": {"domain":
+        "Version %s. %s--ram-gb 20 --vram-reserve-mb 256, speculative head off, learnt statistics and the shipped library of "
+        "routings, 256 generated tokens, fixed seeds, median of %s runs per prompt. Higher is better." % (
+            ver, PUBLISHED_HW, fig["runs_per_prompt"])}}}
+    old = [v for v in earlier if v != ver][:2]
+    ctx = []
+    for i, v in enumerate(reversed(old)):                   # oldest first: it keeps the first colour
+        for p in earlier[v]["ingestion"]:
+            ctx.append({"option": v, "target": p[0], "prompt_tokens": same(p[0]), "ingest_tps": same(p[1]),
+                        "mode": p[2] if len(p) > 2 else "", "label": i == 0, "label_pos": "below"})
+    for p in fig["ingestion"]:
+        ctx.append({"option": ver, "target": p[0], "prompt_tokens": same(p[0]), "ingest_tps": same(p[1]),
+                    "mode": p[2] if len(p) > 2 else "", "label": True})
+    ingestion = {"context": ctx, "plot": {"decimals": 2, "series_labels": {v: v for v in old + [ver]}, "captions": {"ingestion":
+        PUBLISHED_HW + "--ram-gb 20 --vram-reserve-mb 256 unless named; prompts built from the repository's source and text "
+        "files, learnt statistics. %s: %s. 1.3.0: median of 2 runs, the million tokens one run. 1.2.0: one run per length, the "
+        "million tokens in four processes (dashed), its 256K point is the first of them. Higher is better." % (
+            ver, fig["ingestion_runs"])}}}
+    return [("domain", domain), ("ingestion", ingestion)]
+
+
 CHARTS = [("memory", chart_memory), ("domain", chart_domain), ("ingestion", chart_ingestion)]
 
 
 def main():
     ap = argparse.ArgumentParser(description="SVG charts (light and dark) of a bench/summarize.py summary.json")
-    ap.add_argument("summary", help="summary.json written by bench/summarize.py")
-    ap.add_argument("--out", help="output folder (default: the folder of the summary)")
+    ap.add_argument("summary", nargs="?", help="summary.json written by bench/summarize.py")
+    ap.add_argument("--figures", help="instead of a summary: the measured values of a release (see the top of this script)")
+    ap.add_argument("--out", help="output folder (default: the folder of the input)")
     ap.add_argument("--prefix", default="chart-", help="file name prefix (default: chart-)")
     a = ap.parse_args()
-    with open(a.summary, "r", encoding="utf-8-sig") as fh:
-        summary = json.load(fh)
+    if bool(a.summary) == bool(a.figures):
+        ap.error("give either a summary.json or --figures FILE")
+    src = a.summary or a.figures
+    with open(src, "r", encoding="utf-8-sig") as fh:
+        data = json.load(fh)
+    if a.figures:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "published.json"), "r", encoding="utf-8") as fh:
+            inputs = dict(published_charts(data, json.load(fh)["versions"]))
+    else:
+        inputs = {key: data for key, _ in CHARTS}
     global DECIMALS, DECIMALS_100
-    DECIMALS = int((summary.get("plot") or {}).get("decimals", 1))
-    DECIMALS_100 = int((summary.get("plot") or {}).get("decimals_100", 0))
-    out = a.out or os.path.dirname(os.path.abspath(a.summary))
+    out = a.out or os.path.dirname(os.path.abspath(src))
     os.makedirs(out, exist_ok=True)
     written = 0
     for key, fn in CHARTS:
+        if key not in inputs:
+            continue
+        summary = inputs[key]
+        DECIMALS = int((summary.get("plot") or {}).get("decimals", 1))
+        DECIMALS_100 = int((summary.get("plot") or {}).get("decimals_100", 0))
         for theme in ("light", "dark"):
             svg, why = fn(summary, theme)
             if svg is None:

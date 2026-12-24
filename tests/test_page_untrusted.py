@@ -162,6 +162,9 @@ TEST = r"""
     const jq = show(rnQuestion({ id: "j", question: { tool: "fs_write", risk: "write", summary: bat, arguments: raw, warnings: [] } }));
     check("the question of a job: the same", jq.querySelector(".apr-summary").textContent.includes("[U+202E]") && !jq.textContent.includes(RLO) && /cannot be seen/.test(jq.textContent), jq.textContent);
     check("the call in the chat: the same", show(toolCallsEl([{ function: { name: "fs_write", arguments: raw } }])).textContent.includes("[U+202E]"));
+    // what is part of the writing is not called hidden: a family emoji, a Persian word; the same characters in a Latin word are
+    const fam = "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \u0915\u094d\u200d\u0937";
+    check("joiners of emoji and scripts", agVisibleText(fam) === fam && !hiddenNote(fam, []).length && agVisible(fam).includes("[U+200D]") && agVisibleText("pa\u200dy\u200c \u200b") === "pa[U+200D]y[U+200C] [U+200B]" && hiddenNote(fam + "a\u200db", []).length === 1, agVisibleText(fam));
     // the review of the agent: two bytes that are not UTF-8 look the same
     const latin = w => agRisk({ state: "open", kind: "changed", path: "latin.py", warnings: w, hunks: [{ lines: [[" ", "\ufffd"], ["-", "caf\ufffd"], ["+", "caf\ufffd"]] }] });
     check("a change that cannot be shown exactly is marked, once", latin([]).length === 1 && /not UTF-8/.test(latin([])[0]) && latin(["This line holds bytes that are not UTF-8"]).length === 1 &&
@@ -193,7 +196,39 @@ TEST = r"""
     }
     check("the order of the messages: repaired when the engine refuses it, untouched when not", !bad.length && repaired > 1000, repaired + " " + bad.slice(0, 20).join());
     const said = inOrder(["u", "d", "t", "u"].map(k => KIND[k]()));
-    check("a call without a result gets one, and the new question is a message of its own", said.map(m => m.role).join() === "user,assistant,tool,tool,assistant,user" && said[3].tool_call_id === "2" && said[3].content === "This call was not run.", JSON.stringify(said));
+    check("a call without a result gets one, and the new question is a message of its own", said.map(m => m.role).join() === "user,assistant,tool,tool,assistant,user" && said[3].tool_call_id === "2" && said[3].content.startsWith("No result was recorded"), JSON.stringify(said));
+
+    // an export of this page: all branches, checked like the messages; what cannot be taken is named
+    const left = [], file = { title: "t", session: "../x", project_id: "gone", settings: { book: "x" }, active_leaf: "a2", messages: [{ id: "q", role: "user", content: "q" }], nodes: [
+      { id: "q", role: "user", content: "q", parent: "s", attachments: [{ id: "nope", name: "f.txt" }, 5], retrieval: { index: "i", context: EVIL, results: [{ id: 1, path: EVIL }, null] }, book: { id: "b", slices: [[5, 2]] } }, { id: "s", role: "system", content: "sys", parent: null },
+      { id: "a1", role: "assistant", content: "one", parent: "q", finish: "length", compare: '"]', recipe: 5 }, { id: "a2", role: "assistant", content: "two", parent: "x1", finish: EVIL, think_ms: "9" }, { id: "x1", role: "assistant", content: { a: 1 }, parent: "q" }, null,
+      { id: "r1", role: "user", content: "ring", parent: "r2" }, { id: "r2", role: "assistant", content: "ring", parent: "r1", tool_calls: [{ id: "c", function: { name: "f" }, not_run: true }] }] };
+    const got = normalizeImport(file, "chat.json", left), of = id => got.nodes.find(n => n.id === id);
+    check("an imported tree: branches, parents and the open one", got.nodes.length === 5 && of("q").parent === null && of("a1").parent === "q" && of("a2").parent === "q" && got.messages.map(m => m.id).join() === "q,a2" && got.system_prompt === "sys", JSON.stringify(got).slice(0, 380));
+    check("a ring of parents is cut", !!of("r1").parent !== !!of("r2").parent && deepestFrom(got, of("r1")) && of("r2").tool_calls[0].not_run === true);
+    check("only values of the right kind are taken", of("a1").finish === "length" && of("a1").recipe === undefined && !of("a1").compare && of("a2").finish === undefined && of("a2").think_ms === undefined && !of("q").book && !got.session && !got.settings.book && of("q").retrieval.results.length === 1, JSON.stringify(of("a2")));
+    check("every message of it is outside text", got.nodes.every(n => untrustedOf(n).some(u => u.kind === "import")));
+    check("what is missing is named", left.some(x => x.includes("f.txt")) && left.some(x => x.includes("project")) && left.some(x => x.includes("book")) && left.some(x => x.includes("without text")), left.join(" | "));
+
+    // while an answer is written, its finished parts keep their elements
+    const live = el("div", "md"), txt = "One.\n\n```js\nlet a = 1;\n```\n\n- first\n- sec", tail = "ond\n- third **b**\n\nEnd $x$ and `c`";
+    host.textContent = "";
+    host.appendChild(live);
+    renderStream(live, txt);
+    const block = live.querySelector(".code-blk"), item = live.querySelector("li"), word = live.querySelectorAll("li")[1].firstChild;
+    block.querySelector("button").textContent = "Copied";
+    for (let k = 1; k <= tail.length; k++) renderStream(live, txt + tail.slice(0, k));
+    check("a finished block, a finished item and the growing text are the same nodes", live.querySelector(".code-blk") === block && live.querySelector("li") === item && live.querySelectorAll("li")[1].firstChild === word && word.data === "second");
+    block.querySelector("button").textContent = "Copy";
+    const whole = el("div", "md");
+    renderMarkdown(whole, txt + tail, true);
+    check("and the result is what one drawing gives", live.isEqualNode(whole), live.innerHTML.slice(0, 380));
+
+    // the command line of an answer, for Windows PowerShell
+    const cmdOf = q => ncCommand({ messages: [], nodes: [{ id: "u", role: "user", content: q, parent: null }] }, { id: "a", parent: "u", recipe: { max_tokens: 5, temperature: 0, top_p: 1, min_p: 0, seed: 1 } });
+    check("no command that would run another prompt", !(await cmdOf('print("hello world")')).cmd && !(await cmdOf("C:\\")).cmd && /prompt-file/.test((await cmdOf('a "b"')).why));
+    check("single quotes, straight and curved, are doubled", (await cmdOf("l'\u00e9t\u00e9, l\u2019\u00e9t\u00e9")).cmd.includes("'l''\u00e9t\u00e9, l\u2019\u2019\u00e9t\u00e9'"));
+    check("names of prompts and variables with accents", cmdName("R\u00e9sum\u00e9 !") === "resume" && cmdName("\u603b\u7ed3") === "" && promptVars("{{pr\u00e9nom}} {{ \u00e9l\u00e8ve }} {{a-b}} {{<b>}}").join() === "pr\u00e9nom,\u00e9l\u00e8ve,a-b");
 
     // the probabilities of the Uncertainty view are one value of a saved chat, not twenty per token
     const lps = Array.from({ length: 500 }, (_, i) => ({ t: "w" + i, lp: -0.1, b: [119, 49], top: [["a", -1], ["b", -2]] })), chat = { messages: [], nodes: [{ id: "n1", role: "user", content: "q", parent: null }, { id: "n2", role: "assistant", content: "x", parent: "n1", logprobs: lps }] };

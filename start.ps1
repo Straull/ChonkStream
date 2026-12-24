@@ -81,7 +81,12 @@ function Save-Settings {
     try { ($o | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { Write-Say "warning: cannot write $SettingsFile ($($_.Exception.Message))" 'Yellow' }
 }
 
-if (Test-Path -LiteralPath (Join-Path $Root 'data\update-in-progress.json')) { Write-Say 'warning: the last update did not finish, so this folder may hold files of two versions. Run update.ps1 with the same ZIP again, or  .\update.ps1 -Rollback' 'Yellow' }
+$updMark = Join-Path $Root 'data\update-in-progress.json'
+if (Test-Path -LiteralPath $updMark) {
+    $back = $false; try { $back = [bool](Get-Content -LiteralPath $updMark -Raw | ConvertFrom-Json).rollback } catch { }
+    if ($back) { Write-Say 'warning: the last  update.ps1 -Rollback  did not finish, so this folder may hold files of two versions. Run  .\update.ps1 -Rollback  again.' 'Yellow' }
+    else { Write-Say 'warning: the last update did not finish, so this folder may hold files of two versions. Run update.ps1 with the same ZIP again, or  .\update.ps1 -Rollback' 'Yellow' }
+}
 
 # ---------------------------------------------------------------------------------------------- model folder
 function Test-ModelDir([string]$d) {
@@ -106,9 +111,15 @@ while ($why) {
     $why = Test-ModelDir $ModelDir
 }
 $ModelDir = (Resolve-Path -LiteralPath $ModelDir).Path
-# remember the model folder at once (the other folders are remembered once they are known to work)
-$ExpertFileSaved = if ($ExpertFile) { $ExpertFile } else { $saved.ExpertFile }
-$ExpertFile2Saved = if ($ExpertFile2) { $ExpertFile2 } else { $saved.ExpertFile2 }
+# no final backslash: with a space in the path too, PowerShell 5.1 would pass a broken line to the engine (-Console)
+if ($ModelDir.Length -gt 3) { $ModelDir = $ModelDir.TrimEnd('\') }
+$extraW = @(Get-ChildItem -LiteralPath $ModelDir -File -Filter '*.safetensors' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^consolidated-\d+-of-\d+\.safetensors$' } | ForEach-Object { $_.Name })
+if ($extraW.Count) { Write-Say "warning: the model folder also holds $(($extraW | Select-Object -First 3) -join ', '). The engine reads every .safetensors file there and stops when a tensor appears twice: move other weights out of $ModelDir." 'Yellow' }
+# remember the model folder at once; an expert file only when it is there, and with its full path: a wrong one must not
+# replace the good one
+function Get-FileToSave([string]$Given, [string]$Before) { if ($Given -and (Test-Path -LiteralPath $Given -PathType Leaf)) { return (Resolve-Path -LiteralPath $Given).ProviderPath }; return $Before }
+$ExpertFileSaved = Get-FileToSave $ExpertFile $saved.ExpertFile
+$ExpertFile2Saved = Get-FileToSave $ExpertFile2 $saved.ExpertFile2
 $ToolchainDirSaved = $saved.ToolchainDir
 if (-not $PrintOnly -and -not $SelfTest) { Save-Settings }
 
@@ -116,6 +127,7 @@ if (-not $PrintOnly -and -not $SelfTest) { Save-Settings }
 $tc = if ($ToolchainDir) { $ToolchainDir } else { $saved.ToolchainDir }
 if (-not $tc -and $env:NC_TC) { $tc = $env:NC_TC }
 if (-not $tc -and (Test-Path 'C:\nc-tc\llvm-mingw')) { $tc = 'C:\nc-tc' }
+if ($tc -and (Test-Path -LiteralPath $tc)) { $tc = (Resolve-Path -LiteralPath $tc).ProviderPath }      # remembered below: never a relative path
 $tcNvrtc = ''
 if ($tc) {
     $tcNvrtcDirect = Join-Path $tc 'nvrtc\nvrtc64_120_0.dll'
@@ -133,8 +145,20 @@ function Find-Engine {
 $engine = Find-Engine
 if ($EnginePath -and -not $engine) { Stop-WithHint "-EnginePath $EnginePath does not exist." }
 if (($Rebuild -or -not $engine) -and -not $EnginePath) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'build.ps1'))) {
+        # a release folder holds no sources
+        if ($engine) { Stop-WithHint '-Rebuild needs the sources, and this folder comes from the release ZIP.' "Start without -Rebuild, or take the sources from the project page ($Install)." }
+        Stop-WithHint 'dist\nc.exe is missing from this release folder.' 'Unpack the ZIP again into this folder, and look into the quarantine of your antivirus: it may have taken the file.'
+    }
+    if ($Rebuild) {
+        # update.ps1 with a release ZIP renews dist\ and the scripts, not the sources: building those would bring an older engine back
+        $built = ''; $srcV = ''
+        try { $built = [string](Get-Content -LiteralPath (Join-Path $Root 'data\installed-files.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { }
+        try { if ((Get-Content -LiteralPath (Join-Path $Root 'src\common\version.h') -Raw -ErrorAction Stop) -match '#define\s+NC_VERSION\s+"([\d.]+)') { $srcV = $Matches[1] } } catch { }
+        try { if ($built -and $srcV -and [version]($srcV) -lt [version]($built -replace '[^\d.].*$', '')) { Stop-WithHint "The sources in this folder are of version $srcV, but update.ps1 installed $built from a release ZIP: -Rebuild would bring the older engine back." "Take the source ZIP of $built (Code > Download ZIP at that tag) and run update.ps1 with it, then -Rebuild ($Install, Updating). Without -Rebuild the installed engine starts." } } catch { }
+    }
     if (-not $tcClang -or -not (Test-Path -LiteralPath $tcClang)) {
-        Stop-WithHint 'The engine is not built yet, and the build toolchain was not found.' ("Set it up once ($Install, step 3):  powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc" + "`n" + "then run .\start.ps1 again (add -ToolchainDir DIR if you chose another folder).")
+        Stop-WithHint $(if ($engine) { 'The build toolchain was not found.' } else { 'The engine is not built yet, and the build toolchain was not found.' }) ("Set it up once ($Install, step 3):  powershell -ExecutionPolicy Bypass -File tools\setup_toolchain.ps1 -Dir C:\nc-tc -NoPython" + "`n" + "then run .\start.ps1 again (add -ToolchainDir DIR if you chose another folder).")
     }
     if ($PrintOnly) { Write-Say "(the engine would be built first with the toolchain in $tc)" 'DarkGray' }
     else {
@@ -154,13 +178,19 @@ if (($Rebuild -or -not $engine) -and -not $EnginePath) {
             # flags left in this window by an earlier '. .\env.ps1' would override NC_MARCH (env.ps1 keeps NC_CXXFLAGS)
             if ($flagsBefore -and $flagsBefore -notmatch ('-march=' + [regex]::Escape($env:NC_MARCH) + '(\s|$)')) { $env:NC_CXXFLAGS = $null }
         }
+        # the clean below removes these too: what was there is built again (the shortcuts of the tray name build\nc_tray.exe)
+        $also = @('nc_tray', 'xf_expfile', 'xf_expfile2' | Where-Object { $Rebuild -and (Test-Path -LiteralPath (Join-Path $Root "build\$_.exe")) })
         if ($Rebuild) {
             # build.ps1 recompiles only the sources that changed, not those built with other flags: start from clean
-            # objects so that a new CPU target (NC_MARCH) reaches every file. Only build\obj and build\*.exe are removed.
+            # objects so that a new CPU target (NC_MARCH) reaches every file. Only build\obj and the programs of build.ps1 are removed.
             & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'build.ps1') clean | Out-Null
         }
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'build.ps1') nc
         $buildCode = $LASTEXITCODE
+        if ($buildCode -eq 0 -and $also.Count) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'build.ps1') @also
+            if ($LASTEXITCODE -ne 0) { Write-Say "warning: not all of these were built again: $($also -join ', '). If the icon beside the clock runs, quit it, then:  & .\build.ps1 $($also -join ' ')" 'Yellow' }
+        }
         $env:NC_CXXFLAGS = $flagsBefore
         if ($buildCode -ne 0) { Stop-WithHint 'The build failed (see the messages above).' "Check the toolchain with .\doctor.ps1, then see $Install, step 4 and the troubleshooting table." }
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'tools\make_dist.ps1') | Out-Null
@@ -187,11 +217,10 @@ if ($dllNext.Count -eq 0) {
 
 # ---------------------------------------------------------------------------------------------- expert file
 if (-not $ExpertFile) { $ExpertFile = $saved.ExpertFile }
-$ExpertFileSaved = $ExpertFile
 $expArg = ''
 if ($ExpertFile) {
     if (Test-Path -LiteralPath $ExpertFile -PathType Leaf) { $expArg = (Resolve-Path -LiteralPath $ExpertFile).Path }
-    else { Write-Say "warning: the expert file $ExpertFile does not exist; the engine looks in its default place instead." 'Yellow' }
+    else { Write-Say "warning: there is no expert file $ExpertFile$(if ($ExpertFileSaved -and $ExpertFileSaved -ne $ExpertFile) { " (still remembered: $ExpertFileSaved)" }); the engine looks in its default place instead." 'Yellow' }
 } else {
     # the engine's own default place: data\experts.ncx beside the folder of nc.exe (build\ or dist\), or NC_EXPFILE
     $def = Join-Path (Split-Path (Split-Path $engine)) 'data\experts.ncx'
@@ -205,11 +234,10 @@ if ($ExpertFile) {
 # takes NC_EXPFILE2. A file in another place is handed to it through NC_EXPFILE2 (child process only), so that the
 # engine's own conditions for using it (enough CPU expert threads, the rank-order sum) still apply.
 if (-not $ExpertFile2) { $ExpertFile2 = $saved.ExpertFile2 }
-$ExpertFile2Saved = $ExpertFile2
 $x2Env = ''
 if ($ExpertFile2) {
     if (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf) { $x2Env = (Resolve-Path -LiteralPath $ExpertFile2).Path }
-    else { Write-Say "warning: the second expert file $ExpertFile2 does not exist; the engine looks in its default place instead." 'Yellow' }
+    else { Write-Say "warning: there is no second expert file $ExpertFile2$(if ($ExpertFile2Saved -and $ExpertFile2Saved -ne $ExpertFile2) { " (still remembered: $ExpertFile2Saved)" }); the engine looks in its default place instead." 'Yellow' }
 }
 
 if (-not $PrintOnly -and -not $SelfTest) { Save-Settings }
@@ -286,7 +314,14 @@ if ($Port -lt 1 -or $Port -gt 65534) { Stop-WithHint "-Port $Port is outside 1..
 if (-not $PrintOnly -and -not $Console -and -not (Test-PortFree $Port)) {
     $h = Invoke-Local "http://127.0.0.1:$Port/health"
     if ($h.Status -eq 200 -and $h.Body -match '^\s*\{\s*"status"\s*:\s*"(ok|loading)"') {
-        Write-Say "ChonkStream is already running at http://127.0.0.1:$Port/ (in another window). Opening the chat page." 'Green'
+        $v = if ($h.Body -match '"version"\s*:\s*(\{\s*"version"\s*:\s*)?"([^"]+)"') { " $($Matches[2])" } else { '' }
+        # another installation than this one? (its programs say from which folder they run)
+        $from = @(Get-Process -Name nc -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ })
+        if ($from.Count -and -not @($from | Where-Object { $_.StartsWith("$Root\", [StringComparison]::OrdinalIgnoreCase) }).Count) { $v += " of another folder ($($from[0]))" }
+        if ($SelfTest) { Stop-WithHint "ChonkStream$v is already running at http://127.0.0.1:$Port/, so nothing was tested." 'Stop it (Ctrl+C in its window), then run  .\start.bat -SelfTest  again.' }
+        Write-Say "ChonkStream$v is already running at http://127.0.0.1:$Port/ (in another window). Opening the chat page." 'Green'
+        $noEffect = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Port', 'NoBrowser', 'Verbose' -and -not ($_ -eq 'ModelDir' -and $ModelDir -eq $saved.ModelDir) } | Sort-Object | ForEach-Object { "-$_" })
+        if ($noEffect.Count) { Write-Say "It keeps the options it was started with: $($noEffect -join ', ') will count at the next start. Stop it first (Ctrl+C in its window), then run this again." 'Yellow' }
         if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$Port/" }
         exit 0
     }
@@ -445,6 +480,8 @@ function Show-EngineLine([string]$l) {
     elseif ($l -match 'expert file .*no longer used') { $say = '  the expert file failed a read and is no longer used for this run (rebuild or re-verify it).'; $color = 'Yellow' }
     elseif ($l -match '^tiers: loading experts (\d+)/(\d+)') { $pct = [int](100 * [double]$Matches[1] / [double]$Matches[2]); Write-Host ("`r  experts loaded: {0,3} %" -f $pct) -NoNewline; return }
     elseif ($l -match '^tiers: (\d+) experts in VRAM, (\d+) in RAM.*?, (\d+) on SSD') { Write-Host ''; $say = "  experts placed: $($Matches[1]) in VRAM, $($Matches[2]) in RAM, $($Matches[3]) read from the SSD when needed." }
+    elseif ($l -match "^guess of the next block's experts: off \(no map") { $say = '  dist\experts-guess.bin is missing: the engine works without it, a little slower.'; $color = 'DarkGray' }
+    elseif ($l -match '^library of routings: off \(no file') { $say = '  dist\experts-topics.bin is missing: the engine works without it, a little slower.'; $color = 'DarkGray' }
     elseif ($l -match '^warm-up token') { $say = 'Preparing the GPU kernels... done.' }
     elseif ($l -match '^serve: chatcmpl.*?(\d+) generated \((\d+) reasoning\) in ([\d.]+) s \(([\d.]+) tokens/s\)(, CANCELLED)?') {
         $say = '{0}  answered: {1} tokens ({2} thinking) in {3} s, {4} tokens/s{5}' -f (Get-Date -Format 'HH:mm'), $Matches[1], $Matches[2], $Matches[3], $Matches[4], $(if ($Matches[5]) { ', stopped by the user' } else { '' })
@@ -463,7 +500,9 @@ function Get-FailureHint([string[]]$lines, [int]$code) {
     if ($t -match 'cannot allocate the RAM arena') { return 'Windows cannot give the engine enough memory: the page file is off or too small. Let Windows manage its size (or set at least 16 GB), or start with less RAM for the experts, for example:  .\start.ps1 -RamGB 8' }
     if ($t -match 'NVRTC not found|cannot load NVRTC') { return "The NVRTC library was not found: run tools\make_dist.ps1 or give -ToolchainDir ($Install, step 4)." }
     if ($t -match 'nvcuda\.dll not found') { return 'No NVIDIA driver found: install the current driver from nvidia.com.' }
+    if ($t -match 'graphics card is too old') { return "This graphics card cannot run ChonkStream: a GeForce RTX 30 series, an RTX A series or a newer one is needed ($Install, step 1)." }
     if ($t -match 'CUDA error|NVRTC compile failed|nvrtc') { return 'The GPU driver refused the engine''s kernels: update the NVIDIA driver, then restart the PC if it persists.' }
+    if ($t -match 'appears twice') { return "The model folder holds other weights beside the model: move every .safetensors file that is not one of the four consolidated-0000x-of-00004.safetensors out of it ($Install, step 2)." }
     if ($t -match 'checkpoint:|safetensors|params\.json|tekken') { return "The model files are incomplete or not the expected ones: run .\doctor.ps1 ($Install, step 2)." }
     if ($t -match 'It does not start like that|That needs --allow-remote and a key') { return "The engine does not open to other computers without a good key. In this window:  `$env:NC_API_KEY = & '$engine' newkey ; `$env:NC_API_KEY   (it shows the key), then the same command again. See docs\SECURITY-MODEL.md." }
     if ($t -match 'cannot listen|bind|address already in use|10048') { return 'The port is taken: start with another one, for example  .\start.ps1 -Port 8090' }

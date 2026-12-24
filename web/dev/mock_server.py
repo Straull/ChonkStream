@@ -105,8 +105,8 @@ NEEDS = sorted({"/api/admin/vram": "settings", "/api/admin/shutdown": "never", "
                 "/api/tools/settings": "settings", "/api/tools": "tools", "/api/mcp": "mcp", "/api/retrieval": "folders", "/api/pdf": "tools", "/api/runs": "runs", "/api/replay": "runs",
                 "/api/jobs": "jobs", "/api/agent": "never", "/api": "chats"}.items(), key=lambda x: -len(x[0]))
 FEATURE_NEEDS = {"tokenize": "", "sessions": "snapshots", "prompt_cache": "snapshots", "tools": "tools", "tools_switch": "tools", "mcp": "tools mcp", "retrieval": "folders", "game_mode": "settings", "backup": "backup", "pdf": "tools", "agent": "never", "runs": "runs"}
-VERSION = {"version": "1.3.1", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
-           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.3.1-0000000-5e6f7a8b-fp8"}
+VERSION = {"version": "1.4.0", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
+           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.4.0-0000000-5e6f7a8b-fp8"}
 
 
 def now_ms():
@@ -1045,11 +1045,11 @@ class H(BaseHTTPRequestHandler):
                 o = dict(body)
                 o["id"] = rid(prefix)
                 o[key_c] = o[key_u] = now_ms()
+                o["rev"] = 1
                 if coll == "conversations":
                     o.setdefault("title", "New chat")
                     o.setdefault("messages", [])
                     o.setdefault("project_id", "")
-                    o["rev"] = 1
                     if len(json.dumps(o)) > (64 << 20):
                         return self.err(413, "conversation exceeds 64 MB limit")
                 store[o["id"]] = o
@@ -1061,23 +1061,22 @@ class H(BaseHTTPRequestHandler):
         if method == "GET":
             return self.send(200, o)
         if method == "PUT":
-            if coll == "conversations":
-                with LOCK:                      # as update_conversation() of src/server/store.cpp
-                    rev = o.get("rev", 0)
-                    if body.get("rev") is not None and body["rev"] != rev:
-                        return self.err(409, "this conversation was changed elsewhere", "revision_conflict")
-                    o.update(body)
-                    o["id"] = oid
-                    if set(body) - {"title", "pinned", "project_id"}:
-                        rev += 1
-                    if rev:
-                        o["rev"] = rev
-                    o[key_u] = now_ms()
-                    return self.send(200, o)
-            o.update(body)
-            o["id"] = oid
-            o[key_u] = now_ms()
-            return self.send(200, o)
+            with LOCK:                          # as update_conversation(), update_project() and update_item() of src/server/store.cpp
+                rev = o.get("rev", 0)
+                if body.get("rev") is not None and body["rev"] != rev:
+                    return self.err(409, "this %s was changed elsewhere" % coll[:-1], "revision_conflict")
+                had = list(o.get("file_ids") or []) if coll == "projects" else []
+                o.update(body)
+                o["id"] = oid
+                if coll != "conversations" or set(body) - {"title", "pinned", "project_id"}:
+                    rev += 1
+                if rev:
+                    o["rev"] = rev
+                o[key_u] = now_ms()
+                for a in had:                   # a file that nothing uses any more goes
+                    if a in STATE["files"] and not self.file_used(a):
+                        del STATE["files"][a]
+                return self.send(200, o)
         if method == "DELETE":
             del store[oid]
             nf = 0

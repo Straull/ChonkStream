@@ -38,14 +38,8 @@ typedef unsigned int u32;
 __device__ __forceinline__ float sc1(u32 s) { return __uint_as_float(((s >> 1) + 64u) << 23); }
 __device__ __forceinline__ float sc2(u32 s) { return __uint_as_float(((s - (s >> 1)) + 63u) << 23); }
 
-// E4M3 byte k of word w -> float. Normal codes: bits = sign | (e+120)<<23 | m<<20. For e == 0 the same formula gives
-// (1+m/8)*2^-7 and the true value m/8*2^-6 equals 2*f - 2^-6 exactly.
-__device__ __forceinline__ float dec(u32 w, int k) {
-    u32 b = w >> (8 * k);
-    float f = __uint_as_float(((b & 0x7Fu) << 20) + 0x3C000000u);
-    f = (b & 0x78u) ? f : fmaf(f, 2.0f, -0.015625f);
-    return __uint_as_float(__float_as_uint(f) | ((b & 0x80u) << 24));
-}
+// E4M3 byte k of w: the fp32 pattern of its value * 2^-120 (exact, subnormal codes too), times 2^120
+__device__ __forceinline__ float dec(u32 w, int k) { return __fmul_rn(__uint_as_float((u32)((int)(w << (24 - 8 * k)) >> 4) & 0x87F00000u), 1.329227995784915872903807060280344576e36f); }
 
 #define FMA1(f, c, q) for (int bb = 0; bb < NBATCH; ++bb) p[bb][q] = fmaf(f, xr[bb][c], p[bb][q]);
 #if KIND == 0
@@ -773,6 +767,171 @@ extern "C" __global__ void colrows(const unsigned char* __restrict__ src, unsign
 }
 )KS";
 
+// ------------------------------------------------------------------------------------------------ second matrix by columns, own launch
+// y = W2 h for a column-stored W2: a thread block computes 32 RL output rows from the columns whose hidden value is not +0 in some
+// batch row, each read once for all rows. The values and their order are kernel C's (4 fma chains per 32 columns, scale, butterfly,
+// groups from +0). A row whose own hidden value is +0 in a column that another row needs gets fma(w, +0, p): that changes at most
+// the sign of a chain that is zero, and the sum of the groups, which starts from +0, does not see it.
+//   A warp holds 4 neighbouring positions of a group's tree. It lists the active columns of its 128 in chain order in shared memory
+//   (a lane finds its place by a population count), then reads CB of them at a time and evaluates them; the subtree sums meet in
+//   shared memory. SPLIT = 0: a thread block takes all the groups, 4 at a time. SPLIT = 1: a thread block per group of 1024 columns;
+//   the groups meet in global memory, and the last block of a row chunk adds them.
+const char* FCOL_SRC = R"KS(
+typedef unsigned int u32;
+#define FULL 0xffffffffu
+#define NW (SPLIT ? 8 : 32)
+#define RBC (32 * RL)
+#if RL == 2
+typedef unsigned short RowW;
+#else
+typedef u32 RowW;
+#endif
+__device__ __forceinline__ float sc1(u32 s) { return __uint_as_float(((s >> 1) + 64u) << 23); }
+__device__ __forceinline__ float sc2(u32 s) { return __uint_as_float(((s - (s >> 1)) + 63u) << 23); }
+// E4M3 byte k of w: the fp32 pattern of its value * 2^-120 (exact, subnormal codes too), times 2^120
+__device__ __forceinline__ float dec(u32 w, int k) { return __fmul_rn(__uint_as_float((u32)((int)(w << (24 - 8 * k)) >> 4) & 0x87F00000u), 1.329227995784915872903807060280344576e36f); }
+__device__ __forceinline__ int brev5(int v) { return (int)(__brev((unsigned)v) >> 27); }
+__device__ __forceinline__ float tree8(const float* a) {
+    return __fadd_rn(__fadd_rn(__fadd_rn(a[0], a[1]), __fadd_rn(a[2], a[3])), __fadd_rn(__fadd_rn(a[4], a[5]), __fadd_rn(a[6], a[7])));
+}
+#define ALL(X) _Pragma("unroll") for (int bb = 0; bb < NBATCH; ++bb) _Pragma("unroll") for (int e = 0; e < RL; ++e) { X; }
+
+// the 128 columns of positions 4 q .. 4 q + 3 of group g -> hl[RL * lane + e][bb]
+__device__ __forceinline__ void subtree(const unsigned char* __restrict__ WT, const unsigned char* __restrict__ ST, const float* __restrict__ tmp,
+        unsigned long long* stat, int D, int H, int g, int q, int r, int lane, float (*hl)[NBATCH], unsigned short* cl) {
+    const int pos = ((lane & 3) << 3) | (lane >> 2);        // chain order
+    const u32 below = (1u << pos) - 1u;
+    float hv[4][NBATCH]; u32 sw[4], mm[4]; int nn = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int bb = 0; bb < NBATCH; ++bb) hv[i][bb] = tmp[(size_t)bb * H + 32 * (32 * g + brev5(4 * q + i)) + lane];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int b = 32 * g + brev5(4 * q + i);
+        bool a = false;
+#pragma unroll
+        for (int bb = 0; bb < NBATCH; ++bb) a |= __float_as_uint(hv[i][bb]) != 0u;
+        mm[i] = __reduce_or_sync(FULL, a ? 1u << pos : 0u);
+        if (a) {
+            const int k = nn + __popc(mm[i] & below);
+#pragma unroll
+            for (int bb = 0; bb < NBATCH; ++bb) hl[k][bb] = hv[i][bb];
+            cl[k] = (unsigned short)(32 * b + lane);
+        }
+        nn += __popc(mm[i]);
+        sw[i] = mm[i] ? *(const RowW*)(ST + (size_t)b * D + r) : 0u;
+    }
+    __syncwarp();
+    if (stat && lane == 0) { atomicAdd(&stat[0], (unsigned long long)nn); atomicAdd(&stat[1], 128ull); }
+    float lo[NBATCH][RL], c0[NBATCH][RL], c2[NBATCH][RL], s0[NBATCH][RL], s1[NBATCH][RL], val[NBATCH][RL];
+    ALL(lo[bb][e] = c0[bb][e] = c2[bb][e] = s0[bb][e] = s1[bb][e] = val[bb][e] = 0.f)
+    int sg = 0, end = __popc(mm[0] & 0xFFu);                // the current chain (4 per block of 32) and where it ends in the list
+    auto close = [&] {                                      // the chain is complete
+        const int k = sg & 3, i = sg >> 2;
+        if (k == 0) { ALL(c0[bb][e] = lo[bb][e]; lo[bb][e] = 0.f) }
+        else if (k == 1) { ALL(c0[bb][e] = __fadd_rn(c0[bb][e], lo[bb][e]); lo[bb][e] = 0.f) }
+        else if (k == 2) { ALL(c2[bb][e] = lo[bb][e]; lo[bb][e] = 0.f) }
+        else {
+            const u32 w = i == 0 ? sw[0] : i == 1 ? sw[1] : i == 2 ? sw[2] : sw[3];
+            ALL(const u32 s = (w >> (8 * e)) & 255u;
+                const float v = __fmul_rn(__fmul_rn(__fadd_rn(c0[bb][e], __fadd_rn(c2[bb][e], lo[bb][e])), sc1(s)), sc2(s));
+                lo[bb][e] = 0.f;
+                if (i == 0) s0[bb][e] = v;
+                else if (i == 1) s1[bb][e] = __fadd_rn(s0[bb][e], v);
+                else if (i == 2) s0[bb][e] = v;
+                else val[bb][e] = __fadd_rn(s1[bb][e], __fadd_rn(s0[bb][e], v)))
+        }
+        ++sg;
+        if (sg < 16) end += __popc((sg < 4 ? mm[0] : sg < 8 ? mm[1] : sg < 12 ? mm[2] : mm[3]) >> (8 * (sg & 3)) & 0xFFu);
+    };
+    for (int from = 0; from < nn; from += CB) {
+        u32 ww[CB];
+#pragma unroll
+        for (int i = 0; i < CB; ++i) if (from + i < nn) ww[i] = *(const RowW*)(WT + (size_t)cl[from + i] * D + r);
+#pragma unroll
+        for (int i = 0; i < CB; ++i) if (from + i < nn) {
+            while (from + i == end) close();
+            float h[NBATCH];
+#pragma unroll
+            for (int bb = 0; bb < NBATCH; ++bb) h[bb] = hl[from + i][bb];
+#pragma unroll
+            for (int e = 0; e < RL; ++e) {
+                const float f = dec(ww[i], e);
+#pragma unroll
+                for (int bb = 0; bb < NBATCH; ++bb) lo[bb][e] = fmaf(f, h[bb], lo[bb][e]);
+            }
+        }
+    }
+    while (sg < 16) close();
+    __syncwarp();                                           // every lane has read the list, whose place the sums take
+    ALL(hl[RL * lane + e][bb] = val[bb][e])
+}
+
+extern "C" __global__ void __launch_bounds__(NW * 32) fcol(const unsigned char* __restrict__ WT, const unsigned char* __restrict__ ST,
+        const float* __restrict__ tmp, float* __restrict__ y, unsigned long long* stat, int D, int H, int segg, float* G, u32* ticket) {
+    __shared__ __align__(16) float hl[NW][128][NBATCH];     // the hidden values of a warp's active columns, then its subtree sums
+    __shared__ unsigned short cl[NW][128];                  // their numbers
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+#if SPLIT
+    __shared__ int last;
+    const int chunk = blockIdx.x / NG, g = blockIdx.x - chunk * NG, r0 = chunk * RBC;
+    subtree(WT, ST, tmp, chunk == 0 ? stat : nullptr, D, H, g, warp, r0 + RL * lane, lane, hl[warp], cl[warp]);
+    __syncthreads();
+#pragma unroll 1
+    for (int t = tid; t < NBATCH * RBC; t += NW * 32) {
+        const int i = t % RBC, bb = t / RBC;
+        float a[8];
+#pragma unroll
+        for (int l = 0; l < 8; ++l) a[l] = hl[l][i][bb];
+        G[((size_t)g * NBATCH + bb) * D + r0 + i] = tree8(a);
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        last = atomicAdd(&ticket[chunk], 1u) == (u32)(NG - 1);
+        if (last) { ticket[chunk] = 0u; __threadfence(); }
+    }
+    __syncthreads();
+    if (!last) return;
+#pragma unroll 1
+    for (int t = tid; t < NBATCH * RBC; t += NW * 32) {
+        const int i = t % RBC, bb = t / RBC;
+#define GROUP(gg) __ldcg(G + ((size_t)(gg) * NBATCH + bb) * D + r0 + i)
+#else
+    __shared__ float gs[NBATCH][NG][RBC];                   // the groups
+    const int chunk = blockIdx.x, r0 = chunk * RBC;
+    for (int ro = 0; ro < NG; ro += 4) {
+        const int g = ro + (warp >> 3);
+        if (g < NG) subtree(WT, ST, tmp, chunk == 0 ? stat : nullptr, D, H, g, warp & 7, r0 + RL * lane, lane, hl[warp], cl[warp]);
+        __syncthreads();
+        for (int t = tid; t < 4 * NBATCH * RBC; t += NW * 32) {
+            const int i = t % RBC, u = t / RBC, k = u & 3, bb = u >> 2;
+            if (ro + k >= NG) continue;
+            float a[8];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) a[l] = hl[8 * k + l][i][bb];
+            gs[bb][ro + k][i] = tree8(a);
+        }
+        __syncthreads();
+    }
+    if (tid < NBATCH * RBC) {
+        const int i = tid % RBC, bb = tid / RBC;
+#define GROUP(gg) gs[bb][gg][i]
+#endif
+        // as kernel C: groups in order from +0 per column segment; a later segment adds the earlier result
+        float acc = 0.f;
+        for (int g0 = 0; g0 < NG; g0 += segg) {
+            float v = 0.f;
+            const int g1 = min(NG, g0 + segg);
+            for (int gg = g0; gg < g1; ++gg) v = __fadd_rn(v, GROUP(gg));
+            acc = g0 == 0 ? v : __fadd_rn(v, acc);
+        }
+        y[(size_t)bb * D + r0 + i] = acc;
+    }
+}
+)KS";
+
 // ------------------------------------------------------------------------------------------------ kernel caches
 // cuda.h has no accessor for function attributes; the driver is already loaded by gpu::init(), so ask it directly.
 // Attribute 0 = CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK ("beyond which a launch of the function would fail": it
@@ -1159,6 +1318,27 @@ KFn ffn1_fn(int B, int H) {
     if (!g_colrows) g_colrows = function(m, "colrows");
     return g_ffn1.back().f;
 }
+// the column kernel of ffn() in two launches: output rows per lane, loads issued together, a thread block per group or not.
+// The best of t_ffn1 --bench on the Nano FFNs per width and batch size
+struct FcolKern { int B, ng, rl, cb, split; KFn f; };
+std::vector<FcolKern> g_fcol;
+const int kFcolTickets = 56;     // words 8 .. 63 of g_ffn1_ctr, which the single launch does not use: one per chunk of output rows
+const FcolKern* fcol_fn(int B, int D, int H) {              // null: not a shape of this kernel
+    if (B < 1 || B > 2 || H % 1024) return nullptr;
+    const int ng = H / 1024;
+    const FcolKern* k = nullptr;
+    for (const FcolKern& e : g_fcol) if (e.B == B && e.ng == ng) k = &e;
+    if (!k) {
+        FcolKern n = B == 2 ? FcolKern{B, ng, 2, 16, 1, {}} : H >= 8192 ? FcolKern{B, ng, 4, 12, 1, {}} : D / 64 <= kFcolTickets ? FcolKern{B, ng, 2, 12, 1, {}} : FcolKern{B, ng, 2, 8, 0, {}};
+        Module* m = compile(strf("fcol_b%d_g%d", B, ng).c_str(), FCOL_SRC,
+                            {strf("NBATCH=%d", B), strf("NG=%d", ng), strf("RL=%d", n.rl), strf("CB=%d", n.cb), strf("SPLIT=%d", n.split)});
+        n.f = make_kfn(m, "fcol");
+        g_fcol.push_back(n);
+        k = &g_fcol.back();
+    }
+    const int rows = 32 * k->rl;
+    return D % rows || (k->split && D / rows > kFcolTickets) || k->f.max_threads < (k->split ? 256 : 1024) ? nullptr : k;
+}
 void ffn1_state() {
     if (!g_ffn1_ctr) {
         g_ffn1_ctr = alloc(16384 * 4);
@@ -1166,6 +1346,13 @@ void ffn1_state() {
         g_ffn1_stat = alloc((size_t)kFfn1StatSlots * 2 * 8);
         fill8(g_ffn1_stat, 0, (size_t)kFfn1StatSlots * 2 * 8);
     }
+}
+
+void ffn1_part(size_t bytes) {                             // room for the partial sums; grows at most a few times (first FFN of each shape)
+    if (bytes <= g_ffn1_part_bytes) return;
+    if (g_ffn1_part) { sync(); release(g_ffn1_part); }
+    g_ffn1_part = alloc(bytes);
+    g_ffn1_part_bytes = bytes;
 }
 
 int pow2floor(int v) { int p = 1; while (p * 2 <= v) p *= 2; return p; }
@@ -1434,10 +1621,12 @@ void pack_set(const PackInfo& i) { g_p12[i.w] = i; }
 void pack_drop(dptr w) { g_p12.erase(w); }
 int  kernel_attr(Fn f, int attr) { return func_attr(f, attr); }
 bool mat_is_p12(const Mat& W) { return p12_find(W, "mat_is_p12") != nullptr; }
+size_t mat_row_bytes(const Mat& W) {
+    const P12Info* in = p12_find(W, "mat_row_bytes");
+    return in ? in->rb : (size_t)W.cols * (W.kind == MatKind::FP8 ? 1 : 2);
+}
 void run_ahead_mat(const Mat& W, size_t max_bytes) {
-    if (!W.w) return;
-    const P12Info* in = p12_find(W, "run_ahead_mat");
-    run_ahead(W.w, std::min(max_bytes, in ? (size_t)W.rows * in->rb : (size_t)W.rows * W.cols * (W.kind == MatKind::FP8 ? 1 : 2)));
+    if (W.w) run_ahead(W.w, std::min(max_bytes, (size_t)W.rows * mat_row_bytes(W)));
 }
 size_t mat_vram_bytes(const Mat& W) {
     if (const P12Info* in = p12_find(W, "mat_vram_bytes")) return in->wbytes + in->tbytes;
@@ -1528,9 +1717,23 @@ void ffn_s(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 cl
     if (mv_segnb(MatKind::FP8, H, D, B, true) < nb1)
         die("ffn: W1 (%d x %d) needs several column segments at B = %d: not supported by the single-launch FFN", H, D, B);
     const int segg = mv_segnb(MatKind::FP8, D, H, B, false) / 32;   // groups of 1024 hidden units per segment of W2
-    const KFn& k = ffn1_fn(B, H);
-    ffn1_state();
     if (y & 15) die("ffn: y = 0x%llx is not 16-byte aligned (single-launch FFN)", y);
+    ffn1_state();
+    dptr stat = stat_slot >= 0 ? g_ffn1_stat + (dptr)stat_slot * 16 : 0;
+    if (linear_tune.ffn_cols && !linear_tune.ffn1_mode && !linear_tune.ffn1_fault)
+        if (const FcolKern* f = fcol_fn(B, D, H)) {
+            mv_impl(W1, x, tmp, B, auto_geom(W1, B, "ffn(W1)"), true, clamp, "ffn(W1)");
+            const int ng = H / 1024;
+            if (f->split) ffn1_part((size_t)ng * 2 * D * 4);      // (the size for two rows: it does not grow when a pair follows)
+            kprobe_bytes((u64)D * (u64)H * 33u / 32u);
+            dptr ticket = g_ffn1_ctr + 8 * 4;
+            void* args[] = {(void*)&W2.w, (void*)&W2.s, &tmp, &y, &stat, (void*)&D, (void*)&H, (void*)&segg, &g_ffn1_part, &ticket};
+            launch(f->f.f, (u32)(D / (32 * f->rl) * (f->split ? ng : 1)), 1, 1, f->split ? 256 : 1024, 1, 1, 0, args);
+            g_ffn1_host.launches++;
+            g_ffn1_host.split++;
+            return;
+        }
+    const KFn& k = ffn1_fn(B, H);
     const int NT = linear_tune.ffn1_threads > 0 ? linear_tune.ffn1_threads : 256;
     if (NT % 32 || NT < 32 || NT > k.max_threads) die("ffn: %d threads per block (the kernel allows %d)", NT, k.max_threads);
     const int mode = linear_tune.ffn1_mode;
@@ -1543,18 +1746,13 @@ void ffn_s(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 cl
     if (nw2 * nrc > 9280 - 1088 || nrc > 16383 - 9280) die("ffn: %d x %d: too many counters", D, H);
     // partials: one per (subtree of a group, batch row, output row), then one per (group, batch row, output row)
     const size_t pfl = (size_t)nw2 * nq * B * D, gfl = (size_t)nw2 * B * D, pbytes = (pfl + gfl) * 4;
-    if (pbytes > g_ffn1_part_bytes) {
-        if (g_ffn1_part) { sync(); release(g_ffn1_part); }      // grows at most a few times (first FFN of each shape)
-        g_ffn1_part = alloc(pbytes);
-        g_ffn1_part_bytes = pbytes;
-    }
+    ffn1_part(pbytes);
     const DevInfo& dv = dev_info();
     int bps = linear_tune.ffn1_blocks_per_sm;
     if (bps <= 0) bps = std::max(1, std::min(1536 / NT, 65536 / std::max(1, (k.regs + 7) / 8 * 8 * NT)));
     const int warps = NT / 32;
     const int G = std::max(1, std::min((n1 + n2 + warps - 1) / warps, dv.n_sm * bps));
     dptr w1 = W1.w, s1 = W1.s, wt = W2.w, st = W2.s, P = g_ffn1_part, Gp = g_ffn1_part + (dptr)(pfl * 4), ctr = g_ffn1_ctr;
-    dptr stat = stat_slot >= 0 ? g_ffn1_stat + (dptr)stat_slot * 16 : 0;
     int fault = linear_tune.ffn1_fault;
     void* args[] = {&w1, &s1, &x, &tmp, &wt, &st, &P, &Gp, &y, &ctr, &stat, (void*)&D, (void*)&H, (void*)&nw1,
                     (void*)&n1, (void*)&n2, (void*)&nrc, (void*)&nw2, (void*)&segg, &clamp, &fault};

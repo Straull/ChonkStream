@@ -396,6 +396,10 @@ static void test_text() {
         const std::string x = html_to_text("<p>  Text</p><pre><code>def f(x):\r\n    if x:\n&#32;       <b>return</b> 1\n\n\n    return 2\n   \n</code></pre><div>   after\n  it</div>", &base, nullptr);
         CHECK(x == "Text\n\ndef f(x):\r\n    if x:\n        return 1\n\n    return 2\n\nafter it", "the spaces of a <pre> block stay: [%s]", x.c_str());
     }
+    {
+        const std::string x = html_to_text("<p>c&oelig;ur, No&euml;l, &Ecirc;tre, &agrave;&igrave;, &Oacute;, &iacute;, &OElig;, &Omega; &infin; &yuml;&nope;</p>", &base, nullptr);
+        CHECK(x == "c\xC5\x93ur, No\xC3\xABl, \xC3\x8Atre, \xC3\xA0\xC3\xAC, \xC3\x93, \xC3\xAD, \xC5\x92, \xCE\xA9 \xE2\x88\x9E \xC3\xBF&nope;", "the names of HTML 4: [%s]", x.c_str());
+    }
     CHECK(content_type_is_text("text/html; charset=UTF-8") && content_type_is_text("application/json") &&
               !content_type_is_text("application/octet-stream") && !content_type_is_text("image/svg+xml") &&
               !content_type_is_text("application/javascript"),

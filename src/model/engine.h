@@ -225,7 +225,9 @@ struct EngineOptions {
     // change results): 6 = never written AND the batch queued without the run-if word (the kernels behind a gate that
     // gave up run on stale data); 7 = written BEFORE finish_y (the gate may pass before the CPU rows are there);
     // 8 = never written AND the shared expert's output kept in one buffer. 9 = the process exits (code 3) right after
-    // the batch was submitted, before finish_y: a gate is armed and the CPU pool's helpers are evaluating
+    // the batch was submitted, before finish_y: a gate is armed and the CPU pool's helpers are evaluating.
+    // Of chained gates only (chain_gates), counted among these: 10 = what was queued ahead is given up, as for an expert that
+    // needs a launch of its own; 11 = the bell is not rung; 12 = the certified pieces beside the gate never get their word
     int bell_fault = 0;
     double bell_fault_ms = 0;
     int bell_fault_every = 1;
@@ -243,17 +245,36 @@ struct EngineOptions {
     // then a branch of the block's graph and not on a second stream. Schedule D with a ranked provider; without the graph API
     // of the driver, or after it refused a graph, everything is launched one by one. Changeable between steps (set_graphs).
     bool graphs = false;
+    // Chained gates: behind a gated block of a step of one token, the gates of the next MoE blocks and the kernels that follow them
+    // are queued before the routing of these blocks is known, a few blocks per graph; such a gate reads its mask and its weights
+    // from host memory after its bell. Same kernels, same values. Needs graphs, the doorbell and expert_tail; a block that does not
+    // fit, and every step without these, is queued as before. With it the graphs also hold a second reader (engine.cpp
+    // read_behind_mixer) and the experts begin beside the mixer's large product. Changeable between steps (set_chain_gates).
+    bool chain_gates = false;
+    // Late lookahead: beside the shared expert of a MoE block the card predicts the routing of the next one from the streams as they
+    // are then, with a copy of the routers in 4 bits; idle CPU helpers read the named RAM residents into the L3. The lookahead
+    // above then runs only where ExpertProvider::long_prompt() is true. No value depends on it. The copy of the routers is made at
+    // construction; without the VRAM for it: off. Changeable between steps (set_late_lookahead).
+    bool late_lookahead = false;
     // Weight run-ahead (gpu/cuda.h): which small kernels prefetch the weights that the next matrix products read into the
     // GPU's L2 while they run (hints: no value depends on them). Bits: 1 the doorbell gate while it waits (up projection,
     // next router, head of the next mixer matrix), 2 the residual pass behind up (next router), 4 the router readback (the head of the mixer matrix),
     // 8 the GDP step (its output projection), 16 the residual pass behind the mixer (first matrix of the shared expert).
     int gpu_ahead = 0;
     int gpu_ahead_mix_mb = 8;  // how much of the mixer matrix (bits 1 and 4)
+    // Weight reader: MB of the next mixer matrix that a kernel of its own reads into the L2, together with the up projection and
+    // the next router, on a branch of the block's graph that no other kernel waits for. 0 = off. In steps whose launches go out as
+    // graphs it takes the place of bits 1 and 4 of gpu_ahead; without graphs these bits stay in force. No value depends on it.
+    int gpu_reader_mb = 0;
     // The matrix of every GDP mixer at about 11.35 bits per weight instead of 12.25 (gpu/mix11.h): fewer bytes per token,
     // bit-identical outputs. Only with 12-bit packing; a matrix that does not fit the format keeps its 12-bit form,
     // and so does an engine built for more than 2 rows per pass (max_rows), where the 12-bit product is faster.
     bool mix11 = false;
     int gpu_ahead_min_cpu = 0; // bit 1 only for blocks with a demand read or at least this many experts on the CPU
+    // Experts of the next MoE block, guessed on the host from the router output of this one (routepred.h, load_route_map), whose
+    // RAM records the idle CPU helpers read into the L3: how many per block, twice as many for the first one and in a step of
+    // two tokens. 0 = off, and without a map. Needs TierOptions::warm. No value depends on it.
+    int warm_guess = 0;
     // Measurement: empty kernels queued per MoE block behind the routed sum / in front of the GDP step
     int inject_gate = 0, inject_mix = 0;
     // ---- early start of the CPU experts (schedule D, rank-order sum). In a MoE block with CPU work, the CPU pool's
@@ -342,6 +363,7 @@ struct EngineStats {
     // waiting gates / at the end of a window; proposals that were wrong, engine steps repeated after going back
     struct DraftStats {
         u64 steps = 0, wide = 0, skipped = 0, retries = 0, rows = 0, passes = 0, at_gate = 0, at_end = 0, wrong = 0, restores = 0, replayed = 0, full = 0;
+        u64 repeated = 0;        // certified passes computed again because pieces beside a chained gate had got no word
         u64 slot[4] = {};        // the wrong ones by place in their window
     } dh;
     u64 row_passes = 0, row_rows = 0, row_kept = 0;      // step_rows: passes, rows computed, rows kept (`tokens` counts a pass once)
@@ -392,6 +414,8 @@ struct EngineStats {
         u64 gates = 0;                       // gated batches (MoE blocks with CPU work followed by a MoE block in the step)
         u64 given_up = 0;                    // gates that reached their time limit; the batch was queued again without a gate
         u64 faults = 0;                      // injected faults (EngineOptions::bell_fault)
+        u64 chained = 0, chains = 0;         // EngineOptions::chain_gates: gates that were queued ahead (they count in gates too), batches of them
+        u64 cut = 0;                         // times that what was queued ahead was given up, for an expert that needs a launch of its own
         double spin_us = 0;                  // GPU time the gates waited for the doorbell
         static constexpr int NH = 7;         // wait per gate: < 2, < 5, < 20, < 50, < 200, < 1000, >= 1000 us
         u64 hist[NH] = {};
@@ -624,6 +648,11 @@ class Engine {
     // undecided second token: the state before that token, without a copy
     void ckpt_save(int k);
     void ckpt_load(int k, int pos);          // pos: what pos() was at the ckpt_save
+    // The same in the memory of the PC, for a longer way back: state_save copies the mixer states of the sequence at pos() (about
+    // 32 MB). rewind puts them back and cuts the attention caches to pos, as long as the sequence was only fed further in between
+    // (no reset(), no session). Between steps; the next steps give the bits they would have given then.
+    void state_save(std::vector<f32>& v);
+    void rewind(const std::vector<f32>& v, int pos);
     void draft_warm();                       // compiles the kernels (between steps)
     // ---- several rows per pass (EngineOptions::max_rows; schedule D, rank-order sum, a provider with max_rows() >= B).
     // step_rows(toks, B, delta) computes tokens toks[0 .. B) at positions pos() .. pos() + B - 1 and returns row 0's
@@ -764,6 +793,8 @@ class Engine {
     void set_bell(bool on) { opt_.bell = on; }           // EngineOptions::bell
     void set_expert_tail(int bits, int limit_us, int fault = 0);   // EngineOptions::expert_tail, _limit_us, _fault
     void set_graphs(bool on) { opt_.graphs = on; }       // EngineOptions::graphs
+    void set_chain_gates(bool on) { opt_.chain_gates = on; }          // EngineOptions::chain_gates
+    void set_late_lookahead(bool on) { opt_.late_lookahead = on; }    // EngineOptions::late_lookahead
     void set_early_cpu(bool on) { opt_.early_cpu = on; } // EngineOptions::early_cpu
     void set_bell_limit_us(int us);                      // EngineOptions::bell_limit_us (1 .. 100000)
     void set_bell_fault(int mode, double ms, int every);   // EngineOptions::bell_fault* (tests)
@@ -771,6 +802,12 @@ class Engine {
     void set_bell_blocks(int which) { if (which < 0 || which > 2) die("engine: bell_blocks = %d (0, 1, 2)", which); opt_.bell_blocks = which; }
     void set_gap_probe(bool on);
     void set_gpu_ahead(int mask, int mix_mb, int min_cpu) { opt_.gpu_ahead = mask; opt_.gpu_ahead_mix_mb = mix_mb; opt_.gpu_ahead_min_cpu = min_cpu; }    // EngineOptions::gpu_ahead
+    void set_gpu_reader(int mb) { opt_.gpu_reader_mb = mb; }         // EngineOptions::gpu_reader_mb
+    void set_warm_guess(int names) { opt_.warm_guess = names; }      // EngineOptions::warm_guess
+    // The map behind EngineOptions::warm_guess, 23 MB of RAM; between steps. False with *why: no such file, damaged, or made for
+    // another model; the engine then runs without the guess.
+    bool load_route_map(const std::string& path, std::string* why);
+    bool route_map_ready() const;
     // EngineOptions::mix11 on a loaded engine (comparisons in one process; between two generations). Converts every mixer
     // matrix in VRAM; needs about 180 MB free
     void set_mix11(bool on);
@@ -804,6 +841,7 @@ class Engine {
     // its selection; the hook may overwrite ids / w (the checker uses it to follow the reference through a near-tie).
     typedef std::function<void(int block, const f32* logits, int* ids, f32* w)> RouteHook;
     void set_route_hook(RouteHook h) { hook_ = std::move(h); }
+    int step_token() const { return step_token_; }     // for the hook: the token of the current step, -1 for an embedding given by the caller
     // ---- read-only recording (the internals API of nc serve). set_record(&r) before a step: that step and the following
     // ones fill r, which must stay alive until set_record(nullptr) (the default: nothing is recorded, queued or copied).
     void set_record(PassRecord* r);
@@ -835,7 +873,7 @@ class Engine {
     ExpertProvider* prov_ = nullptr;
     gpu::ExpertSlab* slab_ = nullptr;
     Impl* m_ = nullptr;
-    int n_run_ = 0, pos_ = 0;
+    int n_run_ = 0, pos_ = 0, step_token_ = -1;
     int la_depth_built_ = 0;             // EngineOptions::lookahead_depth at construction (sizes of the prediction buffers)
     void la_retarget_();                 // the lookahead targets of every block, after a change of depth / wrap / skip
     bool la_enabled_ = true;

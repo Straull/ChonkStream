@@ -91,30 +91,40 @@ std::string StopMatcher::push(std::string_view text) {
     // the earliest match (first listed among those starting at the same byte)
     size_t best = std::string::npos;
     for (size_t k = 0; k < stops_.size(); k++) {
-        const size_t at = buf_.find(stops_[k]);
+        const size_t n = stops_[k].size(), at = buf_.find(stops_[k], sent_ >= n ? sent_ - n + 1 : 0);      // not one that lies in the text sent before
         if (at != std::string::npos && (best == std::string::npos || at < best)) { best = at; matched_ = (int)k; }
     }
     if (best != std::string::npos) {
-        std::string r = buf_.substr(0, best);
+        std::string r = give(best);
         buf_.clear();
         return r;
     }
-    // hold the longest suffix that is a proper prefix of a stop string
-    size_t hold = 0;
+    return give(buf_.size() - hold());
+}
+size_t StopMatcher::hold() const {
+    size_t n = 0;
     for (const std::string& s : stops_) {
         const size_t lim = std::min(s.size() - 1, buf_.size());
-        for (size_t h = lim; h > hold; h--)
-            if (buf_.compare(buf_.size() - h, h, s, 0, h) == 0) { hold = h; break; }
+        for (size_t h = lim; h > n; h--)
+            if (buf_.compare(buf_.size() - h, h, s, 0, h) == 0) { n = h; break; }
     }
-    std::string r = buf_.substr(0, buf_.size() - hold);
-    buf_.erase(0, buf_.size() - hold);
+    return n;
+}
+std::string StopMatcher::give(size_t n) {
+    const size_t had = std::min(n, sent_);
+    std::string r = buf_.substr(had, n - had);
+    buf_.erase(0, n);
+    sent_ -= had;
     return r;
 }
-std::string StopMatcher::flush() {
-    std::string r;
-    r.swap(buf_);
-    return matched_ >= 0 ? std::string() : r;
+void StopMatcher::resume(std::string_view sent) {
+    size_t most = 0;
+    for (const std::string& s : stops_) most = std::max(most, s.size());
+    buf_ = sent.substr(sent.size() - std::min(sent.size(), most));
+    buf_.erase(0, buf_.size() - hold());
+    sent_ = buf_.size();
 }
+std::string StopMatcher::flush() { return matched_ >= 0 ? std::string() : give(buf_.size()); }
 const std::string& StopMatcher::which() const {
     static const std::string none;
     return matched_ >= 0 ? stops_[(size_t)matched_] : none;
@@ -790,6 +800,14 @@ struct ApiServer::Impl {
     void log(const std::string& s) { if (opt.log) opt.log(s); }
     bool admit(const http::Request& rq, http::Exchange& ex, const hooks::Route*& hook, Who& who);
     void handle(http::Request& rq, http::Exchange& ex);
+    // "" or why the model has nothing to answer: only a snapshot may end with a system or an assistant message
+    static std::string last_error(const ChatRequest& r) {
+        const ChatMessage& m = r.messages.back();
+        if (r.cont || m.role == "user" || m.role == "tool") return "";
+        if (m.role == "system") return "there is no user message to answer";
+        if (!m.tool_calls.empty()) return "the last message holds tool calls: send their results (role tool) after it";
+        return "the last message is an answer of the assistant: send a user message after it, or \"continue\": true to go on with this answer";
+    }
     void send_error(http::Exchange& ex, int status, const std::string& msg, const std::string& param = "",
                     const std::string& code = "", std::vector<http::Header> extra = {}) {
         ex.respond(status, "application/json", err_body(msg, err_type(status), param, code), extra);
@@ -1789,6 +1807,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex, const Who& who
     auto fail = [&](int status, const std::string& msg, const std::string& param = "", const std::string& code = "",
                     std::vector<http::Header> extra = {}) {
         extra.push_back({"X-Request-Id", rid});
+        if (status == 409) extra.push_back({"x-should-retry", "false"});       // the OpenAI libraries send a 409 again: a cancelled request would start anew
         send_error(ex, status, msg, param, code, extra);
     };
     auto job = std::make_shared<Job>();
@@ -1817,6 +1836,7 @@ void ApiServer::Impl::chat(http::Request& rq, http::Exchange& ex, const Who& who
         return refuse(403, "closed to other computers: snapshots", job->req.session.empty() ? "save_prompt_state" : "session", "closed_to_remote");
     root = Json();                  // release the DOM (the prompt is now held once, in job->req)
     std::string why = gen.check(job->req);
+    if (why.empty()) why = last_error(job->req);
     if (!why.empty()) return refuse(400, why, "messages", "invalid_conversation");
     job->req.id = rid;
     job->created = (long long)std::time(nullptr);
@@ -2080,8 +2100,11 @@ LocalAnswer ApiServer::Impl::local_chat(const LocalChat& q) {
         BadParam bad;
         if (!parse_chat(root, job->req, job->include_usage, bad)) return fail(400, bad.msg, bad.code.empty() ? bad.param : bad.code);
     }
-    if (!q.forced)
-        if (const std::string why = gen.check(job->req); !why.empty()) return fail(400, why, "invalid_conversation");
+    if (!q.forced) {
+        std::string why = gen.check(job->req);
+        if (why.empty()) why = last_error(job->req);
+        if (!why.empty()) return fail(400, why, "invalid_conversation");
+    }
     job->req.id = a.id = new_id();
     job->req.want_trace = true;
     job->req.background = true;
@@ -2272,6 +2295,7 @@ void ApiServer::Impl::handle_sessions(http::Request& rq, http::Exchange& ex) {
         BadParam bad;
         bool iu = false;
         if (!parse_chat(root, q->prompt, iu, bad)) return send_error(ex, 400, bad.msg, bad.param, bad.code);
+        if (q->prompt.cont) return send_error(ex, 400, "'continue' is for a chat request: a snapshot ends with a complete message", "continue", "not_supported");
         const std::string why = gen.check(q->prompt);
         if (!why.empty()) return send_error(ex, 400, why, "messages", "invalid_conversation");
         const std::string& role = q->prompt.messages.back().role;
@@ -2438,7 +2462,16 @@ ApiServer::ApiServer(Generator& gen, const ApiOptions& opt) : m_(new Impl(gen, o
     ho.headers = {{"X-Content-Type-Options", "nosniff"}, {"X-Frame-Options", "DENY"}, {"Referrer-Policy", "no-referrer"}, {"X-DNS-Prefetch-Control", "off"},
                   {"Cross-Origin-Resource-Policy", "same-origin"}, {"Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"}};
     ho.io_threads = std::max(ho.io_threads, std::max(opt.max_queue, 0) + 4);
-    m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) { m_->handle(rq, ex); },
+    m_->http.reset(new http::Server(ho, [this](http::Request& rq, http::Exchange& ex) {
+                                      SoftErrors soft;            // base.h: whatever a request holds, it ends with an answer, never with the process
+                                      try {
+                                          m_->handle(rq, ex);
+                                      } catch (const FatalError& e) {
+                                          m_->log(rq.peer + " " + rq.method + " " + rq.path + " failed: " + e.what());
+                                          if (ex.responded() || ex.streaming()) throw;
+                                          m_->send_error(ex, 500, "the request could not be handled (the reason is in the server log)");
+                                      }
+                                  },
                                   [this](const http::Request& rq, http::Exchange& ex) {
                                       const hooks::Route* hook = nullptr;
                                       Impl::Who who;

@@ -206,6 +206,17 @@ function Test-NvrtcIn([string]$Dir) {
     return $true
 }
 
+# Is the drive of this path there? (a network path counts as there: only trying tells)
+function Test-DriveThere([string]$Path) {
+    try { $r = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path)) } catch { return $false }
+    return ($r -notmatch '^[A-Za-z]:\\$' -or (Test-Path -LiteralPath $r))
+}
+# A free name for a file that makes room for another one: x.old, x.old2, ... This script deletes no file it did not write.
+function Get-OldName([string]$Path) {
+    $n = "$Path.old"
+    for ($i = 2; Test-Path -LiteralPath $n; $i++) { $n = "$Path.old$i" }
+    return $n
+}
 function Get-DriveFree([string]$Path) {
     try {
         $full = [IO.Path]::GetFullPath($Path)
@@ -320,6 +331,14 @@ function Invoke-ResumableDownload([string]$Url, [string]$PartPath, [long]$Expect
 
 # ---------------------------------------------------------------------------------------------- resolve folders
 $saved = Read-JsonFile $SettingsFile
+# -ModelDir "D:\my models\" -DryRun: Windows reads \" as a quote inside the name and swallows the options behind it
+foreach ($p in @(@('-ModelDir', $ModelDir), @('-ToolchainDir', $ToolchainDir), @('-ExpertFile', $ExpertFile), @('-ExpertFile2', $ExpertFile2))) {
+    if ($p[1].Contains('"')) {
+        Write-Host ("The path given with {0} holds a double quote: {1}" -f $p[0], $p[1]) -ForegroundColor Red
+        Write-Host ('Write it without a backslash before the closing quote, for example {0} "D:\my models". Nothing was done.' -f $p[0]) -ForegroundColor Yellow
+        exit 1
+    }
+}
 $ModelDir     = Select-First @($ModelDir, $(if ($saved) { $saved.ModelDir }), $env:NC_CKPT, (Join-Path $Root 'models\nano'))
 $ToolchainDir = Select-First @($ToolchainDir, $(if ($saved) { $saved.ToolchainDir }), $env:NC_TC, 'C:\nc-tc')
 $ExpertFile   = Select-First @($ExpertFile, $(if ($saved) { $saved.ExpertFile }), $(if ($env:NC_EXPFILE -and $env:NC_EXPFILE -ne 'off') { $env:NC_EXPFILE }), (Join-Path $Root 'data\experts.ncx'))
@@ -327,6 +346,9 @@ $ExpertFile2  = Select-First @($ExpertFile2, $(if ($saved) { $saved.ExpertFile2 
 # full paths: the .NET calls below do not know the current folder of PowerShell (cd)
 function Get-FullPath([string]$p) { try { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) } catch { return $p } }
 $ModelDir = Get-FullPath $ModelDir; $ToolchainDir = Get-FullPath $ToolchainDir; $ExpertFile = Get-FullPath $ExpertFile; $ExpertFile2 = Get-FullPath $ExpertFile2
+# no final backslash (PowerShell 5.1 passes a folder with a space and a final backslash to a program as a broken line)
+if ($ModelDir.Length -gt 3) { $ModelDir = $ModelDir.TrimEnd('\', '/') }
+if ($ToolchainDir.Length -gt 3) { $ToolchainDir = $ToolchainDir.TrimEnd('\', '/') }
 # -SkipExpertFile2 is remembered in start.settings.json; giving -ExpertFile2 on the command line asks for the file again
 $SkipFromSaved = $false
 $SkipAsked2 = [bool]$SkipExpertFile2
@@ -365,7 +387,14 @@ $exp2Done  = $exp2State -eq 'COMPLETE'
 $cxSupport = Get-CompactKernelSupport @($distNc, $buildNc)
 $Skip2Cpu  = (-not $SkipExpertFile2) -and (-not $exp2Done) -and (-not $Exp2Explicit) -and ($cxSupport.State -eq 'no')
 $needBuildXf2 = $canBuildXf2 -and (-not $SkipExpertFile2) -and (-not $Skip2Cpu) -and (-not $exp2Done) -and (-not $haveXf2)
-$needCompiler = ($needBuildNc -or $needBuildXf -or $needBuildXf2) -and (-not (Test-Path -LiteralPath $clangExe -PathType Leaf))
+$needCompiler = $hasSrc -and ($needBuildNc -or $needBuildXf -or $needBuildXf2) -and (-not (Test-Path -LiteralPath $clangExe -PathType Leaf))
+$destLlvm = [IO.Path]::Combine($ToolchainDir, 'llvm-mingw')
+
+# What would stop this installation later, after hours of download: named in the plan, and it ends there.
+$stops = @()
+if ($needBuildNc -and -not $hasSrc) { $stops += "dist\nc.exe is missing from this release folder. Unpack the ZIP again into $Root, and look into the quarantine of your antivirus: it may have taken the file." }
+if ($needCompiler -and (Test-Path -LiteralPath $destLlvm)) { $stops += "$destLlvm exists, but it is not the compiler this script installs (no bin\clang++.exe in it). It is left as it is: choose another folder with -ToolchainDir, or rename that one." }
+if ($needCompiler -and -not (Test-DriveThere $ToolchainDir)) { $stops += "the drive of -ToolchainDir $ToolchainDir is not there" }
 
 $haveNvrtc = (Test-NvrtcIn $DistDir)
 $tcNvrtcDir = ''
@@ -387,9 +416,9 @@ foreach ($mf in $ModelFiles) {
         if ($item.Length -eq $mf.Size -and $vrec -and $vrec.sha256 -eq $mf.Sha256 -and $vrec.mtime -eq $item.LastWriteTimeUtc.ToString('o')) {
             $st = 'OK (verified)'; $rem = 0
         } elseif ($item.Length -eq $mf.Size) {
-            $st = 'VERIFY SHA-256'; $rem = 0
+            $st = "VERIFY SHA-256; if it is another file: kept as $(Split-Path -Leaf (Get-OldName $dst)), then DOWNLOAD"; $rem = 0
         } else {
-            $st = 'DOWNLOAD (yours has another size: kept as .old)'; $rem = [double]$mf.Size
+            $st = "DOWNLOAD (yours has another size: kept as $(Split-Path -Leaf (Get-OldName $dst)))"; $rem = [double]$mf.Size
         }
     } elseif (Test-Path -LiteralPath $part -PathType Leaf) {
         $plen = (Get-Item -LiteralPath $part).Length
@@ -403,6 +432,13 @@ foreach ($mf in $ModelFiles) {
     $modelDownloadBytes += $rem
     $modelPlan += [pscustomobject]@{ File = $mf; Dst = $dst; Part = $part; Status = $st; Remaining = $rem }
 }
+
+# The engine reads every .safetensors file of the folder and stops when the same tensor is in two of them
+$extraWeights = @()
+if (Test-Path -LiteralPath $ModelDir -PathType Container) { $extraWeights = @(Get-ChildItem -LiteralPath $ModelDir -File -Filter '*.safetensors' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Where-Object { $_ -like '*.safetensors' -and @($ModelFiles | ForEach-Object { $_.Name }) -notcontains $_ }) }
+if ($modelDownloadBytes -gt 0 -and -not (Test-DriveThere $ModelDir)) { $stops += "the drive of -ModelDir $ModelDir is not there" }
+if (-not $SkipExpertFile -and -not $expDone -and ($haveXf -or $needBuildXf) -and -not (Test-DriveThere $ExpertFile)) { $stops += "the drive of -ExpertFile $ExpertFile is not there (give another place, or -SkipExpertFile)" }
+if (-not $SkipExpertFile2 -and -not $Skip2Cpu -and -not $exp2Done -and ($haveXf2 -or $needBuildXf2) -and -not (Test-DriveThere $ExpertFile2)) { $stops += "the drive of -ExpertFile2 $ExpertFile2 is not there (give another place, or -SkipExpertFile2)" }
 
 $totalDownloadBytes = $modelDownloadBytes + $(if ($needNvrtcDownload) { [double]$NvrtcSize } else { 0 }) + $(if ($needCompiler) { [double]$LlvmSize } else { 0 })
 
@@ -430,6 +466,12 @@ foreach ($mp in $modelPlan) {
     Write-Host ("     - {0,-42} {1,9}  [{2}]" -f $mp.File.Name, (Format-Size $mp.File.Size), $mp.Status)
     Write-Host ("       SHA-256: {0}" -f $mp.File.Sha256) -ForegroundColor DarkGray
 }
+function Show-ExtraWeights {
+    if (-not $extraWeights.Count) { return }
+    Write-Host ("     WARNING: the folder also holds {0}." -f (($extraWeights | Select-Object -First 5) -join ', ') + $(if ($extraWeights.Count -gt 5) { " (and $($extraWeights.Count - 5) more)" } else { '' })) -ForegroundColor Yellow
+    Write-Host '       The engine reads every .safetensors file there and stops when a tensor appears twice: move the other weights out.' -ForegroundColor Yellow
+}
+Show-ExtraWeights
 Write-Host ''
 
 Write-Host ("  2. NVIDIA NVRTC {0} (runtime CUDA kernel compiler; Python-free wheel extraction)" -f $NvrtcVersion)
@@ -455,7 +497,9 @@ if ($haveNc -and -not $needBuildXf -and -not $needBuildXf2) {
         Write-Host ('     - nc.exe already present; only the expert-file builder(s) {0} are built' -f ($xfList -join ', '))
     }
     if (-not $hasSrc) {
-        Write-Host '     - ERROR: neither dist\nc.exe nor build.ps1 found in this folder.' -ForegroundColor Red
+        Write-Host '     - MISSING: neither dist\nc.exe nor the sources are in this folder (see below).' -ForegroundColor Red
+    } elseif ($needCompiler -and (Test-Path -LiteralPath $destLlvm)) {
+        Write-Host ("     - The compiler cannot go to {0}: that folder is there and holds something else (see below)." -f $destLlvm) -ForegroundColor Red
     } elseif ($needCompiler) {
         Write-Host ("     - Download compiler {0}.zip ({1}) -> {2}" -f $LlvmName, (Format-Size $LlvmSize), $ToolchainDir)
         Write-Host ("       Source : {0}" -f $LlvmUrl) -ForegroundColor DarkGray
@@ -467,6 +511,13 @@ if ($haveNc -and -not $needBuildXf -and -not $needBuildXf2) {
 }
 Write-Host ''
 
+# The free space on the drive of a file as it will be when its step starts: the rest of the model comes first
+function Get-FreeLater([string]$Path) {
+    $f = Get-DriveFree ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)))
+    if ($f -lt 0) { return $f }
+    if ([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path)) -ieq [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ModelDir))) { $f -= $modelDownloadBytes }
+    return [math]::Max(0.0, $f)
+}
 Write-Host '  4. Expert file (data\experts.ncx, optional, ~8.5 min, 49.6 GB; needs ~110 GB free while building)'
 if ($SkipExpertFile) {
     Write-Host '     - Skipped (-SkipExpertFile).' -ForegroundColor DarkGray
@@ -475,9 +526,9 @@ if ($SkipExpertFile) {
 } elseif (-not $haveXf -and -not $needBuildXf) {
     Write-Host '     - xf_expfile.exe not found and no source to build it: skipped (the engine runs from the checkpoint).' -ForegroundColor Yellow
 } else {
-    $efFree = Get-DriveFree ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ExpertFile)))
+    $efFree = Get-FreeLater $ExpertFile
     if ($efFree -ge 0 -and $efFree -lt $ExpNeedFree) {
-        Write-Host ("     - Insufficient free space ({0} free, needs {1}): will skip and run from checkpoint shards instead." -f (Format-Size $efFree), (Format-Size $ExpNeedFree)) -ForegroundColor Yellow
+        Write-Host ("     - Insufficient free space ({0} free when this step starts, needs {1}): will skip and run from checkpoint shards instead." -f (Format-Size $efFree), (Format-Size $ExpNeedFree)) -ForegroundColor Yellow
     } else {
         Write-Host ("     - Build {0} (resumable) and verify checksums." -f $ExpertFile)
     }
@@ -487,16 +538,16 @@ Write-Host ''
 # Will the first expert file exist when step 5 starts? (the second one is built from it)
 $exp1Planned = $expDone
 if (-not $expDone -and -not $SkipExpertFile -and ($haveXf -or $needBuildXf)) {
-    $f1 = Get-DriveFree ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ExpertFile)))
+    $f1 = Get-FreeLater $ExpertFile
     $exp1Planned = -not ($f1 -ge 0 -and $f1 -lt $ExpNeedFree)
 }
 # The free space the second file needs, as it will be when its step starts: a first file still to be built on the same
 # drive takes its 49.6 GB first.
 function Get-Exp2FreeAtStart {
-    $f2 = Get-DriveFree ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ExpertFile2)))
+    $f2 = Get-FreeLater $ExpertFile2
     if ($f2 -lt 0) { return $f2 }
     $sameDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile2)) -ieq [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile))
-    if ($sameDrive -and -not $expDone -and -not $SkipExpertFile) { $f2 -= $ExpBytes }
+    if ($sameDrive -and -not $expDone -and -not $SkipExpertFile) { $f2 = [math]::Max(0.0, $f2 - $ExpBytes) }
     return $f2
 }
 Write-Host '  5. Second expert file (data\experts2.ncx, optional, 46.5 GB; built from the first file, then every record verified)'
@@ -546,13 +597,20 @@ $mdFree = Get-DriveFree $ModelDir
 $mdRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ModelDir))
 if ($modelDownloadBytes -gt 0) {
     if ($mdFree -lt 0) {
-        Write-Host ("Drive {0} is not mounted or not ready (check -ModelDir before running without -DryRun)." -f $mdRoot) -ForegroundColor Yellow
+        Write-Host ("The free space on {0} cannot be read." -f $mdRoot) -ForegroundColor Yellow
     } else {
         $okSpace = $mdFree -ge ($modelDownloadBytes + 1e9)
         Write-Host ("Free space on {0}: {1} ({2})" -f $mdRoot, (Format-Size $mdFree), $(if ($okSpace) { 'OK for model download' } else { 'WARNING: may not fit remaining model files' })) -ForegroundColor $(if ($okSpace) { 'Green' } else { 'Yellow' })
     }
 }
 
+if ($stops.Count) {
+    Write-Host ''
+    Write-Host 'This installation cannot go through:' -ForegroundColor Red
+    foreach ($s in $stops) { Write-Host "  - $s" -ForegroundColor Red }
+    Write-Host 'Nothing was downloaded or modified.' -ForegroundColor Yellow
+    exit 1
+}
 if ($DryRun) {
     Write-Host ''
     Write-Host 'Dry run complete. Nothing was downloaded or modified.' -ForegroundColor Green
@@ -630,14 +688,17 @@ foreach ($mp in $modelPlan) {
                 Save-State $verified
                 continue
             }
-            Write-Host ' MISMATCH (will re-download)' -ForegroundColor Yellow
-            Remove-Item -LiteralPath $dst -Force
-        } else {
-            # maybe the file of another model kept in this folder: params.json and tekken.json are common names
-            Move-Item -LiteralPath $dst -Destination "$dst.old" -Force
-            Write-Host ("  {0} has another size: it is kept as {0}.old" -f $mf.Name) -ForegroundColor Yellow
+            Write-Host ' DIFFERENT' -ForegroundColor Yellow
         }
+        # damaged, or yours: a changed model has files of the same names, often of the same sizes. Kept, never deleted.
+        $old = Get-OldName $dst
+        Move-Item -LiteralPath $dst -Destination $old
+        Write-Host ("  {0} has another {1}: it is kept as {2} (delete it yourself if you do not need it)" -f $mf.Name, $(if ($len -eq $mf.Size) { 'content' } else { 'size' }), (Split-Path -Leaf $old)) -ForegroundColor Yellow
+        Write-Log ('{0} was another file: kept as {1}' -f $mf.Name, (Split-Path -Leaf $old))
     }
+    $rest = $mf.Size - $(if (Test-Path -LiteralPath $part) { (Get-Item -LiteralPath $part).Length } else { 0 })
+    $freeNow = Get-DriveFree $ModelDir
+    if ($freeNow -ge 0 -and $rest -gt 0 -and $freeNow -lt $rest) { throw ("not enough free space for {0}: {1} free, {2} needed" -f $mf.Name, (Format-Size $freeNow), (Format-Size $rest)) }
     $url = "$HfBase/$($mf.Name)"
     Write-Host ("  downloading {0} ({1}) ..." -f $mf.Name, (Format-Size $mf.Size))
     Write-Log ('downloading {0} [{1}]' -f $mf.Name, $mp.Status)
@@ -686,7 +747,13 @@ if (-not $needBuildNc -and -not $needBuildXf -and -not $needBuildXf2) {
     if (-not $hasSrc) { throw "neither $distNc nor build.ps1 exists in $Root" }
     if ($needCompiler) {
         New-Item -ItemType Directory -Force $ToolchainDir | Out-Null
+        # What this script puts there ends in .part until it is in place, so that a later run can use it again. A .zip is
+        # somebody else's (or of an earlier version of this script): used when it is the right file, never deleted.
         $zipPart = Join-Path $ToolchainDir "$LlvmName.zip.part"
+        $zipFile = Join-Path $ToolchainDir "$LlvmName.zip"
+        if ((Test-Path -LiteralPath $zipFile -PathType Leaf) -and (Get-FileHash -Algorithm SHA256 -LiteralPath $zipFile).Hash -ieq $LlvmSha256) {
+            Write-Host ("  using {0} (SHA-256 OK)" -f $zipFile) -ForegroundColor Green
+        } else {
         Write-Host ("  downloading {0}.zip ({1}) ..." -f $LlvmName, (Format-Size $LlvmSize))
         Invoke-ResumableDownload -Url $LlvmUrl -PartPath $zipPart -ExpectedBytes $LlvmSize
         Write-Host '  verifying SHA-256 of llvm-mingw ...' -NoNewline
@@ -696,21 +763,24 @@ if (-not $needBuildNc -and -not $needBuildXf -and -not $needBuildXf2) {
             throw "SHA-256 mismatch for $LlvmName.zip: expected $LlvmSha256, got $h"
         }
         Write-Host ' OK' -ForegroundColor Green
+        $zipFile = $zipPart
+        }
         Write-Host ("  extracting into {0} ..." -f $ToolchainDir)
-        $zipFile = Join-Path $ToolchainDir "$LlvmName.zip"
-        Move-Item -LiteralPath $zipPart -Destination $zipFile -Force
-        tar -xf $zipFile -C $ToolchainDir
-        if ($LASTEXITCODE -ne 0) { throw 'tar extraction of llvm-mingw failed' }
-        $unpacked = Join-Path $ToolchainDir $LlvmName
-        $destLlvm = Join-Path $ToolchainDir 'llvm-mingw'
-        if (Test-Path -LiteralPath $destLlvm) { Remove-Item -Recurse -Force $destLlvm }
+        $unpacked = Join-Path $ToolchainDir "$LlvmName.part"
+        New-Item -ItemType Directory -Force $unpacked | Out-Null
+        # the tar of Windows, not the first one on the PATH: the one of Git reads C: as the name of a computer
+        $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (-not (Test-Path -LiteralPath $tar -PathType Leaf)) { $tar = 'tar' }
+        & $tar -xf $zipFile -C $unpacked --strip-components 1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $unpacked 'bin\clang++.exe') -PathType Leaf)) { throw "$tar could not unpack $zipFile (exit code $LASTEXITCODE)" }
+        if (Test-Path -LiteralPath $destLlvm) { throw "$destLlvm exists: rename it, then run install.ps1 again" }
         Rename-Item -LiteralPath $unpacked -NewName 'llvm-mingw'
-        Remove-Item -LiteralPath $zipFile -Force
+        if (Test-Path -LiteralPath $zipPart) { Remove-Item -LiteralPath $zipPart -Force }
     }
     # Put NVRTC DLLs into $ToolchainDir\nvrtc so env.ps1 / build.ps1 / make_dist.ps1 also find them without Python
     $tcNvrtcOut = Join-Path $ToolchainDir 'nvrtc'
     New-Item -ItemType Directory -Force $tcNvrtcOut | Out-Null
-    foreach ($d in $NvrtcDlls) { Copy-Item -LiteralPath (Join-Path $DistDir $d) -Destination $tcNvrtcOut -Force }
+    foreach ($d in $NvrtcDlls) { if (-not (Test-Path -LiteralPath (Join-Path $tcNvrtcOut $d))) { Copy-Item -LiteralPath (Join-Path $DistDir $d) -Destination $tcNvrtcOut } }
 
     $targets = @()
     if ($needBuildNc) { $targets += 'nc' }
@@ -847,10 +917,13 @@ if ($SkipExpertFile2) {
 }
 
 # ---------------------------------------------------------------------------------------------- step 6: save settings & launch
+# A place that was chosen stays remembered when its file was not built (no room yet): the next run plans it there again.
+$keep1 = $PSBoundParameters.ContainsKey('ExpertFile') -or ($saved -and $saved.ExpertFile)
+$keep2 = $Exp2Explicit -or ($saved -and $saved.ExpertFile2)
 $settingsObj = [ordered]@{
     ModelDir     = (Resolve-Path -LiteralPath $ModelDir).Path
-    ExpertFile   = $(if ($expUsed) { (Resolve-Path -LiteralPath $expUsed).Path } else { '' })
-    ExpertFile2  = $(if ($exp2Used) { (Resolve-Path -LiteralPath $exp2Used).Path } else { '' })
+    ExpertFile   = $(if ($expUsed) { (Resolve-Path -LiteralPath $expUsed).Path } elseif ($keep1) { $ExpertFile } else { '' })
+    ExpertFile2  = $(if ($exp2Used) { (Resolve-Path -LiteralPath $exp2Used).Path } elseif ($keep2) { $ExpertFile2 } else { '' })
     SkipExpertFile2 = [bool]($SkipFromSaved -or $SkipAsked2)
     ToolchainDir = $(if (Test-Path -LiteralPath $clangExe -PathType Leaf) { (Resolve-Path -LiteralPath $ToolchainDir).Path } else { '' })
 }
@@ -868,6 +941,7 @@ Write-Log ('complete (second expert file: {0})' -f $(if ($exp2Used) { 'in use' }
 
 Write-Host ''
 Write-Host 'Installation complete.' -ForegroundColor Green
+Show-ExtraWeights
 if ($NoStart) {
     Write-Host 'Run .\start.bat (or .\start.ps1) whenever you want to chat.' -ForegroundColor Cyan
     exit 0

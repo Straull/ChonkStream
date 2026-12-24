@@ -44,10 +44,25 @@ struct ExpertProvider {
     // loading them, must not block, and must return exactly the same results whether or not it was called. May be
     // called between begin() and finish() of another ordinal. The default ignores it.
     virtual void prefetch(int moe_ord, const int* ids, int n) { (void)moe_ord; (void)ids; (void)n; }
+    // Hint for the processor caches: score[e] for every expert e of ordinal moe_ord, higher = more likely to be routed soon. The
+    // provider may let idle threads read up to k of its RAM residents ahead, until warm_stop(). Never changes a result.
+    virtual void warm_hint(int moe_ord, const f32* score, int k) { (void)moe_ord; (void)score; (void)k; }
+    virtual void warm_stop() {}
+    // A better guess than warm_hint's has come: up to k RAM residents with a score not under `least` replace what was named, and the idle
+    // threads start on them now. Called while they have nothing else to do: from set_waiting's function, or after finish.
+    virtual void warm_renew(int moe_ord, const f32* score, int k, f32 least) { (void)moe_ord; (void)score; (void)k; (void)least; }
+    // f is called again and again while finish waits for a read, until it returns true. nullptr: nobody
+    virtual void set_waiting(bool (*f)(void*), void* arg) { (void)f; (void)arg; }
+    // on: experts on their way into the VRAM change over between two steps, so that begin never names a slot that needs a kernel of its
+    // own first. Never changes a result.
+    virtual void swap_between_steps(bool on) { (void)on; }
     // Asked once at the start of every token when the routing lookahead is configured: false = "a prediction would
     // not pay right now" (e.g. hardly anything is being loaded). The engine then queues, downloads and computes
     // nothing for the lookahead during that token and does not call prefetch(). Never changes a result.
     virtual bool wants_prefetch() const { return true; }
+    // The conversation holds a long prompt that was read in one pass: what will be routed is better known, and more of it comes from
+    // the SSD, than after a short one. Changes only what is predicted (EngineOptions::late_lookahead).
+    virtual bool long_prompt() const { return false; }
     virtual void end_token() {}                       // called once per token (statistics, rebalancing)
     // Called once per token in schedule D, right after the last MoE block's experts are complete: the CPU experts are idle
     // until the next token (the dense tail of the step and the output head follow). Work of end_token may start here.

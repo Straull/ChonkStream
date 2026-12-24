@@ -16,7 +16,7 @@ ChonkStream is an independent project. It is not affiliated with, endorsed by or
 
 1. The model
    ChonkStream runs Mistral AI's Mistral 5 Nano checkpoint (weights, tokenizer file tekken.json, params.json). None of
-   these files is distributed here, and no file derived from the weights is: the expert-record file data\experts.ncx
+   these files is distributed here, and no copy or conversion of the weights is: the expert-record file data\experts.ncx
    is built locally by each user from their own download. Users obtain the weights themselves, from Mistral AI's
    official location, under the model's own licence (declared by the model card as the "Mistral 5 Ecosystem
    Open-Weight License", which the card describes as a modified version of the MIT licence; read that licence
@@ -26,6 +26,15 @@ ChonkStream is an independent project. It is not affiliated with, endorsed by or
    the pre-split patterns and special-token names in src/tok/, and the token ids in bench/fidelity/texts/ids/ (the
    project's own benchmark texts, encoded with the model's tokenizer). These files hold descriptive facts only
    (names, shapes, sizes, configuration values, token ids) and no weight values.
+   Two files are made from recordings of the model at work, on prompts written for this project. They hold no weight of
+   the checkpoint and no text. The first is assets/experts-guess.bin (dist\experts-guess.bin in a
+   release), from which the engine guesses the experts of the next layer. It holds the coefficients of linear
+   regressions that tools/route_map/route_map.py makes from the router outputs, the experts used and the token
+   embeddings.
+   The second is assets/experts-topics.bin (dist\experts-topics.bin in a release), a library of expert routings: how
+   often each expert was used while the model read and answered each of the 143 prompts in tools/topics/prompts.txt,
+   one byte per expert and prompt, and a number that identifies the checkpoint. tools/topics/topics.py makes it. The engine
+   decides with it which experts stay in RAM.
 
 2. Sources the model specification was written from
    docs/SPEC.md and docs/spec/ describe the model from reading reports of the following sources (exact repositories,

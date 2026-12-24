@@ -427,6 +427,7 @@ struct TileH { u64 rec; i32 row0; i32 nrows; };
 static_assert(sizeof(TileH) == 16, "tile layout");
 constexpr int RING = 4;
 constexpr int CHUNK_RING = 8;   // chunks queued ahead (Nano: 8192 rows = 206 GFLOP ~ 14 ms each -> ~0.1 s of queued work)
+constexpr int PAIR_CHUNKS = 8;  // two streams: chunks per submission, two submissions queued ahead
 constexpr int BMS[3] = {64, 32, 16};
 constexpr int FLIPN = 8;        // records turned by one px_flip launch
 // tile ranges of a chunk: tiles of 64, 32 and 16 rows for phase 1, each split into the records whose W2 is by columns and
@@ -441,18 +442,22 @@ size_t pexp_meta_bytes(int max_pairs) { return ((size_t)max_pairs * 52 + 64 + 25
 
 static bool by_columns(const PexpTune& t) { return t.mode == 0 && t.flip_rows >= 0; }                 // slots may hold W2 by columns
 static size_t w2_bytes(int latent, int hidden) { return (size_t)latent * hidden / 32 * 17; }         // codes + scales of W2
+// rows of a chunk; rows of H: one chunk per stream
+static int chunk_rows(const PexpTune& t, int latent, int hidden, int max_pairs) {
+    return std::min({t.rows_inflight > 0 ? t.rows_inflight : PEXP_DEFAULT_ROWS, pexp_rows_cap(latent, hidden), max_pairs});
+}
+static int h_rows(const PexpTune& t, int rows, int max_pairs) { return (int)std::min((long long)t.streams * rows, (long long)max_pairs); }
 
 size_t pexp_device_bytes_for(int latent, int hidden, int n_slots, int max_pairs, const PexpTune* tune) {
     const PexpTune t = tune ? *tune : PexpTune();
-    int rows = t.rows_inflight > 0 ? t.rows_inflight : PEXP_DEFAULT_ROWS;
-    rows = std::min({rows, pexp_rows_cap(latent, hidden), max_pairs});
+    const int rows = h_rows(t, chunk_rows(t, latent, hidden, max_pairs), max_pairs);
     const size_t stride = (pexp_record_bytes(latent, hidden) + 255) & ~(size_t)255;
     return (size_t)n_slots * stride + (size_t)rows * hidden * 4 + (size_t)max_pairs * latent * 4 + RING * pexp_meta_bytes(max_pairs) +
            (by_columns(t) && n_slots > 0 ? FLIPN * w2_bytes(latent, hidden) : 0) + (t.mode == 1 ? (size_t)t.dec_max * 2 * latent * hidden * 4 : 0);
 }
 
 struct PexpBank {
-    int latent = 0, hidden = 0, n_slots = 0, max_pairs = 0, rows = 0;   // rows = H rows in flight (one chunk)
+    int latent = 0, hidden = 0, n_slots = 0, max_pairs = 0, rows = 0;   // rows = rows of one chunk
     long long launch_fma = 0;                                            // max padded multiply-adds of one GEMM launch
     size_t rec_bytes = 0, stride = 0;
     dptr slots = 0;
@@ -470,6 +475,11 @@ struct PexpBank {
     Event meta_ev[RING] = {};
     Event chunk_ev[CHUNK_RING] = {};   // throttle: at most CHUNK_RING chunks queued ahead of the GPU
     long long chunk_seq = 0;
+    // PexpTune::streams = 2: the odd chunks of a run go to `second`, with the second half of H
+    Stream second = nullptr;
+    Event to_second = nullptr, from_second = nullptr;
+    Event pair_ev[2][2] = {};          // throttle: the last two submissions, on each stream
+    long long pair_seq = 0;
     int ring = 0;
     Fn p1[3] = {}, p2[3] = {}, s2 = nullptr, flip = nullptr, back = nullptr, comb = nullptr, decf = nullptr, marg = nullptr;
     PexpTune tune;
@@ -526,9 +536,9 @@ PexpBank* pexp_create_dims(int latent, int hidden, int n_slots, int max_pairs, c
     if (b->tune.t64 < 1 || b->tune.t64 > 64 || b->tune.t32 < 0 || b->tune.t32 > 32) die("pexp_create: t64 / t32 out of range");
     if (b->tune.rows_inflight < 0) die("pexp_create: rows_inflight = %d", b->tune.rows_inflight);
     if (b->tune.launch_fma < 0) die("pexp_create: launch_fma = %lld", b->tune.launch_fma);
+    if (b->tune.streams < 1 || b->tune.streams > 2) die("pexp_create: streams = %d", b->tune.streams);
     b->launch_fma = b->tune.launch_fma > 0 ? b->tune.launch_fma : PEXP_LAUNCH_FMA;
-    b->rows = b->tune.rows_inflight > 0 ? b->tune.rows_inflight : PEXP_DEFAULT_ROWS;
-    b->rows = std::min({b->rows, pexp_rows_cap(latent, hidden), max_pairs});
+    b->rows = chunk_rows(b->tune, latent, hidden, max_pairs);
     b->rec_bytes = pexp_record_bytes(latent, hidden);
     b->stride = (b->rec_bytes + 255) & ~(size_t)255;
     if (n_slots > 0) b->slots = alloc((size_t)n_slots * b->stride);
@@ -539,9 +549,15 @@ PexpBank* pexp_create_dims(int latent, int hidden, int n_slots, int max_pairs, c
     b->used_ev.resize(n_slots);
     for (int i = 0; i < n_slots; i++) { b->staged_ev[i] = event_create(); b->used_ev[i] = event_create(); }
     b->copy = stream_create(true);
+    if (b->tune.streams == 2) {
+        b->second = stream_create(true);
+        b->to_second = event_create();
+        b->from_second = event_create();
+        for (auto& g : b->pair_ev) for (Event& e : g) e = event_create();
+    }
     b->cols = by_columns(b->tune);
     if (b->cols && n_slots > 0) b->w2tmp = alloc(FLIPN * w2_bytes(latent, hidden));
-    b->H = alloc((size_t)b->rows * hidden * 4);
+    b->H = alloc((size_t)h_rows(b->tune, b->rows, max_pairs) * hidden * 4);
     b->Y = alloc((size_t)max_pairs * latent * 4);
     if (b->tune.mode == 1) b->dec = alloc((size_t)b->tune.dec_max * 2 * latent * hidden * 4);
     b->meta_bytes = pexp_meta_bytes(max_pairs);
@@ -551,8 +567,7 @@ PexpBank* pexp_create_dims(int latent, int hidden, int n_slots, int max_pairs, c
         b->meta_ev[i] = event_create();
     }
     for (int i = 0; i < CHUNK_RING; i++) b->chunk_ev[i] = event_create(true);
-    b->dev_bytes = (size_t)n_slots * b->stride + (size_t)b->rows * hidden * 4 + (size_t)max_pairs * latent * 4 + RING * b->meta_bytes +
-                   (b->cols && n_slots > 0 ? FLIPN * w2_bytes(latent, hidden) : 0) + (b->tune.mode == 1 ? (size_t)b->tune.dec_max * 2 * latent * hidden * 4 : 0);
+    b->dev_bytes = pexp_device_bytes_for(latent, hidden, n_slots, max_pairs, &b->tune);
 
     const size_t w2_off = (size_t)hidden * (latent / 2) + (size_t)hidden * (latent / 32);
     NC_ASSERT(w2_off + (size_t)latent * (hidden / 2) + (size_t)latent * (hidden / 32) == b->rec_bytes);
@@ -580,6 +595,12 @@ void pexp_free(PexpBank* b) {
     for (int i = 0; i < CHUNK_RING; i++) event_destroy(b->chunk_ev[i]);
     for (int i = 0; i < b->n_slots; i++) { event_destroy(b->staged_ev[i]); event_destroy(b->used_ev[i]); }
     stream_destroy(b->copy);
+    if (b->second) {
+        stream_destroy(b->second);
+        event_destroy(b->to_second);
+        event_destroy(b->from_second);
+        for (auto& g : b->pair_ev) for (Event& e : g) event_destroy(e);
+    }
     delete b;
 }
 
@@ -750,7 +771,10 @@ static void run_sub(PexpBank* b, dptr R, dptr Z, const PexpGroup* groups, const 
         }
     }
     // per chunk: phase 1 (R -> H), then phase 2 (H -> Y slots); each launch covers at most b->rows rows of one chunk
-    // (<= PEXP_LAUNCH_FMA multiply-adds), which bounds the duration of every kernel whatever T is
+    // (<= PEXP_LAUNCH_FMA multiply-adds), which bounds the duration of every kernel whatever T is.
+    // Two streams: the last thread blocks of a launch leave much of the GPU empty, which the next chunk on the other stream
+    // fills. They overlap only when both are in one submission: nothing may submit (wait, query, flush) between the chunks of a
+    // group, and an event that yields the CPU, recorded between them, was seen to do so.
     auto gemm_launch = [&](Fn fn, int bm, u32 gx, u32 thr, dptr tp, int left, dptr A, dptr out, int hoff) {
         // a launch = cnt tiles of bm (padded) rows: cnt * bm * latent * hidden multiply-adds <= launch_fma
         const int cap = (int)std::clamp(b->launch_fma / ((long long)bm * b->latent * b->hidden), 1LL, 65535LL);
@@ -762,15 +786,24 @@ static void run_sub(PexpBank* b, dptr R, dptr Z, const PexpGroup* groups, const 
             left -= cnt;
         }
     };
+    const Stream first = current_stream();
+    const bool two = b->second && nchunk > 1;
+    if (two) { record(b->to_second, first); stream_wait(b->second, b->to_second); }       // R, the tiles, the slots and their W2
     {
         dptr tp = d_tiles;
         for (int c = 0; c < nchunk; c++) {
             const int* nt = cnt3.data() + (size_t)c * NCLS;
-            const int hoff = c * b->rows;
+            const int hoff = two ? (c - (c & 1)) * b->rows : c * b->rows;                 // H row = output row - hoff
+            const StreamScope on(two && (c & 1) ? b->second : first);
             // throttle: never more than CHUNK_RING chunks queued ahead of the GPU (keeps the queued work ~0.1 s, so
-            // the display stays responsive even for one call over 65,536 tokens)
+            // the display stays responsive even for one call over 65,536 tokens); two streams: two groups of PAIR_CHUNKS
             Event& ce = b->chunk_ev[b->chunk_seq % CHUNK_RING];
-            if (b->chunk_seq >= CHUNK_RING) { flush(); event_wait(ce); }
+            if (two) {
+                if (c % PAIR_CHUNKS == 0) {
+                    flush(first); flush(b->second);
+                    for (Event e : b->pair_ev[b->pair_seq & 1]) event_wait(e);
+                }
+            } else if (b->chunk_seq >= CHUNK_RING) { flush(); event_wait(ce); }
             const u32 g1 = (u32)((b->hidden + 127) / 128), g2 = (u32)((b->latent + 127) / 128), gs = (u32)((b->latent + 255) / 256);
             dptr t1 = tp;
             for (int k = 0; k < 3; k++) { const int n = nt[2 * k] + nt[2 * k + 1]; gemm_launch(b->p1[k], BMS[k], g1, 128, t1, n, R, b->H, hoff); t1 += (size_t)n * 16; }
@@ -781,11 +814,15 @@ static void run_sub(PexpBank* b, dptr R, dptr Z, const PexpGroup* groups, const 
                 gemm_launch(b->p2[k], BMS[k], g2, 128, t1, nt[2 * k + 1], b->H, b->Y, hoff);
                 t1 += (size_t)nt[2 * k + 1] * 16;
             }
-            record(ce);
-            b->chunk_seq++;
+            if (!two) { record(ce); b->chunk_seq++; }
+            else if (c % PAIR_CHUNKS == PAIR_CHUNKS - 1 || c == nchunk - 1) {
+                Event* e = b->pair_ev[b->pair_seq++ & 1];
+                record(e[0], first); record(e[1], b->second);
+            }
             for (int k = 0; k < NCLS; k++) tp += (size_t)nt[k] * 16;
         }
     }
+    if (two) { record(b->from_second, b->second); stream_wait(first, b->from_second); }   // before the reduction, and all that follows
     const u32 cb = (u32)std::min(256, b->latent);
     {
         // Launches over ranges of touched tokens holding at most comb_pairs pairs each: one launch reads at most

@@ -237,6 +237,7 @@ struct Pool::Impl {
         const uint8_t* alt = nullptr;  // evaluate_each: alt[e] != 0 = experts[e] is evaluated by altk
         const AltKernel* altk = nullptr;
         bool tail = false;             // Tuning::tail
+        const uint16_t* order = nullptr;   // Tuning::spread_warm: the task behind every claim (null: in their order)
     } job;
     std::unique_ptr<PadAtomicI32[]> edone;   // [edone_cap] evaluate_each with Tuning::tail: tasks completed per expert
     int edone_cap = 0;
@@ -245,6 +246,8 @@ struct Pool::Impl {
     bool use_avx512 = false;
     size_t part_cap = 0;           // tasks the per-worker partial buffers hold
     std::vector<float*> pptr_mem;  // [part_cap] partial of every task of the current call
+    std::vector<uint16_t> order, warm_tasks, cold_tasks;       // Job::order
+    void spread_warm();
 
     WarmList warm;             // what idle workers read ahead
     PadAtomicU64 gen;          // bumped once per evaluate(): "there is work"
@@ -275,6 +278,25 @@ struct Pool::Impl {
     void park(uint64_t last);
 };
 
+void Pool::Impl::spread_warm() {
+    Job& J = job;
+    const int tpe = J.tasks_per_expert;
+    warm_tasks.clear();
+    cold_tasks.clear();
+    for (int e = 0; e < J.n; e++) {
+        const size_t have = J.alt[e] ? warm.warmed(J.experts[e]) : 0;
+        for (int u = 0; u < tpe; u++) {
+            const bool in = have && (size_t)(J.altk->w1_stream(J.experts[e], u) - J.experts[e]) + 8192 <= have;
+            (in ? warm_tasks : cold_tasks).push_back((uint16_t)(e * tpe + u));
+        }
+    }
+    const size_t a = warm_tasks.size(), b = cold_tasks.size();
+    if (!a || !b) return;
+    order.clear();
+    for (size_t i = 0, j = 0; i < a || j < b;) order.push_back(j >= b || (i < a && i * b <= j * a) ? warm_tasks[i++] : cold_tasks[j++]);
+    J.order = order.data();
+}
+
 void Pool::Impl::run_tasks(Worker& w) {
     const int bpt = job.bpt, tpe = job.tasks_per_expert, total = job.total;
     const bool each = job.each;
@@ -282,7 +304,8 @@ void Pool::Impl::run_tasks(Worker& w) {
     // call a thread claims when it is free, so no task waits behind another thread's current one
     const bool tail = each && job.tail;
     const int ahead = tail ? total - job.active : total;
-    auto claim = [&]() { return next.v.fetch_add(1, std::memory_order_relaxed); };
+    const uint16_t* const order = job.order;
+    auto claim = [&]() { const int c = next.v.fetch_add(1, std::memory_order_relaxed); return order && c < total ? (int)order[c] : c; };
     auto claim_ahead = [&]() { return tail && next.v.load(std::memory_order_relaxed) >= ahead ? -1 : claim(); };
     auto completed = [&](int e) {
         if (tail) edone[(size_t)e].v.fetch_add(1, std::memory_order_release);
@@ -489,7 +512,7 @@ void Pool::evaluate(const float* x, const uint8_t* const* experts, const float* 
     if (I.in_call.test_and_set(std::memory_order_acquire)) { std::fputs("ek::Pool::evaluate: concurrent calls on one pool are not allowed\n", stderr); std::abort(); }
     I.warm.stop();
     Impl::Job& J = I.job;
-    J.x = x; J.experts = experts; J.weights = weights; J.n = n;
+    J.x = x; J.experts = experts; J.weights = weights; J.n = n; J.order = nullptr;
     J.bpt = tuning.blocks_per_task < 1 ? 1 : tuning.blocks_per_task > MAX_BPT ? MAX_BPT : tuning.blocks_per_task;
     J.tasks_per_expert = (NB2 + J.bpt - 1) / J.bpt;
     J.total = n * J.tasks_per_expert;
@@ -530,6 +553,7 @@ void Pool::evaluate_each(const float* x, const uint8_t* const* experts, const ui
 
 bool Pool::started() const { return impl_->started; }
 void Pool::warm(const WarmRange* r, int n) { impl_->warm.set(r, n); }
+void Pool::warm_stop() { impl_->warm.stop(); }
 void Pool::warm_quiesce() { impl_->warm.quiesce(); }
 void Pool::warm_resume() { impl_->warm.resume(); }
 
@@ -592,6 +616,8 @@ void Pool::start_(const float* x, const float* x1, const uint8_t* const* experts
     }
     J.pptr = I.pptr_mem.data();
     J.tail = tuning.tail;
+    J.order = nullptr;
+    if (tuning.spread_warm && J.alt && !J.tail && J.total <= 65535) I.spread_warm();
     if (J.tail) {
         if (I.edone_cap < n) { I.edone.reset(new PadAtomicI32[(size_t)n]); I.edone_cap = n; }
         for (int e = 0; e < n; e++) I.edone[(size_t)e].v.store(0, std::memory_order_relaxed);

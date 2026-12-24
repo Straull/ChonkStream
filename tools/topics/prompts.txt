@@ -1,0 +1,432 @@
+# Prompts that tools/topics/topics.py makes the library of --topics from. All of them were written for this purpose.
+# Most of the prompts of bench/prompts were known when these were written; the ten held-out ones (h_*) were not.
+# Keep the prompts of bench/ out of this file. One prompt per section: "== name seed effort", then its text.
+
+== code000 7000 high
+Write a Python class that keeps a priority queue with a heap and supports changing the priority of an item. Add type hints and a few unit tests.
+
+== code001 7001 low
+Write a Python script that watches a folder and renames new photos by the date in their EXIF data. Explain the error handling.
+
+== code002 7002 high
+Implement Dijkstra's shortest path algorithm in Python for a weighted graph given as a dictionary, and return the path as well as the distance.
+
+== code003 7003 low
+Write a Python decorator that retries a function with exponential backoff, with a limit on attempts and a list of exceptions. Show an example.
+
+== code004 7004 high
+Explain Python generators with three small examples, then rewrite a loop that builds a big list as a generator.
+
+== code005 7005 low
+Write a function in Python that tokenizes simple arithmetic expressions and another that evaluates them with a recursive descent parser.
+
+== code011 7011 low
+Write a C++ smart pointer class similar to unique_ptr, with a custom deleter, and explain each special member function.
+
+== code012 7012 high
+Implement a hash map with open addressing in C++ and discuss the load factor.
+
+== code013 7013 low
+Write a C program that reverses the words of a line in place, and explain how it avoids buffer overflows.
+
+== code014 7014 high
+Write a C function that converts an integer to a string in any base from 2 to 36. Cover negative numbers and the smallest integer.
+
+== code015 7015 low
+Write a memory arena allocator in C with alignment support and a reset function.
+
+== code016 7016 high
+Write a Rust command line program that counts lines, words and bytes like wc, with error handling through anyhow or plain Result.
+
+== code017 7017 low
+Explain ownership and borrowing in Rust with a short example that does not compile and its corrected version.
+
+== code018 7018 high
+Write a binary search tree in Rust with insert, contains and in-order iteration.
+
+== code019 7019 low
+Write a Java class for an immutable money amount with currency, equals, hashCode and addition. Add JUnit tests.
+
+== code020 7020 high
+Show how to read a large text file line by line in Java with streams and collect word frequencies.
+
+== code021 7021 low
+Write a Go HTTP server with a middleware that logs each request and one that limits the rate per client.
+
+== code022 7022 high
+Write a Go function that merges several sorted channels into one sorted channel.
+
+== code023 7023 low
+Write a React component in TypeScript for a paginated table with sorting by column. Use hooks only.
+
+== code024 7024 high
+Explain the difference between promises and async/await in JavaScript, then write a function that runs at most three requests in parallel.
+
+== code025 7025 low
+Write a JavaScript function that deep clones an object with cycles, dates and maps.
+
+== code026 7026 high
+Write an Express route that uploads a file, checks its type and size, and answers with JSON errors.
+
+== code032 7032 high
+Write a PowerShell script that lists the twenty largest files below a folder and exports the result as a table.
+
+== code033 7033 low
+Write a Dockerfile for a Python web application with a multi-stage build and explain each line.
+
+== code034 7034 high
+Explain what a race condition is, give a buggy example with threads in Python or C++, then repair it.
+
+== code035 7035 low
+Review this function and improve it: def avg(l): s=0; for i in range(len(l)): s=s+l[i]; return s/len(l). Explain each change.
+
+== code036 7036 high
+Write a Kotlin function that groups a list of transactions by month and computes totals, then a unit test.
+
+== code037 7037 low
+Write a Swift struct for a playlist with add, remove and shuffle, and explain value semantics.
+
+== code038 7038 high
+Write regular expressions that match an email address, an ISO date and a hexadecimal colour, and explain each part.
+
+== code039 7039 low
+Write a GitHub Actions workflow that tests a Node project on two versions and publishes a build artifact.
+
+== code040 7040 high
+Implement Conway's Game of Life in Python with sets, printing five generations of a glider.
+
+== code041 7041 low
+Write a matrix multiplication in C with cache blocking, and explain why it is faster than three plain loops.
+
+== code042 7042 high
+Write a Python function which solves a sudoku with backtracking and constraint propagation. Explain its complexity.
+
+== code043 7043 low
+Write a trie in Python that supports insertion, prefix search and deletion, with tests.
+
+== math044 7044 high
+Prove that the square root of 2 is irrational, then do the same for the square root of 3.
+
+== math045 7045 low
+Solve the differential equation y'' - 3y' + 2y = e^x with y(0) = 1 and y'(0) = 0.
+
+== math046 7046 high
+What is the probability of getting at least two sixes when rolling five fair dice? Show the steps.
+
+== math047 7047 low
+Prove by induction that the sum of the first n cubes is the square of n(n+1)/2.
+
+== math053 7053 low
+Show that the group of symmetries of a square has eight elements and describe its subgroups.
+
+== math054 7054 high
+Compute the limit of (1 + 2/n)^(3n) when n goes to infinity, and justify each step.
+
+== math055 7055 low
+How many ways are there to seat eight people around a round table if two of them refuse to sit side by side?
+
+== math056 7056 high
+A recipe for 6 people needs 450 g of flour. Explain proportionality, compute the amount for 10 people, and invent two harder exercises.
+
+== math057 7057 low
+A shop raises a price by 20 percent and then lowers it by 20 percent. Compare the final price with the first one, and generalise.
+
+== math058 7058 high
+Explain the central limit theorem and compute a 95 percent confidence interval for a mean of 52 with standard deviation 8 and 64 observations.
+
+== math059 7059 low
+Prove that in any group of six people there are three who all know each other or three who do not know each other at all.
+
+== math060 7060 high
+Find the equation of the tangent to the circle x^2 + y^2 = 25 at the point (3, 4), then the tangent lines from the point (7, 1).
+
+== math061 7061 low
+Use the pigeonhole principle to solve three problems of increasing difficulty.
+
+== math062 7062 high
+A train leaves at 8:15 and arrives at 11:40 after 287 km. What is its mean speed, and when would it arrive at 120 km/h?
+
+== math063 7063 low
+Explain what an eigenvector means geometrically and find those of a rotation in three dimensions.
+
+== math064 7064 high
+Five houses in a row have five colours. Invent a small logic puzzle with six clues and solve it step by step.
+
+== math065 7065 low
+Compute the Fourier series of the function equal to x on the interval from minus pi to pi.
+
+== science066 7066 high
+How do black holes form, and what would an observer see near one? Explain without formulas.
+
+== science067 7067 low
+Explain how photosensitive cells in the eye turn light into signals, and why colours fade at dusk.
+
+== science068 7068 high
+Why is the sky blue and the sunset red? Give the physics and one experiment.
+
+== science074 7074 high
+Describe the life of a star like the Sun from birth to white dwarf.
+
+== science075 7075 low
+What does DNA do in a cell? Follow the path from a gene to a protein.
+
+== science076 7076 high
+Explain the double slit experiment and what it says about light and matter.
+
+== science077 7077 low
+How do bees decide where to build a new nest?
+
+== science078 7078 high
+Why do leaves change colour in autumn?
+
+== science079 7079 low
+How does GPS find a position, and why does it need relativity?
+
+== science080 7080 high
+Explain the difference between weather and climate to a class of ten-year-olds.
+
+== science081 7081 low
+What happens to the human body during a week in space?
+
+== history082 7082 high
+What caused the fall of the Western Roman Empire? Compare three explanations.
+
+== history083 7083 low
+Tell the history of the printing press and its effects on Europe.
+
+== history084 7084 high
+Describe daily life in a medieval town through the eyes of a baker's apprentice, with historical facts.
+
+== history085 7085 low
+Summarise the causes of the First World War in a structured way.
+
+== history086 7086 high
+Who was Hypatia of Alexandria, and what do we really know about her?
+
+== history087 7087 low
+How did the Industrial Revolution change the work of families in England?
+
+== history088 7088 high
+Describe the geography, climate and economy of Norway.
+
+== history089 7089 low
+Compare the political systems of France, Germany and the United Kingdom.
+
+== advice095 7095 low
+My neighbour plays loud music every night. How should I talk to him, and what can I do if it does not stop?
+
+== advice096 7096 high
+What should I check before buying a used car from a private seller?
+
+== advice097 7097 low
+Explain how a mortgage works, with a small example of the first three monthly payments.
+
+== advice098 7098 high
+Give me a plan to learn Spanish in six months with thirty minutes a day.
+
+== advice099 7099 low
+How do I repot an orchid, and why are its leaves turning yellow?
+
+== advice100 7100 high
+What are the pros and cons of electric heating, heat pumps and gas boilers for an old house?
+
+== advice101 7101 low
+I feel tired all the time although I sleep eight hours. What are common reasons and when should I see a doctor?
+
+== advice102 7102 high
+Plan a menu for a dinner with six guests, one vegetarian and one allergic to nuts, with a schedule for the cook.
+
+== advice103 7103 low
+How do I write a good cover letter when I change careers from teaching to software testing?
+
+== advice104 7104 high
+Explain compound interest to a teenager and compare saving 50 euros a month at two different rates.
+
+== advice105 7105 low
+What is the difference between a trademark, a patent and a copyright?
+
+== fr106 7106 high
+Explique comment fonctionne une centrale nucléaire, étape par étape, à un public non spécialiste.
+
+== fr107 7107 low
+Raconte la vie de Marie Curie en insistant sur ses découvertes et ses difficultés.
+
+== fr108 7108 high
+Écris une lettre de motivation pour un poste de bibliothécaire dans une petite ville.
+
+== fr109 7109 low
+Quelles sont les causes de la Révolution française ? Donne une réponse structurée avec des dates.
+
+== fr110 7110 high
+Explique la différence entre le passé composé et l'imparfait avec des exemples et un petit exercice corrigé.
+
+== fr116 7116 high
+Comment fabrique-t-on le fromage de Comté, du lait à la cave d'affinage ?
+
+== fr117 7117 low
+Écris une fonction JavaScript qui trie une liste d'élèves par moyenne, avec des commentaires en français.
+
+== fr118 7118 high
+Explique la théorie de l'évolution et réponds à deux idées fausses très répandues.
+
+== fr119 7119 low
+Rédige un article sur les bienfaits et les limites du télétravail pour un journal local.
+
+== fr120 7120 high
+Comment calculer la surface d'un toit à deux pentes ? Donne la méthode et un exemple chiffré.
+
+== fr121 7121 low
+Écris un poème en alexandrins sur la mer en hiver.
+
+== fr122 7122 high
+Quels gestes simples permettent de réduire sa consommation d'eau à la maison ?
+
+== fr123 7123 low
+Décris le système solaire planète par planète, avec une comparaison concrète pour chaque taille.
+
+== fr124 7124 high
+Explique à un débutant comment installer un réseau Wi-Fi sûr chez lui.
+
+== fr125 7125 low
+Raconte la bataille de Verdun et ce qu'elle représente aujourd'hui.
+
+== fr126 7126 high
+Quelles différences y a-t-il entre un contrat à durée déterminée et un contrat à durée indéterminée en France ?
+
+== fr127 7127 low
+Écris le début d'un roman policier qui se passe dans un train de nuit entre Paris et Briançon.
+
+== fr128 7128 high
+Explique comment le cœur fait circuler le sang et ce qui se passe lors d'un infarctus.
+
+== fr129 7129 low
+Propose trois recettes simples avec des courgettes, avec les quantités pour quatre personnes.
+
+== fr130 7130 high
+Démontre que la somme des angles d'un triangle vaut 180 degrés.
+
+== fr131 7131 low
+Fais un résumé du roman Les Misérables et présente ses personnages principaux.
+
+== lang137 7137 low
+Beschreibe die Geschichte der Stadt Hamburg in fünf Absätzen.
+
+== lang138 7138 high
+Scrivi un itinerario di quattro giorni in Sicilia con consigli su trasporti e cibo.
+
+== lang139 7139 low
+Explique como funciona o sistema eleitoral no Brasil.
+
+== lang140 7140 high
+Leg uit hoe dijken Nederland beschermen tegen het water.
+
+== lang141 7141 low
+Wyjaśnij, jak działa szczepionka przeciw grypie.
+
+== story142 7142 high
+Write a short story about two brothers who inherit a clock that runs backwards.
+
+== story143 7143 low
+Write a story about a village where nobody has ever seen the colour blue.
+
+== story144 7144 high
+Write a fairy tale about a dragon who collects teapots instead of gold.
+
+== story145 7145 low
+Write a scene in which an old sailor teaches a child to read the weather.
+
+== story146 7146 high
+Write a science fiction story about the first gardener on Mars.
+
+== story147 7147 low
+Write a ghost story set in a closed railway station, with a gentle ending.
+
+== story148 7148 high
+Write a story told by a dog who waits for a train every evening.
+
+== story149 7149 low
+Write a humorous story about a wizard who cannot remember any passwords.
+
+== story150 7150 high
+Write the opening chapter of a fantasy novel in which maps change every night.
+
+== story151 7151 low
+Write a story in letters between a mountain guide and a painter.
+
+== story152 7152 high
+Write a dialogue between the moon and a street lamp.
+
+== story158 7158 high
+Write a monologue for an actor who plays a retired astronaut.
+
+== story159 7159 low
+Write a short story about a bridge builder who keeps a promise.
+
+== essay160 7160 high
+Should cities ban cars from their centres? Give both sides and a reasoned opinion.
+
+== essay161 7161 low
+Write an essay on whether artificial intelligence should be used in schools.
+
+== essay162 7162 high
+Discuss the role of public libraries in the age of the internet.
+
+== essay163 7163 low
+Is it ethical to eat meat? Present the main arguments fairly.
+
+== essay164 7164 high
+Write a review of an imaginary film about a chess champion.
+
+== essay165 7165 low
+Write a product description and three slogans for a reusable water bottle.
+
+== essay166 7166 high
+Write a speech of two minutes for the retirement of a colleague who taught music.
+
+== essay167 7167 low
+Explain stoicism and how someone could practise it at work.
+
+== chat168 7168 high
+what's a good way to remember people's names at a party?
+
+== chat169 7169 low
+can you recommend some books like The Name of the Rose? tell me why for each
+
+== chat170 7170 high
+my cat stopped using the litter box last week, what could be going on
+
+== chat171 7171 low
+explain the rules of cricket like i've never seen a match
+
+== chat172 7172 high
+i have eggs, rice, spinach and a bit of cheese. what can i cook in 20 minutes?
+
+== chat173 7173 low
+what is the difference between a virus and a bacterium, quickly
+
+== data179 7179 low
+Make a table that compares tea, coffee and mate by caffeine, origin, preparation and taste.
+
+== data180 7180 high
+Rewrite this paragraph in a formal tone: "Hey, so the thing broke again and nobody knows why, but we kinda fixed it with tape, and it should hold till Monday."
+
+== data181 7181 low
+Summarise in three sentences: "The old theatre closed in 1987. For thirty years pigeons were its only audience. In 2018 a group of neighbours bought it for one euro, repaired the roof with the help of two schools, and opened a cinema that now shows films four nights a week and pays for its own heating."
+
+== data182 7182 high
+Correct the mistakes in this text and explain them: "Their are many reason why peoples like to travels. First, it make you more open mind. Second, you can to learn new languages."
+
+== data183 7183 low
+Write the YAML configuration of an imaginary weather station with sensors, alarms and a schedule, then explain each key.
+
+== data184 7184 high
+Classify these sentences as positive, negative or neutral and explain: "The room was fine." "I will never come back." "What a wonderful surprise!" "The bus was late but the driver was kind."
+
+== data185 7185 low
+Translate into Spanish, German and Italian: "Please keep the door closed, because the baker's cat likes to sleep in the flour."
+
+== data186 7186 high
+Create a weekly timetable as a markdown table for a student who works two evenings and trains three times.
+
+== data187 7187 low
+Generate five multiple choice questions about the human skeleton with the answers at the end.

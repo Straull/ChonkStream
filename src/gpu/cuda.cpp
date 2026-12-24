@@ -280,6 +280,7 @@ void init(const char* nvrtc_dll) {
     int maj = 0, min = 0;
     CK(cuDeviceGetAttribute(&maj, 75 /*COMPUTE_CAPABILITY_MAJOR*/, dev));
     CK(cuDeviceGetAttribute(&min, 76 /*COMPUTE_CAPABILITY_MINOR*/, dev));
+    if (const std::string e = arch_error(g_name, maj, min); !e.empty()) die("%s", e.c_str());
     g_arch = strf("sm_%d%d", maj, min);
     g_cc = maj * 10 + min;
     CUcontext ctx;

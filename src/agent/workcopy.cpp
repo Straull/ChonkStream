@@ -474,13 +474,20 @@ Value Work::change_value(const Change& c, bool with_hunks) {
         const size_t i = t.find(name);
         if (i != std::string::npos && !isalnum((unsigned char)t[i - 1]) && t[i - 1] != '_' && t[i - 1] != '-') w.push(S("The test command names this file: a test that passes may say nothing any more."));
     }
-    if (c.state == "open" && real_hash(c.rel, h) && h != c.base) {
-        o.set("state", S("conflict"));
-        o.set("why", S(c.base.empty() ? "a file of this name exists in the folder now" : h.empty() ? "the file is no longer in the folder" : "the file in the folder was changed since the copy was made"));
+    // also after a refused attempt: the original may be back
+    bool twin = false;
+    if ((c.state == "open" || c.state == "conflict") && real_hash(c.rel, h, &twin)) {
+        if (h == c.base && !twin) { o.set("state", S("open")); if (c.state == "conflict") o.set("why", S("")); }
+        else if (h != c.base) o.set("state", S("conflict"));
+        if (h != c.base) o.set("why", S(c.base.empty() ? "a file of this name exists in the folder now" : h.empty() ? "the file is no longer in the folder" : "the file in the folder was changed since the copy was made"));
     }
     size_t added = 0, removed = 0, lines = 0;
     bool cut = false, long_line = false, hidden_break = false, inexact = false, line_ends = false, whole = bin || large || c.base.empty() || c.now.empty();
     auto line = [](const char* mark, const std::string& t) { Value p = Value::array(); p.push(S(mark)); p.push(S(t)); return p; };
+    // which line ends the file had: an added line may bring the other one
+    const auto a_all = std::count(a.begin(), a.end(), '\n');
+    long long a_cr = 0;
+    for (size_t i = a.find("\r\n"); i != std::string::npos; i = a.find("\r\n", i + 2)) a_cr++;
     if (have && !bin && !large) {
         const Diff d = diff_lines(a, b);
         added = d.added;
@@ -506,7 +513,7 @@ Value Work::change_value(const Change& c, bool with_hunks) {
                 ls.push(line(mark, text + (shown.size() < t.size() ? " [...]" : "")));
                 if (!nl) ls.push(line("\\", "no line end at the end of the file"));
             }
-            line_ends |= (gone[0] && !gone[1] && come[1]) || (gone[1] && !gone[0] && come[0]);
+            line_ends |= (gone[0] && !gone[1] && come[1]) || (gone[1] && !gone[0] && come[0]) || (a_all && !a_cr && come[1]) || (a_all && a_cr == a_all && come[0]);
             x.set("n", I(k + 1));
             x.set("old_start", I(u.old_start + (u.old_lines ? 1 : 0)));
             x.set("old_lines", I(u.old_lines));
@@ -725,12 +732,14 @@ bool Work::open_real(const std::string& rel, DWORD access, DWORD disposition, bo
     if (bi.nNumberOfLinks > 1 && access != GENERIC_READ) return no("hard_link", "the file has a second name on the disk (a hard link), perhaps outside the folder");
     return true;
 }
-bool Work::real_hash(const std::string& rel, std::string& hash) {
+bool Work::real_hash(const std::string& rel, std::string& hash, bool* twin) {
     Real f;
     std::string code, why, data;
     hash.clear();
     if (!open_real(rel, GENERIC_READ, OPEN_EXISTING, false, f, code, why)) return code == "missing";
     if (!read_handle(f.h, data, 1ull << 32)) return false;
+    BY_HANDLE_FILE_INFORMATION bi{};
+    if (twin) *twin = GetFileInformationByHandle(f.h, &bi) && bi.nNumberOfLinks > 1;
     hash = sha(data);
     return true;
 }

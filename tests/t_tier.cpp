@@ -1031,6 +1031,13 @@ static void test_ranked(Harness& H, const Sizes& S) {
             std::vector<int> pf(ids.begin(), ids.begin() + std::min(K, 4));
             T.prefetch(ord, pf.data(), (int)pf.size());
         }
+        if (s % 3 == 0) {                                                         // scores for the CPU helpers, NaN among them
+            std::vector<f32> score((size_t)NE, 0.f);
+            for (int id : ids) score[(size_t)id] = 1.f + (f32)g.below(100);
+            score[(size_t)g.below(NE)] = NAN;
+            T.warm_hint(ord, score.data(), s % 2 ? 6 : 1000);
+            if (s % 4 == 0) T.warm_stop();
+        }
         const f32* r = H.rs[(size_t)ri].data();
         T.begin_ranked(ord, ids.data(), K, gs, gr);
         if (!gs.empty()) {

@@ -141,7 +141,7 @@ class Work {
     std::string take_back(const std::wstring& tree);
     // the real folder
     bool open_real(const std::string& rel, DWORD access, DWORD disposition, bool make_dirs, Real& f, std::string& code, std::string& why);
-    bool real_hash(const std::string& rel, std::string& hash);        // "" = no such file; false: cannot tell
+    bool real_hash(const std::string& rel, std::string& hash, bool* twin = nullptr);        // "" = no such file; false: cannot tell. twin: it has a second name (hard link)
     bool write_real(Change& c, const std::string* data, std::string& code, std::string& why);
     bool put_back(Change& c, std::string& code, std::string& why);
     Change* find(const std::string& id);

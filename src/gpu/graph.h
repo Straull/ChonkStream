@@ -33,21 +33,37 @@ struct GraphPause {                                      // launches inside go o
     GraphPause(const GraphPause&) = delete;
     GraphPause& operator=(const GraphPause&) = delete;
 };
-// A side branch: the launches made while a GraphSide lives depend on the last launch before graph_fork() and on each other, not on
-// what the main sequence queued since; the stream goes on when both are done. Launched one by one they come last.
+// Side branches: the launches made while a GraphSide lives depend on each other and on one launch of the main sequence, which goes on
+// without them. Side::fork begins behind the last launch before graph_fork(), Side::here behind the last one before the branch; the
+// next launch of the main sequence after graph_join() waits for both, and they may begin again. Side::loose is as here, but only the
+// end of the graph waits for it. Launched one by one: behind the main sequence, or in the order of the calls once there was a join.
 void graph_fork();
+void graph_join();
+enum class Side { none, fork, here, loose };
 struct GraphSide {
-    GraphSide();
+    explicit GraphSide(Side branch = Side::fork);
     ~GraphSide();
     GraphSide(const GraphSide&) = delete;
     GraphSide& operator=(const GraphSide&) = delete;
 };
 
+// Launches made while a GraphAside lives belong to no sequence: in the graph they wait for nothing (behind = true: for the last launch
+// of the main sequence so far), and only the end of the graph waits for them, so they run beside its kernels. For kernels whose
+// results nobody needs: when the batch does not go out as a graph they are left out. Only while graph_open(): elsewhere a launch is a
+// launch.
+struct GraphAside {
+    explicit GraphAside(bool behind = false);
+    ~GraphAside();
+    GraphAside(const GraphAside&) = delete;
+    GraphAside& operator=(const GraphAside&) = delete;
+};
+
 struct GraphTune {
     int min_nodes = 2;                                   // shorter batches are launched one by one
     int max_variants = 24;                               // graphs per key
-    int max_graphs = 384;                                // graphs in all: about 48 MB of VRAM. Then the one not launched for longest makes room
-    int keep_launches = 10000;                           // unless it was launched this recently (about 400 tokens): then no new one is built
+    int max_graphs = 384;                                // graphs in all ...
+    long long max_bytes = 64ll << 20;                    // ... and their VRAM (a graph of 20 kernels: about 130 KB). Then the one not launched for longest makes room
+    int keep_launches = 10000;                           // unless it was launched this recently (400 to 1,000 tokens): then no new one is built
     int fail_at = 0;                                     // tests: the n-th graph built from now on is refused
 };
 extern GraphTune graph_tune;
@@ -55,7 +71,10 @@ struct GraphStats {
     u64 built = 0, launched = 0, nodes = 0, updated = 0; // graphs, their launches, the kernels in these, those with new arguments
     u64 dropped = 0;                                     // graphs that made room for others
     u64 single = 0;                                      // kernels held and then launched one by one
+    u64 aside = 0;                                       // launches of a GraphAside that went out (they count in nodes too)
     double build_ms = 0;
+    int exist = 0;                                       // graphs now, and about how much VRAM they take
+    long long bytes = 0;
 };
 GraphStats graph_stats();                                // of the process
 void graphs_clear(bool forget_refusal = false);          // destroys every graph (their launches in flight still complete)

@@ -5,7 +5,9 @@
 #include <psapi.h>
 
 #include "engine.h"
+#include <functional>
 #include "mtpdraft.h"
+#include "routepred.h"
 #include "sigmoid_approx.h"
 
 #include <immintrin.h>
@@ -328,6 +330,9 @@ void print_breakdown(FILE* f, const EngineStats& s, const char* title) {
                 (unsigned long long)b.hist[1], (unsigned long long)b.hist[2], (unsigned long long)b.hist[3], (unsigned long long)b.hist[4],
                 (unsigned long long)b.hist[5], (unsigned long long)b.hist[6], b.queue_us / ng, b.release_us / ng,
                 b.faults ? strf("; %llu injected faults", (unsigned long long)b.faults).c_str() : "");
+        if (b.chained)
+            fprintf(f, "  gates queued ahead: %.2f per token in %.2f graphs, given up %llu times for an expert that needed a launch of its own\n", (double)b.chained / n,
+                    (double)b.chains / n, (unsigned long long)b.cut);
     }
     if (s.tail.blocks) {
         const EngineStats::TailStats& t = s.tail;
@@ -338,9 +343,9 @@ void print_breakdown(FILE* f, const EngineStats& s, const char* title) {
     {
         const gpu::GraphStats g = gpu::graph_stats();
         if (g.launched)
-            fprintf(f, "  graphs since the start: %llu built in %.1f ms, launched %llu times with %.1f kernels each, %.2f of them with new arguments; %llu kernels held and launched alone; %.0f MB of VRAM free\n",
+            fprintf(f, "  graphs since the start: %llu built in %.1f ms, launched %llu times with %.1f kernels each, %.2f of them with new arguments; %llu kernels held and launched alone; %d exist (about %.0f MB); %.0f MB of VRAM free\n",
                     (unsigned long long)g.built, g.build_ms, (unsigned long long)g.launched, (double)g.nodes / (double)g.launched, (double)g.updated / (double)g.launched,
-                    (unsigned long long)g.single, gpu::mem_free() / 1048576.0);
+                    (unsigned long long)g.single, g.exist, g.bytes / 1048576.0, gpu::mem_free() / 1048576.0);
     }
     if (s.early_cpu)
         fprintf(f, "  early start of the CPU experts: %.2f MoE blocks per token (helpers started right after the routing)\n", (double)s.early_cpu / n);
@@ -391,8 +396,23 @@ struct Engine::Blk {
     std::vector<f32> rbias;
     // routing lookahead: the gate rows of gate_down (a view, not owned) and the MoE blocks predicted from this one
     Mat gate{};
+    dptr hint = 0;                     // the same rows in 4 bits (gpu::hint_mv), part of Impl::hints
+    int late_tgt = -1;                 // EngineOptions::late_lookahead: the next MoE block of the step, -1 = none
     int la_tgt[2] = {-1, -1};          // block index of the next / second next MoE block, -1 = none (dense: [1] >= 0 implies [0] >= 0)
 };
+
+// the k-th largest of n values, 1 <= k <= 64
+static f32 kth_largest(const f32* v, int n, int k) {
+    f32 top[64];
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (m == k && !(v[i] > top[k - 1])) continue;
+        int j = m < k ? m++ : k - 1;
+        for (; j > 0 && v[i] > top[j - 1]; j--) top[j] = top[j - 1];
+        top[j] = v[i];
+    }
+    return top[m - 1];
+}
 
 // The lookahead targets of every MoE block: the next MoE block(s) of the step; with wrap, the last MoE block(s) go on
 // with the first MoE block(s), whose routing is the NEXT token's (EngineOptions::lookahead_wrap). skip: the nearest
@@ -501,6 +521,8 @@ struct Engine::Impl {
     std::vector<int> h_ids, g_slots;
     std::vector<f32> g_weights;
     std::chrono::steady_clock::time_point t_last;
+    std::unique_ptr<RoutePred> guess;  // EngineOptions::warm_guess: null without a map
+    bool pair_guessed = false;         // the last step had two rows and told `guess` the routing of both
     // routing lookahead
     dptr xla[2] = {0, 0};              // shortcut reads of the current streams with the target blocks' constants
     size_t la_off = 0;                 // offset (floats) of the predicted logits inside gd / h_gd
@@ -551,7 +573,26 @@ struct Engine::Impl {
     // EngineOptions::expert_tail: the second stream; events behind the large product of the mixer and behind the experts; the
     // experts queued ahead: ticket of gpu::experts_early_queue, block, whether the host has handed the list over
     struct Tail { gpu::Stream s = nullptr; gpu::Event mix = nullptr, done = nullptr; u32 t = 0; int b = -1; bool listed = false, side = false; u64 n = 0; } tl;   // side: a branch of the block's graph instead of the second stream
-    dptr u2b = 0;                                  // the shared expert's output of odd MoE ordinals while the doorbell is on
+    // EngineOptions::chain_gates. A link: the gate of MoE block b, what follows it up to the shared expert of the next MoE block nb, all
+    // queued and submitted before b is routed
+    struct Link {
+        int b, nb;
+        u32 gate, seq, experts;                    // numbers of its gate, of nb's readback, of the experts queued with nb (0: none)
+        size_t n_rd;                               // floats of that readback
+        gpu::Read rd[4]; int nr;                   // the stream reads behind the gate
+        bool cert;                                 // certified pieces beside the gate wait for a word
+    };
+    std::vector<Link> links;                       // in the order of the stream; the first one belongs to the block routed next
+    u32* ch_h = nullptr; dptr ch_d = 0;            // per MoE ordinal, 64 words: the mask and the weights of its gate
+    u64* cw_h = nullptr; dptr cw_d = 0;            // per MoE ordinal, 8 words: the first tells which certified pieces run; the second of ordinal 0: a word was missing
+    dptr cw_what = 0;                              // the same words on the device
+    // the shared expert's output by MoE ordinal while the doorbell is on: what is queued behind a gate must not write the one of a
+    // block before it, which is read when the gate gives up and the block is queued again. More of them than links
+    static constexpr int kU2 = 8;
+    dptr u2r = 0;
+    dptr u2_at(int ord, int H) const { return u2r + (dptr)((size_t)(ord % kU2) * (size_t)rows * (size_t)H * sizeof(f32)); }
+    std::vector<f32> late_key, late_score;         // [experts]
+    dptr hints = 0, xlate = 0;                     // EngineOptions::late_lookahead: the routers in 4 bits; the streams as the next block's router reads them
     // two tokens per step: the mixer states after the first of them, all blocks in one buffer; per block where its S and its
     // history are in it
     gpu::StateCopy pr_sc;
@@ -821,6 +862,8 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     m.blk.resize((size_t)n_run_);
     // single-launch FFN (EngineOptions::ffn1): the second matrix of every FP8 dense FFN / shared expert column-stored
     auto ffn1_ok = [&](const HostMat& w1, const HostMat& w2) { return opt_.ffn1 && w1.kind == MatKind::FP8 && w2.kind == MatKind::FP8; };
+    std::vector<u8> hints;                          // EngineOptions::late_lookahead: 4-bit copies of the routers, in block order
+    bool hint_ok = opt_.late_lookahead && c.n_experts % 8 == 0;
     for (int b = 0; b < n_run_; b++) {
         Timer t;
         BlockHost hb = load_block(ck_, b);
@@ -880,6 +923,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             k.g_ffn = upload_f32(hb.g_ffn, H, "ffn_norm");
             k.g_sc = upload_f32(hb.g_sc, H, "shortcut_moe_pre_norm");
             k.gate_down = gpu::mat_upload(hb.moe.gate_down);
+            hint_ok = hint_ok && gpu::hint_pack(hb.moe.gate_down, c.n_experts, hints);
             k.up = gpu::mat_upload(hb.moe.up);
             k.sw1 = gpu::mat_upload(hb.moe.sw1);
             k.sw2 = ffn1_ok(hb.moe.sw1, hb.moe.sw2) ? gpu::mat_upload_cols(hb.moe.sw2) : gpu::mat_upload(hb.moe.sw2);
@@ -934,7 +978,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         if (opt_.mtp && !opt_.draft_head) gpu::draft_upload(hh.out, m.h2, m.dm, nullptr);     // its ranking alone; without it, a full pass
         if (opt_.draft_head) {
             dh_why_.clear();
-            dh_on_ = gpu::draft_upload(hh.out, m.h2, m.dm, &dh_why_);
+            dh_on_ = gpu::draft_upload(hh.out, m.h2, m.dm, &dh_why_, opt_.mtp);
             if (dh_on_) dh_why_ = "on";
             if (opt_.verbose)
                 fprintf(stderr, "  head         draft head %s%s\n", dh_why_.c_str(), dh_on_ ? strf(" (%.1f MB, %.2f s)", m.dm.bytes / 1048576.0, m.dm.sec).c_str() : "");
@@ -984,6 +1028,19 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         m.la_ids2.resize(3 * m.la_ids.size());
         m.la_key1.assign((size_t)c.n_experts, 0.0f);
     }
+    if (hint_ok && !hints.empty() && (m.hints = gpu::try_alloc(hints.size())) != 0) {
+        gpu::upload(m.hints, hints.data(), hints.size());
+        const dptr each = (dptr)gpu::hint_bytes(c.n_experts, c.dim);
+        dptr at = m.hints;
+        int next = -1;
+        for (int b = 0; b < n_run_; b++) if (m.blk[(size_t)b].spec.ffn == 'E') { m.blk[(size_t)b].hint = at; at += each; }
+        for (int b = n_run_ - 1; b >= 0; b--) if (m.blk[(size_t)b].spec.ffn == 'E') { m.blk[(size_t)b].late_tgt = next; next = b; }
+        m.xlate = fl(R * H);
+        m.late_key.resize((size_t)c.n_experts);
+        m.late_score.resize((size_t)c.n_experts);
+        gd_floats = std::max(gd_floats, R * (m.la_off + (size_t)c.n_experts));
+    } else if (opt_.late_lookahead && opt_.verbose && c.n_moe > 0)
+        fprintf(stderr, "engine: no late lookahead: %s\n", hint_ok ? "no VRAM for the copies of the routers" : "the shape of the routers");
     m.gd = fl(gd_floats);
     m.zg = fl((size_t)c.latent); m.zc = fl((size_t)c.latent); m.z = fl((size_t)c.latent); m.zn = fl(R * (size_t)c.latent);
     const size_t kl = (size_t)std::max(c.top_k, 1) * (size_t)std::max(c.latent, 1);
@@ -1039,7 +1096,12 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         memset(m.bspin_h, 0, (size_t)std::max(c.n_moe, 1) * sizeof(u32));
         m.brun_d = gpu::alloc(16);
         gpu::fill8(m.brun_d, 0, 16);
-        m.u2b = fl(R * H);
+        m.u2r = fl(Impl::kU2 * R * H);
+        const size_t no = (size_t)std::max(c.n_moe, 1);
+        m.ch_h = (u32*)gpu::alloc_mapped(no * 256, &m.ch_d);
+        m.cw_h = (u64*)gpu::alloc_mapped(no * 64, &m.cw_d);
+        memset(m.cw_h, 0, no * 64);
+        m.cw_what = gpu::alloc(no * 64);
     }
     if (opt_.bell_limit_us < 1 || opt_.bell_limit_us > 100000) die("engine: bell_limit_us = %d outside 1..100000", opt_.bell_limit_us);
     if (opt_.bell_sleep_ns < 0 || opt_.bell_sleep_ns > 1000000) die("engine: bell_sleep_ns = %d outside 0..1000000", opt_.bell_sleep_ns);
@@ -1256,10 +1318,11 @@ Engine::~Engine() {
     for (dptr p : {m.dh_x4[0], m.dh_x4[1], m.dh_hn[0], m.dh_hn[1], m.dh_u4, m.dh_part4, m.dh_ck[0], m.dh_ck[1]}) if (p) gpu::release(p);
     for (void* p : {(void*)m.dh_out_h, (void*)m.dh_flag_h}) if (p) gpu::free_pinned(p);
     for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
-                   m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd, m.brun_d, m.u2b, m.gsnap, m.rrun_d})
+                   m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd, m.brun_d, m.u2r, m.cw_what, m.hints, m.xlate, m.gsnap,
+                   m.rrun_d})
         if (p) gpu::release(p);
     for (void* p : {(void*)m.gd_h, (void*)m.flag_h, (void*)m.zc_h, (void*)m.emb_h, (void*)m.yc_h, (void*)m.bell_h, (void*)m.bres_h,
-                    (void*)m.bspin_h, (void*)m.sel_h})      // after gpu::sync() above
+                    (void*)m.bspin_h, (void*)m.sel_h, (void*)m.ch_h, (void*)m.cw_h})      // after gpu::sync() above
         if (p) gpu::free_pinned(p);
     for (Impl::GapEv& e : m.gap_ev)
         for (gpu::Event v : {e.a, e.b, e.c, e.r}) if (v) gpu::event_destroy(v);
@@ -1288,7 +1351,7 @@ void Engine::set_expert_tail(int bits, int limit_us, int fault) {
 }
 
 void Engine::set_bell_fault(int mode, double ms, int every) {
-    if (mode < 0 || mode > 9 || ms < 0 || every < 1) die("engine: set_bell_fault(%d, %g, %d)", mode, ms, every);
+    if (mode < 0 || mode > 12 || ms < 0 || every < 1) die("engine: set_bell_fault(%d, %g, %d)", mode, ms, every);
     opt_.bell_fault = mode;
     opt_.bell_fault_ms = ms;
     opt_.bell_fault_every = every;
@@ -1422,12 +1485,60 @@ void Engine::restore_pos(int p, bool mtp_rows) {
     if (prov_) prov_->sequence_reset();
 }
 
+void Engine::state_save(std::vector<f32>& v) {
+    const std::vector<gpu::GdpCore*> cs = gdp_cores();
+    size_t n = 0;
+    for (gpu::GdpCore* g : cs) n += gpu::gdp_state_floats(g);
+    v.resize(n);
+    mtp_cancel_();
+    gpu::sync();
+    f32* p = v.data();
+    for (gpu::GdpCore* g : cs) {
+        const gpu::GdpDims& d = gpu::gdp_dims(g);
+        const size_t s = (size_t)d.heads * d.dv * d.dk, all = gpu::gdp_state_floats(g);
+        gpu::download(p, gpu::gdp_S(g), s * sizeof(f32));
+        if (all > s) gpu::download(p + s, gpu::gdp_hist(g), (all - s) * sizeof(f32));
+        p += all;
+    }
+}
+void Engine::rewind(const std::vector<f32>& v, int pos) {
+    const std::vector<gpu::GdpCore*> cs = gdp_cores();
+    size_t n = 0;
+    for (gpu::GdpCore* g : cs) n += gpu::gdp_state_floats(g);
+    if (v.size() != n || pos < 0 || pos > pos_) die("engine: rewind(%zu values, position %d) of a state of %zu at %d", v.size(), pos, n, pos_);
+    mtp_cancel_();
+    cert_abort();
+    gpu::sync();
+    const f32* p = v.data();
+    for (gpu::GdpCore* g : cs) {
+        const gpu::GdpDims& d = gpu::gdp_dims(g);
+        const size_t s = (size_t)d.heads * d.dv * d.dk, all = gpu::gdp_state_floats(g);
+        gpu::upload(gpu::gdp_S(g), p, s * sizeof(f32));
+        if (all > s) gpu::upload(gpu::gdp_hist(g), p + s, (all - s) * sizeof(f32));
+        p += all;
+    }
+    for (Blk& b : m_->blk) if (b.att) gpu::attn_truncate(b.att, pos);
+    if (m_->mt) m_->mt->forget(pos);
+    pos_ = pos;
+    logits_state_ = 0;
+}
+
 void Engine::reset() {
     reset_state();
     if (opt_.kv_reserve > 0) can_hold(opt_.kv_reserve);      // (no room: the caches grow with the text)
     regrow_slab();                                   // caches released: give the VRAM back to the experts
     if (prov_) prov_->sequence_reset();
 }
+
+bool Engine::load_route_map(const std::string& path, std::string* why) {
+    m_->guess.reset();
+    if (cfg_.n_moe != RoutePred::O || cfg_.n_experts != RoutePred::E || cfg_.top_k != RoutePred::K || cfg_.dim != RoutePred::H) { *why = "it is for another model"; return false; }
+    std::unique_ptr<RoutePred> g(new RoutePred);
+    if (!g->load(path, why)) return false;
+    m_->guess = std::move(g);
+    return true;
+}
+bool Engine::route_map_ready() const { return m_->guess != nullptr; }
 
 void Engine::set_mix0_cache(int entries) { mtp_cancel_(); gpu::sync(); m_->mix0.resize(entries); }
 
@@ -1539,6 +1650,11 @@ void Engine::borrow_vram_end() {
 // docs/HOW-IT-WORKS.md. The certified pass of a window of four states is cut into kCertPass pieces of rows and two pieces with
 // the selections (two states each); at most kCertPerGate of them in front of a gate (measured: five cost time).
 static const int kCertPass = 9, kCertPerGate = 3;
+// EngineOptions::chain_gates: blocks per graph; a new graph is queued when fewer than kChainLow gates are left
+static const int kChainBlocks = 4, kChainLow = 2;
+// EngineOptions::late_lookahead: RAM residents named per token, and how far below the top_k-th predicted key they may lie
+static const int kLateNames = 10;
+static const f32 kLateMargin = 0.012f;
 
 // {count, maximum, status, selected}, pairs -> ascending ids. False when they do not decide (status, more than cap)
 static bool read_cands(const u32* rec, int cap, std::vector<std::pair<u32, u32>>& tmp, std::vector<int>& id, std::vector<f32>& val, LogitCands* out) {
@@ -1623,6 +1739,7 @@ const LogitCands* Engine::pair_keep(f32 delta) {
     }
     arm_pos_ = -1;
     prov_->pair_done(true);
+    if (m.pair_guessed && m.guess) m.guess->keep();
     stats_.tokens++;
     stats_.pair.kept++;
     return logits_state_ == 2 && cands_.n >= 0 ? &cands_ : nullptr;
@@ -1675,7 +1792,8 @@ bool Engine::draft_step_(f32 delta) {
     gpu::draft_rank(m.dm, m.logits, part);
     const u32* rec = m.dh_out_h + 4 * m.dh_out_n;
     for (int t = 0; t < 3; t++) {
-        gpu::head2_tail(m.h2, m.hcur, delta, w0 - (f32)t, m.logits, part, gpu::draft_parts(cfg_.vocab), m.h2_scr, kRows, m.dh_out_d + 16 * (dptr)m.dh_out_n, opt_.cand_cap);
+        gpu::head2_tail(m.h2, m.hcur, delta, w0 - (f32)t, m.logits, part, gpu::draft_parts(cfg_.vocab), m.h2_scr, kRows, m.dh_out_d + 16 * (dptr)m.dh_out_n, opt_.cand_cap,
+                        gpu::draft_order(m.dm));
         gpu::signal_host(m.dh_flag_d + 64, ++m.dh_seq);
         if (t == 0) mtp_arm_(); else mtp_cancel_();
         gpu::flush();
@@ -1726,9 +1844,20 @@ void Engine::cert_flush() { for (; cert_left_ > 0; stats_.dh.at_end++) cert_piec
 void Engine::cert_wait() {
     if (cert_left_ > 0) mtp_cancel_();    // the pieces queued now come behind the gate
     cert_flush();
-    if (*(volatile u32*)m_->dh_flag_h == m_->dh_cseq) { std::atomic_thread_fence(std::memory_order_acquire); return; }
-    gpu::flush();
-    wait_flag(m_->dh_flag_h, m_->dh_cseq);
+    auto wait = [&] {
+        if (*(volatile u32*)m_->dh_flag_h == m_->dh_cseq) { std::atomic_thread_fence(std::memory_order_acquire); return; }
+        gpu::flush();
+        wait_flag(m_->dh_flag_h, m_->dh_cseq);
+    };
+    wait();
+    volatile u32* const missing = (volatile u32*)(m_->cw_h + 1);
+    if (!*missing) return;
+    mtp_cancel_();
+    *missing = 0;                         // pieces beside a chained gate got no word in time and were left out: the whole pass again
+    stats_.dh.repeated++;
+    cert_left_ = kCertPass + (cert_n_ + 1) / 2;
+    cert_flush();
+    wait();
 }
 
 const LogitCands* Engine::cert_cands(int v) {
@@ -1802,8 +1931,11 @@ void Engine::mtp_rank_(dptr x, f32 delta) {
         const f32 kMargin = 2.0f;                       // 4 gave the same drafts, and none at one position in seven
         const dptr part = gpu::head2_part(m.mt_scr);
         gpu::draft_prepare(m.dm, x, m.mt_xs, m.mt_hn);
-        gpu::draft_rank(m.dm, m.mt_z, part);
-        gpu::head2_tail(m.h2, x, delta, kMargin - delta, m.mt_z, part, gpu::draft_parts(V), m.mt_scr, kMtpRows, m.mt_out_d, opt_.cand_cap);
+        const int k = m.dm.groups / 4;                  // a quarter of the vocabulary: 1 % of the guesses miss their best row
+        if (k >= 4) gpu::draft_rank_some(m.dm, k, m.mt_z, part);
+        else gpu::draft_rank(m.dm, m.mt_z, part);
+        gpu::head2_tail(m.h2, x, delta, kMargin - delta, m.mt_z, part, k >= 4 ? k / 2 : gpu::draft_parts(V), m.mt_scr, kMtpRows, m.mt_out_d, opt_.cand_cap,
+                        k >= 4 ? gpu::draft_order_some(m.dm, k) : gpu::draft_order(m.dm));
     } else {
         if (h2_on_) gpu::head2_select(m.h2, x, delta, m.logits, m.h2_scr, m.h2_cap2, m.mt_out_d, opt_.cand_cap);
         else {
@@ -2122,6 +2254,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     if (trace) { trace_.f.clear(); trace_.i.clear(); }
     const u64 launches0 = gpu::launch_count();
     logits_state_ = 0;
+    step_token_ = embed_override ? -1 : token;
     PassRecord* const rec = rec_;
     if (rec) {
         rec->pos = pos_;
@@ -2179,9 +2312,12 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     if (opt_.vram_floor) keep_floor();
     if (opt_.kv_grow) kv_commit(pos_ + B);
     // the provider may pause the lookahead for a token (nothing worth predicting): then nothing extra is queued
-    const bool la_on = lookahead_active() && (!prov_ || prov_->wants_prefetch());
-    if (la_on) { m.stamp++; stats_.la_tokens++; }
     const bool sD = opt_.sched == 1 && !trace;            // schedule D for this step (per block: not around a timed attention mixer)
+    const bool late_can = opt_.late_lookahead && m.hints && sD && opt_.bell && opt_.flush && !opt_.time_attn;
+    const bool la_on = lookahead_active() && (!prov_ || (prov_->wants_prefetch() && (!late_can || prov_->long_prompt())));
+    const bool late = late_can && prov_ && !la_on;
+    if (la_on) { m.stamp++; stats_.la_tokens++; }
+    if (prov_) prov_->swap_between_steps(opt_.chain_gates);
     const bool fz = opt_.fuse;
     m.fold = fz && la_on;
     m.la_folded = -1;
@@ -2214,8 +2350,11 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
 
     // ---- pieces of a block, shared by both orders
     // the mixer of block b: m.x -> m.u
+    // EngineOptions::gpu_reader_mb, only where the launches are held for a graph
+    const bool reader = opt_.gpu_reader_mb > 0 && gpu::graph_open();
+    const bool beside = reader && opt_.chain_gates;       // EngineOptions::chain_gates: more kernels beside the main sequence of a graph
     // weight run-ahead (EngineOptions::gpu_ahead): what the kernel queued next prefetches
-    const int ahm = opt_.gpu_ahead;
+    const int ahm = reader ? opt_.gpu_ahead & ~(1 | 4) : opt_.gpu_ahead;
     const size_t ah_mix = (size_t)opt_.gpu_ahead_mix_mb << 20;
     auto ahead_mixer = [&](int b, size_t bytes) {
         if (b >= n_run_) return;
@@ -2227,6 +2366,54 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         const Blk& k = m.blk[(size_t)b + 1];
         if (k.spec.ffn == 'E') gpu::run_ahead_mat(k.gate_down);
         else ahead_mixer(b + 1, ah_mix);
+    };
+    // what runs behind the experts of block b, read beside the routed sum and the small kernels after it: the up projection, the
+    // next router, and every second piece of the next mixer matrix. The mixer product then finds cached and uncached rows side by
+    // side, which was faster than a cached front half
+    // `behind`: in a chain the reader begins with the gate, as it does where the gate begins the graph
+    auto read_behind_experts = [&](int b, bool behind = false) {
+        if (!reader || b + 1 >= n_run_) return;
+        gpu::L2Range r[3];
+        int n = 0;
+        auto whole = [&](const gpu::Mat& W) {
+            const size_t bytes = ((size_t)W.rows * gpu::mat_row_bytes(W)) & ~(size_t)31;
+            if (W.w && bytes) r[n++] = {W.w, bytes, 1u << 20, 1u << 20};
+        };
+        const Blk &k = m.blk[(size_t)b], &t = m.blk[(size_t)b + 1];
+        whole(k.up);
+        if (t.spec.ffn == 'E') whole(t.gate_down);
+        const gpu::Mat& W = t.spec.mixer == 'M' ? t.wqkvg : t.wqkv;
+        if (const size_t piece = W.w ? 4 * gpu::mat_row_bytes(W) : 0; piece && piece % 32 == 0) {      // four rows
+            const u32 every = beside ? 3 : 2;
+            const size_t pieces = std::min((size_t)opt_.gpu_reader_mb * 1000000 / piece, (size_t)W.rows / (4 * every));
+            if (pieces) r[n++] = {W.w, pieces * piece, (u32)piece, (u32)(every * piece)};
+        }
+        gpu::read_aside(r, n, behind, beside ? 20 : 12);
+    };
+    // behind the large product of block b, beside its state step: what the block reads next, its output projection and the first matrix
+    // of its FFN; without FFN the next block's router and every third piece of its mixer matrix
+    auto read_behind_mixer = [&](int b) {
+        const Blk& k = m.blk[(size_t)b];
+        const bool moe = k.spec.ffn == 'E', dense = !moe && k.spec.ffn != 0;
+        if (!beside || (moe && k.spec.mixer != 'M')) return;      // (an attention step leaves no room for it: slower)
+        gpu::L2Range r[3];
+        int n = 0;
+        auto whole = [&](const gpu::Mat& W, size_t most) {
+            const size_t bytes = std::min(most, ((size_t)W.rows * gpu::mat_row_bytes(W)) & ~(size_t)31);
+            if (W.w && bytes) r[n++] = {W.w, bytes, 1u << 20, 1u << 20};
+        };
+        whole(k.wo, ~(size_t)0);
+        if (moe) whole(k.sw1, ~(size_t)0);
+        else if (dense) whole(k.w1, (size_t)12 << 20);
+        else if (b + 1 < n_run_) {
+            const Blk& t = m.blk[(size_t)b + 1];
+            if (t.spec.ffn == 'E') whole(t.gate_down, ~(size_t)0);
+            const gpu::Mat& W = t.spec.mixer == 'M' ? t.wqkvg : t.wqkv;
+            if (const size_t piece = W.w ? 4 * gpu::mat_row_bytes(W) : 0; piece && piece % 32 == 0)
+                if (const size_t pieces = std::min((size_t)opt_.gpu_reader_mb * 1000000 / piece, (size_t)W.rows / 12)) r[n++] = {W.w, pieces * piece, (u32)piece, (u32)(3 * piece)};
+        }
+        if (moe || dense) gpu::read_aside(r, n, true, 8, 2);
+        else gpu::read_aside(r, n, true, 20, 4);
     };
     // block 0 on a plain step: its input depends on the token only. The product [qkvg | db] of row r from the table, or
     // computed and stored; the bits are the kernel's own either way. Returns where the rows are (one row: the table itself)
@@ -2249,8 +2436,8 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     };
     // EngineOptions::expert_tail, block tail_b (-1: none): what the second stream runs may start behind the mixer's large product
     int tail_b = -1;
-    auto tail_anchor = [&](int b) {
-        if (b != tail_b) return;
+    auto tail_anchor = [&](int b, bool before = false) {      // before: the call in front of the product
+        if (b != tail_b || before != (m.tl.side && beside)) return;
         if (m.tl.side) { gpu::graph_fork(); return; }
         gpu::record(m.tl.mix);
         gpu::stream_wait(m.tl.s, m.tl.mix);
@@ -2258,6 +2445,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     auto queue_mixer = [&](int b) {
         Blk& k = m.blk[(size_t)b];
         const bool tab = b == 0 && mix0;
+        tail_anchor(b, true);
         if (k.spec.mixer == 'M') {
             if (two) {
                 // row b: [qkvg | db] of token b (fused), or the two matrices' own rows
@@ -2265,6 +2453,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 if (tab) queue_mix0(k);
                 else gpu::mv(k.wqkvg, m.x, m.qkvg, B);
                 tail_anchor(b);
+                read_behind_mixer(b);
                 if (!k.db_fused) gpu::mv(k.wdb, m.x, m.db, B);
                 if (ahm & 8) gpu::run_ahead_mat(k.wo);
                 gpu::gdp_step_pair(k.gdp, m.qkvg, k.db_fused ? m.qkvg + (dptr)gd.qkvg_cols() * sizeof(f32) : m.db, m.y,
@@ -2274,6 +2463,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 if (tab) qk = queue_mix0(k);
                 else gpu::mv(k.wqkvg, m.x, m.qkvg, B);    // [qkvg | db]: B = 1, db is the tail of the row
                 tail_anchor(b);
+                read_behind_mixer(b);
                 if (k.spec.ffn == 'E' && opt_.inject_mix > 0) gpu::nop_kernels(opt_.inject_mix);
                 if (ahm & 8) gpu::run_ahead_mat(k.wo);
                 gpu::gdp_step(k.gdp, qk, qk + (dptr)gpu::gdp_dims(k.gdp).qkvg_cols() * sizeof(f32), m.y, B);
@@ -2291,6 +2481,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             if (opt_.time_attn) { gpu::sync(); ta.reset(); }
             gpu::mv(k.wqkv, m.x, m.qkv, B);
             tail_anchor(b);
+            read_behind_mixer(b);
             gpu::mv(k.idx_wkw, m.x, m.ikw, B);
             const bool sparse = pos_ + B > c.idx_topk;      // context length of the last row > idx_topk
             if (sparse) {
@@ -2356,6 +2547,15 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         if (split || !nla) return (size_t)B * EL;
         return la_off + (size_t)nla * (size_t)B * (size_t)E;
     };
+    // EngineOptions::warm_guess: the experts of the next MoE block, for the CPU helpers that have nothing to do
+    RoutePred* const guess = opt_.warm_guess > 0 && sD && n_run_ == (int)m.blk.size() ? m.guess.get() : nullptr;
+    auto guess_after = [&](int b) {
+        const int o = m.blk[(size_t)b].spec.moe_ord;
+        if (!guess || o + 1 >= RoutePred::O) return;
+        const f32* s = guess->next(o, m.h_gd.data());
+        if (two) { guess->next(o, m.h_gd.data() + EL, 1); s = guess->either(); }
+        prov_->warm_hint(o + 1, s, B * opt_.warm_guess);
+    };
     // routing of MoE block b from m.h_gd, provider.begin; returns n_gpu, sets *cpu
     auto route = [&](int b, int* n_gpu_out, bool* cpu_out) {
         Blk& k = m.blk[(size_t)b];
@@ -2402,6 +2602,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         }
         *n_gpu_out = n_gpu;
         *cpu_out = cpu;
+        if (guess) for (int r = 0; r < B; r++) guess->note(k.spec.moe_ord, m.h_ids.data() + r * K, r);
     };
     // r = the latent part of the gate_down output (E floats in: 16-byte aligned because E % 4 == 0)
     auto run_pair = [&](dptr gd, int n, const int* slots, const int* ranks) {
@@ -2494,7 +2695,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // The kernels, their arguments and their order on the stream are exactly those of the path without the doorbell;
     // only the time they are submitted changes. The one buffer that a kernel behind the gate would otherwise overwrite
     // while an earlier kernel's result in it is still needed if the gate gives up (the shared expert's output, read by
-    // the FFN write of the block before) alternates between two buffers by MoE ordinal while the doorbell is on.
+    // the FFN write of the block before) is one of several by MoE ordinal while the doorbell is on (Impl::u2_at).
     // INVARIANT when a gate gives up (time limit reached; the host never releases it, or releases it too late): no
     // kernel behind it changes the residual streams, a GDP state or the router readback (they test the run-if word set
     // by the gate: cuda.h "CONDITIONAL LAUNCHES"), the routed sum writes nothing, and every other kernel behind it only
@@ -2502,14 +2703,40 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // step writes the cache row of this position, which the repeated sequence writes again). The host learns the outcome
     // from the gate's result word while it waits for b2's readback, and then queues the sequence again (redo).
     const bool bl = opt_.bell && sD && rk && opt_.flush && !opt_.time_attn;
-    auto u2_of = [&](const Blk& k) -> dptr { return bl && opt_.bell_fault != 8 && (k.spec.moe_ord & 1) ? m.u2b : m.u2; };
+    auto u2_of = [&](const Blk& k) -> dptr { return bl && opt_.bell_fault != 8 ? m.u2_at(k.spec.moe_ord, H) : m.u2; };
     // ---- EngineOptions::expert_tail. ORDER: the experts of block b (second stream) start behind the event tl.mix, i.e. behind
     // everything queued before it on the default stream: the router whose latent output they read, the routed sum that read m.yg
     // before them, every copy into a slot. With EngineOptions::graphs they are a side branch of the block's graph on the default stream
     // instead (tl.side), behind the same large product; what follows on the stream waits for the whole graph. tail_take makes the default stream wait for tl.done before anything else of block b is
     // queued: the routed sum, copies into the slots, the promotion stream (which waits for an event of the default stream).
     const bool tail_on = opt_.expert_tail && bl && (!two || ((opt_.expert_tail & 4) && gpu::graph_open())) && prov_ && prov_->begin_no_wait() && slab_ && gpu::slab_cols(slab_);
-    if (m.tl.t) {                  // left by a step that ended in an exception: nothing may still wait for a list or write
+    // ---- EngineOptions::chain_gates. Behind a gated batch the next ones are queued before their blocks are routed: links
+    // (Impl::Link), kChainBlocks per graph. The host then routes block after block as before, but instead of queueing a batch it writes
+    // the gate's mask and weights into host memory; the CPU experts finish; one store releases the gate.
+    // Two ways out, after which the block goes on as without links:
+    //   * a gate gives up (time limit): the gates behind it see the run-if word it left and give up too, without waiting; the host
+    //     hears of the first one and queues that batch again.
+    //   * the host drops them (an expert whose slot needs a kernel of its own first): it raises the bell above every number queued.
+    // In both cases the INVARIANT above holds for everything queued ahead, the experts and certified pieces beside the gates are
+    // told to compute nothing (drop_links), and the router output of the block in hand, which routers queued ahead have overwritten on
+    // the device, is still in host memory.
+    auto drop_links = [&] {
+        for (const Impl::Link& l : m.links) {
+            if (l.cert) *(volatile u64*)(m.cw_h + 8 * (size_t)m.blk[(size_t)l.b].spec.moe_ord) = (u64)l.gate << 32;      // no piece
+            if (l.experts) gpu::experts_early_release(slab_, l.experts, 0, nullptr, nullptr);
+        }
+        m.links.clear();
+    };
+    auto next_gate = [&] {
+        if (m.bseq >= 0x7FFFFFFFu) m.bseq = 0;             // 2 g + 1 must not wrap
+        return ++m.bseq;
+    };
+    auto ring = [&](u32 g) {
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile u32*)m.bell_h = g;
+    };
+    if (!m.links.empty()) { drop_links(); ring(next_gate()); }      // left by a step that ended in an exception
+    if (m.tl.t) {                  // the same: nothing may still wait for a list or write
         if (!m.tl.listed) gpu::experts_early_release(slab_, m.tl.t, 0, nullptr, nullptr);
         if (!m.tl.side) gpu::stream_wait(nullptr, m.tl.done);
         m.tl.t = 0;
@@ -2521,6 +2748,10 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         m.tl.done = gpu::event_create();
     }
     if (tail_on) gpu::experts_early_prepare(slab_, two);
+    const bool chain = opt_.chain_gates && !two && tail_on && (opt_.expert_tail & 3) == 3 && gpu::graph_open() && !la_on && !rec && opt_.bell_blocks == 0 &&
+                       (opt_.bell_fault == 0 || opt_.bell_fault >= 10) && c.top_k <= 16 && m.bseq < 0x7FFFF000u;
+    if (chain) gpu::moe_sum_rmsnorm_chained_prepare(c.top_k, c.latent);
+    if (late) gpu::hint_prepare(H);
     auto tail_wants = [&](const Blk& k) { return tail_on && (opt_.expert_tail & (k.spec.mixer == 'M' ? 1 : 2)) != 0; };
     auto tail_queue = [&](int b) {                         // behind the mixer of b
         if (m.tl.side) {                                   // behind the anchor on the default stream; what comes next there waits for them
@@ -2541,7 +2772,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         if (!m.tl.listed) gpu::experts_early_release(slab_, m.tl.t, 0, nullptr, nullptr);
         m.tl.t = 0;
     };
-    auto tail_take = [&](int n_gpu) {                      // after the routing: the list of the experts queued ahead; the rest today's way
+    auto tail_take = [&](int n_gpu, dptr gd) {             // after the routing: the list of the experts queued ahead; the rest today's way, from the router output gd
         int sl[64], rw[64], in[64], late[64], lr[64], ns = 0, nl = 0;
         if (n_gpu > 64) die("engine: %d GPU pairs", n_gpu);
         for (int i = 0; i < n_gpu; i++) {
@@ -2555,8 +2786,8 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         gpu::experts_early_release(slab_, m.tl.t, ns, sl, rw, two ? in : nullptr);
         m.tl.listed = true;
         if (!m.tl.side) gpu::stream_wait(nullptr, m.tl.done);
-        if (nl && two) run_pair(m.gd, nl, late, lr);
-        else if (nl) gpu::experts_run_y(slab_, m.gd + (dptr)c.n_experts * sizeof(f32), m.yg, nl, late, lr, c.act_clamp);
+        if (nl && two) run_pair(gd, nl, late, lr);
+        else if (nl) gpu::experts_run_y(slab_, gd + (dptr)c.n_experts * sizeof(f32), m.yg, nl, late, lr, c.act_clamp);
         stats_.tail.blocks++;
         stats_.tail.pairs += (u64)ns;
         stats_.tail.late_pairs += (u64)nl;
@@ -2627,6 +2858,41 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         }
         if (trace) tr(pre(b, "S"), m.S, (size_t)3 * (size_t)H);
     };
+    // ---- EngineOptions::late_lookahead: the routing of the MoE block after b, predicted from the streams behind b's mixer write. Its read
+    // is part of that write; the product and the readback are a branch beside the shared expert
+    auto late_queue = [&](int b, u32 seq) {
+        gpu::GraphSide side(gpu::Side::here);
+        const dptr o = (dptr)la_off * sizeof(f32);
+        gpu::hint_mv(m.blk[(size_t)m.blk[(size_t)b].late_tgt].hint, c.n_experts, H, m.xlate, m.gd + o, B);
+        gpu::to_host(m.gd + o, m.gd_d + o, B * c.n_experts, m.flag2_d, seq);
+    };
+    u32 late_seen = 0;             // Impl::seq of the last prediction used
+    // the prediction queued with b, if it is here (else false): its best RAM residents for the CPU helpers, which have nothing to do
+    auto late_take = [&](int b, u32 seq) {
+        if (late_seen == seq) return true;
+        if (*(volatile u32*)m.flag2_h != seq) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        late_seen = seq;
+        const Blk& t = m.blk[(size_t)m.blk[(size_t)b].late_tgt];
+        const int E = c.n_experts, K = c.top_k;
+        const f32* bias = t.rbias.empty() ? nullptr : t.rbias.data();
+        for (int r = 0; r < B; r++) {                      // a key's distance to the top_k-th of its row; the better of two rows
+            const f32* lg = m.gd_h + la_off + (size_t)r * (size_t)E;
+            for (int e = 0; e < E; e += 8) {
+                __m256 v = c.bias_in_score_space ? sigmoid8(_mm256_loadu_ps(lg + e)) : _mm256_loadu_ps(lg + e);
+                if (bias) v = _mm256_add_ps(v, _mm256_loadu_ps(bias + e));
+                _mm256_storeu_ps(m.late_key.data() + e, v);
+            }
+            const __m256 kth = _mm256_set1_ps(kth_largest(m.late_key.data(), E, K));
+            for (int e = 0; e < E; e += 8) {
+                __m256 v = _mm256_sub_ps(_mm256_loadu_ps(m.late_key.data() + e), kth);
+                if (r) v = _mm256_max_ps(v, _mm256_loadu_ps(m.late_score.data() + e));
+                _mm256_storeu_ps(m.late_score.data() + e, v);
+            }
+        }
+        prov_->warm_renew(t.spec.moe_ord, m.late_score.data(), B * kLateNames, -kLateMargin);
+        return true;
+    };
     // schedule D, the part of MoE block b queued before its router wait: router [+ lookahead], readback, mixer, mixer write
     // + FFN read, shared expert
     auto queue_front = [&](int b, size_t* n_rd_out, u32* seq_out) {
@@ -2644,16 +2910,73 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         queue_mixer(b);
         if (tail_b == b) tail_queue(b);
         tail_b = -1;
-        gpu::Read rf;                                         // mixer write + FFN read
-        memcpy(rf.r, k.c_ffn.r, sizeof(rf.r));
-        rf.gain = k.g_ffn;
-        rf.out = m.f;
-        if ((ahm & 16) && fz) gpu::run_ahead_mat(k.sw1);
-        write_read(m.u, 0, k.c_mix.w, k.c_mix.rho, &rf, 1);
+        gpu::Read rf[2];                                      // mixer write + FFN read
+        memcpy(rf[0].r, k.c_ffn.r, sizeof(rf[0].r));
+        rf[0].gain = k.g_ffn;
+        rf[0].out = m.f;
+        const bool ahead = late && k.late_tgt >= 0;
+        if (ahead) {
+            const Blk& t = m.blk[(size_t)k.late_tgt];
+            memcpy(rf[1].r, t.r_sc, sizeof(rf[1].r));
+            rf[1].gain = t.g_sc;
+            rf[1].out = m.xlate;
+        }
+        if ((ahm & 16) && fz && !(beside && k.spec.mixer == 'M')) gpu::run_ahead_mat(k.sw1);
+        write_read(m.u, 0, k.c_mix.w, k.c_mix.rho, rf, ahead ? 2 : 1);
+        if (ahead) late_queue(b, seq);
         nr = next_reads(b, want_logits, rd);
         gpu::ffn_s(k.sw1, k.sw2, m.f, m.ftmp, u2_of(k), B, c.act_clamp, b);  // shared expert
         *n_rd_out = n_rd;
         *seq_out = seq;
+    };
+
+    // Links behind the last front queued, that of MoE block b (nr and rd are its stream reads), in one submission: up to the next MoE
+    // ordinal that is a multiple of kChainBlocks, so that chains that begin at different places soon go on with the same graphs
+    auto queue_links = [&](int b) {
+        gpu::RunIfScope ri(m.brun_d);
+        gpu::graph_key(gkey(6, b));
+        const Impl::Tail front = m.tl;                     // the experts queued with the block routed next
+        int n = 0;
+        const int most = kChainBlocks - m.blk[(size_t)b].spec.moe_ord % kChainBlocks;
+        for (int nb; n < most && (nb = next_moe(b)) >= 0; n++, b = nb) {
+            const Blk& k = m.blk[(size_t)b];
+            const size_t ord = (size_t)k.spec.moe_ord;
+            Impl::Link l{};
+            l.b = b;
+            l.nb = nb;
+            l.gate = next_gate();
+            l.nr = nr;
+            for (int i = 0; i < nr; i++) l.rd[i] = rd[i];
+            read_behind_experts(b, true);
+            l.cert = cert_left_ > (cert_n_ + 1) / 2;
+            if (l.cert) {
+                gpu::GraphSide side(gpu::Side::loose);
+                gpu::cert_pieces_asked(m.h2, m.dm, m.dh_x4[cert_bank_], m.dh_hn[cert_bank_], m.dh_u4, m.dh_part4, kCertPass, kCertPerGate, m.cw_d + (dptr)ord * 64, l.gate,
+                                       m.cw_what + (dptr)ord * 64, m.cw_d + 8);
+            }
+            gpu::Bell bell;
+            bell.bell_d = m.bell_d;
+            bell.run_d = m.brun_d;
+            bell.res_d = m.bres_d;
+            bell.limit_us = (u32)opt_.bell_limit_us;
+            bell.sleep_ns = opt_.bell_sleep_ns;
+            gpu::graph_join();
+            gpu::moe_sum_rmsnorm_chained(m.yg, m.yc_d + (dptr)(ord * kl_all * sizeof(f32)), m.ch_d + (dptr)ord * 256, c.top_k, k.lnorm, m.zn, c.latent, eps, bell, l.gate,
+                                         m.bspin_d + (dptr)(ord * sizeof(u32)));
+            gpu::mv(k.up, m.zn, m.routed, B);
+            if ((ahm & 2) && fz) ahead_next(b);
+            write_read(m.routed, u2_of(k), k.c_ffn.w, k.c_ffn.rho, rd, nr);
+            for (int t = b + 1; t < nb; t++) queue_plain(t);
+            m.tl.t = 0;
+            queue_front(nb, &l.n_rd, &l.seq);
+            l.experts = m.tl.t;
+            m.links.push_back(l);
+        }
+        m.tl = front;
+        if (!n) return false;
+        gpu::flush();
+        stats_.bell.chains++;
+        return true;
     };
 
     for (int b = 0; b < n_run_; b++) {
@@ -2691,6 +3014,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     const auto r0 = now();
                     const Blk& kb = m.blk[(size_t)bp.b];
                     tail_drop();
+                    drop_links();
                     // the router of b ran behind the gate and wrote m.gd: the readback, which did not, still holds the latent input
                     if (bp.experts && !m.g_slots.empty() && two) run_pair(m.gd_d, (int)m.g_slots.size(), m.g_slots.data(), m.g_ranks.data());
                     else if (bp.experts && !m.g_slots.empty())
@@ -2718,8 +3042,14 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     gpu::flush();                                      // mandatory before the spin (WDDM batches the launches)
                     if (opt_.gap_probe) { stats_.gap.n_flush_wait++; stats_.gap.flush_wait_us += 1e6 * std::chrono::duration<double>(now() - f0).count(); }
                 }
+                if (guess && k.spec.moe_ord == 0) {
+                    const f32* s = guess->first(token, m.emb_h);
+                    if (two) { guess->first(token1, m.emb_h + H, 1); s = guess->either(); }
+                    prov_->warm_hint(0, s, 2 * B * opt_.warm_guess);
+                }
                 wait_flag(m.flag_h, seq);
             }
+            if (guess || late) prov_->warm_stop();                     // routing, and the start of the reads, need the memory now
             memcpy(m.h_gd.data(), m.gd_h, n_rd * sizeof(f32));
             lap(PH_SYNC_A);
             int n_gpu = 0;
@@ -2738,8 +3068,26 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 stats_.early_cpu++;
             }
             lap(PH_ROUTE);
-            if (m.tl.t && m.tl.b == b) tail_take(n_gpu);
+            // EngineOptions::chain_gates: the gate of this block is queued already. It can be used when every expert in VRAM is one of those
+            // queued with the block
+            const bool queued = !m.links.empty() && m.links.front().b == b;
+            bool linked = queued && m.tl.t && m.tl.b == b;
+            for (int i = 0; linked && i < n_gpu; i++) linked = gpu::slab_ready(slab_, m.g_slots[(size_t)i]);
+            const bool link_fault = linked && opt_.bell_fault >= 10 && (++m.bfault_n % (u64)opt_.bell_fault_every) == 0;
+            if (link_fault) stats_.bell.faults++;
+            if (link_fault && opt_.bell_fault == 10) linked = false;
+            const bool cut = queued && !linked;
+            if (cut) {                                                 // the stream reads behind this block, not behind the last one queued
+                nr = m.links.front().nr;
+                for (int i = 0; i < nr; i++) rd[i] = m.links.front().rd[i];
+            }
+            if (m.tl.t && m.tl.b == b) tail_take(n_gpu, cut ? m.gd_d : m.gd);
             else queue_experts(n_gpu);
+            if (cut) {
+                drop_links();
+                ring(next_gate());
+                stats_.bell.cut++;
+            }
             const int ord = k.spec.moe_ord;
             const bool gp = opt_.gap_probe && cpu;                 // gap probe: event A behind everything queued so far
             if (gp) {
@@ -2749,7 +3097,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 gpu::record(e.a);
             }
             const bool bsel = opt_.bell_blocks == 0 || (prov_->pending_misses() > 0) == (opt_.bell_blocks == 2);
-            const int nb = bl && cpu && bsel ? next_moe(b) : -1;   // the doorbell takes this block (below)
+            const int nb = linked ? m.links.front().nb : bl && cpu && bsel ? next_moe(b) : -1;   // the doorbell takes this block (below)
             if (cpu && opt_.flush && !(nb >= 0 && opt_.bell_one_submit)) {   // the experts run while the host evaluates the CPU ones
                 gap_submit();
                 const auto f0 = opt_.gap_probe ? now() : std::chrono::steady_clock::time_point();
@@ -2763,17 +3111,42 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 // ---- doorbell: the CPU pool starts on the RAM residents (unless it started after the routing); the rest
                 // of the stream up to nb's shared expert is queued behind a gate and submitted; finish_y; one store
                 // releases the gate
-                if (!early) start_cpu();
+                if (cpu && !early) start_cpu();
                 if (la_on) lookahead_host(b);
                 const auto q0 = now();
                 // draft head: pieces of the certified pass run while the gate below waits for an SSD read
-                if (cert_left_ > 0 && prov_->pending_misses() > 0)
-                    for (int i = 0; i < kCertPerGate && cert_left_ > 0; i++, stats_.dh.at_gate++) cert_piece_();
-                const u32 g = ++m.bseq;
+                const int most = prov_->pending_misses() > 0 ? kCertPerGate : 0;
+                for (int i = 0; !linked && i < most && cert_left_ > 0; i++, stats_.dh.at_gate++) cert_piece_();
+                const u32 g = linked ? m.links.front().gate : next_gate();
                 const u32 tk = m.tl.t;
-                if (g == 0x7FFFFFFFu) m.bseq = 0;               // 2 g + 1 must not wrap
                 if (gp) gpu::record(m.gap_ev[(size_t)ord].b);
-                {
+                bp.g = g;
+                bp.b = b;
+                bp.mask[0] = gmask[0];
+                bp.mask[1] = gmask[1];
+                for (int i = 0; i < B * c.top_k && i < 64; i++) bp.w[i] = m.h_w[(size_t)i];
+                if (linked) {
+                    const Impl::Link l = m.links.front();
+                    m.links.erase(m.links.begin());
+                    u32* a = m.ch_h + 64 * (size_t)ord;
+                    a[0] = gmask[0];
+                    memcpy(a + 1, m.h_w.data(), (size_t)c.top_k * sizeof(f32));
+                    if (l.cert) {                               // only pieces of rows run there: the selections behind them have a graph of their own
+                        const int left = cert_left_ - (cert_n_ + 1) / 2, n = std::max(0, std::min(most, left));
+                        std::atomic_thread_fence(std::memory_order_release);
+                        if (!(link_fault && opt_.bell_fault == 12)) *(volatile u64*)(m.cw_h + 8 * (size_t)ord) = (u64)g << 32 | (u64)n << 8 | (u64)(n ? kCertPass - left : 0);
+                        cert_left_ -= n;
+                        stats_.dh.at_gate += (u64)n;
+                    }
+                    bp.nr = l.nr;
+                    for (int i = 0; i < l.nr; i++) bp.rd[i] = l.rd[i];
+                    m.tl.t = l.experts;
+                    m.tl.b = nb;
+                    m.tl.listed = false;
+                    pre_nrd = l.n_rd;
+                    pre_seq = l.seq;
+                    stats_.bell.chained++;
+                } else {
                     gpu::RunIfScope ri(opt_.bell_fault == 6 ? 0 : m.brun_d);
                     gpu::Bell bell;
                     bell.bell_d = m.bell_d;
@@ -2787,6 +3160,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                         if (m.blk[(size_t)b + 1].spec.ffn == 'E') ahead_mixer(b + 1, ah_mix);
                     }
                     gpu::graph_key(gkey(1, b));
+                    read_behind_experts(b);
                     const dptr spin = m.bspin_d + (dptr)((size_t)ord * sizeof(u32));
                     if (two) gpu::moe_sum_rmsnorm_pair(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, m.zn, L, eps, &bell, g, spin);
                     else gpu::moe_sum_rmsnorm_gated(m.yg, yrow_d, gmask[0], m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps, bell, g, spin);
@@ -2798,11 +3172,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                         gpu::record(m.gap_ev[(size_t)ord].c);
                         m.gap_wait_r = ord;
                     }
-                    bp.g = g;
-                    bp.b = b;
-                    bp.mask[0] = gmask[0];
-                    bp.mask[1] = gmask[1];
-                    for (int i = 0; i < B * c.top_k && i < 64; i++) bp.w[i] = m.h_w[(size_t)i];
                     for (int i = 0; i < nr; i++) bp.rd[i] = rd[i];
                     bp.nr = nr;
                     gap_r();
@@ -2812,11 +3181,12 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 }
                 pre_b = nb;
                 skip_to = nb;
-                gpu::flush();
+                if (!linked) gpu::flush();
+                while (chain && (int)m.links.size() < kChainLow && queue_links(m.links.empty() ? nb : m.links.back().nb)) {}
                 stats_.bell.gates++;
                 stats_.bell.queue_us += 1e6 * std::chrono::duration<double>(now() - q0).count();
                 lap(PH_QUEUE);
-                const bool fault = opt_.bell_fault != 0 && (++m.bfault_n % (u64)opt_.bell_fault_every) == 0;
+                const bool fault = opt_.bell_fault != 0 && opt_.bell_fault < 10 && (++m.bfault_n % (u64)opt_.bell_fault_every) == 0;
                 if (fault) stats_.bell.faults++;
                 // fault delays are timed busy waits (Sleep rounds up to the system timer, ~15.6 ms by default)
                 auto fault_wait = [](double ms) { Timer w; while (w.sec() * 1e3 < ms) _mm_pause(); };
@@ -2827,7 +3197,21 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     exit(3);
                 }
                 if (fault && opt_.bell_fault == 7) *(volatile u32*)m.bell_h = g;            // negative control: too early
-                finish_cpu();                                   // CPU experts' rows, in place in mapped memory
+                const bool long_wait = prov_->pending_misses() > 0;        // the helpers can read on while the SSD works
+                const bool ahead = late && k.late_tgt >= 0;
+                if (long_wait) guess_after(b);
+                {
+                    struct Waiting {                            // the card's prediction comes while the SSD works
+                        ExpertProvider* p;
+                        std::function<bool()> f;
+                        ~Waiting() { if (f) p->set_waiting(nullptr, nullptr); }
+                    } waiting{prov_, {}};
+                    if (ahead && long_wait) {
+                        waiting.f = [&] { return late_take(b, seq); };
+                        prov_->set_waiting([](void* f) { return (*(std::function<bool()>*)f)(); }, &waiting.f);
+                    }
+                    if (cpu) finish_cpu();                      // CPU experts' rows, in place in mapped memory
+                }
                 lap(PH_FINISH);
                 const auto f1 = now();
                 // expert_tail: without its experts the block must not go on; the gate is then left to its time limit
@@ -2841,10 +3225,8 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                         exit(3);
                     }
                 }
-                if (!bp.experts && !(fault && (opt_.bell_fault == 2 || opt_.bell_fault == 6 || opt_.bell_fault == 8))) {
-                    std::atomic_thread_fence(std::memory_order_release);   // every CPU row is written before the doorbell
-                    *(volatile u32*)m.bell_h = g;
-                }
+                // (ring: every CPU row is written before the doorbell)
+                if (!bp.experts && !(fault && (opt_.bell_fault == 2 || opt_.bell_fault == 6 || opt_.bell_fault == 8)) && !(link_fault && opt_.bell_fault == 11)) ring(g);
                 const auto f2 = now();
                 stats_.bell.release_us += 1e6 * std::chrono::duration<double>(f2 - f1).count();
                 if (gp) {
@@ -2854,6 +3236,13 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     m.gap_wait_submit = false;
                 }
                 m.t_last = now();
+                if (!ahead || !late_take(b, seq)) {
+                    if (!long_wait) guess_after(b);             // the host's own guess, until the card's arrives
+                    if (ahead) {
+                        Timer w;
+                        while (!late_take(b, seq) && *(volatile u32*)m.flag_h != pre_seq && *(volatile u32*)m.bres_h != 2u * g + 1u && w.sec() < 0.002) _mm_pause();
+                    }
+                }
                 if (la_on && opt_.host_trim) { lookahead_recall(b); lap(PH_LOOKAHEAD); }
                 continue;
             }
@@ -2877,6 +3266,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 gpu::record(m.gap_ev[(size_t)ord].b);
             }
             gpu::graph_key(gkey(2, b));
+            if (b < last_moe) read_behind_experts(b);
             // post-expert kernels: routed sum + latent norm, up projection, FFN write fused with the next block's reads
             if (two) gpu::moe_sum_rmsnorm_pair(m.yg, yrow_d, gmask, m.h_w.data(), c.top_k, k.lnorm, m.zn, L, eps);
             else if (rk) gpu::moe_sum_rmsnorm(m.yg, yrow_d, gmask[0], m.h_w.data(), c.top_k, k.lnorm, 0, m.zn, L, eps);
@@ -2897,6 +3287,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 if (opt_.gap_probe) { stats_.gap.n_flush_early++; stats_.gap.flush_early_us += 1e6 * std::chrono::duration<double>(now() - f0).count(); }
             }
             if (la_on && opt_.host_trim) { lap(PH_QUEUE); lookahead_recall(b); lap(PH_LOOKAHEAD); }
+            guess_after(b);
             continue;
         }
         // ---------------------------------------------------------------- every block without MoE
@@ -2978,7 +3369,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         }
         if (trace) tr(pre(b, "S"), m.S, (size_t)3 * (size_t)H);
     }
-    if (pre_b >= 0 || bp.g) die("engine: internal error: a doorbell gate is still pending at the end of the step (block %d, gate %u)", pre_b, bp.g);
+    if (pre_b >= 0 || bp.g || !m.links.empty()) die("engine: internal error: a doorbell gate is still pending at the end of the step (block %d, gate %u)", pre_b, bp.g);
     const f32* result = nullptr;
     gap_r();
     m.hcur = m.hout;
@@ -3000,6 +3391,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     pos_++;                                  // two rows: the second token is counted by pair_keep
     pair_open_ = two;
     pair_tok_ = token1;
+    m.pair_guessed = two && guess;
     m.pr_at = m.pr_st;
     if (logits_state_ == 2 && cands_.n < 0) return nullptr;
     return result;

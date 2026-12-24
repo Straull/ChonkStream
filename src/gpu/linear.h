@@ -107,9 +107,10 @@ size_t mat_cols_rows_bytes(const Mat& W, int nr = -1);        // bytes mat_cols_
 // living at dst (nr x cols, a plain matrix for mv / gemm)
 Mat  mat_cols_to_rows(const Mat& W, dptr dst, int r0 = 0, int nr = -1);
 struct FfnColsStats {
-    u64 launches = 0;                          // single-launch FFNs queued (host count)
+    u64 launches = 0;                          // FFNs on a column-stored W2 queued (host count)
+    u64 split = 0;                             // of them in two launches (LinearTune::ffn_cols)
     u64 wait_errors = 0;                       // waits that hit the bound (must be 0)
-    std::vector<u64> slots;                    // [slot][2]: hidden units read, hidden units in total
+    std::vector<u64> slots;                    // [slot][2]: hidden units read (in two launches: those that some row needs), hidden units in total
 };
 FfnColsStats ffn_cols_stats();                 // downloads (synchronises)
 struct FfnColsKernel { int regs, max_threads, rows_per_lane, blocks_per_item, loads; };
@@ -154,12 +155,17 @@ struct LinearTune {
     bool ffn1_w2pre = false;          // phase 1 prefetches into the L2 the columns of W2 that phase 2 will read (B = 1; same values)
     int ffn1_minb = 0;                // minimum resident thread blocks per SM asked of the compiler (register cap; 0 = default)
     int ffn1_blocks_per_sm = 0;       // resident thread blocks per SM the grid is sized for
+    // an FFN of one or two rows as two launches: W1 by the plain mat-vec, then a kernel that reads each needed column of W2 once
+    // for all rows (nc --ffn-cols; same values). Needs a column-stored W2 and a hidden width that is a multiple of 1024; anything
+    // else takes the single launch. ffn1_w2pre and the ffn1_* geometry do not apply to it
+    bool ffn_cols = false;
     int ffn1_mode = 0;                // BENCHMARK: 0 = one launch, 1 = W1 by kernel C then the column kernel (two launches), 2 = phase 1 only (y not written)
     int ffn1_fault = 0;               // TEST ONLY (wrong results): 1 = denormal hidden values skipped too, 2 = groups added in reverse order
 };
 extern LinearTune linear_tune;
 // cuda.h "WEIGHT RUN-AHEAD": run_ahead() for the first max_bytes of a matrix's weights
 void run_ahead_mat(const Mat& W, size_t max_bytes = ~(size_t)0);
+size_t mat_row_bytes(const Mat& W);         // bytes from one stored row to the next, in the matrix's own packing
 
 // =====================================================================================================================
 // PACKED 12-BIT BF16 ("p12") — a bit-exact, lossless re-encoding of BF16 matrices that the mat-vec reads instead of

@@ -71,7 +71,7 @@ const Tool kTools[] = {
     {"delete_file", "Deletes one file.", R"({"type":"object","properties":{"path":{"type":"string","description":"path of the file"}},"required":["path"]})"},
     {"run_tests", "Runs the test command of the person and returns its output. Files that it writes are not kept.", R"({"type":"object","properties":{},"required":[]})"},
     {"run_command", "Runs one command line (cmd.exe) in the folder: {programs}the usual Windows commands are there. dir, del, Remove-Item, Move-Item and Copy-Item are refused here: use list_files, delete_file, copy, move or ren. A line that needs PowerShell must begin with it. No network, nothing outside the folder, {seconds} seconds at most. Several lines run one after "
-                    "another. A longer script is better written with write_file and then run.",
+                    "another. A longer script is better written with write_file and then run. Every call gets a new copy of the folder: build folders (build, dist, out), caches and files that .gitignore names are not kept for the next one.",
      R"({"type":"object","properties":{"command":{"type":"string","description":"the command line"}},"required":["command"]})"},
     {"finish", "Ends the work.",
      R"({"type":"object","properties":{"status":{"type":"string","enum":["done","cannot"],"description":"done: the goal is reached and checked. cannot: it cannot be reached"},"report":{"type":"string","description":"what you changed and how you checked it, or what is missing; a few sentences"}},"required":["status","report"]})"},
@@ -194,7 +194,9 @@ ToolReply Work::t_search(const Value& a) {
     std::string t = replace_all(o.content, "\n./", "\n");
     if (t.compare(0, 2, "./") == 0) t.erase(0, 2);
     if (o.is_error) return error(t);
+    t = replace_all(replace_all(t, ": ./", ": "), ", ./", ", ");                  // the names of what was not searched
     if (t == "no match\n") return said("No line holds this text.");
+    if (t.compare(0, 9, "no match\n") == 0) t = "No line that was searched holds this text.\n" + t.substr(9);
     return outside("file", "search in " + (rel.empty() ? "the folder" : rel), "", t);
 }
 ToolReply Work::t_read(const Value& a) {
@@ -207,7 +209,10 @@ ToolReply Work::t_read(const Value& a) {
     }
     if (f->second.size > (64u << 20)) return error(rel + " is too large to read (" + std::to_string(f->second.size) + " bytes)");
     if (!read_whole(at(L"copy", f->second.rel), data)) return error(rel + " could not be read");
-    if (data.substr(0, 8192).find('\0') != std::string::npos) return error(rel + " is not a text file (" + std::to_string(data.size()) + " bytes)");
+    const size_t bytes = data.size();
+    std::string enc;
+    data = tools::text_utf8(std::move(data), enc);
+    if (data.substr(0, 8192).find('\0') != std::string::npos) return error(rel + " is not a text file (" + std::to_string(bytes) + " bytes)");
     if (data.compare(0, 3, "\xEF\xBB\xBF") == 0) data.erase(0, 3);
     const std::string t = to_lf(data);
     const std::vector<std::string_view> l = split_lines(t);
@@ -222,7 +227,8 @@ ToolReply Work::t_read(const Value& a) {
     }
     if (n < first) return error("last_line is before first_line");
     const std::string head = rel + ", lines " + std::to_string(first) + " to " + std::to_string(n) + " of " + std::to_string(l.size()) + ":\n";
-    return outside("file", rel, head, part, n < (long long)l.size() && n < want ? "[The file goes on: call read_file with first_line " + std::to_string(n + 1) + ".]\n" : "");
+    return outside("file", rel, head, part, std::string(n < (long long)l.size() && n < want ? "[The file goes on: call read_file with first_line " + std::to_string(n + 1) + ".]\n" : "") +
+                   (enc.empty() ? std::string() : "[This file is not UTF-8. It was read as " + enc + ".]\n"));
 }
 
 // ------------------------------------------------------------------------------------------------ changing
@@ -268,9 +274,27 @@ ToolReply Work::t_replace(const Value& a) {
     if (!read_whole(at(L"copy", rel), data)) return error(rel + " could not be read");
     if (data.substr(0, 8192).find('\0') != std::string::npos) return error(rel + " is not a text file");
     if (!valid_utf8(data) && !(ascii(old) && ascii(neu))) return error(rel + " is not UTF-8: only passages without accents or special characters can be replaced in it");
-    if (uses_crlf(data)) { old = replace_all(old, "\n", "\r\n"); neu = replace_all(neu, "\n", "\r\n"); }
+    const auto ends = [&](char c) { return std::count(data.begin(), data.end(), c); };
     std::vector<size_t> at_;
-    for (size_t i = data.find(old); i != std::string::npos; i = data.find(old, i + 1)) at_.push_back(i);
+    if (old.find('\n') != std::string::npos && data.find("\r\n") != std::string::npos && ends('\n') != ends('\r')) {
+        // both kinds of line ends: they do not count in the search, and the new lines end as the first line of the passage does
+        const std::string t = to_lf(data);
+        size_t k = 0, n = 0, len = 0;                          // t[k] is data[n]
+        const auto to = [&](size_t i) { for (; k < i; k++) n += data[n] == '\r' && n + 1 < data.size() && data[n + 1] == '\n' ? 2 : 1; return n; };
+        for (size_t i = t.find(old); i != std::string::npos; i = t.find(old, i + 1)) {
+            at_.push_back(to(i));
+            if (at_.size() == 1) { size_t k0 = k, n0 = n; len = to(i + old.size()) - at_[0]; k = k0; n = n0; }
+        }
+        if (at_.size() == 1) {
+            const std::string was = data.substr(at_[0], len);
+            const size_t e = was.find('\n');
+            if (e > 0 && was[e - 1] == '\r') neu = replace_all(neu, "\n", "\r\n");
+            old = was;
+        }
+    } else {
+        if (uses_crlf(data)) { old = replace_all(old, "\n", "\r\n"); neu = replace_all(neu, "\n", "\r\n"); }
+        for (size_t i = data.find(old); i != std::string::npos; i = data.find(old, i + 1)) at_.push_back(i);
+    }
     auto line_of = [&](size_t i) { return 1 + std::count(data.begin(), data.begin() + (long long)i, '\n'); };
     if (at_.empty()) {
         std::string m = "old_text does not occur in " + rel + ". ";
@@ -403,8 +427,63 @@ static std::string script_inside(std::string& c) {
     c = c.substr(0, o) + " -" + c.substr(z + 1) + " < ..\\in.txt";
     return body;
 }
-std::string batch_file(const std::string& command, const std::wstring& more_path, std::string& ps1, std::string& input) {
-    std::string c = to_lf(command);
+// Would cmd run a batch file for this word? The first match counts, as for cmd: the folder, then the PATH, each with PATHEXT.
+static bool runs_batch(std::string w, const std::wstring& folder, const std::wstring& more_path) {
+    for (char& c : w) c = c == '/' ? '\\' : (char)tolower((unsigned char)c);
+    auto ends = [&](const char* x) { return w.size() > 4 && w.compare(w.size() - 4, 4, x) == 0; };
+    if (ends(".cmd") || ends(".bat")) return true;
+    if (w.empty() || folder.empty() || w.find_first_of(":*?") != std::string::npos || !valid_utf8(w)) return false;
+    static const char* const inside[] = {"assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo", "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+                                         "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set", "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol"};
+    if (std::any_of(std::begin(inside), std::end(inside), [&](const char* x) { return w == x; })) return false;
+    std::vector<std::wstring> dirs = {folder};
+    const bool name = w.find('\\') == std::string::npos;
+    while (w.compare(0, 2, ".\\") == 0) w.erase(0, 2);
+    if (name) {
+        wchar_t sys[MAX_PATH] = {};
+        GetSystemDirectoryW(sys, MAX_PATH);
+        dirs.push_back(sys);
+        for (size_t a = 0; a < more_path.size();) { const size_t e = std::min(more_path.find(L';', a), more_path.size()); if (e > a) dirs.push_back(more_path.substr(a, e - a)); a = e + 1; }
+    }
+    for (const std::wstring& d : dirs) {
+        const std::wstring p = d + L"\\" + widen(w);
+        if (w.find('.', w.rfind('\\') + 1) != std::string::npos && file_there(p)) return false;          // "tool.exe", "x.py"
+        for (const wchar_t* x : {L".com", L".exe", L".bat", L".cmd"}) if (file_there(p + x)) return x[1] == L'b' || x[2] == L'm';
+    }
+    return false;
+}
+// One line for a batch file. Without "call" a batch file does not come back to the next line; "call" reads each % once more.
+static std::string batch_line(std::string_view x, const std::function<bool(const std::string&)>& batch) {
+    std::string o;
+    bool quoted = false, start = true, called = false;
+    for (size_t i = 0; i < x.size(); i++) {
+        const char c = x[i];
+        if (start && !strchr(" \t@(", c)) {
+            start = false;
+            std::string w;
+            bool q = false;
+            for (size_t k = i; k < x.size() && (q || !strchr(" \t&|<>()", x[k])); k++) { if (x[k] == '"') q = !q; else w += x[k]; }
+            if ((called = batch && batch(w))) o += "call ";
+        }
+        if (c == '"') quoted = !quoted;
+        if (c == '%') o += called ? "%%%%" : "%%";
+        else o += c;
+        if (c == '^' && !quoted && i + 1 < x.size() && x[i + 1] != '%') o += x[++i];
+        else if (!quoted && (c == '|' || (c == '&' && !(i && (x[i - 1] == '>' || x[i - 1] == '<'))))) { start = true; called = false; }       // not the & of 2>&1
+    }
+    return o;
+}
+// where the script of "powershell -Command "..." 2>&1" ends for cmd: the next | & < > or line end outside quotes, a digit before < or > with it
+static size_t cmd_part(const std::string& s, size_t i) {
+    bool q = false;
+    for (; i < s.size(); i++) {
+        if (s[i] == '"') q = !q;
+        else if (!q && strchr("|&<>\n", s[i])) return (s[i] == '<' || s[i] == '>') && i >= 2 && isdigit((unsigned char)s[i - 1]) && strchr(" \"", s[i - 2]) ? i - 1 : i;
+    }
+    return i;
+}
+std::string batch_file(const std::string& command, const std::wstring& more_path, std::string& ps1, std::string& input, const std::wstring& folder) {
+    std::string c = to_lf(command), rest;                      // rest: what stands behind a PowerShell script, for cmd
     input = script_inside(c);
     std::string l = c;
     for (char& x : l) x = (char)tolower((unsigned char)x);
@@ -422,25 +501,38 @@ std::string batch_file(const std::string& command, const std::wstring& more_path
             file = k[1] == 'f';
         }
         while (!what.empty() && what.front() == ' ') what.erase(0, 1);
+        if (!file && what.size() > 1 && what.front() == '"') {
+            size_t e = 1;                                      // the quote that ends the script: not \"
+            while (e < what.size() && what[e] != '"') e += what[e] == '\\' && e + 1 < what.size() ? 2 : 1;
+            const size_t next = what.find_first_not_of(' ', std::min(e + 1, what.size()));
+            if (next != std::string::npos && cmd_part(what, e + 1) == next) { rest = what.substr(e + 1); what.erase(e + 1); }
+        } else if (!file) {                                    // && and || mean nothing to Windows PowerShell; the rest may be its own pipe
+            size_t e = what.find('\n') == std::string::npos ? cmd_part(what, 0) : what.size();
+            while (e < what.size() && !(e + 1 < what.size() && what[e] == what[e + 1] && (what[e] == '&' || what[e] == '|'))) e = cmd_part(what, e + 1);
+            rest = what.substr(e);
+            what.erase(e);
+        } else {
+            const size_t e = cmd_part(what, 0);
+            rest = what.substr(e);
+            what.erase(e);
+            while (!what.empty() && what.back() == ' ') what.pop_back();
+        }
         const bool whole = what.size() > 1 && what.front() == '"' && what.back() == '"' && (!file || std::count(what.begin(), what.end(), '"') == 2);
         if (whole && !file) what = replace_all(what.substr(1, what.size() - 2), "\\\"", "\"");
         if (file) what = "& " + std::string(what.empty() || what[0] == '.' || what[0] == '"' ? "" : ".\\") + what;
-        c = "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ..\\run.ps1";
+        c = "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ..\\run.ps1" + std::string(rest.empty() || rest[0] == ' ' || rest[0] == '\n' ? "" : " ") + rest;
+        // the lines after it are ordinary ones
+        if (const size_t k = c.find('\n'); k != std::string::npos) c.insert(k + 1, "set \"NoDefaultCurrentDirectoryInExePath=\"\n");
         ps1 = "\xEF\xBB\xBF$env:NoDefaultCurrentDirectoryInExePath=$null;$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;[void](New-PSDrive -Name copy -PSProvider FileSystem -Root "
               "([IO.Directory]::GetCurrentDirectory()) -Scope Global);Set-Location copy:;\r\n" + what + ";if($null -ne $LASTEXITCODE){exit $LASTEXITCODE};if(-not $?){exit 1}\r\n";
-    } else {
-        std::string all;
-        const bool several = c.find('\n') != std::string::npos;
-        for (std::string_view x : split_lines(c)) {
-            while (!x.empty() && isspace((unsigned char)x.back())) x.remove_suffix(1);
-            std::string first(x.substr(0, x.find(' ')));
-            for (char& y : first) y = (char)tolower((unsigned char)y);
-            const size_t n1 = first.size();
-            const bool batch = n1 > 4 && (first.compare(n1 - 4, 4, ".cmd") == 0 || first.compare(n1 - 4, 4, ".bat") == 0);
-            all += (all.empty() ? "" : "\r\n") + std::string(several && batch ? "call " : "") + std::string(x);
-        }
-        c = replace_all(all, "%", "%%");
     }
+    std::string all;
+    const bool several = c.find('\n') != std::string::npos;
+    for (std::string_view x : split_lines(c)) {
+        while (!x.empty() && isspace((unsigned char)x.back())) x.remove_suffix(1);
+        all += (all.empty() ? "" : "\r\n") + batch_line(x, several ? [&](const std::string& w) { return runs_batch(w, folder, more_path); } : std::function<bool(const std::string&)>());
+    }
+    c = all;
     // cmd looks in the current folder first: a "chcp.cmd" or "powershell.cmd" of the copy would run in place of everything below. Not for the
     // words of the command itself, which mean what they mean in the folder of the person. (A full path does not work in the sandbox.)
     std::string o = "@echo off\r\nset \"NoDefaultCurrentDirectoryInExePath=1\"\r\nchcp 65001 >nul\r\n" + std::string(n ? "" : "set \"NoDefaultCurrentDirectoryInExePath=\"\r\n") + "set \"PYTHONUTF8=1\"\r\n";
@@ -454,6 +546,17 @@ std::string cut_middle(const std::string& s, size_t head, size_t tail) {
     return s.substr(0, a) + "\n[... " + std::to_string(n - head - tail) + " characters left out ...]\n" + s.substr(b);
 }
 
+// Takes a path out of the output of a program, also when PowerShell broke the line inside it.
+static std::string drop_path(const std::string& t, const std::string& path, const char* by) {
+    auto low = [](char c) { return tolower((unsigned char)c); };
+    std::string o;
+    for (size_t i = 0; i < t.size();) {
+        size_t j = i, k = 0;
+        while (j < t.size() && k < path.size() && (low(t[j]) == low(path[k]) || (k && t[j] == '\n'))) k += t[j++] != '\n';
+        if (k == path.size()) { o += by; i = j; } else o += t[i++];
+    }
+    return o;
+}
 Work::RunOut Work::run(const std::string& command, const Limits& l, bool back, const std::function<bool()>& stop) {
     RunOut o;
     tools::sandbox_cleanup_once();
@@ -473,7 +576,7 @@ Work::RunOut Work::run(const std::string& command, const Limits& l, bool back, c
         }
     }
     std::string ps1, input;
-    if (why.empty() && (!write_whole(d + L"\\run.cmd", batch_file(command, readable_path(), ps1, input)) || (!ps1.empty() && !write_whole(d + L"\\run.ps1", ps1)) ||
+    if (why.empty() && (!write_whole(d + L"\\run.cmd", batch_file(command, readable_path(), ps1, input, d + L"\\work")) || (!ps1.empty() && !write_whole(d + L"\\run.ps1", ps1)) ||
                         (!input.empty() && !write_whole(d + L"\\in.txt", input)))) why = "the folder of the run could not be written";
     if (!why.empty()) { delete_tree(d); o.text = why; return o; }
     wchar_t sys[MAX_PATH] = {};
@@ -531,6 +634,7 @@ Work::RunOut Work::run(const std::string& command, const Limits& l, bool back, c
     const std::string w = narrow(winpath::plain(d)) + "\\work";
     t = replace_nocase(t, replace_all(w, "\\", "\\\\") + "\\\\", "");
     for (const std::string& x : {w, slashed(d) + "/work"}) { t = replace_nocase(t, x + x[2], ""); t = replace_nocase(t, x, "."); }
+    t = drop_path(drop_path(t, w, "."), narrow(winpath::plain(d)), "..");
     o.text = t;
     if (back && o.limit.empty()) o.back = take_back(d + L"\\work");
     delete_tree(d);
@@ -552,6 +656,8 @@ std::string Work::take_back(const std::wstring& tree) {
                         read_handle(h, data, (unsigned long long)limits_.mb << 20);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
         const std::string key = lower_path(f.rel);
+        if (const auto k = here_.find(key); k != here_.end())
+            if (const std::string n = f.rel.substr(f.rel.rfind('/') + 1), o = k->second.rel.substr(k->second.rel.rfind('/') + 1); n != o) lost.push_back(f.rel + " (its name stays " + o + ": only upper and lower case differ)");
         if (ok && here_.count(key) && sha(data) == now_hash(key)) continue;
         std::string e = ok && bi.nNumberOfLinks == 1 ? check_rel(f.rel, rel, true) : "a link";
         if (e.empty()) e = put(rel, &data, "program");
@@ -576,7 +682,21 @@ std::string Work::take_back(const std::wstring& tree) {
         else if (!file_there(tree + L"\\" + backslashed(f.rel))) gone.push_back(f.rel);
     }
     for (auto& r : gone) if (put(r, nullptr, "program").empty()) done.push_back("deleted " + r);
-    for (auto& l : s.left) if (l.kind == "link" || l.kind == "secret") lost.push_back(l.path);
+    for (auto& l : s.left) {
+        if (l.why == "made by a tool") continue;               // __pycache__ and other caches: nobody misses them
+        const std::string key = lower_path(l.path);
+        const auto k = here_.lower_bound(key);                 // what the copy holds there already, from write_file: said only when it changed
+        std::string data;
+        if (!l.dir && k != here_.end() && k->first == key && read_whole(tree + L"\\" + backslashed(l.path), data, (unsigned long long)limits_.mb << 20) && sha(data) == now_hash(key)) continue;
+        if (l.dir && k != here_.end() && k->first.compare(0, key.size() + 1, key + "/") == 0) {
+            const Scan in = scan_folder(tree + L"\\" + backslashed(l.path), {"*"}, {(size_t)limits_.files, (unsigned long long)limits_.mb << 20}, false);
+            if (std::all_of(in.files.begin(), in.files.end(), [&](const FileEntry& f) {
+                    const auto h = here_.find(lower_path(l.path + "/" + f.rel));
+                    return h != here_.end() && h->second.size == f.size;
+                })) continue;
+        }
+        lost.push_back(l.path + (l.dir ? "/ (" : " (") + l.why + ")");
+    }
     batch_ = false;
     save();
     auto some = [](const std::vector<std::string>& v) {
@@ -584,7 +704,7 @@ std::string Work::take_back(const std::wstring& tree) {
         for (size_t k = 0; k < v.size() && k < 20; k++) o += (k ? ", " : "") + tj::utf8_sanitize(v[k]);
         return o + (v.size() > 20 ? " and " + std::to_string(v.size() - 20) + " more" : "");
     };
-    return (done.empty() ? "" : "[In the copy now: " + some(done) + "]\n") + (lost.empty() ? "" : "[Not kept: " + some(lost) + "]\n");
+    return (done.empty() ? "" : "[In the copy now: " + some(done) + "]\n") + (lost.empty() ? "" : "[Not kept, so the next command does not see it: " + some(lost) + "]\n");
 }
 
 ToolReply Work::t_program(const std::string& command0, bool test, const std::function<bool()>& stop) {

@@ -1,5 +1,118 @@
 # Changes
 
+## 1.4.0 (2026-12-24)
+
+Faster, with the same tokens for the same text request, and about 65 corrections. Generation speed at `--ram-gb 20
+--vram-reserve-mb 256`: 118.24 tokens/s (1.3.0: 105.36), 127.40 with the experimental speculative head (110.50).
+**These speeds include the statistics that now come with the engine**; without them it is 117.55. Default settings
+give 117.41 (105.11), 124.38 with the head (109.34); 17 GiB give 108.16 (96.38)
+([PERFORMANCE.md](docs/PERFORMANCE.md#generation)).
+
+### Before you update to 1.4.0
+
+- **The first start compiles the GPU kernels again and is slower**, and so is its first long prompt.
+- **Read library documents and snapshots again.** They fit only the build that wrote them. Expert files, settings, chats, the usage
+  file and session files stay valid.
+- **The release is 25 MB larger on the disk**: two data files lie beside `nc.exe` now (below).
+- **Graphics cards older than the RTX 30 series** are refused by name, by the installer before the download and by the engine. They
+  never worked: the kernels need compute capability 8.0.
+- **For programs that use the API:** a conversation that ends with an answer needs `"continue": true` (400 otherwise; before, the
+  answer was garbage). Projects, prompts and presets have a `rev`; a save made from an older one is refused with 409. Agent runs
+  cannot be forked.
+- Coming from 1.2 or older, read [the notes of 1.3.0](#before-you-update-to-130) too.
+
+### Faster
+
+No option is needed, and none of this changes a token.
+
+- **Work queued ahead** (`--chain-gates`): in steps of one token the GPU work of up to four layers is queued before their experts
+  are known, so the card waits less between them.
+- **Experts read early**: idle processor threads read the experts that the next layer will probably need into their caches. Two
+  guesses name them: one on the processor, from the guess map (`--warm-guess`), and a better one a little later, which the card
+  computes beside the shared expert (`--late-lookahead`).
+- **A library of routings, on by default** (`--topics auto`): the RAM keeps the experts that similar recorded texts used.
+- **More experts in the same RAM** (`--ram-classes 16`): slots of up to 16 sizes, about 2 % more experts.
+- **Fewer bytes per token**: the dense layers read each needed column of their weights once, also for two tokens
+  (`--ffn-cols`), and a kernel of its own reads the next weights into the L2 cache of the card (`--gpu-reader`).
+- **The speculative head** (`--mtp-spec on`, still experimental and off by default) reads only a quarter of the vocabulary for a
+  guess, and the experts of both tokens are read early.
+- **After a long prompt** every expert in VRAM is ready at once for the fast path.
+
+### Long prompts
+
+- **Long prompts are read 3 to 4 % faster**: first token after 16K tokens 8.21 s (1.3.0: 8.57), after 64K 31.84 s (33.01),
+  after 1,045,097 tokens 521.4 s (538.6; one run each, 1.4.0 with 17 GiB for the experts, 1.3.0 with 20). After 4K tokens it
+  takes 3.60 s, as before: there the SSD decides. The second matrices of the dense layers are no longer
+  computed twice, the routed experts run on two streams (128 MB of VRAM during the pass), and the last layer computes only what is
+  needed.
+- After a prompt of 1,024 tokens or more the library of routings takes no part, because the prompt says more about the text.
+
+### Two data files
+
+Both are made from recordings of the official model at work, on prompts written for this project. They hold no weights and no text,
+nothing of your chats is added to them, and the engine runs without them, a little slower.
+
+- **`experts-topics.bin`** (2 MB), the library of routings: how often each expert was used in 143 recorded texts. `--topics off`
+  turns it off; `nc topics` makes one of your own. On a subject that none of the texts resembles it can cost a little time.
+- **`experts-guess.bin`** (23 MB, also in RAM), the guess map: fitted numbers that name the experts the next layer will probably
+  use. `--warm-guess 0` turns it off.
+
+The prompts and the programs that make them are in `tools\topics` and `tools\route_map`.
+
+### Chats
+
+- **Regenerate with a locked seed gives the same answer.**
+- **After Stop, "Stop thinking" or Regenerate the conversation is not read again**, only what is new.
+- **An old tab no longer overwrites newer texts** of a project or a prompt, and no longer removes files added elsewhere.
+- **The browser asks before a typed message is lost.** What you type or attach while the page starts is kept. Tool results are
+  saved one by one.
+- **Copy and selection work while an answer is written**, the view follows only a reader who is at the end, and dialogs no longer
+  close by accident or let Enter through to the page behind.
+- **The import of a JSON export** keeps all branches, sources and Continue, and names what it left out.
+- **A full context is named as such**, not as *Max tokens*. A file or book held by another program is "busy", not "gone".
+- Print keeps long lines of code. Prompt names and variables may have any letters. Text can be dropped into fields.
+
+### Server and API
+
+- **Continuing an empty answer about a picture no longer ends the server for everybody.** An error while a request is read now
+  gives 500 to that client alone.
+- **Jobs and agent tasks wait when other programs hold the graphics memory**, and make the step again.
+- A user message may follow the results of tools directly. A stop string that falls on a cut is recognised after `continue`.
+- `stopped_by` can be `context`. A cancelled request is no longer sent again by the OpenAI libraries, and a body that is too large gets its
+  413. [docs/API.md](docs/API.md) names the order of the messages and the default of `max_tokens` (2,048).
+- **Python package**: calls that were cut get a result, any result of a tool is sent, and a lost connection is a `ChonkStreamError`.
+
+### Tools and agent mode
+
+- **A tool server (MCP) that hangs no longer blocks calls or the stop of the engine.** One that ends is started again, three times at
+  most.
+- **Files in Windows-1252 and UTF-16** are read and searched. The page warns before such a file is replaced, and a search names the
+  files it left out.
+- **Agent mode**: commands of several lines run to the end, and PowerShell with `>` or `|` works. Files that are not kept after a command
+  are named, as are changed line ends. A cancelled task can go on, and a change refused as a conflict can be accepted once the file is
+  back.
+- Emoji and Persian words are no longer called hidden characters on approval cards. `web_fetch` knows all names of characters.
+
+### Installing, updating, moving
+
+- **`install.ps1` never deletes a model file or an `llvm-mingw` folder of yours**, and checks the ZIP, the drives and the space before the
+  63 GB download.
+- **An undone update (`-Rollback`) that was cut is announced** and has to be finished first; before, the next update could destroy the backup.
+- `storage.ps1 -MoveData -IncludeModel` moves only the model, and a relative folder means the one you are in.
+- `start.bat`: a wrong `-ExpertFile` no longer replaces the remembered one, `-Rebuild` rebuilds the notification-area icon, and an
+  engine that is already running says which options it ignores.
+- A second set of weights in the model folder is named by the installer and the doctor.
+
+### Known limits
+
+- **With the speculative head on, about 18 MB of VRAM stay in use after a long chat turn**, the room of 5 or 6 experts. Answers are not
+  affected.
+- **Right after an update** single tokens can stall for a moment while kernels are still compiled.
+- "Copy as nc.exe command" is not offered for questions that Windows PowerShell would change; the page points to `--prompt-file`.
+- Not measured: 21.5, 12 and 6 GiB, a fresh installation, the 128K and 256K prompts. Never tried: an old card, a
+  published MCP server. [What was tested only lightly](docs/CORRECTNESS.md#what-140-tested-only-lightly).
+- The limits of 1.3.1 below still apply.
+
 ## 1.3.1 (2026-12-23)
 
 Corrections only. A text request gives the same tokens as in 1.3.0, and the published speeds are those of 1.3.0. Most of these

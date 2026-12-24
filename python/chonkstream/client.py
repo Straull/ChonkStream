@@ -31,7 +31,15 @@ class ChonkStreamError(Exception):
 
     def __str__(self) -> str:
         s = super().__str__()
-        return "%s (%s%s)" % (s, self.status, ", " + self.code if self.code else "") if self.status else s
+        return "%s (%s%s)" % (s, self.status, ", %s" % self.code if self.code else "") if self.status else s
+
+
+def _read(read: Callable) -> bytes:
+    """What ``read()`` returns; an error of the connection as a ChonkStreamError (a stopped server, a time limit)."""
+    try:
+        return read()
+    except (OSError, http.client.HTTPException) as e:
+        raise ChonkStreamError("the connection ended before the end of the answer: %s" % (e or type(e).__name__)) from e
 
 
 class ToolError(Exception):
@@ -192,7 +200,7 @@ class ChatStream:
         call: Optional[ToolCall] = None
         try:
             while True:
-                line = self._resp.readline()
+                line = _read(self._resp.readline)
                 if not line:
                     raise ChonkStreamError("the connection ended before the end of the answer")
                 line = line.rstrip(b"\r\n")
@@ -310,7 +318,7 @@ class Client:
                 if 200 <= resp.status < 300:
                     return conn, resp
                 text = resp.read()
-            except OSError as e:
+            except (OSError, http.client.HTTPException) as e:
                 conn.close()
                 raise ChonkStreamError("no answer from http://%s:%d: %s" % (self.host, self.port, e)) from e
             conn.close()
@@ -326,7 +334,7 @@ class Client:
     def _json(self, method: str, path: str, body: Any = None, *, answer: bool = False) -> dict:
         conn, resp = self._open(method, path, body, self.answer_timeout if answer else self.timeout)
         try:
-            return json.loads(resp.read())
+            return json.loads(_read(resp.read))
         finally:
             conn.close()
 
@@ -393,7 +401,12 @@ class Client:
 
         When it fails (the server's error, no final answer after ``max_rounds``, an exception of a tool), the exception has the
         conversation so far in ``messages``: every call in it has a result, so it can be given to ``run_tools`` again. The
-        results of tools that already ran are not lost. The list given as ``messages`` is never changed.
+        results of tools that already ran are not lost. The list given as ``messages`` is never changed. A ToolError of a
+        function is told to the model instead. What a function returns is sent as text: a str as it is, anything else as JSON
+        (what JSON does not know, like a date, as its str()).
+
+        A call cut by ``max_tokens`` is not run: the answer comes back with ``finish_reason`` "length", and in ``messages`` such
+        a call has an error as its result, so that a question can be appended.
 
         **The functions run in this process with your rights, and the model decides when.** Text that a tool brings in (a web
         page, a file from someone else) can influence the later calls. Give only functions whose worst use you accept, or ask
@@ -414,24 +427,39 @@ class Client:
                 pass
             raise
 
+    @staticmethod
+    def _result_text(out: Any) -> str:
+        if isinstance(out, str):
+            return out
+        try:
+            return json.dumps(out, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):                              # the function has done its work: never an error for the model
+            return str(out)
+
     def _tool_rounds(self, msgs: list, table: dict, approve: Optional[Callable], max_rounds: int, max_result_chars: int, options: dict) -> tuple:
         for _ in range(max_rounds):
             a = self.chat(msgs, tools=[s for _f, s in table.values()], **options)
             msgs.append(a.message)
-            if not a.tool_calls or a.finish_reason != "tool_calls":
+            if not a.tool_calls:
+                return a, msgs
+            if a.finish_reason != "tool_calls":                      # cut: no call is left without a result
+                msgs += [{"role": "tool", "tool_call_id": c.id, "content": "Error: the answer was cut (max_tokens), this call was not run"}
+                         for c in a.tool_calls]
                 return a, msgs
             for c in a.tool_calls:
                 try:
                     if c.name not in table:
                         raise ToolError("there is no tool named " + c.name)
                     fn, schema = table[c.name]
-                    args = c.parsed()
-                    _check_args(schema, args)
+                    try:
+                        args = c.parsed()
+                        _check_args(schema, args)
+                    except (ValueError, TypeError) as e:
+                        raise ToolError(str(e)) from e
                     if approve is not None and not approve(c):
                         raise ToolError("the user refused this call")
-                    out = fn(**args)
-                    text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
-                except (ToolError, ValueError, TypeError) as e:
+                    text = self._result_text(fn(**args))             # any other exception of the function goes to the caller
+                except ToolError as e:
                     text = "Error: %s" % e
                 if len(text) > max_result_chars:
                     text = text[:max_result_chars] + "\n[cut: %d characters in all]" % len(text)
@@ -508,7 +536,7 @@ class Client:
             while at < total:
                 conn, resp = self._open("GET", "%s?offset=%d&length=%d" % (url, at, _PART), None, self.timeout)
                 try:
-                    b = resp.read()
+                    b = _read(resp.read)
                     total = int(resp.getheader("X-Total-Bytes") or 0)
                 finally:
                     conn.close()

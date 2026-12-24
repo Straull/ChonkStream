@@ -655,7 +655,9 @@ extern "C" __global__ void gemh_prep(const float* __restrict__ X, long long ldx,
 // |x| is below 2^(112 - max(0, s - 127)). gemx_dec leaves the two bounds of a matrix in lim, gemx_prep compares every input
 // with them and raises the matrix's flag (up until the matrix is decoded again): gemx then does nothing and gemh, queued
 // behind it, does the product. The real model raises it in most of its FFNs, for the second matrix only: hidden units whose
-// weights are all about 2^-70 give activations below 2^-117.
+// weights are all about 2^-70 give activations below 2^-117. Those matrices take the second form of the kernel (SCL, asked for
+// with GEMM_TINY): the weights stay unscaled and the two factors of a block's scale multiply its sum, as in the mat-vec. It is
+// a little slower, right for every input, and needs neither the bounds nor gemh.
 const char* GEMX_SRC = R"KS(
 // block of the row that lane `lane` of pass w holds (two lanes 16 apart share a block)
 __device__ __forceinline__ int blk(int w, int nwf, int lane) {
@@ -665,18 +667,19 @@ __device__ __forceinline__ int blk(int w, int nwf, int lane) {
     return (w >> 1) * 32 + (lane & 15) * 2 + (w & 1);
 }
 // WB[tile of BN rows][pass][row][2][lane] (uint4 = 8 weights)
+// SB[tile][pass][row / 4][lane & 15] (SCL only; uint4: component j = the two factors, as bf16, of the scale of row j ^ (lane & 3))
 extern "C" __global__ void gemx_dec(const unsigned char* __restrict__ W, long long rbw, const unsigned char* __restrict__ S, uint4* __restrict__ WB, int* lim,
-                                    int N, int K, int np) {
+                                    int N, int K, int np, u32* __restrict__ SB) {
     const int lane = threadIdx.x & 31, nwf = K >> 10, nbs = K >> 5, r0 = blockIdx.x * BN;
     int l0 = 0, l1 = 0;
     for (int i = threadIdx.x >> 5; i < BN; i += blockDim.x >> 5)
         for (int w = 0; w < np; ++w) {
             const int J = blk(w, nwf, lane);
             uint4 o[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+            u32 sc = 0;
             if (J < nbs && r0 + i < N) {
-                u32 sc = 0;
                 leafw(W + (size_t)(r0 + i) * rbw, S + (size_t)(r0 + i) * (size_t)(K >> 5), K, J, lane >> 4, o, &sc);
-#if KIND == 0
+#if KIND == 0 && !SCL
                 const int s = S[(size_t)(r0 + i) * (size_t)(K >> 5) + J];
                 u32 h[8] = {o[0].x, o[0].y, o[0].z, o[0].w, o[1].x, o[1].y, o[1].z, o[1].w};
 #pragma unroll
@@ -692,8 +695,11 @@ extern "C" __global__ void gemx_dec(const unsigned char* __restrict__ W, long lo
             }
             const size_t b = ((size_t)r0 * np + (size_t)w * BN + i) * 64 + lane;
             WB[b] = o[0]; WB[b + 32] = o[1];
+#if SCL
+            if (lane < 16) SB[(((size_t)r0 * np + (size_t)w * BN + (i & ~3)) * 4 + lane) * 4 + ((i ^ lane) & 3)] = sc;
+#endif
         }
-#if KIND == 0
+#if KIND == 0 && !SCL
     l0 = max(l0, 10);                                                    // g >= 2^-149
     if (l0 > *(volatile int*)lim) atomicMax(lim, l0);
     if (l1 > *(volatile int*)(lim + 1)) atomicMax(lim + 1, l1);
@@ -703,7 +709,7 @@ extern "C" __global__ void gemx_dec(const unsigned char* __restrict__ W, long lo
 extern "C" __global__ void __launch_bounds__(NT) gemx(
         const float* __restrict__ X, long long ldx, const uint4* __restrict__ WB, const u32* __restrict__ XP, const u32* __restrict__ XE,
         float* __restrict__ Y, long long ldy, int M, int N, int np, int nwf, int tiles_m, int tiles_n, int group_m,
-        int flags, float clampv, const float* __restrict__ Xt, long long ldt, const int* unless) {
+        int flags, float clampv, const float* __restrict__ Xt, long long ldt, const int* unless, const uint4* __restrict__ SB) {
     if (unless && *unless) return;
     extern __shared__ __align__(16) float T[];                           // [NW][CG][32] sums of the warps; then P, the even pass
     float* P = T + NW * CG * 32;
@@ -726,6 +732,10 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
         const uint4* wt = WB + ((size_t)n0 * np + (size_t)w * BN) * 64 + lane;
         // the tree of an output: q = its 8 rows (one chain pair), q4 = blocks (4 rows), q2, then g4 = 4 outputs of one row
         float q[RR], q4[4], q2[2], g4[4];
+#if SCL
+        const uint4* st = SB + ((size_t)n0 * np + (size_t)w * BN) * 4 + (lane & 15);
+        u32 s4[4] = {0u, 0u, 0u, 0u}, sq = 0u;                           // scales of four outputs, of the output in q
+#endif
 #pragma unroll
         for (int i = 0; i < RR; ++i) q[i] = 0.f;
 #pragma unroll
@@ -735,6 +745,12 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
 #define ABSENT { if (w == 2 * nwf) { _Pragma("unroll") for (int i = 0; i < 4; ++i) q4[i] = __fadd_rn(q4[i], 0.f); } }
 #else
 #define ABSENT {}
+#endif
+#if SCL
+#define SCALE { const float f1 = __uint_as_float(sq << 16), f2 = __uint_as_float(sq & 0xFFFF0000u); \
+                _Pragma("unroll") for (int i = 0; i < 4; ++i) q4[i] = __fmul_rn(__fmul_rn(q4[i], f1), f2); }
+#else
+#define SCALE {}
 #endif
 #define TREE8 { _Pragma("unroll") for (int i = 0; i < 2; ++i) q2[i] = __fadd_rn(q4[i], SFL(q4[i + 2], 8)); }
 #define TREE4(k) g4[k] = __fadd_rn(q2[0], SFL(q2[1], 4));
@@ -755,6 +771,9 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
                 const uint4* z = wt + ((jb + (1 + u) * 8) * 2 + wp * 2) * 32;
                 asm volatile("prefetch.global.L1 [%0];" :: "l"(z)); asm volatile("prefetch.global.L1 [%0];" :: "l"(z + 32));
             }
+#if SCL
+            asm volatile("prefetch.global.L1 [%0];" :: "l"(st + ((jb >> 2) + UJ / 4 + wp) * 16));
+#endif
 #pragma unroll
             for (int j = 0; j < UJ; ++j) {
                 const int n = (jb + (j & ~3)) + ((j ^ lane) & 3), k = (j + 3) & 3;      // k: place of the output before in its four
@@ -765,7 +784,7 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
                 for (int h = 0; h < 16; ++h) {
                     const int c = h >> 3, e = h & 7;
                     if (h == 0) TREE16
-                    if (h == 1) ABSENT
+                    if (h == 1) { ABSENT if (j || jb) SCALE }
                     if (h == 4) TREE8
                     if (h == 8) TREE4(k)
                     if (h == 11 && k == 3) TREE2
@@ -775,11 +794,15 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
                     for (int i = 0; i < RR; ++i) p[i][c] = fmaf(f, x[i][2 * e + c], e ? p[i][c] : 0.f);
                 }
                 if (k == 3 && (j || jb)) store(((jb + j) >> 2) - 1);
+#if SCL
+                if ((j & 3) == 0) { const uint4 v = st[((jb + j) >> 2) * 16]; s4[0] = v.x; s4[1] = v.y; s4[2] = v.z; s4[3] = v.w; }
+                sq = s4[j & 3];
+#endif
 #pragma unroll
                 for (int i = 0; i < RR; ++i) q[i] = __fadd_rn(p[i][0], p[i][1]);
             }
         }
-        TREE16 ABSENT TREE8 TREE4(3) TREE2 TREE1
+        TREE16 ABSENT SCALE TREE8 TREE4(3) TREE2 TREE1
         store(CG - 1);
     }
     const int m = m0 + (lane >> 2), n = n0 + (lane & 3);
@@ -796,7 +819,7 @@ extern "C" __global__ void gemx_prep(const float* __restrict__ X, long long ldx,
         v = make_float4(p.x, p.y, q.x, q.y);
     }
     *(float4*)(Xt + blockIdx.y * ldt + blockIdx.x * 512 + tid * 4) = v;
-#if KIND == 0
+#if KIND == 0 && !SCL
     const float f[4] = {v.x, v.y, v.z, v.w}; bool bad = false;
 #pragma unroll
     for (int i = 0; i < 4; ++i) { const u32 b = __float_as_uint(f[i]) & 0x7FFFFFFFu; const int e = (int)(b >> 23); bad |= b && (e < lim[0] || e > 238 - lim[1]); }
@@ -1133,20 +1156,20 @@ const KFn& gemh_fn(int kind, int mg) {
     }
     return k;
 }
-// ---- the wide form with decoded weights: [kind][HP]; block tile 64 x 128, 256 threads
+// ---- the wide form with decoded weights: [kind][HP][SCL]; block tile 64 x 128, 256 threads
 const int MX_BN = 128;
 const u32 MX_SHARED = 2 * MH_NW * (MX_BN / 4) * 128;
 const size_t MX_PAD = 65536;             // behind a decoded matrix: the last pass prefetches past its end
 struct MxFn { KFn k; Fn dec = nullptr, prep = nullptr; };
-std::map<std::pair<int, int>, MxFn> g_gemx;
-const MxFn& gemx_fn(int kind, int hp) {
+std::map<std::tuple<int, int, bool>, MxFn> g_gemx;
+const MxFn& gemx_fn(int kind, int hp, bool scl) {
     side_wait();
     std::lock_guard<std::mutex> lk(g_fn_mu);
-    MxFn& m = g_gemx[std::make_pair(kind, hp)];
+    MxFn& m = g_gemx[std::make_tuple(kind, hp, scl)];
     if (!m.k.f) {
         const std::string src = std::string(DEC_SRC) + WIDE_SRC + GEMX_SRC;
-        Module* mod = compile(strf("gemx_k%d_h%d", kind, hp).c_str(), src.c_str(),
-                              {strf("KIND=%d", kind), strf("HP=%d", hp), strf("NW=%d", MH_NW), strf("BN=%d", MX_BN), "UJ=32"});
+        Module* mod = compile(strf("gemx_k%d_h%d%s", kind, hp, scl ? "_s" : "").c_str(), src.c_str(),
+                              {strf("KIND=%d", kind), strf("HP=%d", hp), strf("NW=%d", MH_NW), strf("BN=%d", MX_BN), "UJ=32", strf("SCL=%d", scl ? 1 : 0)});
         m.k.f = function(mod, "gemx"); m.dec = function(mod, "gemx_dec"); m.prep = function(mod, "gemx_prep");
         m.k.max_threads = func_attr(m.k.f, 0);
         m.k.regs = func_attr(m.k.f, 4);
@@ -1160,15 +1183,19 @@ int mx_passes(int kind, int cols, int* hp) {
     *hp = kind != K_FP8 && r > 0 && r <= 16;
     return 2 * (nb / 32) + (r == 0 ? 0 : *hp ? 1 : 2);
 }
-size_t mx_bytes(int kind, int rows, int cols) {                          // 256 bytes (bounds, flag) + weights + pad
+size_t mx_weight_bytes(int kind, int rows, int cols) {
     int hp;
-    return 256 + (size_t)((rows + MX_BN - 1) / MX_BN) * MX_BN * mx_passes(kind, cols, &hp) * 1024 + MX_PAD;
+    return (size_t)((rows + MX_BN - 1) / MX_BN) * MX_BN * mx_passes(kind, cols, &hp) * 1024;
+}
+size_t mx_scales_at(int kind, int rows, int cols) { return mx_weight_bytes(kind, rows, cols) + MX_PAD; }      // from the weights
+size_t mx_bytes(int kind, int rows, int cols, bool scl) {                // 256 bytes (bounds, flag) + weights + pad (+ block scales + pad)
+    return 256 + mx_scales_at(kind, rows, cols) + (scl ? mx_weight_bytes(kind, rows, cols) / 16 + 4096 : 0);
 }
 // gemm_mv_weights: the matrices decoded since the last gemm_mv_forget, each behind 256 bytes: the two bounds of gemx_dec and
 // the flag of gemx_prep
 dptr g_mx_buf = 0;
 size_t g_mx_cap = 0, g_mx_used = 0;
-struct MxW { dptr w; int rows, cols, kind; dptr at; size_t off; };
+struct MxW { dptr w; int rows, cols, kind; bool scl; dptr at; size_t off; };
 std::vector<MxW> g_mx;
 Fn g_decf[4], g_decx;
 Fn dec_fn(int kind) {
@@ -1345,42 +1372,66 @@ int mv_plan(int kind, int N, int M) {
     return N < 256 ? 6 : 0;
 }
 
-// The weights of w decoded for gemx, from g_mx or added to it (all the others make room when it is full); 0 = no memory lent
-// or too little for this matrix.
-dptr mx_weights(const WOp& w, int np, int hp) {
-    const size_t need = mx_bytes(w.kind, w.rows, w.cols);
-    if (!g_mx_buf || need > g_mx_cap) return 0;
-    for (const MxW& d : g_mx) if (d.w == w.w && d.rows == w.rows && d.cols == w.cols && d.kind == w.kind) return d.at;
-    const MxFn& x = gemx_fn(w.kind, hp);
-    if (x.k.occ < 1) return 0;
+dptr mx_find(dptr w, int rows, int cols, int kind, bool scl) {
+    for (const MxW& d : g_mx) if (d.w == w && d.rows == rows && d.cols == cols && d.kind == kind && d.scl == scl) return d.at;
+    return 0;
+}
+// Room for a decoded matrix in g_mx (all the others make room when it is full); 0 = no memory lent, or too little for it.
+dptr mx_room(dptr w, int rows, int cols, int kind, int hp, bool scl) {
+    const size_t need = mx_bytes(kind, rows, cols, scl);
+    if (!g_mx_buf || need > g_mx_cap || gemx_fn(kind, hp, scl).k.occ < 1) return 0;
     if (g_mx_used + need > g_mx_cap) { g_mx.clear(); g_mx_used = 0; g_mh_x = MhX(); }
-    dptr lim = g_mx_buf + g_mx_used, WB = lim + 256, W = w.w, S = w.s;
-    const size_t off = g_mx_used;
+    const dptr lim = g_mx_buf + g_mx_used;
+    if (kind == K_FP8) fill8(lim, 0, 12);
+    g_mx.push_back({w, rows, cols, kind, scl, lim + 256, g_mx_used});
     g_mx_used += (need + 255) / 256 * 256;
-    long long rbw = w.rbw;
-    int N = w.rows, K = w.cols;
-    if (w.kind == K_FP8) fill8(lim, 0, 12);
-    void* a[] = {&W, &rbw, &S, &WB, &lim, &N, &K, &np};
-    launch(x.dec, (u32)((N + MX_BN - 1) / MX_BN), 1, 1, 256, 1, 1, 0, a);
+    return lim + 256;
+}
+// Decodes the rows of v into those from r0 (a multiple of MX_BN) on of a matrix of `rows` rows that has its room at `at`.
+void mx_decode(const WOp& v, int r0, int rows, dptr at, int hp, bool scl) {
+    int N = v.rows, K = v.cols, h, np = mx_passes(v.kind, K, &h);
+    dptr W = v.w, S = v.s, lim = at - 256, WB = at + (dptr)((size_t)r0 * np * 1024), SB = at + mx_scales_at(v.kind, rows, K) + (dptr)((size_t)r0 * np * 64);
+    long long rbw = v.rbw;
+    void* a[] = {&W, &rbw, &S, &WB, &lim, &N, &K, &np, &SB};
+    launch(gemx_fn(v.kind, hp, scl).dec, (u32)((N + MX_BN - 1) / MX_BN), 1, 1, 256, 1, 1, 0, a);
     g_launches++;
-    g_mx.push_back({w.w, w.rows, w.cols, w.kind, WB, off});
-    return WB;
+}
+// The weights of w decoded for gemx, from g_mx or added to it; 0 = no room.
+dptr mx_weights(const WOp& w, int hp, bool scl) {
+    dptr at = mx_find(w.w, w.rows, w.cols, w.kind, scl);
+    if (at) return at;
+    at = mx_room(w.w, w.rows, w.cols, w.kind, hp, scl);
+    if (at) mx_decode(w, 0, w.rows, at, hp, scl);
+    return at;
 }
 
-// The wide form of GEMM_MV: true = done. Needs the scratch of gemm_mv_scratch, whole 256-column groups and >= 256 outputs
-// (smaller products do not fill the GPU with its large tiles); else false, and the plain mat-vec-order kernel runs.
-bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, long long chunk, bool same_x) {
-    if (!g_mh_scr || w.kind == K_F32 || w.cols % 256 || w.rows < 256 || gemm_tune.mv_config >= 0) return false;
+// Whether products of this matrix can take the wide form: the scratch, whole 256-column groups, >= 256 outputs (smaller
+// products do not fill the GPU with its large tiles), one column segment; and the rows of X that go through the scratch at once
+bool wide_ok(int kind, int rows, int cols, bool act) {
+    return g_mh_scr && kind != K_F32 && cols % 256 == 0 && rows >= 256 && gemm_tune.mv_config < 0 && mv_segnb(kind, cols, act) >= cols / 32;
+}
+long long wide_fit(int cols) { return (long long)(g_mh_bytes / ((size_t)((cols + 1023) / 1024 * 1024) * 4)) / 256 * 256; }
+// Kernel-duration rule: one launch performs at most gemm_tune.max_launch_flop flops (rounded up to whole 128-row
+// tiles), so that no launch keeps the GPU (which also drives the display) busy for long. Each output is computed by
+// exactly one launch with the same chain, so the split never changes a result.
+long long launch_rows(int rows, int cols, int M) {
+    if (!(gemm_tune.max_launch_flop > 0)) die("gemm_tune.max_launch_flop = %g must be positive", gemm_tune.max_launch_flop);
+    const double rows_fit = std::min(gemm_tune.max_launch_flop / (2.0 * (double)rows * (double)cols), (double)M);
+    return std::max<long long>(rows_fit >= (double)M ? (long long)M : (long long)rows_fit / 128 * 128, 128);
+}
+
+// The wide form of GEMM_MV: true = done; false: the plain mat-vec-order kernel runs.
+bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, long long chunk, bool same_x, bool tiny) {
     const bool act = (flags & GEMM_ACT) != 0, acc = (flags & GEMM_ACCUM) != 0;
-    const int nbt = w.cols / 32, segnb = mv_segnb(w.kind, w.cols, act);
-    if (segnb < nbt) return false;                                       // one column segment only
-    const int Kt = (w.cols + 1023) / 1024 * 1024;
-    const long long fit = (long long)(g_mh_bytes / ((size_t)Kt * 4)) / 256 * 256;
+    if (!wide_ok(w.kind, w.rows, w.cols, act)) return false;
+    const int nbt = w.cols / 32, Kt = (w.cols + 1023) / 1024 * 1024;
+    const long long fit = wide_fit(w.cols);
     if (fit < 256) return false;
     chunk = std::min(fit, std::max(256LL, chunk / 256 * 256));
     for (int mg : {4, 2}) if (gemh_fn(w.kind, mg).occ < 1) return false;
     int hp = 0, np = mx_passes(w.kind, w.cols, &hp);
-    dptr WB = mx_weights(w, np, hp);                                     // the decoded weights, 0 = none (gemh)
+    const bool scl = tiny && w.kind == K_FP8;
+    dptr WB = mx_weights(w, hp, scl);                                    // the decoded weights, 0 = none (gemh)
     for (long long m0 = 0; m0 < M; m0 += chunk) {
         int Mc = (int)std::min<long long>(chunk, M - m0), K = w.cols, N = w.rows;
         long long lx = ldx, lt = Kt, ly = ldy, rbw = w.rbw;
@@ -1388,8 +1439,8 @@ bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fla
         int gm = gemm_tune.group_m, kf = (acc ? 1 : 0) | (act ? 2 : 0) | (w.kind == K_P12 ? 4 : 0);
         float cl = clamp;
         if (WB) {
-            const MxFn& x = gemx_fn(w.kind, hp);
-            dptr lim = WB - 256;
+            const MxFn& x = gemx_fn(w.kind, hp, scl);
+            dptr lim = WB - 256, SB = WB + mx_scales_at(w.kind, w.rows, w.cols);
             flag = lim + 8;
             lt = (long long)np * 512;
             if (!(same_x && g_mh_x.X == X && g_mh_x.ldx == ldx && g_mh_x.K == K && g_mh_x.m0 == m0 && g_mh_x.M == Mc && g_mh_x.lt == lt && (w.kind != K_FP8 || g_mh_x.lim == lim))) {
@@ -1397,9 +1448,9 @@ bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fla
                 launch(x.prep, (u32)np, (u32)Mc, 1, 128, 1, 1, 0, a);
                 g_mh_x.X = X; g_mh_x.ldx = ldx; g_mh_x.K = K; g_mh_x.m0 = m0; g_mh_x.M = Mc; g_mh_x.lt = lt; g_mh_x.lim = lim;
             }
-            if (w.kind != K_FP8) flag = 0;
+            if (w.kind != K_FP8 || scl) flag = 0;
             int nwf = nbt / 32, tiles_m = (Mc + 63) / 64, tiles_n = (N + MX_BN - 1) / MX_BN;
-            void* args[] = {&Xc, &lx, &WB, &XP, &XE, &Yc, &ly, &Mc, &N, &np, &nwf, &tiles_m, &tiles_n, &gm, &kf, &cl, &Xt, &lt, &flag};
+            void* args[] = {&Xc, &lx, &WB, &XP, &XE, &Yc, &ly, &Mc, &N, &np, &nwf, &tiles_m, &tiles_n, &gm, &kf, &cl, &Xt, &lt, &flag, &SB};
             launch(x.k.f, (u32)tiles_m * (u32)tiles_n, 1, 1, 32 * MH_NW, 1, 1, MX_SHARED, args);
             g_launches += 2;
             if (!flag) continue;                                         // FP8: gemh behind it runs only if the flag is up
@@ -1432,24 +1483,17 @@ void gemm_run(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fl
     if (!X || !Y) die("%s: null device pointer (X = 0x%llx, Y = 0x%llx)", who, X, Y);
     if ((X & 15) || ldx % 4 || ldx < w.cols) die("%s: X = 0x%llx must be 16-byte aligned with ldx (%d) %% 4 == 0 and ldx >= cols (%d)", who, X, ldx, w.cols);
     if ((Y & 3) || ldy < w.rows) die("%s: Y = 0x%llx must be 4-byte aligned with ldy (%d) >= rows (%d)", who, Y, ldy, w.rows);
-    if (flags & ~(GEMM_ACCUM | GEMM_ACT | GEMM_MV | GEMM_SAME_X)) die("%s: unknown flags 0x%x", who, flags);
+    if (flags & ~(GEMM_ACCUM | GEMM_ACT | GEMM_MV | GEMM_SAME_X | GEMM_TINY)) die("%s: unknown flags 0x%x", who, flags);
     if ((flags & GEMM_ACT) && !(clamp > 0.0f)) die("%s: GEMM_ACT needs clamp > 0 (got %g)", who, (double)clamp);
     const size_t xb = ((size_t)(M - 1) * ldx + w.cols) * 4, yb = ((size_t)(M - 1) * ldy + w.rows) * 4;
     if (overlaps(X, xb, Y, yb)) die("%s: Y [0x%llx, +%zu bytes) overlaps X [0x%llx, +%zu bytes)", who, Y, yb, X, xb);
     // the weights are read while Y is written (every format; the kernel's pointers are __restrict__)
     if (overlaps(w.w, (size_t)w.rows * (size_t)w.rbw, Y, yb) || (w.kind == K_FP8 && overlaps(w.s, (size_t)w.rows * (size_t)(w.cols / 32), Y, yb)))
         die("%s: Y [0x%llx, +%zu bytes) overlaps the weights", who, Y, yb);
-    // Kernel-duration rule: one launch performs at most gemm_tune.max_launch_flop flops (rounded up to whole 128-row
-    // tiles), so that no launch keeps the GPU (which also drives the display) busy for long. Each output is computed by
-    // exactly one launch with the same chain, so the split never changes a result.
-    if (!(gemm_tune.max_launch_flop > 0)) die("gemm_tune.max_launch_flop = %g must be positive", gemm_tune.max_launch_flop);
-    const double row_flop = 2.0 * (double)w.rows * (double)w.cols;
-    const double rows_fit = std::min(gemm_tune.max_launch_flop / row_flop, (double)M);
-    long long chunk = rows_fit >= (double)M ? (long long)M : (long long)rows_fit / 128 * 128;
-    chunk = std::max<long long>(chunk, 128);
-    const bool same_x = (flags & GEMM_SAME_X) != 0;
-    flags &= ~GEMM_SAME_X;
-    if ((flags & GEMM_MV) && mv_wide(w, X, ldx, Y, ldy, M, flags, clamp, chunk, same_x)) return;
+    const long long chunk = launch_rows(w.rows, w.cols, M);
+    const bool same_x = (flags & GEMM_SAME_X) != 0, tiny = (flags & GEMM_TINY) != 0;
+    flags &= ~(GEMM_SAME_X | GEMM_TINY);
+    if ((flags & GEMM_MV) && mv_wide(w, X, ldx, Y, ldy, M, flags, clamp, chunk, same_x, tiny)) return;
     if (flags & GEMM_MV) {
         // mat-vec order: one launch per column segment of gpu::mv (one for every Nano shape) and per M chunk
         const bool act = (flags & GEMM_ACT) != 0, acc = (flags & GEMM_ACCUM) != 0;
@@ -1548,9 +1592,10 @@ void gemm_mv_scratch(dptr p, size_t bytes) {
     g_mh_x = MhX();
 }
 
-size_t gemm_mv_weights_bytes(const Mat& W) {
+size_t gemm_mv_weights_bytes(const Mat& W, bool tiny) {
     if (W.cols % 256 || W.rows < 256 || W.cols <= 0) return 0;
-    return (mx_bytes(W.kind == MatKind::FP8 ? K_FP8 : K_BF16, W.rows, W.cols) + 255) / 256 * 256;
+    const int kind = W.kind == MatKind::FP8 ? K_FP8 : K_BF16;
+    return (mx_bytes(kind, W.rows, W.cols, tiny && kind == K_FP8) + 255) / 256 * 256;
 }
 
 void gemm_mv_weights(dptr p, size_t bytes) {
@@ -1572,6 +1617,33 @@ void gemm_mv_forget_at(dptr w) {
     g_mh_x = MhX();
 }
 
+MvParts gemm_mv_parts(dptr key, int rows, int cols) {
+    if (!key || rows < 1 || cols < 32 || cols % 32) die("gemm_mv_parts: a %d x %d matrix at 0x%llx", rows, cols, key);
+    if (!g_mx_buf || !wide_ok(K_FP8, rows, cols, false) || wide_fit(cols) < 256) return MvParts::None;
+    for (int mg : {4, 2}) if (gemh_fn(K_FP8, mg).occ < 1) return MvParts::None;       // (mv_wide asks for it)
+    if (mx_find(key, rows, cols, K_FP8, true)) return MvParts::Ready;
+    int hp = 0;
+    mx_passes(K_FP8, cols, &hp);
+    return mx_room(key, rows, cols, K_FP8, hp, true) ? MvParts::Empty : MvParts::None;
+}
+void gemm_mv_part(dptr key, int rows, int cols, const Mat& part, int r0) {
+    const WOp v = make_op(part, "gemm_mv_part");
+    if (r0 < 0 || r0 % MX_BN || v.kind != K_FP8 || v.cols != cols || v.rows > rows - r0) die("gemm_mv_part: %d rows from %d on of a %d x %d matrix", v.rows, r0, rows, cols);
+    const dptr at = mx_find(key, rows, cols, K_FP8, true);
+    if (!at) die("gemm_mv_part: no room was taken for this matrix");
+    int hp = 0;
+    mx_passes(K_FP8, cols, &hp);
+    mx_decode(v, r0, rows, at, hp, true);
+}
+void gemm_mv_parts_run(dptr key, int rows, int cols, dptr X, int ldx, dptr Y, int ldy, int M) {
+    if (M < 1 || !X || !Y || (X & 15) || ldx % 4 || ldx < cols || (Y & 3) || ldy < rows) die("gemm_mv_parts_run: M = %d, ldx = %d, ldy = %d for a %d x %d matrix", M, ldx, ldy, rows, cols);
+    if (overlaps(X, ((size_t)(M - 1) * ldx + cols) * 4, Y, ((size_t)(M - 1) * ldy + rows) * 4)) die("gemm_mv_parts_run: Y overlaps X");
+    if (!mx_find(key, rows, cols, K_FP8, true)) die("gemm_mv_parts_run: this matrix is not decoded");
+    WOp w{};
+    w.kind = K_FP8; w.rows = rows; w.cols = cols; w.w = key;
+    if (!mv_wide(w, X, ldx, Y, ldy, M, 0, 0.0f, launch_rows(rows, cols, M), false, true)) die("gemm_mv_parts_run: the wide form does not run");
+}
+
 MvForm gemm_mv_form(const Mat& W) {
     if (W.kind == MatKind::FP8) return {K_FP8, W.cols};
     if (mat_is_mix11(W)) return {K_P12, W.cols};   // (the pass opens it to 12-bit rows, mix11.h)
@@ -1579,7 +1651,7 @@ MvForm gemm_mv_form(const Mat& W) {
     // first pass each of them waits for the GPU (0.3 s for 4,000 tokens)
     return {mat_is_p12(W) ? make_op(W, "gemm_mv_form").kind : K_BF16, W.cols};
 }
-void gemm_mv_load(MvForm W, int nr, bool decoded) {
+void gemm_mv_load(MvForm W, int nr, bool decoded, bool tiny) {
     const int kind = W.kind;
     gemv_fn(kind, mv_plan(kind, nr, 1));           // (matrices that the wide form takes too: requests of fewer than 256 tokens)
     if (W.cols % 256 || nr < 256) return;
@@ -1587,7 +1659,7 @@ void gemm_mv_load(MvForm W, int nr, bool decoded) {
     if (!decoded) return;
     int hp = 0;
     mx_passes(kind, W.cols, &hp);
-    gemx_fn(kind, hp);
+    gemx_fn(kind, hp, tiny && kind == K_FP8);
 }
 
 void batch_load(int H, int L) {

@@ -1,6 +1,8 @@
 # Builds and packages a prebuilt Windows x64 release zip of ChonkStream:
 #   - dist\nc.exe, dist\xf_expfile.exe and dist\xf_expfile2.exe (builders of the two optional expert files) compiled
 #     with the dynamic x86-64-v3 (AVX2 + runtime AVX-512) target
+#   - dist\experts-guess.bin, the map of --warm-guess, from assets\ (tools\route_map makes it with the model and a GPU)
+#   - dist\experts-topics.bin, the library of --topics, from assets\ (tools\topics makes it with the model and a GPU)
 #   - install.ps1, start.bat, start.ps1, doctor.ps1, tools\get_nvrtc.ps1, web\chat.html, docs
 #   - LICENSE, NOTICE, and static-runtime third-party notices (MinGW-w64 runtime, winpthreads, LLVM)
 #
@@ -53,6 +55,20 @@ jobs:
           Rename-Item (Join-Path $env:NC_TC $env:LLVM_MINGW_NAME) 'llvm-mingw'
           Remove-Item $zip -Force
           & (Join-Path $env:NC_TC 'llvm-mingw\bin\clang++.exe') --version
+
+      - name: Verify that the map of the expert guess is present
+        shell: powershell
+        run: |
+          # without it --warm-guess is off for every user of the ZIP, without a word: no release then
+          $f = Get-Item 'assets\experts-guess.bin' -ErrorAction SilentlyContinue
+          if (-not $f -or $f.Length -ne 23126348) { throw 'assets\experts-guess.bin is missing or has not the size src\model\routepred.h expects (make it with tools\route_map\route_map.py)' }
+
+      - name: Verify that the library of routings is present and whole
+        shell: powershell
+        run: |
+          # without it --topics is off for every user of the ZIP; a new library (tools\topics\topics.py) needs its new SHA-256 here
+          $f = 'assets\experts-topics.bin'
+          if (-not (Test-Path -LiteralPath $f) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash -ne '10faa960f505d7f65f0109263f59f612f2d2853975b4145e203f0880dfee9d1d') { throw "$f is missing or is not the library of this version" }
 
       - name: Verify dynamic x86-64-v3 support is present
         shell: powershell
@@ -121,6 +137,8 @@ jobs:
           Copy-Item 'build\nc-sandbox.exe' (Join-Path $stage 'dist\nc-sandbox.exe')
           Copy-Item 'build\xf_expfile.exe' (Join-Path $stage 'dist\xf_expfile.exe')
           Copy-Item 'build\xf_expfile2.exe' (Join-Path $stage 'dist\xf_expfile2.exe')
+          Copy-Item 'assets\experts-guess.bin' (Join-Path $stage 'dist\experts-guess.bin')
+          Copy-Item 'assets\experts-topics.bin' (Join-Path $stage 'dist\experts-topics.bin')
 
           # Scripts, web UI, documentation
           foreach ($f in @('install.ps1', 'start.bat', 'start.ps1', 'doctor.ps1', 'update.ps1', 'uninstall.ps1', 'README.md', 'LICENSE', 'NOTICE', 'CHANGELOG.md', 'SECURITY.md')) {

@@ -175,6 +175,29 @@ bool looks_binary(std::string_view s) {
     for (size_t k = 0; k < n; k++) if (s[k] == '\0') return true;
     return false;
 }
+bool high(std::string_view s) { return std::any_of(s.begin(), s.end(), [](char c) { return (unsigned char)c >= 128; }); }
+bool valid_utf8(std::string_view s) { return !high(s) || tj::utf8_sanitize(s) == s; }
+std::string from_1252(std::string_view s) {
+    std::wstring w(s.size(), L'\0');
+    w.resize((size_t)std::max(0, MultiByteToWideChar(1252, 0, s.data(), (int)s.size(), w.data(), (int)w.size())));
+    return narrow(w);
+}
+bool utf16_mark(std::string_view s) { return s.substr(0, 2) == "\xFF\xFE" || s.substr(0, 2) == "\xFE\xFF"; }
+std::string from_utf16(std::string_view s, bool big_endian) {
+    std::wstring w;
+    w.reserve(s.size() / 2);
+    for (size_t k = 0; k + 1 < s.size(); k += 2) {
+        const unsigned a = (unsigned char)s[k], b = (unsigned char)s[k + 1];
+        w += (wchar_t)(big_endian ? a << 8 | b : b << 8 | a);
+    }
+    return narrow(w);
+}
+// lower case beyond a to z, for text with accents
+std::string lower_text(std::string_view s) {
+    std::wstring w = widen(std::string(s));
+    if (!w.empty()) CharLowerBuffW(w.data(), (DWORD)w.size());
+    return narrow(w);
+}
 // drop an incomplete UTF-8 sequence at the end (the next read starts there)
 size_t utf8_clean_end(std::string_view s) {
     size_t n = s.size();
@@ -189,6 +212,22 @@ size_t utf8_clean_end(std::string_view s) {
 }
 
 } // namespace
+
+std::string text_utf8(std::string data, std::string& enc) {
+    enc.clear();
+    if (utf16_mark(data)) { enc = "UTF-16"; return from_utf16(std::string_view(data).substr(2), data[0] == '\xFE'); }
+    if (valid_utf8(data)) return data;
+    enc = "Windows-1252";
+    std::string o;
+    o.reserve(data.size() + data.size() / 8);
+    for (size_t a = 0; a < data.size();) {
+        const size_t e = std::min(data.find('\n', a), data.size() - 1) + 1;
+        const std::string_view l(data.data() + a, e - a);
+        if (valid_utf8(l)) o += l; else o += from_1252(l);
+        a = e;
+    }
+    return o;
+}
 
 bool glob_match(std::string_view p, std::string_view n) {
     size_t pi = 0, ni = 0, star = std::string_view::npos, mark = 0;
@@ -311,15 +350,34 @@ ToolOut fs_read(const Settings& s, const tj::Value& args) {
     if (is_dir_handle(h.h)) return ToolOut::error(t.display + " is a folder: use fs_list");
     std::string data;
     unsigned long long total = 0;
+    std::string mark, text, note;
+    if (!read_handle(h.h, 0, 2, mark, total)) return ToolOut::error("cannot read " + t.display);
+    const bool wide = utf16_mark(mark);
+    if (wide) { offset = std::max<int64_t>(2, offset & ~1ll); max_bytes = std::max<int64_t>(4, max_bytes & ~1ll); }
     if (!read_handle(h.h, (unsigned long long)offset, (size_t)max_bytes, data, total)) return ToolOut::error("cannot read " + t.display);
-    if (looks_binary(data)) return ToolOut::error(t.display + " looks like a binary file (it contains NUL bytes)");
+    if (!wide && looks_binary(data)) return ToolOut::error(t.display + " looks like a binary file (it contains NUL bytes)");
     size_t keep = data.size();
-    if ((unsigned long long)offset + data.size() < total) keep = utf8_clean_end(data);
-    std::string text = tj::utf8_sanitize(std::string_view(data).substr(0, keep));
+    const bool more = (unsigned long long)offset + data.size() < total;
+    if (wide) {
+        const bool big = mark[0] == '\xFE';
+        if (more && keep >= 4 && ((unsigned char)data[keep - (big ? 2 : 1)] & 0xFC) == 0xD8) keep -= 2;       // half of a character
+        text = tj::utf8_sanitize(from_utf16(std::string_view(data).substr(0, keep), big));
+        note = "\n[This file is UTF-16 text. fs_write stores UTF-8.]";
+    } else {
+        if (more) keep = utf8_clean_end(data);
+        if (!keep) keep = data.size();
+        size_t first = 0;                        // the part may begin inside a character
+        while (offset > 0 && first < 3 && first < keep && ((unsigned char)data[first] & 0xC0) == 0x80) first++;
+        if (valid_utf8(std::string_view(data).substr(first, keep - first))) text = tj::utf8_sanitize(std::string_view(data).substr(0, keep));
+        else {
+            text = tj::utf8_sanitize(text_utf8(data.substr(0, keep), note));
+            note = "\n[This file is not UTF-8 text. It was read as Windows-1252: if its letters look wrong, it is in another encoding. fs_write stores UTF-8.]";
+        }
+    }
     unsigned long long next = (unsigned long long)offset + keep;
     if (next < total)
         text += "\n[" + std::to_string(total - next) + " more bytes: call fs_read with offset " + std::to_string(next) + "]";
-    return ToolOut::ok(text);
+    return ToolOut::ok(text + note);
 }
 
 // ------------------------------------------------------------------------------------------------ fs_search
@@ -355,7 +413,8 @@ ToolOut fs_search(const Settings& s, const tj::Value& args) {
         try { re = std::regex(query, std::regex::ECMAScript | std::regex::icase); }
         catch (const std::regex_error& e) { return ToolOut::error(std::string("invalid regular expression: ") + e.what()); }
     }
-    std::string q = lower_ascii(query);
+    const bool accents = high(query);                          // then upper and lower case are those of Unicode
+    std::string q = accents ? lower_text(query) : lower_ascii(query);
     std::vector<std::pair<std::wstring, std::string>> roots;    // final path, display prefix
     std::string path = args.str_or("path", "");
     std::string err;
@@ -376,19 +435,34 @@ ToolOut fs_search(const Settings& s, const tj::Value& args) {
     }
     auto t0 = std::chrono::steady_clock::now();
     TimedChar::Clock re_clock{t0 + std::chrono::seconds(15)};
-    const unsigned long long kMaxFile = 8ull << 20, kMaxTotal = 512ull << 20;
+    const unsigned long long kMaxFile = 64ull << 20, kMaxTotal = 512ull << 20;
     const size_t kMaxFiles = 50000;
     unsigned long long scanned = 0;
     size_t files = 0;
     int results = 0;
     std::string out, stop;
+    // what was not searched, or not all of it, is said: "no match" alone would mean that the text is not there
+    struct Missed { const char* why; size_t n = 0; std::string names; };
+    Missed large{"larger than 64 MB"}, closed{"could not be opened (in use, or no permission)"}, other{"not plain text"}, cut{"with lines of which a regular expression sees only the first 4,000 characters"};
+    auto miss = [](Missed& m, const std::string& disp) { if (++m.n <= 3) m.names += (m.n > 1 ? ", " : "") + disp; };
+    auto line_holds = [&](std::string_view l) {
+        if (!use_regex) return accents ? high(l) && lower_text(l).find(q) != std::string::npos : lower_ascii(std::string(l)).find(q) != std::string::npos;
+        std::string_view m = l.substr(0, std::min<size_t>(l.size(), 4000));
+        return std::regex_search(TimedChar{m.data(), &re_clock}, TimedChar{m.data() + m.size(), &re_clock}, re);
+    };
     std::function<void(const std::wstring&, const std::string&)> scan_file = [&](const std::wstring& p, const std::string& disp) {
         Handle h(CreateFileW(p.c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-        if (!h.ok()) return;
-        std::string data;
+        if (!h.ok()) return miss(closed, disp);
+        std::string data, dec;
         unsigned long long total = 0;
-        if (!read_handle(h.h, 0, (size_t)kMaxFile, data, total) || total > kMaxFile || looks_binary(data)) return;
+        LARGE_INTEGER z{};
+        if (GetFileSizeEx(h.h, &z) && (unsigned long long)z.QuadPart > kMaxFile) return miss(large, disp);
+        if (!read_handle(h.h, 0, (size_t)kMaxFile, data, total)) return miss(closed, disp);
         scanned += data.size();
+        if (utf16_mark(data)) data = from_utf16(std::string_view(data).substr(2), data[0] == '\xFE');
+        else if (looks_binary(data)) return miss(other, disp);
+        const bool legacy = !valid_utf8(data);
+        bool shortened = false;
         size_t line = 0, pos = 0;
         while (pos <= data.size() && results < max_results) {
             size_t e = data.find('\n', pos);
@@ -397,13 +471,15 @@ ToolOut fs_search(const Settings& s, const tj::Value& args) {
             std::string_view l(data.data() + pos, e - pos);
             if (!l.empty() && l.back() == '\r') l.remove_suffix(1);
             bool hit;
-            if (use_regex) {
-                std::string_view m = l.substr(0, std::min<size_t>(l.size(), 4000));
-                try { hit = std::regex_search(TimedChar{m.data(), &re_clock}, TimedChar{m.data() + m.size(), &re_clock}, re); }
-                catch (const std::regex_error&) { stop = "this regular expression takes too long, use a simpler one"; return; }
-            } else {
-                hit = lower_ascii(std::string(l)).find(q) != std::string::npos;
-            }
+            try {
+                hit = line_holds(l);
+                if (legacy && !valid_utf8(l)) {                // an older encoding, line by line as in text_utf8()
+                    dec = from_1252(l);
+                    l = dec;
+                    hit = hit || line_holds(l);
+                }
+            } catch (const std::regex_error&) { stop = "this regular expression takes too long, use a simpler one"; return; }
+            shortened |= use_regex && !hit && l.size() > 4000;
             if (hit) {
                 std::string text(l.substr(0, tj::utf8_prefix(l, 300)));
                 size_t a = text.find_first_not_of(" \t");
@@ -413,6 +489,7 @@ ToolOut fs_search(const Settings& s, const tj::Value& args) {
             }
             pos = e + 1;
         }
+        if (shortened) miss(cut, disp);
     };
     std::function<void(const std::wstring&, const std::string&)> walk = [&](const std::wstring& dir, const std::string& disp) {
         for (auto& e : list_dir(dir)) {
@@ -426,23 +503,46 @@ ToolOut fs_search(const Settings& s, const tj::Value& args) {
             p += widen(e.name);
             if (e.dir) { walk(p, disp + "/" + e.name); continue; }
             if (!glob.empty() && !glob_match(glob, e.name)) continue;
-            if (e.size > kMaxFile) continue;
             files++;
             scan_file(p, disp + "/" + e.name);
         }
     };
+    bool named = false;                                        // the path names one file
     for (auto& r : roots) {
         DWORD a = GetFileAttributesW(r.first.c_str());
-        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) { files++; scan_file(r.first, r.second); }
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) { named = true; scan_file(r.first, r.second); }
         else walk(r.first, r.second);
     }
+    if (named)
+        for (const Missed* m : {&large, &closed, &other}) if (m->n) return ToolOut::error(m->names + " was not searched: " + m->why);
     if (out.empty()) out = "no match\n";
     if (results >= max_results) out += "[stopped at max_results " + std::to_string(max_results) + "]\n";
     if (!stop.empty()) out += "[search stopped: " + stop + "]\n";
+    for (const Missed* m : {&large, &closed, &other, &cut})
+        if (m->n) out += std::string(m == &cut ? "[" : "[not searched: ") + std::to_string(m->n) + (m->n == 1 ? " file " : " files ") + m->why + ": " + m->names + (m->n > 3 ? ", ..." : "") + "]\n";
     return ToolOut::ok(out);
 }
 
 // ------------------------------------------------------------------------------------------------ fs_write
+std::vector<std::string> fs_write_notes(const Settings& s, const tj::Value& args, std::string& refuse) {
+    std::vector<std::string> v;
+    std::string old, enc;
+    unsigned long long size = 0;
+    const std::string text = args.str_or("content", ""), mode = args.str_or("mode", "create"), path = args.str_or("path", "");
+    refuse.clear();
+    if (mode == "overwrite" || mode == "append") fs_read_bytes(s, path, 16u << 20, old, size);       // the first 16 MB say enough
+    if (old.size() < size) old.resize(utf8_clean_end(old));
+    const bool binary = !utf16_mark(old) && looks_binary(old);
+    old = binary ? "" : text_utf8(std::move(old), enc);
+    if (binary) v.push_back("The file that is there is not a text file.");
+    else if (!enc.empty() && mode == "append") {
+        if (enc == "UTF-16" || high(text))
+            refuse = path + " is not UTF-8 text (" + enc + "): text added to it would be in another encoding and spoil the file. Read it with fs_read and write all of it with mode overwrite.";
+    } else if (!enc.empty()) v.push_back("The file that is there is not UTF-8 text but in an older encoding. It is written as UTF-8 from now on.");
+    if (text.find("\xEF\xBF\xBD") != std::string::npos && old.find("\xEF\xBF\xBD") == std::string::npos)
+        v.push_back("The new text holds the sign U+FFFD, which stands for letters that could not be read: those letters would be lost.");
+    return v;
+}
 ToolOut fs_write(const Settings& s, const tj::Value& args) {
     std::string path = args.str_or("path", "");
     const tj::Value* cv = args.get("content");
@@ -495,7 +595,25 @@ ToolOut fs_write(const Settings& s, const tj::Value& args) {
         std::wstring f = final_path(fh.h);
         if (!within(f, t.root)) return ToolOut::error("path_not_allowed: " + t.display + " resolves outside the folder", "path_not_allowed");
     }
+    std::string text = cv->s, was;
     if (!created) {
+        std::string refuse, old;
+        unsigned long long size = 0;
+        fs_write_notes(s, args, refuse);
+        if (!refuse.empty()) return ToolOut::error(refuse);
+        fs_read_bytes(s, path, 16u << 20, old, size);
+        if (utf16_mark(old)) was = ", UTF-16 before and UTF-8 now";
+        else if (!looks_binary(old)) {                         // its line ends and its first bytes are kept
+            const auto lf = std::count(old.begin(), old.end(), '\n'), cr = std::count(old.begin(), old.end(), '\r');
+            if (cr && lf < 2 * cr && old.find("\r\n") != std::string::npos && text.find('\r') == std::string::npos && text.find('\n') != std::string::npos) {
+                std::string x;
+                for (char c : text) { if (c == '\n') x += '\r'; x += c; }
+                text = std::move(x);
+                was = ", with the CR LF line ends it had";
+            }
+            if (mode == "overwrite" && old.compare(0, 3, "\xEF\xBB\xBF") == 0 && text.compare(0, 3, "\xEF\xBB\xBF") != 0) text.insert(0, "\xEF\xBB\xBF");
+            if (mode == "overwrite" && !valid_utf8(std::string_view(old).substr(0, old.size() < size ? utf8_clean_end(old) : old.size()))) was += ", in an older encoding before and UTF-8 now";
+        }
         LARGE_INTEGER z{};
         if (mode == "overwrite") {
             if (!SetFilePointerEx(fh.h, z, nullptr, FILE_BEGIN) || !SetEndOfFile(fh.h)) return ToolOut::error("cannot truncate " + t.display);
@@ -503,7 +621,7 @@ ToolOut fs_write(const Settings& s, const tj::Value& args) {
             if (!SetFilePointerEx(fh.h, z, nullptr, FILE_END)) return ToolOut::error("cannot append to " + t.display);
         }
     }
-    const std::string& c = cv->s;
+    const std::string& c = text;
     size_t done = 0;
     while (done < c.size()) {
         DWORD w = 0;
@@ -511,7 +629,7 @@ ToolOut fs_write(const Settings& s, const tj::Value& args) {
         if (!WriteFile(fh.h, c.data() + done, chunk, &w, nullptr) || w == 0) return ToolOut::error("write failed after " + std::to_string(done) + " bytes");
         done += w;
     }
-    return ToolOut::ok("wrote " + std::to_string(done) + " bytes to " + t.display + (created ? " (new file)" : mode == "append" ? " (appended)" : " (overwritten)"));
+    return ToolOut::ok("wrote " + std::to_string(done) + " bytes to " + t.display + (created ? " (new file)" : mode == "append" ? " (appended" + was + ")" : " (overwritten" + was + ")"));
 }
 
 } // namespace nc::tools

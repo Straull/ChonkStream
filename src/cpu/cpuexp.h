@@ -103,6 +103,7 @@ struct CpuExperts {
     void evaluate_pair_start(const f32* r0, const f32* r1, const u8* const* records, const ek::AltKernel* ak, int n, f32* const* y);
     // ek::Pool::warm / warm_resume: memory the idle helpers prefetch (time only; nothing on the generic path)
     void warm(const ek::WarmRange* r, int n);
+    void warm_stop();
     void warm_resume();
     void warm_quiesce();                                   // before the memory of the list is freed
     // The same on CANONICAL records (any path; scalar canon::eval_canonical, ~1.3 ms per expert on one thread for Nano).

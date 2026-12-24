@@ -1163,9 +1163,13 @@ pre.cmd { margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px
 @media print {
   #net-bar { display: none !important; }
   #sidebar, header, #engine-stats, #proj-bar, #composer-wrap, .msg-foot, .turn-note, #load-panel, #rpane, .cmp-label button { display: none !important; }
+  .code-head button, #settings-drawer, #drawer-backdrop, #drop-overlay, #lightbox, .modal, #ctx-pop, #unc-pop, #announce { display: none !important; }
+  .code-blk pre, .raw-src { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; }
+  .code-blk, .tbl-wrap { overflow: visible; }
   html, body, #app, #main { height: auto; overflow: visible; display: block; }
   #log { overflow: visible; display: block; padding: 0; }
   .msg-wrap { margin-bottom: 14px; }
+  #log > :last-child { margin-bottom: 0; }
   details.reason { display: none !important; }
 }
 
@@ -2883,24 +2887,35 @@ async function apiReq(method, path, body) {
 function lsWriteChecked(key, val) {
   if (!lsWrite(key, val)) throw new Error("the browser storage is full: this chat could not be saved");
 }
+// the rules of the server (update_* in src/server/store.cpp), for two tabs that share this browser's storage
+function checkRev(old, rev, what) {
+  if (!old) throw Object.assign(new Error(what + " not found"), { status: 404, code: "not_found" });
+  if (rev !== undefined && rev !== (old.rev || 0)) throw Object.assign(new Error("this " + what + " was changed elsewhere"), { status: 409, code: "revision_conflict" });
+}
 async function storeListProjects() {
   if (state.workspaceApi) return (await apiReq("GET", "/api/projects")).projects || [];
   return lsRead("cs_projects", []);
 }
 async function storeCreateProject(p) {
   if (state.workspaceApi) return apiReq("POST", "/api/projects", p);
-  const item = Object.assign({ id: uid("proj"), created_at: Date.now(), updated_at: Date.now() }, p);
+  const item = Object.assign({ id: uid("proj"), rev: 1, created_at: Date.now(), updated_at: Date.now() }, p);
   const list = lsRead("cs_projects", []);
   list.unshift(item);
   lsWriteChecked("cs_projects", list);
   return item;
 }
+async function storeGetProject(id) {
+  if (state.workspaceApi) return apiReq("GET", "/api/projects/" + encodeURIComponent(id));
+  const p = lsRead("cs_projects", []).find(x => x.id === id);
+  checkRev(p, undefined, "project");
+  return p;
+}
 async function storeUpdateProject(id, p) {
   if (state.workspaceApi) return apiReq("PUT", "/api/projects/" + encodeURIComponent(id), p);
   const list = lsRead("cs_projects", []);
   const idx = list.findIndex(x => x.id === id);
-  if (idx < 0) return p;
-  list[idx] = Object.assign({}, list[idx], p, { updated_at: Date.now() });
+  checkRev(list[idx], p.rev, "project");
+  list[idx] = Object.assign({}, list[idx], p, { updated_at: Date.now(), rev: (list[idx].rev || 0) + 1 });
   lsWriteChecked("cs_projects", list);
   return list[idx];
 }
@@ -2953,10 +2968,8 @@ async function storeUpdateConversation(id, c) {
   if (state.workspaceApi) return apiReq("PUT", "/api/conversations/" + encodeURIComponent(id), c);
   const list = lsRead("cs_convs", []);
   const idx = list.findIndex(x => x.id === id);
-  // the rules of the server (update_conversation in src/server/store.cpp), for two tabs that share this browser's storage
-  if (idx < 0) throw Object.assign(new Error("conversation not found"), { status: 404, code: "not_found" });
+  checkRev(list[idx], c.rev, "conversation");
   const rev = list[idx].rev || 0;
-  if (c.rev !== undefined && c.rev !== rev) throw Object.assign(new Error("this conversation was changed elsewhere"), { status: 409, code: "revision_conflict" });
   const updated = Object.assign({}, list[idx], c, { id, updated_at: Date.now(), rev: Object.keys(c).every(k => CONV_LABELS.includes(k)) ? rev : rev + 1 });
   list[idx] = updated;
   lsWriteChecked("cs_convs", list);
@@ -3053,12 +3066,22 @@ async function storeUploadBrowserFile(file, maxSide, toDisk, conv) {
   return meta;
 }
 
+// A stored file, or null when it is gone (404). Every other failure is an error: another program may hold the file for a moment (503).
+async function fetchFile(id) {
+  for (let k = 0; ; k++) {
+    const r = await fetch("/api/files/" + encodeURIComponent(id), { headers: authHeaders(false) });
+    if (r.ok) return r;
+    if (r.status === 404) return null;
+    if (r.status !== 503 || k >= 3) throw await errorFrom(r);
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
 async function getFileText(id) {
   if (state.fileTextCache.has(id)) return state.fileTextCache.get(id);
   let t = "";
   if (state.workspaceApi) {
-    const r = await fetch("/api/files/" + encodeURIComponent(id), { headers: authHeaders(false) });
-    if (!r.ok) return "";
+    const r = await fetchFile(id);
+    if (!r) return "";
     t = await r.text();
   } else {
     t = lsRead("cs_ftxt_" + id, null);
@@ -3070,8 +3093,8 @@ async function getFileText(id) {
 async function getFileDataUrl(id) {
   if (state.fileDataUrlCache.has(id)) return state.fileDataUrlCache.get(id);
   if (!state.workspaceApi) return "";
-  const r = await fetch("/api/files/" + encodeURIComponent(id), { headers: authHeaders(false) });
-  if (!r.ok) return "";
+  const r = await fetchFile(id);
+  if (!r) return "";
   const dataUrl = await blobToDataUrl(await r.blob());
   state.fileDataUrlCache.set(id, dataUrl);
   return dataUrl;
@@ -3079,11 +3102,10 @@ async function getFileDataUrl(id) {
 async function setImageSrc(imgEl, att) {
   if (state.fileDataUrlCache.has(att.id)) { imgEl.src = state.fileDataUrlCache.get(att.id); return; }
   if (!state.workspaceApi) return;
-  const url = "/api/files/" + encodeURIComponent(att.id);       // never as the src itself: the route needs the token
   if (state.fileBlobUrlCache.has(att.id)) { imgEl.src = state.fileBlobUrlCache.get(att.id); return; }
   try {
-    const r = await fetch(url, { headers: authHeaders(false) });
-    if (!r.ok) return;
+    const r = await fetchFile(att.id);                          // never the address as the src: the route needs the token
+    if (!r) return;
     const objUrl = URL.createObjectURL(await r.blob());
     state.fileBlobUrlCache.set(att.id, objUrl);
     imgEl.src = objUrl;
@@ -4344,6 +4366,7 @@ function codeBlock(container, lang, codeText) {
   highlightInto(codeText, lang, code);
   pre.appendChild(code);
   blk.appendChild(hd); blk.appendChild(pre);
+  blk._code = lang + "\n" + codeText;        // for patchInto(): its button may say "Copied"
   container.appendChild(blk);
 }
 
@@ -4384,6 +4407,27 @@ function renderMarkdown(container, src, streaming) {
   TexMath.begin(streaming);
   mdBlocks(container, (src || "").replace(/\r\n?/g, "\n").split("\n"), 0);
   TexMath.end(container);
+}
+// The same for a text that is being written, many times per second: the parts that did not change keep their elements, so a button
+// can be pressed, a selection stays, and a wide block keeps its place.
+function renderStream(container, src) {
+  const now = el("div");
+  renderMarkdown(now, src, true);
+  patchInto(container, now);
+}
+const PATCH_IN = /^(P|UL|OL|LI|BLOCKQUOTE|H[1-6]|STRONG|EM|DEL|TABLE|THEAD|TBODY|TR|TH|TD)$/;
+function patchInto(old, now) {
+  let a = old.firstChild;
+  for (const b of Array.from(now.childNodes)) {
+    if (!a) { old.appendChild(b); continue; }
+    const next = a.nextSibling;
+    if (a._code !== undefined || b._code !== undefined ? a._code === b._code : a.isEqualNode(b)) { a = next; continue; }
+    if (a.nodeType === 3 && b.nodeType === 3 && b.data.startsWith(a.data)) a.appendData(b.data.slice(a.data.length));
+    else if (a.nodeName === b.nodeName && (PATCH_IN.test(a.nodeName) || a.className === "tbl-wrap") && a.cloneNode(false).isEqualNode(b.cloneNode(false))) patchInto(a, b);
+    else old.replaceChild(b, a);
+    a = next;
+  }
+  while (a) { const next = a.nextSibling; a.remove(); a = next; }
 }
 function mdBlocks(container, lines, depth) {
   let i = 0;
@@ -4963,7 +5007,7 @@ function buildMessageEl(msg, opts) {
     const rg = btn("Regenerate", () => regenerateNode(msg), "Write this answer again; the current one stays as a branch");
     rg.disabled = !state.ready;
     foot.appendChild(rg);
-    if (opts.isLast && msg.finish === "length" && !hasCalls(msg) && state.api12 !== false) {
+    if (opts.isLast && msg.finish === "length" && !msg.context_full && !hasCalls(msg) && state.api12 !== false) {
       const ct = btn("Continue", () => continueAnswer(msg), "Go on from where the length limit cut this answer", "cont");
       ct.disabled = !state.ready;
       foot.appendChild(ct);
@@ -5007,6 +5051,8 @@ function renderChat(opts) {
   const keep = l.scrollTop;
   const conv = state.activeConv;
   if (!conv || !conv.messages || !conv.messages.length) { renderEmptyState(); pinCard(conv); mountLive(conv); rpRefresh(); return; }
+  // a thought or a tool result that the reader has opened stays open
+  const open = new Set(Array.from(l.querySelectorAll(".msg-wrap[data-node]")).filter(w => (w.querySelector("details") || {}).open).map(w => w.dataset.node));
   l.textContent = "";
   const msgs = conv.messages;
   const n = msgs.length;
@@ -5015,6 +5061,7 @@ function renderChat(opts) {
     if (m.role === "assistant" && m.compare) l.appendChild(compareRow(conv, m.parent, m.compare, m, i === n - 1));
     else l.appendChild(buildMessageEl(m, { isLast: i === n - 1 }));
   }
+  if (open.size) for (const w of l.querySelectorAll(".msg-wrap[data-node]")) if (open.has(w.dataset.node) && w.querySelector("details")) w.querySelector("details").open = true;
   const last = msgs[n - 1];
   if (state.cmpRunning && last.id === state.cmpRunning.parent) l.appendChild(compareRow(conv, last.id, state.cmpRunning.group, null, false));
   else if (!runningIn(conv) && (last.role === "user" || last.role === "tool")) {
@@ -6378,24 +6425,28 @@ async function intakeFile(f, bad, canMark) {
 // An attachment belongs to the chat it was begun in, also when another one is opened before it is ready. Until then that chat sends nothing.
 function sameChat(a, b) { return a === b || (!!a && !!b && !isIncognito(a) && !isIncognito(b) && draftKey(a) === draftKey(b)); }
 async function preparing(fn) {
+  while (!state.activeConv) await new Promise(r => setTimeout(r, 50));       // the page is still starting: the file is for the chat that opens
   const c = state.activeConv;
   state.preparing.push(c);
   try { return await fn(c); } finally { state.preparing.splice(state.preparing.indexOf(c), 1); }
 }
 function addPending(c, meta) {
   if (sameChat(state.activeConv, c)) { state.pendingAtts.push(meta); return; }
-  if (!c || dropped.has(c)) { storeDeleteFile(meta.id); return; }
+  if (dropped.has(c)) { storeDeleteFile(meta.id); return; }
   const k = draftKey(c), d = state.drafts.get(k) || { text: "", atts: [] };
   d.atts.push(meta);
   state.drafts.set(k, d);
   renderConversations();
 }
-function attachFiles(fileList) { return preparing(c => attachTo(c, fileList)); }
+function attachFiles(fileList) {
+  const files = Array.from(fileList || []);     // now: the field that was used for the choice is emptied
+  return preparing(c => attachTo(c, files));
+}
 async function attachTo(home, fileList) {
-  if (!fileList || !fileList.length) return;
+  if (!fileList.length) return;
   const srcId = uid("src");
   const bad = [];
-  for (const f of Array.from(fileList)) {
+  for (const f of fileList) {
     try {
       $("comp-status").textContent = "Reading the file...";    // it may be shown first: nothing is sent yet
       const got = await intakeFile(f, bad, true);
@@ -6436,6 +6487,7 @@ async function selectProject(pid) {
 // The unsent message of each chat, with its attachments. It stays in this page, like the waiting message (state.queued).
 function draftKey(c) { return !c ? "" : c.id || (c.nodes.length ? c : ""); }      // a chat that could not be saved yet has no id: the object
 function keepDraft(c) {                    // c is left: its message goes out of the message field
+  if (!c) return;                          // the page starts: what is typed already, or was put back by the browser, goes to the chat that opens
   const i = $("input"), d = { text: i.value, atts: state.pendingAtts };
   if (c && dropped.has(c)) discardPending();
   else if (d.text.trim() || d.atts.length) state.drafts.set(draftKey(c), d);
@@ -6694,8 +6746,55 @@ async function deleteNode(node) {
   scheduleCount();
 }
 
+// ------------------------------------------------------------------ Projects and prompts: every tab can change them
+// Saves what was changed in this window to a project or a prompt. cur: the object as this window read it; change(x): the fields to
+// send for the object x. The server refuses a save made from an older revision. The object is then read again: changes to other
+// fields go on top of it, and the user is asked before a text is replaced that was changed there too. null: the user said no.
+const FIELD_NAMES = { name: ["name", "nom"], description: ["description", "description"], system_prompt: ["instructions", "instructions"], color: ["colour", "couleur"],
+                      command: ["command", "commande"], text: ["text", "texte"] };
+async function saveChange(cur, change, read, write) {
+  for (;;) {
+    const body = change(cur), keys = Object.keys(body);
+    if (!keys.length) return cur;
+    try { return await write(Object.assign({ rev: cur.rev || 0 }, body)); }
+    catch (e) {
+      if (e.code !== "revision_conflict") throw e;
+      const now = await read(), both = keys.filter(k => FIELD_NAMES[k] && (now[k] || "") !== (cur[k] || "") && (now[k] || "") !== body[k]).map(k => L2(...FIELD_NAMES[k]));
+      if (both.length && !confirm(L2("This was changed in another tab or window too (" + both.join(", ") + "). Replace it with the text of this window?\n\nCancel saves nothing, and this window keeps your text.",
+        "Ceci a aussi été modifié dans un autre onglet ou une autre fenêtre (" + both.join(", ") + "). Le remplacer par le texte de cette fenêtre ?\n\nAnnuler n'enregistre rien, et cette fenêtre garde votre texte."))) return null;
+      cur = now;
+    }
+  }
+}
+// the names of the files of these projects
+async function knowFiles(projs) {
+  if (projs.some(p => (p.file_ids || []).some(id => !state.filesMeta.has(id)))) for (const f of await storeListFiles()) state.filesMeta.set(f.id, f);
+}
+// What another tab changed is read again when this one gets the focus: the next answer uses the instructions and files as they are now.
+async function refreshShared() {
+  if (!state.booted || lockWait) return;
+  try {
+    const projs = await storeListProjects(), same = JSON.stringify(projs) === JSON.stringify(state.projects);
+    await knowFiles(projs);
+    state.projects = projs;
+    state.prompts = await readPrompts();
+    if (same) return;
+    if (state.activeProjectId && !findProject(state.activeProjectId)) { state.activeProjectId = ""; renderConversations(); }      // deleted there
+    renderProjects();
+    renderProjectBar();
+    scheduleCount();
+  } catch (_) {}
+}
+window.addEventListener("focus", refreshShared);
+
 // ------------------------------------------------------------------ Project modal
-function openProjectModal(proj) {
+const projTexts = p => ({ name: (p.name || "").trim(), description: (p.description || "").trim(), system_prompt: (p.system_prompt || "").replace(/\r\n?/g, "\n"), color: p.color || COLORS[0] });
+async function openProjectModal(proj) {
+  if (proj) {
+    try { proj = await storeGetProject(proj.id); await knowFiles([proj]); }
+    catch (e) { alert(L2("Could not open the project: ", "Impossible d'ouvrir le projet : ") + t(e.message)); refreshShared(); return; }
+  }
+  state.editingProj = proj || {};          // as it was read: what differs from it is saved
   state.editingProjId = proj ? proj.id : null;
   state.editingProjFiles = proj ? (proj.file_ids || []).slice() : [];
   state.editingProjColor = (proj && proj.color) || COLORS[0];
@@ -6709,7 +6808,10 @@ function openProjectModal(proj) {
   $("proj-modal").classList.add("show");
   $("pm-name").focus();
 }
-function closeProjectModal() { $("proj-modal").classList.remove("show"); }
+function closeProjectModal() {
+  $("proj-modal").classList.remove("show");
+  state.editingProjFiles = [];             // a file that is still on its way does not come into the next project
+}
 function renderModalColors() {
   const row = $("pm-colors");
   row.textContent = "";
@@ -6722,7 +6824,9 @@ function renderModalColors() {
   }
 }
 function renderModalFiles() {
-  const box = $("pm-files");
+  const box = $("pm-files"), busy = !!state.editingProjFiles.busy;
+  $("pm-save").disabled = busy;
+  $("pm-save").textContent = busy ? L2("Uploading...", "Envoi...") : t("Save");
   box.textContent = "";
   if (!state.editingProjFiles.length) {
     const s = el("div", "", t("No shared files attached to this project."));
@@ -6742,13 +6846,24 @@ function renderModalFiles() {
 async function saveProjectModal() {
   const name = $("pm-name").value.trim();
   if (!name) { $("pm-name").focus(); return; }
-  const payload = { name, description: $("pm-desc").value.trim(), system_prompt: $("pm-sys").value,
-                    color: state.editingProjColor, file_ids: state.editingProjFiles };
+  const id = state.editingProjId, was = state.editingProj, old = projTexts(was), files = state.editingProjFiles, had = was.file_ids || [];
+  if (files.busy) return;
+  const mine = { name, description: $("pm-desc").value.trim(), system_prompt: $("pm-sys").value, color: state.editingProjColor };
+  const change = cur => {                  // only what was changed in this window; files are added and taken away one by one
+    const b = {}, now = cur.file_ids || [];
+    for (const k of Object.keys(mine)) if (mine[k] !== old[k]) b[k] = mine[k];
+    if (files.some(x => !had.includes(x)) || had.some(x => !files.includes(x)))
+      b.file_ids = now.filter(x => files.includes(x) || !had.includes(x)).concat(files.filter(x => !had.includes(x) && !now.includes(x)));
+    return b;
+  };
   let saved;
+  $("pm-save").disabled = true;
   try {
-    if (state.editingProjId) saved = await storeUpdateProject(state.editingProjId, payload);
-    else saved = await storeCreateProject(payload);
+    if (id) saved = await saveChange(was, change, () => storeGetProject(id), b => storeUpdateProject(id, b));
+    else saved = await storeCreateProject(Object.assign(mine, { file_ids: files }));
   } catch (e) { alert("Could not save the project: " + e.message); return; }
+  finally { $("pm-save").disabled = false; }
+  if (!saved) return;
   state.projects = await storeListProjects();
   if (!state.editingProjId && saved && saved.id) state.activeProjectId = saved.id;
   closeProjectModal();
@@ -6761,15 +6876,15 @@ async function saveProjectModal() {
 // ------------------------------------------------------------------ Preview modal and lightbox
 async function previewAttachment(meta) {
   if (meta.is_image) {
-    const url = await getFileDataUrl(meta.id);
-    if (url) openLightbox(url);
+    try { const url = await getFileDataUrl(meta.id); if (url) openLightbox(url); } catch (e) { alert(meta.name + ": " + e.message); }
     return;
   }
   $("fm-title").textContent = meta.name + " (" + fmtBytes(meta.size) + ")";
   $("file-preview-pre").textContent = "Loading...";
   $("file-modal").classList.add("show");
   $("fm-close").focus();
-  const txt = await getFileText(meta.id);
+  let txt;
+  try { txt = await getFileText(meta.id); } catch (e) { $("file-preview-pre").textContent = e.message; return; }
   $("file-preview-pre").textContent = txt.slice(0, 200000) + (txt.length > 200000 ? "\n\n... (truncated for preview)" : "");
 }
 function openLightbox(src) {
@@ -6810,7 +6925,8 @@ function goneNote() {
 // src/tok/chat.cpp, parse_chat in src/server/api.cpp). A chat can break this rule: a tool call that was stopped, a deleted question, an
 // import. It is repaired here, for the request only. A chat that 1.3.0 took is sent as it is, token for token (an empty answer, which
 // the engine takes since 1.3.1, still gets a short note).
-const NOT_RUN = "This call was not run.", NO_ANSWER = "(No answer was written here.)", NO_QUESTION = "(The question that was here was deleted.)";
+const NOT_RUN = "This call was not run.", NO_RESULT = "No result was recorded for this call; it may or may not have run.", NO_ANSWER = "(No answer was written here.)", NO_QUESTION = "(The question that was here was deleted.)";
+const neverRan = new WeakSet();              // calls of a request (buildApiMessages) that were certainly never sent to the server
 const hasCalls = m => !!(m && m.role === "assistant" && m.tool_calls && m.tool_calls.length);
 const isEmptyAnswer = m => m.role === "assistant" && !m.content && !m.reasoning_content && !hasCalls(m);
 function orderRefused(msgs) {
@@ -6835,7 +6951,7 @@ function inOrder(msgs) {
       open = open.filter(c => c.id !== m.tool_call_id);
     } else if (m.role === "user") {
       if (due !== "user") {
-        for (const c of open) out.push({ role: "tool", tool_call_id: c.id, name: c.function.name, content: NOT_RUN });
+        for (const c of open) out.push({ role: "tool", tool_call_id: c.id, name: c.function.name, content: neverRan.has(c) ? NOT_RUN : NO_RESULT });
         out.push({ role: "assistant", content: NO_ANSWER });
       }
       due = "assistant";
@@ -6854,6 +6970,11 @@ function inOrder(msgs) {
 // gone: gets the names of the files and pictures of the chat whose content is no longer here
 async function buildApiMessages(conv, gone) {
   const out = [], lost = name => { if (gone && !gone.includes(name)) gone.push(name); };
+  // "" when it is gone. A file that cannot be read now stops the request: the model must not answer without it
+  const read = async (get, id, name) => {
+    try { return await get(id); }
+    catch (e) { throw new Error(L2("The file \u201c" + name + "\u201d could not be read, so nothing was sent: ", "Le fichier « " + name + " » n'a pas pu être lu, donc rien n'a été envoyé : ") + e.message); }
+  };
   const proj = conv.project_id && !conv.session ? findProject(conv.project_id) : null;
   const sysParts = [];
   const projImages = [];
@@ -6877,7 +6998,7 @@ async function buildApiMessages(conv, gone) {
       const meta = state.filesMeta.get(fid);
       if (meta && meta.is_image) projImages.push(meta);
       else {
-        const txt = await getFileText(fid);
+        const txt = await read(getFileText, fid, meta ? meta.name : fid);
         if (txt) sysParts.push("<file name=\"" + (meta ? meta.name : fid) + "\">\n" + txt + "\n</file>");
         else if (!state.fileTextCache.has(fid)) lost(meta ? meta.name : fid);
       }
@@ -6905,7 +7026,13 @@ async function buildApiMessages(conv, gone) {
       const am = { role: "assistant", content: m.content || "" };
       if (m.reasoning) am.reasoning_content = m.reasoning;
       if (m.tool_calls && m.tool_calls.length) {
-        am.tool_calls = m.tool_calls.filter(Boolean).map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments || "" } }));
+        // a call is sent when the answer that asks for it is complete, and never in a comparison
+        const none = m.finish !== "tool_calls" || (m.compare && !m.continued);
+        am.tool_calls = m.tool_calls.filter(Boolean).map(c => {
+          const o = { id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments || "" } };
+          if (none || c.not_run) neverRan.add(o);
+          return o;
+        });
         if (!am.content) am.content = null;
       }
       out.push(am);
@@ -6919,7 +7046,7 @@ async function buildApiMessages(conv, gone) {
     const textBlocks = [], imgParts = [];
     const addImg = async a => {
       if (!keep.has(a)) { textBlocks.push("[image " + (a.name || "") + " omitted: at most " + MAX_IMAGES + " images per request]"); return; }
-      const url = await getFileDataUrl(a.id);
+      const url = await read(getFileDataUrl, a.id, a.name || "image");
       if (url) imgParts.push({ type: "image_url", image_url: { url } });
       else { textBlocks.push("[image " + (a.name || "") + " is no longer available]"); lost(a.name || "image"); }
     };
@@ -6930,7 +7057,7 @@ async function buildApiMessages(conv, gone) {
     for (const att of (m.attachments || [])) {
       if (att.is_image) await addImg(att);
       else {
-        const txt = await getFileText(att.id);
+        const txt = await read(getFileText, att.id, att.name);
         if (txt) textBlocks.push(OFFICE.fileBlock(att, txt));
         else if (!state.fileTextCache.has(att.id)) { textBlocks.push("[file " + att.name + " is no longer available]"); lost(att.name); }
       }
@@ -7015,7 +7142,7 @@ function isBusy() { return !!(state.ctl || state.turn); }
 function runningIn(c) { return isBusy() && (!state.turn || state.turn.conv === c); }
 function clearNote(c) { if (state.note && state.note.convId === (c.id || "")) state.note = null; }
 // work that a closed page would lose
-function holdsWork() { return !!(state.turn || state.queued || state.unsaved.size || state.drafts.size || state.edits.size || state.transfer || (typeof agHolds === "function" && agHolds())); }
+function holdsWork() { return !!($("input").value.trim() || state.pendingAtts.length || state.turn || state.queued || state.unsaved.size || state.drafts.size || state.edits.size || state.transfer || (typeof agHolds === "function" && agHolds())); }
 window.addEventListener("beforeunload", e => { if (holdsWork()) { e.preventDefault(); e.returnValue = ""; } });
 
 async function withTurn(conv, fn) {
@@ -7043,7 +7170,7 @@ function endTurn(conv, r, closing) {
   syncComposer();
   if (here || !state.editingNode) renderChat({ bottom });            // the buttons of every chat change
   scheduleCount(0);
-  if (here && !isTypingTarget(document.activeElement)) $("input").focus();
+  if (here && !isTypingTarget(document.activeElement) && !anyOverlayOpen()) $("input").focus();      // not behind a dialog
   const q = state.queued;
   if (!q || q.paused) return;
   const u = state.unsaved.get(q.conv);
@@ -7078,7 +7205,7 @@ function toComposer(text, atts) {
 async function send() {
   const text = $("input").value.trim();
   if (!text && !state.pendingAtts.length) return;
-  if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
+  if (!state.ready || !state.activeConv) { $("comp-status").textContent = "The model is not ready yet."; return; }      // no chat: the page is still starting
   if (!state.vision && state.pendingAtts.some(a => a.is_image)) { $("vision-warn").classList.add("show"); return; }
   if (state.preparing.some(c => sameChat(c, state.activeConv))) {
     $("comp-status").textContent = L2("The attachment is not ready yet. Send again in a moment.", "La pièce jointe n'est pas encore prête. Renvoyez dans un instant.");
@@ -7086,7 +7213,6 @@ async function send() {
   }
   const wait = isBusy();
   if (wait && state.queued) { $("comp-status").textContent = "One message already waits. Take it back to change it."; return; }
-  if (!state.activeConv) state.activeConv = blankConv();
   const conv = state.activeConv, m = { conv, text, atts: state.pendingAtts, sampler: samplerFromFields(), waited: wait, paused: "" };
   noteSettings(conv);
   state.pendingAtts = [];
@@ -7185,7 +7311,7 @@ async function sendMessage(q) {
   if (conv.messages.length === 1 && conv.nodes.length === 1 && !conv.session && !bookOf(conv) && !isIncognito(conv)) conv.title = (text || (atts[0] ? atts[0].name : "New chat")).replace(/\s+/g, " ").slice(0, 56);
   clearNote(conv);
   if (text && !conv.session && !bookOf(conv)) await retrAttach(un, text);
-  if (state.activeConv === conv) renderChat({ bottom: true });
+  if (state.activeConv === conv) renderChat({ bottom: !q.waited });
   if (atts.some(a => a.src)) freshSchedule();
   const saved = await persistConv(conv);      // the question is on disk before the request: an error cannot lose it
   if (saved === "conflict" || saved === "deleted") return { held: true };       // the user decides first
@@ -7374,7 +7500,7 @@ async function runAssistantTurn(conv, opts) {
   const mount = () => {
     const l = $("log");
     let at = l;
-    if (cont) { const old = l.querySelector('.msg-wrap[data-node="' + cont.id + '"]'); if (old) (old.closest(".cmp-row") || old).remove(); }
+    if (cont) { const old = l.querySelector('.msg-wrap[data-node="' + cont.id + '"]'); if (old) { if ((old.querySelector("details") || {}).open) det.open = true; (old.closest(".cmp-row") || old).remove(); } }
     if (opts.compare) {
       const cols = l.querySelector('.cmp-row[data-group="' + opts.compare.group + '"] .cmp-cols');
       if (cols) {
@@ -7444,7 +7570,7 @@ async function runAssistantTurn(conv, opts) {
       if (det.open) rbody.scrollTop = rbody.scrollHeight;
       sum.textContent = t(tThinkEnd ? "Thought for " + fmtSec((tThinkEnd - tFirst) / 1000) : "Thinking...");
     }
-    if (base || content) renderMarkdown(body, base + content, true);
+    if (base || content) renderStream(body, base + content);
     if (calls.length) { callsBox.textContent = ""; callsBox.appendChild(toolCallsEl(calls)); }
     // an event of the stream can carry several tokens: the speed is the one the server measures (pollHealth)
     const speed = gen.tps ? " · " + fmtDec(gen.tps, 1) + " tokens/s" : "";
@@ -7462,7 +7588,9 @@ async function runAssistantTurn(conv, opts) {
   const ticker = setInterval(schedule, 500);
   state.gen = gen;
   setGenerating(true);
-  if (inView()) { renderChat({ bottom: true }); scrollLog(); }
+  // the first request of a turn goes to the end of the chat; the next ones (tools, a comparison) follow only a reader who is there
+  if (inView()) renderChat({ bottom: !(state.turn && state.turn.shown) && !opts.retryBusy });
+  if (state.turn) state.turn.shown = true;
 
   let sentIds = null, asked = false, lost = false;
   try {
@@ -7572,6 +7700,8 @@ async function runAssistantTurn(conv, opts) {
   }
   if (cont && cont.stats) parts.unshift("continued");
   let note = "", noteBad = false;
+  // cut by the end of the context, not by Max tokens: no Continue, the server would refuse it
+  const full = fin === "length" && !!eng && (eng.stopped_by === "context" || (eng.stopped_by !== "vram" && usage.prompt_tokens + usage.completion_tokens >= state.ctx));
   if (early) note = "Thinking stopped early.";
   else if (aborted) note = "Stopped.";
   else if (errMsg) { note = errMsg; noteBad = true; }
@@ -7580,6 +7710,8 @@ async function runAssistantTurn(conv, opts) {
     noteBad = lost = true;
   } else if (eng && eng.stopped_by === "vram") {
     note = "Other programs use the VRAM: there was no room for a longer conversation, so the answer stops here. Close them, then Continue goes on.";
+  } else if (full) {
+    note = "The conversation fills the context of the engine: there is no room for a longer answer. Use Compact, or start a new chat.";
   } else if (fin === "length") {
     note = (base || content) ? "The answer reached the length limit (Max tokens in Settings). This number counts the reasoning too. Continue goes on from here. A higher Max tokens leaves more room for the next answers."
                              : "The model used the whole length limit (Max tokens in Settings) for thinking and wrote no answer. This number counts the reasoning too. Continue lets it go on, or raise Max tokens, then Regenerate.";
@@ -7614,6 +7746,7 @@ async function runAssistantTurn(conv, opts) {
       node.continued = (node.continued || 0) + 1;
       node.reasoning_tokens = (node.reasoning_tokens || 0) + (rtok !== null && rtok !== undefined ? rtok : nReason);
       node.think_ms = (node.think_ms || 0) + thinkMs;
+      if (full) node.context_full = true;
       if (truncated && !opts.early) node.reasoning_truncated = true;
       if (opts.early) node.early_stop = true;
       if (lps.length && (node.logprobs || !base)) node.logprobs = (node.logprobs || []).concat(lps);
@@ -7628,6 +7761,7 @@ async function runAssistantTurn(conv, opts) {
     if (fp || (recipe && recipe.system_fingerprint)) node.fingerprint = fp || recipe.system_fingerprint;
     if (fin) node.finish = fin;
     else if (early) node.finish = "early_stop";
+    if (full) node.context_full = true;
     if (truncated) node.reasoning_truncated = true;
     node.reasoning_tokens = rtok !== null && rtok !== undefined ? rtok : nReason;
     if (thinkMs) node.think_ms = thinkMs;
@@ -7639,6 +7773,7 @@ async function runAssistantTurn(conv, opts) {
     // nothing was generated: the question stays, with the reason and a Retry button
     state.note = { convId: conv.id || "", text: note || "The engine returned an empty answer.", bad: noteBad || !aborted };
   }
+  if (node) wrap.dataset.node = node.id;      // renderChat() keeps its thought open or closed
   if (sentIds && node) state.engineHeld = { conv, ids: cont ? sentIds : sentIds.concat([node.id]) };
   else if (sentIds) state.engineHeld = { conv, ids: sentIds };
   state.ctl = null;
@@ -7857,7 +7992,8 @@ function fillCtxPop() {
 
 // ------------------------------------------------------------------ Answer recipe
 function closeModal(id) { $(id).classList.remove("show"); }
-function psQuote(s) { return "'" + String(s).replace(/'/g, "''") + "'"; }
+// PowerShell takes the four curved single quotes for a straight one
+function psQuote(s) { return "'" + String(s).replace(/['\u2018-\u201B]/g, "$&$&") + "'"; }
 // node: an assistant node; the prompt is the path that led to it.
 function prefixConv(conv, node) { return Object.assign({}, conv, { messages: pathTo(conv, node.parent) }); }
 async function ncCommand(conv, node) {
@@ -7873,6 +8009,10 @@ async function ncCommand(conv, node) {
   if (users[0].content.length + (sys ? sys.content.length : 0) > 6000)
     return { why: "The prompt is too long for a command line: save it to a file and use --prompt-file instead of --prompt.",
              cmd: "" };
+  // Windows PowerShell 5.1 hands an argument to a program without protecting its double quotes, or a backslash at its end
+  if (/"|\\$/.test(users[0].content))
+    return { why: "The prompt holds a double quote or ends with a backslash, and Windows PowerShell does not pass that on unchanged (an attached file always brings such quotes): save the prompt to a file and use --prompt-file instead of --prompt." };
+  if (sys && /"|\\$/.test(sys.content)) return { why: "The instructions or files of this chat hold a double quote or end with a backslash, and Windows PowerShell does not pass that on unchanged: there is no command line for this answer." };
   const parts = [".\\nc.exe run --prompt " + psQuote(users[0].content)];
   if (sys) parts.push("--system " + psQuote(sys.content));
   parts.push("--effort " + (r.reasoning_effort || "high"), "--max-tokens " + r.max_tokens, "--temp " + r.temperature,
@@ -7906,7 +8046,7 @@ async function openRecipe(m) {
   if (m.continued) add("Continued", m.continued + " time(s); the recipe is the last part's");
   const marked = markedFiles(c, m);
   if (marked.length) add(OFFICE.say("outside_recipe", LANG), marked.join(", "));      // the marks are part of the prompt: other tokens
-  const res = await ncCommand(c, m);
+  const res = await ncCommand(c, m).catch(e => ({ why: e.message }));
   $("rc-cmd").textContent = res.cmd || "";
   $("rc-cmd").style.display = res.cmd ? "" : "none";
   $("rc-cmd-note").textContent = res.cmd ? "Run it in the folder of nc.exe and add the model options you start nc serve with." : res.why;
@@ -7921,8 +8061,8 @@ async function openRecipe(m) {
 async function downloadIds() {
   const c = state.activeConv, m = state.recipeNode;
   if (!c || !m || !m.recipe) return;
-  const api = await buildApiMessages(prefixConv(c, m));
   try {
+    const api = await buildApiMessages(prefixConv(c, m));
     const r = await fetch("/v1/tokenize", { method: "POST", headers: authHeaders(true),
       body: JSON.stringify({ messages: api, reasoning_effort: m.recipe.reasoning_effort || "high", return_ids: true }) });
     if (!r.ok) throw await errorFrom(r);
@@ -8225,7 +8365,7 @@ async function exportHtml() {
     if (m.role === "tool") { box.appendChild(el("pre", "", m.content || "")).style.whiteSpace = "pre-wrap"; root.appendChild(box); continue; }
     for (const a of m.attachments || []) {
       if (a.is_image) {
-        const url = await getFileDataUrl(a.id);
+        const url = await getFileDataUrl(a.id).catch(() => "");
         if (url) { const im = el("img"); im.src = url; im.alt = a.name || "image"; box.appendChild(im); continue; }
       }
       box.appendChild(el("div", "foot", "Attachment: " + a.name));
@@ -8249,23 +8389,30 @@ async function exportHtml() {
     title.outerHTML + root.innerHTML + "</body></html>\n";
   downloadText(slugOf(c) + ".html", html, "text/html");
 }
-function normalizeImport(j, name) {
-  let msgs = Array.isArray(j) ? j : (j && Array.isArray(j.messages) ? j.messages : null);
+// left: gets the names of what the file has and the page could not take
+function normalizeImport(j, name, left) {
+  const msgs = Array.isArray(j) ? j : (j && Array.isArray(j.messages) ? j.messages : null);
   if (!msgs) throw new Error("no 'messages' array in this file");
+  // an export of this page has all branches in "nodes"; "messages" is the one that was open
+  const tree = !Array.isArray(j) && Array.isArray(j.nodes) && j.nodes.some(m => m && (m.role === "user" || m.role === "assistant")) ? j.nodes : null;
+  const say = x => { if (left && !left.includes(x)) left.push(x); }, idOk = v => typeof v === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(v), num = v => Number.isFinite(v) && v > 0 ? v : 0;
   let sys = (j && typeof j.system_prompt === "string") ? j.system_prompt : "";
-  const out = [], ids = new Set();
-  for (const m of msgs) {
+  const out = [], ids = new Set(), node = new Map(), up = new Map();      // node: id in the file -> its message here, null when it was left out; up: -> its parent in the file
+  for (const m of tree || msgs) {
     if (!m || typeof m !== "object") continue;
+    if (typeof m.id === "string" && !node.has(m.id)) { node.set(m.id, null); up.set(m.id, m.parent); }
     let content = m.content;
     if (Array.isArray(content)) content = content.filter(p => p && p.type === "text").map(p => p.text || "").join("\n\n");
     if (content === null || content === undefined) content = "";
-    if (typeof content !== "string") continue;
+    if (typeof content !== "string") { say(L2("a message without text", "un message sans texte")); continue; }
     if (m.role === "system") { if (!sys) sys = content; continue; }
     if (m.role !== "user" && m.role !== "assistant" && m.role !== "tool") continue;
     if (m.failed) continue;
     const n = { id: (typeof m.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(m.id) && !ids.has(m.id)) ? m.id : uid("n"), role: m.role, content,
                 created: Number(m.created) || Date.now() };
     ids.add(n.id);
+    if (typeof m.id === "string" && !node.get(m.id)) { node.set(m.id, n); up.set(m.id, m.parent); }
+    if (tree) n.parent = m.parent;               // of the file; replaced below
     const rs = m.reasoning || m.reasoning_content;
     if (typeof rs === "string" && rs) n.reasoning = rs;
     if (typeof m.stats === "string") n.stats = m.stats;
@@ -8276,28 +8423,83 @@ function normalizeImport(j, name) {
     if (m.role === "tool") Object.assign(n, { tool_call_id: str(m.tool_call_id), name: str(m.name), is_error: !!m.is_error, untrusted: n.untrusted.concat(untrustedClean(m.untrusted)) });
     if (m.role === "assistant" && Array.isArray(m.tool_calls)) {         // shown, and part of the prompt; an import never runs them
       const calls = m.tool_calls.filter(c => c && c.function && str(c.function.name)).map(c => ({ id: str(c.id), type: "function", function: { name: c.function.name, arguments: str(c.function.arguments) } }));
-      if (calls.length) n.tool_calls = calls;
+      m.tool_calls.filter(c => c && c.function && str(c.function.name)).forEach((c, i) => { if (c.not_run === true) calls[i].not_run = true; });
+      if (calls.length) { n.tool_calls = calls; n.finish = "tool_calls"; }
     }
-    n.attachments = (Array.isArray(m.attachments) ? m.attachments : []).filter(a => a && state.filesMeta.has(a.id));
+    if (m.role === "assistant") {                // how the answer ended (Continue), and the answers that stand side by side
+      if (["stop", "length", "tool_calls", "content_filter", "early_stop"].includes(m.finish)) n.finish = m.finish;
+      for (const k of ["continued", "reasoning_tokens", "think_ms"]) if (num(m[k])) n[k] = m[k];
+      for (const k of ["reasoning_truncated", "early_stop", "context_full"]) if (m[k] === true) n[k] = true;
+      if (idOk(m.compare)) { n.compare = m.compare; n.compare_label = str(m.compare_label).slice(0, 80); }
+      if (m.review && str(m.review.content)) n.review = { content: m.review.content, finish: str(m.review.finish), created: num(m.review.created) };
+      if (Array.isArray(m.logprobs) && m.logprobs.length) say(L2("the probabilities of the tokens (Uncertainty)", "les probabilités des jetons (Incertitude)"));
+    } else if (m.role === "user") {              // text that went to the model with the question
+      const r = m.retrieval, b = m.book;
+      if (r && typeof r === "object" && str(r.context)) n.retrieval = { index: str(r.index).slice(0, 200), snapshot: str(r.snapshot), tokens: num(r.tokens), context: r.context,
+        results: (Array.isArray(r.results) ? r.results : []).filter(x => x && typeof x === "object").map(x => ({ id: typeof x.id === "number" ? x.id : str(x.id), path: str(x.path), start_line: num(x.start_line), end_line: num(x.end_line) })) };
+      if (b && idOk(b.id) && Array.isArray(b.slices) && b.slices.length && b.slices.every(s => Array.isArray(s) && s.length === 2 && s.every(Number.isSafeInteger) && s[0] >= 0 && s[0] < s[1]))
+        n.book = { id: b.id, title: str(b.title), slices: b.slices.map(s => s.slice()), place: str(b.place), read: num(b.read), in: num(b.in) };
+      else if (b) say(L2("the text of a book", "le texte d'un livre"));
+    }
+    const files = (Array.isArray(m.attachments) ? m.attachments : []).filter(a => a && typeof a === "object");
+    n.attachments = files.filter(a => state.filesMeta.has(a.id));
+    for (const a of files) if (!state.filesMeta.has(a.id)) say(L2("the attachment ", "la pièce jointe ") + String(a.name || a.id || "?").slice(0, 100));
     out.push(n);
   }
   if (!out.length) throw new Error("the file has no user or assistant messages");
   const first = out.find(m => m.role === "user");
   const title = (j && typeof j.title === "string" && j.title.trim()) ? j.title.trim() : ((first && first.content) || "Imported chat");
   const pid = j && j.project_id && findProject(j.project_id) ? j.project_id : "";
-  return { title: (title.replace(/\s+/g, " ").slice(0, 48) + " (imported)").slice(0, 200), project_id: pid, system_prompt: sys,
-           messages: out, file_ids: [], settings: (j && j.settings && typeof j.settings === "object") ? j.settings : {} };
+  if (j && j.project_id && !pid) say(L2("its project, with the instructions and the files", "son projet, avec les instructions et les fichiers"));
+  const c = { title: (title.replace(/\s+/g, " ").slice(0, 48) + " (imported)").slice(0, 200), project_id: pid, system_prompt: sys,
+              messages: out, file_ids: [], settings: Object.assign({}, (j && j.settings && typeof j.settings === "object") ? j.settings : {}) };
+  const bk = c.settings.book;
+  if (bk && idOk(bk.id)) c.settings.book = { id: bk.id, title: typeof bk.title === "string" ? bk.title : "", base: num(bk.base) }; else delete c.settings.book;
+  if (j && typeof j.session === "string" && j.session === sessName(j.session)) c.session = j.session;
+  if (tree) {
+    for (const n of out) {                       // the parent, or the nearest one that was taken
+      const seen = new Set();
+      let p = n.parent;
+      while (typeof p === "string" && !node.get(p) && up.has(p) && !seen.has(p)) { seen.add(p); p = up.get(p); }
+      const q = typeof p === "string" ? node.get(p) : null;
+      n.parent = q && q !== n ? q.id : null;
+    }
+    const byId = new Map(out.map(n => [n.id, n])), ok = new Set();
+    for (const n of out) {                       // a ring of parents is cut
+      const way = new Set();
+      for (let x = n, last = null; x && !ok.has(x.id); last = x, x = byId.get(x.parent)) { if (way.has(x.id)) { last.parent = null; break; } way.add(x.id); }
+      for (const id of way) ok.add(id);
+    }
+    const open = node.get(j.active_leaf) || msgs.map(m => m && node.get(m.id)).filter(Boolean).pop();
+    c.nodes = out;
+    c.active_leaf = open ? open.id : null;
+    c.messages = [];
+    ensureTree(c);
+  }
+  return c;
+}
+// A library document or a book of the file that this server does not have: the chat goes on without it, and left says so.
+async function importSources(c, left) {
+  if (c.session) try { await sessionSidecar(c.session); } catch (_) { left.push(L2("the library document ", "le document de bibliothèque ") + c.session); delete c.session; }
+  const all = c.nodes || c.messages, bad = new Set();
+  for (const id of new Set(all.concat({ book: c.settings.book }).filter(m => m.book).map(m => m.book.id))) try { await bookMeta(id); } catch (_) { bad.add(id); }
+  if (!bad.size) return;
+  left.push(L2("the text of a book", "le texte d'un livre"));
+  for (const m of all) if (m.book && bad.has(m.book.id)) delete m.book;
+  if (c.settings.book && bad.has(c.settings.book.id)) delete c.settings.book;
 }
 async function importFile(file) {
   if (!file) return;
   if (file.size > 64 * 1048576) { alert("This file is larger than 64 MB."); return; }
   try {
-    const conv = normalizeImport(JSON.parse(await file.text()), file.name);
+    const left = [], conv = normalizeImport(JSON.parse(await file.text()), file.name, left);
+    await importSources(conv, left);
     const created = await storeCreateConversation(conv);
     state.conversations = await storeListConversations();
     renderProjects();
     await openConversation(created.id);
-    announce("Imported " + conv.messages.length + " messages.");
+    announce("Imported " + (conv.nodes || conv.messages).length + " messages.");
+    if (left.length) alert(L2("The chat was imported without: ", "La discussion a été importée sans : ") + left.slice(0, 12).join(", ") + (left.length > 12 ? "..." : "") + ".");
   } catch (e) { alert("Could not import this file: " + e.message); }
 }
 
@@ -8327,6 +8529,13 @@ const I18N = { fr: {
   "The answer was cut off: the connection to the engine ended before the answer was complete.": "La réponse a été coupée : la connexion au moteur s'est fermée avant la fin de la réponse.",
   "Is the engine still running?": "Le moteur tourne-t-il encore ?",
   "The answer reached the length limit (Max tokens in Settings).": "La réponse a atteint la limite de longueur (Jetons max dans les Réglages).",
+  "The conversation fills the context of the engine: there is no room for a longer answer.": "La conversation remplit le contexte du moteur : il n'y a plus de place pour une réponse plus longue.",
+  "Use Compact, or start a new chat.": "Utilisez Compacter, ou commencez une nouvelle discussion.",
+  "The prompt holds a double quote or ends with a backslash, and Windows PowerShell does not pass that on unchanged (an attached file always brings such quotes): save the prompt to a file and use --prompt-file instead of --prompt.":
+    "Le prompt contient un guillemet droit ou finit par une barre oblique inverse, et Windows PowerShell ne les transmet pas tels quels (un fichier joint apporte toujours de tels guillemets) : enregistrez le prompt dans un fichier et utilisez --prompt-file à la place de --prompt.",
+  "The instructions or files of this chat hold a double quote or end with a backslash, and Windows PowerShell does not pass that on unchanged: there is no command line for this answer.":
+    "Les instructions ou les fichiers de cette discussion contiennent un guillemet droit ou finissent par une barre oblique inverse, et Windows PowerShell ne les transmet pas tels quels : il n'y a pas de ligne de commande pour cette réponse.",
+  "project not found": "projet introuvable", "prompt not found": "prompt introuvable", "entry not found": "entrée introuvable",
   "Continue goes on from here.": "Continuer reprend à partir d'ici.",
   "Other programs use the VRAM: there was no room for a longer conversation, so the answer stops here.": "D'autres programmes utilisent la VRAM : il n'y avait plus de place pour une conversation plus longue, la réponse s'arrête ici.",
   "Close them, then Continue goes on.": "Fermez-les, puis Continuer reprend la réponse.",
@@ -8672,6 +8881,8 @@ const I18N = { fr: {
   "it gave way to a request of a client; the step is done again": "elle a laissé passer une requête ; l'étape est refaite",
   "a full-screen program or the game mode is on": "un programme en plein écran ou le mode jeu est actif",
   "the answer reached max_tokens": "la réponse a atteint sa limite de longueur",
+  "the conversation fills the context": "la conversation remplit le contexte",
+  "other programs use the graphics memory; the step is done again when there is room": "d'autres programmes occupent la mémoire graphique ; l'étape est refaite quand il y a de la place",
   "The server stopped while this call was running. It may already have been done, in whole or in part. Yes runs it again.": "Le serveur s'est arrêté pendant cet appel. Il a peut-être déjà été fait, en tout ou en partie. Oui le relance.",
   "Start a job that runs without this page": "Lancer une tâche qui tourne sans cette page",
   // texts that were still in English; a key that ends in ": " also stands before a value (see t)
@@ -8765,6 +8976,9 @@ const I18N = { fr: {
   "Image. Drag to select a region; arrow keys move it, Shift and arrows resize it.": "Image. Faites glisser pour choisir une zone ; les flèches la déplacent, Maj et les flèches changent sa taille.", "width": "largeur",
   "height": "hauteur", "Alternatives for this token": "Autres choix pour ce jeton", "256 KB": "256 Ko", "1 MB": "1 Mo", "4 MB": "4 Mo", "unless_allowed": "sauf site autorisé", "Remove this folder": "Retirer ce dossier", "writable": "écriture permise", "name": "nom", "high": "élevé", "low": "faible", "write": "écriture", "exec": "exécution", "network": "réseau", "never": "jamais",
   "always": "toujours",
+  "The file that is there is not a text file.": "Le fichier déjà présent n'est pas un fichier texte.",
+  "The file that is there is not UTF-8 text but in an older encoding. It is written as UTF-8 from now on.": "Le fichier déjà présent n'est pas en UTF-8 mais dans un encodage plus ancien. Il sera désormais écrit en UTF-8.",
+  "The new text holds the sign U+FFFD, which stands for letters that could not be read: those letters would be lost.": "Le nouveau texte contient le signe U+FFFD, qui remplace des lettres illisibles : ces lettres seraient perdues.",
   "The text of this call holds characters that cannot be seen or that change the order of the text: it may read differently from what is really done.": "Le texte de cet appel contient des caractères invisibles ou qui changent l'ordre du texte : il peut se lire autrement que ce qui est vraiment fait.",
   "The arguments may carry private data (text from your files or this conversation), and they leave this computer.": "Les arguments contiennent peut-être des données privées (du texte de vos fichiers ou de cette discussion), et ils quittent cet ordinateur.",
   "Could not save the preset: ": "Impossible d'enregistrer le préréglage : ", "Could not delete the preset: ": "Impossible de supprimer le préréglage : ", "Could not fork: ": "Impossible de copier la discussion : ",
@@ -8872,38 +9086,47 @@ const I18N_RX = { fr: [
 ] };
 
 // ------------------------------------------------------------------ Prompt library, {{variables}} and slash commands
-const PROMPT_VAR_RE = /\{\{\s*([A-Za-z0-9_ .-]{1,40}?)\s*\}\}/g;
+const PROMPT_VAR_RE = /\{\{\s*([\p{L}\p{M}\p{N}_ .-]{1,40}?)\s*\}\}/gu;
 function promptVars(text) {
   const out = [];
   for (const m of String(text || "").matchAll(PROMPT_VAR_RE)) if (!out.includes(m[1])) out.push(m[1]);
   return out;
 }
 function expandPrompt(text, vals) { return String(text || "").replace(PROMPT_VAR_RE, (_, k) => (vals[k] ?? "")); }
-function cmdName(s) { return String(s || "").toLowerCase().replace(/^\/+/, "").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40); }
-async function loadPrompts() {
-  try {
-    if (state.api12 === false) throw new Error("1.1.0 server");     // no /api/prompts there: browser storage
-    const r = await fetch("/api/prompts", { headers: authHeaders(false) });
-    if (!r.ok) throw new Error(String(r.status));
-    state.prompts = ((await r.json()).data || []).filter(p => p && p.id && p.name);
-    state.promptsApi = true;
-  } catch (_) {
-    state.promptsApi = false;
-    state.prompts = lsRead("nc.prompts", []);
-  }
+function cmdName(s) { return fold(s).replace(/^\/+/, "").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40); }
+async function readPrompts() {
+  return state.promptsApi ? ((await apiReq("GET", "/api/prompts")).data || []).filter(p => p && p.id && p.name) : lsRead("nc.prompts", []);
 }
-async function savePromptObj(p) {
-  const body = { name: p.name, command: p.command, text: p.text };
-  if (state.promptsApi) {
-    const saved = p.id ? await apiReq("PUT", "/api/prompts/" + encodeURIComponent(p.id), body) : await apiReq("POST", "/api/prompts", body);
-    state.prompts = state.prompts.filter(x => x.id !== saved.id).concat([saved]);
-    return saved;
-  }
-  const now = Date.now();
-  const o = Object.assign({}, state.prompts.find(x => x.id === p.id) || { id: uid("prompt"), created: now }, body, { updated: now });
-  state.prompts = state.prompts.filter(x => x.id !== o.id).concat([o]);
-  lsWrite("nc.prompts", state.prompts);
+async function loadPrompts() {
+  state.promptsApi = state.api12 !== false;                          // no /api/prompts in 1.1.0: browser storage
+  try { state.prompts = await readPrompts(); }
+  catch (_) { state.promptsApi = false; state.prompts = await readPrompts(); }
+}
+async function getPrompt(id) {
+  if (state.promptsApi) return apiReq("GET", "/api/prompts/" + encodeURIComponent(id));
+  const p = lsRead("nc.prompts", []).find(x => x.id === id);
+  checkRev(p, undefined, "prompt");
+  return p;
+}
+async function updatePrompt(id, b) {
+  if (state.promptsApi) return apiReq("PUT", "/api/prompts/" + encodeURIComponent(id), b);
+  const list = lsRead("nc.prompts", []), old = list.find(x => x.id === id);
+  checkRev(old, b.rev, "prompt");
+  const o = Object.assign({}, old, b, { updated: Date.now(), rev: (old.rev || 0) + 1 });
+  lsWrite("nc.prompts", list.map(x => x === old ? o : x));
   return o;
+}
+// was: the prompt as the editor read it, or null for a new one. Returns what is stored, or null (saveChange)
+async function savePromptObj(was, mine) {
+  let saved;
+  if (was) saved = await saveChange(was, () => Object.fromEntries(Object.entries(mine).filter(([k, v]) => v !== (was[k] || "").replace(/\r\n?/g, "\n"))), () => getPrompt(was.id), b => updatePrompt(was.id, b));
+  else if (state.promptsApi) saved = await apiReq("POST", "/api/prompts", mine);
+  else {
+    saved = Object.assign({ id: uid("prompt"), rev: 1, created: Date.now(), updated: Date.now() }, mine);
+    lsWrite("nc.prompts", lsRead("nc.prompts", []).concat([saved]));
+  }
+  if (saved) state.prompts = state.prompts.filter(x => x.id !== saved.id).concat([saved]);
+  return saved;
 }
 async function deletePromptObj(id) {
   if (state.promptsApi) {
@@ -8911,13 +9134,21 @@ async function deletePromptObj(id) {
     if (!r.ok && r.status !== 404) throw await errorFrom(r);
   }
   state.prompts = state.prompts.filter(x => x.id !== id);
-  if (!state.promptsApi) lsWrite("nc.prompts", state.prompts);
+  if (!state.promptsApi) lsWrite("nc.prompts", lsRead("nc.prompts", []).filter(x => x.id !== id));
 }
 function sortedPrompts() { return state.prompts.slice().sort((a, b) => (a.name || "").localeCompare(b.name || "")); }
-function openLibrary(editId) {
+// the editor holds a text that was not saved
+function libDirty() {
+  const p = state.libWas || {};
+  return !$("lib-editor").hidden && ["name", "command", "text"].some((k, i) => $(["lp-name", "lp-cmd", "lp-text"][i]).value !== (p[k] || "").replace(/\r\n?/g, "\n"));
+}
+async function openLibrary(editId) {
+  try { state.prompts = await readPrompts(); } catch (_) {}            // another tab may have changed them
   renderLibrary();
   $("lib-modal").classList.add("show");
-  if (editId !== undefined) libEdit(editId); else { $("lib-editor").hidden = true; ($("lib-list").querySelector("[tabindex]") || $("lp-new")).focus(); }
+  if (editId !== undefined) libEdit(editId);
+  else if (libDirty()) $("lp-text").focus();                           // closed without saving: the text is still there
+  else { $("lib-editor").hidden = true; ($("lib-list").querySelector("[tabindex]") || $("lp-new")).focus(); }
 }
 function renderLibrary() {
   const list = $("lib-list");
@@ -8942,6 +9173,7 @@ function renderLibrary() {
 function libEdit(id) {
   const p = state.prompts.find(x => x.id === id) || null;
   state.libEditing = p ? p.id : "";
+  state.libWas = p;
   $("lib-editor").hidden = false;
   $("lp-head").textContent = p ? "Edit prompt" : "New prompt";
   $("lp-name").value = p ? p.name : "";
@@ -8955,10 +9187,10 @@ async function libSave() {
   const name = $("lp-name").value.trim(), text = $("lp-text").value;
   const command = cmdName($("lp-cmd").value || name);
   if (!name || !text.trim()) { $("lp-err").textContent = "A prompt needs a name and a text."; return; }
-  if (state.prompts.some(x => x.command === command && x.id !== state.libEditing) || SLASH_BUILTINS.some(b => b.cmd === command)) {
+  if (command && state.prompts.some(x => x.command === command && x.id !== state.libEditing) || SLASH_BUILTINS.some(b => b.cmd === command)) {
     $("lp-err").textContent = "The command /" + command + " is already used."; return;
   }
-  try { await savePromptObj({ id: state.libEditing, name, command, text }); }
+  try { if (!await savePromptObj(state.libWas, { name, command, text })) return; }
   catch (e) { $("lp-err").textContent = "Could not save the prompt: " + e.message; return; }
   $("lib-editor").hidden = true;
   renderLibrary();
@@ -9033,15 +9265,15 @@ function slashItems(q) {
   const items = [];
   for (const p of sortedPrompts()) if (p.command) items.push({ cmd: p.command, desc: p.name, prompt: p });
   for (const b of SLASH_BUILTINS) items.push(b);
-  const pre = items.filter(x => x.cmd.startsWith(q)), mid = items.filter(x => !x.cmd.startsWith(q) && (x.cmd.includes(q) || (x.desc || "").toLowerCase().includes(q)));
+  const pre = items.filter(x => x.cmd.startsWith(q)), mid = items.filter(x => !x.cmd.startsWith(q) && (x.cmd.includes(q) || fold(x.desc).includes(q)));
   return pre.concat(mid).slice(0, 12);
 }
 function slashUpdate() {
   const v = $("input").value;
-  const m = /^\/([\w-]*)$/.exec(v);
+  const m = /^\/([\p{L}\p{M}\p{N}_-]*)$/u.exec(v);
   const menu = $("slash-menu");
   if (!m) { slashClose(); return; }
-  const items = slashItems(m[1].toLowerCase());
+  const items = slashItems(fold(m[1]));
   state.slash = { items, cur: 0 };
   menu.textContent = "";
   if (!items.length) { menu.appendChild(el("div", "slash-empty", "No command. Make one in the prompt library (/prompts).")); }
@@ -9391,6 +9623,7 @@ window.addEventListener("dragleave", () => {
   if (state.dragDepth > 0 && --state.dragDepth === 0) $("drop-overlay").classList.remove("show");
 });
 window.addEventListener("drop", e => {
+  if (!Array.from(e.dataTransfer && e.dataTransfer.types || []).includes("Files") && isTypingTarget(e.target)) return;       // text: the browser puts it into the field
   e.preventDefault();
   state.dragDepth = 0;
   $("drop-overlay").classList.remove("show");
@@ -9451,7 +9684,13 @@ $("pm-cancel").onclick = closeProjectModal;
 $("pm-save").onclick = saveProjectModal;
 $("pm-add-file").onclick = () => $("pm-file-picker").click();
 $("pm-file-picker").onchange = async e => {
-  for (const f of Array.from(e.target.files || [])) {
+  // files: the list of this opening of the dialog. Another project may be open when the upload ends
+  const files = state.editingProjFiles, chosen = Array.from(e.target.files || []);
+  e.target.value = "";
+  files.busy = (files.busy || 0) + 1;
+  renderModalFiles();
+  for (const f of chosen) {
+    if (state.editingProjFiles !== files) break;
     try {
       const bad = [], got = await intakeFile(f, bad, false);
       if (got && got.pdf) bad.push(f.name + "\n" + OFFICE.say("pdf", LANG));
@@ -9459,13 +9698,13 @@ $("pm-file-picker").onchange = async e => {
       if (got && got.file) {
         const meta = await storeUploadBrowserFile(got.file, undefined, true);
         if (got.enc) meta.enc = got.enc;
-        state.editingProjFiles.push(meta.id);
+        if (state.editingProjFiles === files) files.push(meta.id); else storeDeleteFile(meta.id);
       }
     }
     catch (err) { alert("Upload failed: " + err.message); }
   }
-  e.target.value = "";
-  renderModalFiles();
+  files.busy--;
+  if (state.editingProjFiles === files) renderModalFiles();
 };
 $("pm-delete").onclick = async () => {
   if (!state.editingProjId) return;
@@ -9574,6 +9813,14 @@ $("s-lang").onchange = () => {
 $("s-fs").onchange = () => { localStorage.setItem("nc.fontsize", $("s-fs").value); applyComfort(); };
 $("s-lw").onchange = () => { localStorage.setItem("nc.linewidth", $("s-lw").value); applyComfort(); };
 $("s-announce").onchange = () => { localStorage.setItem("nc.announce", $("s-announce").value); };
+
+// A click on the dark area around a dialog closes it. The browser also sends such a click when text is selected in the dialog and the
+// button is let go outside: that one is kept from all of them.
+{
+  let pressed = null;
+  window.addEventListener("pointerdown", e => { pressed = e.target; }, true);
+  window.addEventListener("click", e => { if (e.detail && e.target !== pressed && e.target.classList && e.target.classList.contains("modal")) e.stopImmediatePropagation(); }, true);
+}
 
 function anyOverlayOpen() {
   return ["proj-modal", "file-modal", "recipe-modal", "cmp-modal", "lib-modal", "fill-modal", "search-modal", "keys-modal"].concat(STAGE4_MODALS).some(id => $(id).classList.contains("show")) || !$("unc-pop").hidden ||
@@ -9724,7 +9971,7 @@ function toolCallsEl(calls) {
     if (!c) continue;
     const row = el("div", "tool-call");
     row.appendChild(el("b", "", t("Tool call: ") + agVisible((c.function && c.function.name) || "?")));
-    row.appendChild(el("pre", "tool-args", agVisible((c.function && c.function.arguments) || "")));
+    row.appendChild(el("pre", "tool-args", agVisibleText((c.function && c.function.arguments) || "")));
     box.appendChild(row);
   }
   return box;
@@ -9750,7 +9997,7 @@ function toolNodeEl(msg) {
   return wrap;
 }
 // what the page itself says about a text to approve; the characters stand in it as [U+...] (agVisible)
-function hiddenNote(s, said) { return String(s).search(AG_HIDDEN) >= 0 && !(said || []).some(w => /cannot be seen/.test(w)) ? ["It holds characters that cannot be seen; they are shown here as [U+...]."] : []; }
+function hiddenNote(s, said) { return agVisibleText(s) !== String(s) && !(said || []).some(w => /cannot be seen/.test(w)) ? ["It holds characters that cannot be seen; they are shown here as [U+...]."] : []; }
 // The approval dialog. Resolves with allow_once | allow_always | deny | expired, or null when the turn is stopped.
 function askApproval(j, call, signal, projectId, conv) {
   return new Promise(resolve => {
@@ -9760,8 +10007,8 @@ function askApproval(j, call, signal, projectId, conv) {
     const args = (call.function && call.function.arguments) || "", sum = tSummary(String(j.summary || ""));
     $("apr-tool").textContent = agVisible((call.function && call.function.name) || "?");
     $("apr-risk").textContent = j.risk || "";
-    $("apr-summary").textContent = agVisible(sum);
-    $("apr-args").textContent = agVisible(args);
+    $("apr-summary").textContent = agVisibleText(sum);
+    $("apr-args").textContent = agVisibleText(args);
     // nothing is approved unseen: when the summary leaves something out, the full arguments are open
     const hiddenChars = Number(j.summary_hidden) || 0;
     $("apr-full").open = hiddenChars > 0;
@@ -9807,7 +10054,7 @@ async function toolCall(call, conv, ctl) {
   let last = "";
   while (j.status === "needs_approval") {
     const decision = await askApproval(j, call, ctl.signal, conv.project_id || "", conv);
-    if (decision === null) return { aborted: true };
+    if (decision === null) return { aborted: true, not_run: !last };       // stopped at the question; at a second one, a part of it has run
     if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", untrusted: [], decision };
     const r2 = await post("/api/tools/approvals/" + encodeURIComponent(j.approval_id), { decision });
     if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", untrusted: [], decision: "expired" };
@@ -9821,13 +10068,15 @@ async function toolCall(call, conv, ctl) {
 // Runs the calls of an answer, adds one tool node per call, then asks for the next answer.
 async function runToolCalls(conv, anode, opts) {
   const depth = (opts.toolDepth || 0) + 1;
-  if (dropped.has(conv) || (state.turn && state.turn.stop)) return { node: anode, aborted: true, error: "" };
+  const list = anode.tool_calls.filter(Boolean);
+  let sent = 0;                                // how many of them the server may have run
+  const mark = () => { for (const c of list.slice(sent)) c.not_run = true; return persistConv(conv); };
+  if (dropped.has(conv) || (state.turn && state.turn.stop)) { await mark(); return { node: anode, aborted: true, error: "" }; }
   const ctl = new AbortController();
   state.ctl = ctl;
   setGenerating(true);
   let parent = anode.id, stopped = false;
-  for (const call of anode.tool_calls) {
-    if (!call) continue;
+  for (const call of list) {
     if (ctl.signal.aborted) { stopped = true; break; }
     $("comp-status").textContent = "Running the tool " + ((call.function && call.function.name) || "") + "...";
     let res;
@@ -9836,6 +10085,7 @@ async function runToolCalls(conv, anode, opts) {
       if (e.name === "AbortError") res = { aborted: true };
       else res = { status: "done", is_error: true, content: "The tool call failed: " + (e.message || String(e)) };
     }
+    if (!res.not_run) sent++;
     if (res.aborted) { stopped = true; break; }
     const tn = addNode(conv, { id: uid("n"), role: "tool", tool_call_id: call.id, name: (call.function && call.function.name) || "",
                                content: String(res.content === undefined || res.content === null ? "" : res.content),
@@ -9844,10 +10094,11 @@ async function runToolCalls(conv, anode, opts) {
                                // the server names the source; an older server does not, and the result then counts as outside text
                                untrusted: Array.isArray(res.untrusted) ? untrustedClean(res.untrusted) : [{ kind: "tool", source: "tool " + ((call.function && call.function.name) || "?") }] }, parent);
     parent = tn.id;
-    if (state.activeConv === conv) renderChat({ bottom: true });
+    if (state.activeConv === conv) renderChat();
+    await persistConv(conv);                   // now: the next call may wait for the user, and a call that ran must not look as if it had not
   }
   if (stopped && parent === anode.id) anode.note = "Stopped during the tool calls.";      // no result follows that could show it
-  await persistConv(conv);
+  if (stopped) await mark();
   state.ctl = null;
   setGenerating(false);
   if (stopped) {
@@ -10792,7 +11043,7 @@ async function checkInto(c, node) {
   const paint = () => {
     tm = 0;
     const box = $("log").querySelector('.review-card[data-node="' + node.id + '"] .md');
-    if (box) renderMarkdown(box, node.review.content || "...", true);
+    if (box) renderStream(box, node.review.content || "...");
   };
   try {
     const r = await sideRequest(body, txt => { node.review.content = txt; if (!tm) tm = setTimeout(paint, 120); });
@@ -11382,14 +11633,14 @@ function rnQuestion(j) {
   box.appendChild(el("span", "no-i18n", agVisible(q.tool || "?") + " · " + (q.risk || "")));
   for (const w of (q.warnings || []).concat(hiddenNote((q.summary || "") + (q.arguments || ""), q.warnings))) box.appendChild(el("div", "msg-note bad no-i18n", agVisible(t(String(w)))));
   if (q.untrusted) box.appendChild(untrustedCardEl(q.untrusted));
-  box.appendChild(el("pre", "apr-summary", agVisible(q.summary)));
+  box.appendChild(el("pre", "apr-summary", agVisibleText(q.summary)));
   // nothing is approved unseen: when the summary leaves something out, the full arguments are open
   const hiddenChars = Number(q.summary_hidden) || 0, full = el("details");
   if (hiddenChars) box.appendChild(el("div", "msg-note bad no-i18n", t("This summary is cut. Read the full arguments below. Characters left out:") + " " + fmtInt(hiddenChars)));
   full.dataset.k = "q" + j.id;
   full.open = hiddenChars > 0;
   full.appendChild(el("summary", "", "Arguments as the model wrote them"));
-  full.appendChild(el("pre", "tool-args no-i18n", agVisible(q.arguments)));
+  full.appendChild(el("pre", "tool-args no-i18n", agVisibleText(q.arguments)));
   box.appendChild(full);
   const ans = d => rnAct(() => apiReq("POST", "/api/jobs/" + j.id + "/decide", { call_id: q.call_id, card: q.card, decision: d }));
   row.appendChild(btn("Deny", () => ans("deny"), "", "btn"));
@@ -11563,7 +11814,7 @@ function rnRunView(box, d, rp) {
     h.appendChild(el("b", "no-i18n", t("Step ") + s.n));
     h.appendChild(el("span", "hint-txt no-i18n", fmtInt(s.prompt_tokens) + " + " + fmtInt(s.output_tokens) + " " + t("tokens") + " · " + t("seed") + " " + (s.params.seed ?? "") + (s.outcome !== "completed" ? " · " + t("stopped") : "")));
     h.appendChild(el("span", "spacer"));
-    h.appendChild(btn("Fork here", () => rnForkForm(row, id, s.n), "Run again from this step, with an edited message or tool result", "btn"));
+    if (d.source !== "agent") h.appendChild(btn("Fork here", () => rnForkForm(row, id, s.n), "Run again from this step, with an edited message or tool result", "btn"));
     row.appendChild(h);
     for (const m of s.messages) row.appendChild(rnMsg(m, s.n + "." + m.index));
     row.appendChild(rnMsg({ role: "assistant", content: s.content, reasoning_content: s.reasoning, tool_calls: s.tool_calls }, s.n + ".a"));
@@ -11829,11 +12080,12 @@ async function openBooks() {
 }
 async function booksRender() {
   const box = $("bk-list");
-  let list;
-  try { list = (await apiReq("GET", "/api/books")).data || []; }
+  let list, unread = 0;
+  try { const j = await apiReq("GET", "/api/books"); list = j.data || []; unread = j.unreadable || 0; }
   catch (e) { box.textContent = L2("The books could not be read: ", "Les livres n'ont pas pu être lus : ") + e.message; return; }
   box.textContent = "";
-  if (!list.length) box.appendChild(el("div", "hint-txt no-i18n", L2("No book yet.", "Aucun livre pour l'instant.")));
+  if (unread) box.appendChild(el("div", "msg-note bad no-i18n", L2("Books that could not be read now (damaged, or held by another program): ", "Livres illisibles pour le moment (abîmés, ou tenus par un autre programme) : ") + unread));
+  else if (!list.length) box.appendChild(el("div", "hint-txt no-i18n", L2("No book yet.", "Aucun livre pour l'instant.")));
   for (const b of list) {
     const row = el("div", "sh-row no-i18n"), info = el("div", "sh-info");
     info.appendChild(el("b", "", b.title));
@@ -12666,7 +12918,7 @@ async function boot() {
   renderProjects();
   renderConversations();
   if (state.conversations.length) await openConversation(state.conversations[0].id);
-  else await startNewChat();
+  if (!state.activeConv) await startNewChat();                 // no chat yet, or the newest one could not be read
   setPlaceholder();
   setTimeout(healthLoop, h && h.status && h.status !== "ok" ? 1000 : 2500);
 }
@@ -12938,6 +13190,15 @@ function agN(n, one, many) { return fmtInt(n) + " " + (n === 1 || (LANG === "fr"
 function agFiles(n) { return agN(n, L2("file", "fichier"), L2("files", "fichiers")); }
 // characters that hide or reorder text are written out
 function agVisible(s) { return String(s === undefined || s === null ? "" : s).replace(AG_HIDDEN, c => "[U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "]"); }
+// U+200D inside a family emoji, U+200C and U+200D between letters of the scripts that need them, are part of the writing and hide
+// nothing; for a text, not for the name of a file or a tool
+const AG_JOINER = /(?<=[\p{Extended_Pictographic}\u{1f3fb}-\u{1f3ff}\ufe0f])\u200d(?=\p{Extended_Pictographic})|(?<=[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Devanagari}\p{Script=Bengali}\p{Script=Gurmukhi}\p{Script=Gujarati}\p{Script=Oriya}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Sinhala}]\p{M}*)[\u200c\u200d](?=[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Devanagari}\p{Script=Bengali}\p{Script=Gurmukhi}\p{Script=Gujarati}\p{Script=Oriya}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Sinhala}])/gu;
+function agVisibleText(s) {
+  s = String(s === undefined || s === null ? "" : s);
+  let o = "", at = 0;
+  for (const m of s.matchAll(AG_JOINER)) { o += agVisible(s.slice(at, m.index)) + m[0]; at = m.index + 1; }
+  return o + agVisible(s.slice(at));
+}
 function agPre(s) { return el("div", "ag-text no-i18n", agVisible(s)); }
 function agCol(cls) { return el("div", "ag-col" + (cls ? " " + cls : "")); }
 function agPill(cls, text) { return el("span", "pill no-i18n ag-" + cls, text); }

@@ -12,6 +12,7 @@ test programs exist, and what has been verified and what has not. The mechanisms
 - [Test programs](#test-programs)
 - [The fidelity benchmark](#the-fidelity-benchmark)
 - [What has been verified, and what has not](#what-has-been-verified-and-what-has-not)
+- [What 1.4.0 tested only lightly](#what-140-tested-only-lightly)
 - [What 1.3.0 tested only lightly](#what-130-tested-only-lightly)
 - [What the agent mode was tried on](#what-the-agent-mode-was-tried-on)
 - [What 1.2.0 tested only lightly](#what-120-tested-only-lightly)
@@ -33,6 +34,22 @@ vendor's implementation.
   zero and stores the scale bytes as palettes; it is verified record by record against the first file, by bytes where
   no unit is dropped and by the outputs of the canonical arithmetic otherwise
   ([why that is exact](HOW-IT-WORKS.md#compact-expert-records)).
+- **What 1.4.0 changes.** Nothing in the tokens of a text request, with the speculative head off or on. The work of the next
+  layers is queued earlier and in other groups, but the same operations run in the same order on the same values. The library of
+  routings, the guess map, the late look-ahead and the slot sizes decide where an expert is and what is read early, never what is
+  computed. The pass of long prompts keeps its results bit for bit: products whose inputs were too small for the fast kernel are
+  now right with it for every input, and the experts run on two streams ([why, one by
+  one](HOW-IT-WORKS.md#gates-queued-before-the-routing)). Checked on the real model against the token ids of the
+  earlier versions: the four 500-token reference conversations below and the answers after 4K, 16K and 64K tokens, with the head off
+  and on, the answer after 1,045,097 tokens with the head off, and one text at default settings without a statistics file. Checked
+  against a development build of 1.4.0 from before the last changes to the step and to the prompt pass: 2,011 rows of logits of the
+  four conversations bit for bit, saved sessions exchanged between the two programs, a picture, and chats through the server with the
+  game mode switched in between. During the development the gates were also made
+  to fail on purpose, 180 to 690 times per 500 tokens in all three ways that exist, with the head off and on, with the same tokens.
+- **What a chat does differently in 1.4.0.** *Regenerate* with a locked seed gives the same answer as before: the engine goes back
+  to the state it had before the answer. A user message right after the results of tools is accepted, with an empty answer in
+  between, as the template needs it. Files in UTF-16 or Windows-1252, which the file tools could not read well before, give the model
+  another text now.
 - **What 1.3.1 changes.** Nothing in the tokens of a text request: only corrections, none in the arithmetic, the sampler or the
   GPU kernels. Prompts change where their content was read wrongly before: pictures that the camera marked as turned, and some
   attached files. Checked on the real model against the hashes of the four 500-token reference conversations below (speculative
@@ -182,11 +199,15 @@ table.
 | New in 1.3.0 (also run by `build.ps1 check`; no GPU) | `t_remote` (the lock for other computers, with the list of all routes), `t_agent` (the agent mode with a scripted model; about 3 minutes), `t_topics` (the library of routings) |
 | New in 1.3.0, on the GPU (also run by `build.ps1 check`) | `t_graph` (launches replayed as CUDA graphs against the same launches one by one), `t_mix11` (the 11.4-bit mixer matrices against the 12-bit ones, with injected faults; `--real <model folder>` for every one), `t_vram` (which figure of free VRAM the slab follows, with a made-up card), `t_pair` (steps of two tokens against single steps, with every second token wrong; needs `NC_PY`), `t_mtpd` (the speculative head against its reference, then the whole loop with right, wrong and mixed guesses; needs `NC_PY`) |
 | New in 1.3.0, not in `check` | `t_ckptio` (unbuffered reads of the model files against cached ones; `--real DIR`), `t_cxcanon` with `--real FILE`, `--encode FILE` (the conversion between compact and full records, for every record), `python tests\test_install.py` (the installer against a server that cuts the connection), and the page tests `test_page_office.py`, `test_page_maths.py`, `test_page_lock.py`, `test_page_details.py`, `test_page_agent.py` |
+| New in 1.4.0 | `t_guess` (the guess map: its file, damaged files, the names it gives), `t_topics` now also checks the shipped library, `t_graph` and `t_belladv` with several layers per graph and gates that give up, `t_pexp` with two streams, `t_gemm` with inputs down to 2^-150; `python tests\test_scripts.py` has more cases for updates and for old cards |
 | Need nothing either (not in `check`) | `t_placement` (thread placement under 11 process affinity masks; CPU only), `t_cpucheck` (the start-up processor check runs before any other code: run it plain, with `$env:NC_CPUCHECK_TEST = 'report'`, and with `'lack:avx2'`, which must print one `fatal:` line and exit 1; `'lack:avx512vbmi'` does the same in a build made with `NC_MARCH = 'znver5'` and changes nothing in the default build), and on the GPU `t_session`, `t_belladv` (the doorbell: the gate kernel alone, other block layouts, late and never-released gates, against the doorbell off bit for bit; tiny checkpoints it writes itself, needs `NC_PY`), `t_earlyadv` (the early start of the CPU experts and the start / join protocol, same kind of references), `t_ffn1adv` and `t_h2adv` without arguments (synthetic parts); `t_sandbox <scratch folder> [--no-public]` (the sandbox; it creates and removes sandbox identities on the machine, and needs `nc-sandbox.exe` and `sb-probe.exe`), `python tests\test_page_untrusted.py` (the chat page in a headless browser against hostile text), `python tests\test_page_chats.py` (the chat page against the stand-in server: answers in the background, the waiting message, two tabs, an engine that stops, backup), `python -m unittest discover -s tests` in `python\`; `t_attn --lc huge` and `t_attnb --refhuge` (contexts of 524,288 and 1,048,576 positions against the token path and a CPU reference); `t_canon`, `t_cpuexp`, `t_gexpert`, `t_pexp` with `--no-real` |
 | Use the real model (`NC_CKPT`) | `t_load` (all parts), `t_canon` (canonical expert arithmetic: CPU = GPU = scalar reference), `t_cpuexp`, `t_gexpert --no-bench`, `t_pexp`, `t_linear --no-bench`, `t_tier --no-perf` (tier manager), `t_ffn1 --real <model folder>` and `t_ffn1adv --real <model folder>` (every dense feed-forward layer and shared expert of the checkpoint), `t_head2 --real <model folder> <dump.npz>` and `t_h2adv --real <model folder>` (the checkpoint's output head); `t_fp8val` is a tool for the FP8 attention cache, checked with `tools\fp8val.py` |
 | Need the real model and the expert files | `t_expfile [FILE]`, `t_xfadv <scratch folder> [--xf FILE]`, `t_compact` (also real records of the first file), `t_cxadv` (compact records as the RAM arena uses them, each record between inaccessible pages; CPU only), `t_cxtier <scratch folder>` (the tier manager with a compact arena: every read path and the fallbacks after injected failures), `t_tsnap` and `t_abadv` (the tier state snapshot behind `nc abbench`, for the compact arena, the full arena and the checkpoint); `t_s2read <model folder> <FILE>` is a read-speed measurement, not a pass/fail test |
 | Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_ingadv` (the heat weighting after the pass against a closed form, and the graded reader), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
 | Draft head and GPU chain (1.2.0) | `t_head2` part S5 (the bound for four states on every row, candidates against the one-state pass, checkpoint copy); `nc run --draft-fault MODE[:N]` disturbs every N-th proposal on the real model and the ids must not change; `t_chain <model folder>` (all read-ahead variants bit for bit on real weights); `t_gemm --mv-wide` (the dense products of the ingestion pass) |
+
+**On the sources of 1.4.0** these passed: the steps that CI runs on Windows, `t_graph`, `t_guess`, `t_topics`, `t_tier --rows-only`,
+`t_head2`, `t_mtpd`, `t_pair`, `t_attn`, `t_mix11`, `t_linear`, `t_cpuexp`, `t_vram`, `t_ffn1`, `t_belladv`, `t_gemm --quick` and `--mv-wide`, `t_pexp`, `t_gdp --prefill`, `t_prefill`, `t_ingest`, `t_s2radv`, `t_engine`.
 
 **On the sources of 1.3.1** these passed once: the tests that CI runs, `t_egress`, `t_caps_tools`, `t_caps_retrieval`,
 `t_context`, `t_runs`, `t_agent`, `t_sec`, `t_engine`, `t_prefill`, the seven page tests, `test_install.py` and the new
@@ -229,6 +250,25 @@ two independent programs). The start-up processor check was exercised by simulat
   ([PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens)); reproducibility at those lengths was checked on
   one case only.
 - One machine: no other processor, GPU or driver was tested, and no processor without the required instruction sets.
+
+## What 1.4.0 tested only lightly
+
+Like the versions before, this one was checked by the project itself, mostly once, on one PC. Rough edges to expect:
+
+- **The library of routings and the guess map** were tried on texts written for the project and on the benchmark prompts. A
+  subject that none of the 143 recorded texts resembles can lose a little speed; how much was not measured systematically.
+- **Work queued ahead** is the most delicate part of this version. It was run with forced failures, beside another program that
+  takes the VRAM, and with switches of the game mode. Not tried: weeks of use, several displays, a real game beside it.
+- **With the speculative head on, about 18 MB of VRAM stay in use after a long chat turn.** The answers are the same; the cause is
+  not known.
+- **The first answers after an update** can stall for a moment, once seen up to 0.8 s for single tokens, while kernels are still
+  compiled in the background.
+- **The faster prompt pass** falls back to one stream when its 128 MB of VRAM are gone. That way back was never needed, so it was
+  never seen at work.
+- **The refusal of old graphics cards** was tested with a made-up answer of `nvidia-smi`, not with such a card.
+- **The corrections** of the server, the page, the tools and the scripts have tests, most of them on invented data, and one walk through the page was made with
+  the real model. No published MCP server, no real installation from nothing and no office program were tried.
+- Processors without AVX-512: not tried, as before.
 
 ## What 1.3.0 tested only lightly
 

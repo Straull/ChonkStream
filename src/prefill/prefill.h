@@ -18,9 +18,10 @@
 //               P3 (grouped routed experts, chunks of C tokens) -> P4 (FFN read f AFTER the mixer write, shared
 //               expert, latent norm, up, ONE write of routed + shared).
 //   other blocks: P2 with the dense FFN (or nothing) after the mixer write.
-// Everything runs on the DEFAULT stream (gpu::sync() at entry; never set_stream). The queue is paced: at most
-// Options::inflight_mb micro-batches are queued ahead of the GPU (event per micro-batch), and the SSD reader is
-// serviced while waiting.
+// Everything runs on the DEFAULT stream (gpu::sync() at entry; never set_stream), apart from what pexp_run gives to a
+// stream of its own. The queue is paced: micro-batches are submitted Options::submit_mb at a time (every submission leaves the
+// GPU idle for a moment), at most Options::inflight_mb submissions are queued ahead of the GPU (an event each), and the SSD
+// reader is serviced while waiting.
 //
 // SCHEDULE 1 (Options::schedule = 1, the default; docs/PREFILL-DESIGN.md 13): the reads are JOBS, one per
 // (segment, MoE block), served FIFO by the reader. When the last routed block needed >= spec_frac of its bank (or,
@@ -29,8 +30,8 @@
 // withdraws the records it does not need that are not issued yet and adds the missing ones in front of every later
 // job. With bank_sets = 2 the slots alternate between consecutive MoE blocks, so block b+1's records are copied to
 // the device while block b computes, and the SSD never idles across blocks or segments. P1's router logits are
-// downloaded asynchronously and routed on the host while the GPU computes the next micro-batch. Automatic segments
-// are balanced (equal lengths, same number of passes). Bit-identical to schedule 0.
+// downloaded asynchronously and routed on the host while the GPU computes the next micro-batch, and during the last of
+// them the first of a GDP mixer. Automatic segments are balanced (equal lengths, same number of passes). Bit-identical to schedule 0.
 //
 // Results do not depend on the segment size, the micro-batch size or the pexp chunk (bit for bit): tests/t_prefill.
 // Not thread-safe; use from the thread that owns the CUDA context (as everything in nc::gpu).
@@ -146,10 +147,15 @@ struct Options {
     bool balance_segments = true;  // schedule 1, automatic segment: equal segments with the same number of passes
     bool io_thread = true;         // schedule 1: a thread of the pass hands the reads over (copies them to the device, reuses the
                                    //     buffers, issues the next ones) instead of the pass's thread between two micro-batches
-    bool skip_tail = true;         // the last block computes nothing past its mixer's state when no row of the segment is wanted
-                                   //     (dense FFN or none; not with Request::capture, nor for rows that Request::on_hidden is given): nothing reads those streams again
+    bool skip_tail = true;         // the last block computes nothing past its mixer's state for the micro-batches of which no row is
+                                   //     wanted, and of a GDP mixer's inputs only what its state needs (dense FFN or none; not with
+                                   //     Request::capture, nor for rows that Request::on_hidden is given): nothing reads those streams again
     bool fold_ids = true;          // block 0 with a GDP mixer: its input products once per distinct token id (same bits)
-    int inflight_mb = 2;           // pacing: micro-batches queued ahead of the GPU (>= 1)
+    int submit_mb = 2;             // micro-batches of the mixers, FFNs and shared experts per submission to the GPU (>= 1)
+    int inflight_mb = 2;           // pacing: such submissions queued ahead of the GPU (>= 1)
+    // segments of this many tokens or more (0 = none): the routed experts run on two streams (gpu::PexpTune::streams), for 128 MB
+    // more on the Nano model; on one when that memory is not free at the start of the pass
+    int two_streams_min = 8192;
     // accumulation order of EVERY dense product of the pass (gemm.h "ACCUMULATION ORDER"):
     //   0 = seq: one fma chain per output (the default of the module);
     //   1 = mv : gpu::mv's order (4 chains + warp trees, FP8 scale per 32-column block, packed-12 exceptions last), i.e.
@@ -234,7 +240,7 @@ struct Request {
 };
 
 struct Plan {
-    int segment = 0, micro = 0, pexp_chunk = 0, n_segments = 0, bank_sets = 1;
+    int segment = 0, micro = 0, pexp_chunk = 0, n_segments = 0, bank_sets = 1, pexp_streams = 1;
     size_t vram_total = 0;         // bytes this module allocates during run() (caches, weights, cores excluded)
     size_t pinned = 0;             // pinned host bytes
     size_t att_grow = 0;           // attention cache bytes run() will still reserve for pos0 + n rows (outside vram_total)
@@ -269,6 +275,7 @@ struct Stats {
     size_t vram_module = 0;                // bytes allocated by this module (largest at once)
     int segments = 0, micro = 0, pexp_chunk = 0, segment = 0;
     long long followed = 0;                // route_hook changed ids (counted by the module: list differs after the hook)
+    int pexp_streams = 1;                  // of the routed experts
     // schedule 1
     int bank_sets = 1;
     double sec_gpu_idle_reads = 0;         // part of sec_wait_reads during which the GPU had nothing left to do

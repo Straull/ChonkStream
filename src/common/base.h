@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -22,9 +23,27 @@ typedef int64_t i64;
 typedef float f32;
 
 // ------------------------------------------------------------------ errors / logging
+// die() ends the process. Not on a thread where a SoftErrors lives: there it throws a FatalError with the same text. nc serve has
+// one around everything that only reads a request (its JSON, its texts, its pictures): one bad request must never end the server
+// for everybody. Never around work of the engine on its state: after an error there nothing can go on.
+struct FatalError : std::runtime_error { using std::runtime_error::runtime_error; };
+inline thread_local int g_soft_errors = 0;
+struct SoftErrors {
+    SoftErrors() { g_soft_errors++; }
+    ~SoftErrors() { g_soft_errors--; }
+    SoftErrors(const SoftErrors&) = delete;
+    SoftErrors& operator=(const SoftErrors&) = delete;
+};
 [[noreturn]] inline void die(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    if (g_soft_errors > 0) {
+        char b[1024];
+        vsnprintf(b, sizeof b, fmt, ap);
+        va_end(ap);
+        fprintf(stderr, "error: %s\n", b);
+        throw FatalError(b);
+    }
     fprintf(stderr, "fatal: ");
     vfprintf(stderr, fmt, ap);
     fprintf(stderr, "\n");

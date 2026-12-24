@@ -107,7 +107,9 @@ namespace nc::gpu {
 
 // ------------------------------------------------------------------------------------------------ GEMM
 enum : unsigned { GEMM_ACCUM = 1u, GEMM_ACT = 2u, GEMM_MV = 4u,
-                  GEMM_SAME_X = 8u };   // GEMM_MV hint: X holds what it held at the previous product (gemm_mv_scratch)
+                  GEMM_SAME_X = 8u,     // GEMM_MV hint: X holds what it held at the previous product (gemm_mv_scratch)
+                  GEMM_TINY = 16u };    // GEMM_MV hint: X may hold values so small that a FP8 weight multiplied by its scale would
+                                        // round them (the second matrix of an FFN); same bits with and without (gemm_mv_weights)
 
 // Y[m][r] = sum_c W[r][c] X[m][c]          X: [M][W.cols] fp32, Y: [M][W.rows] fp32, 1 <= M
 void gemm(const Mat& W, dptr X, dptr Y, int M);
@@ -159,17 +161,28 @@ void gemm_mv_scratch(dptr p, size_t bytes);
 // each (2 bytes per weight); a matrix is decoded at its first product and kept until the memory is full (then all of
 // them are dropped) or gemm_mv_forget() is called: call it when another matrix takes the address of a matrix used before.
 // A matrix that does not fit takes the wide form above. 0, 0 = take the memory back.
+// The decoded FP8 weights carry their scale, which very small or very large inputs do not allow: the product is then done
+// again by the wide form above. With GEMM_TINY the scales are kept apart (1/16 more memory) and no input needs that.
 void gemm_mv_weights(dptr p, size_t bytes);
-size_t gemm_mv_weights_bytes(const Mat& W);      // 0 = this matrix does not use the wide form
+size_t gemm_mv_weights_bytes(const Mat& W, bool tiny = false);      // 0 = this matrix does not use the wide form; tiny: with GEMM_TINY
 void gemm_mv_forget();
 void gemm_mv_forget_at(dptr w);                  // the matrices whose weights start at w only
+// A FP8 matrix of which only some rows at a time are in memory by rows (an FFN stored by columns), decoded as a whole into the
+// memory of gemm_mv_weights: gemm_mv_parts takes the room (None: there is none, multiply the parts one by one; Ready: it is
+// decoded already), gemm_mv_part queues the decoding of the rows from r0 (a multiple of 128) on, which may be overwritten
+// behind it, and once all of them are, gemm_mv_parts_run gives the bits of GEMM_MV on the whole matrix. key = an address that
+// stands for the matrix.
+enum class MvParts { None, Empty, Ready };
+MvParts gemm_mv_parts(dptr key, int rows, int cols);
+void gemm_mv_part(dptr key, int rows, int cols, const Mat& part, int r0);
+void gemm_mv_parts_run(dptr key, int rows, int cols, dptr X, int ldx, dptr Y, int ldy, int M);
 // Compiles and loads the kernels that GEMM_MV products of W[r0, r0 + nr) use (wide: with gemm_mv_scratch; decoded: with
-// gemm_mv_weights too), and batch_load those of the element-wise functions below for rows of H and L values. Products of
+// gemm_mv_weights too; tiny: with GEMM_TINY), and batch_load those of the element-wise functions below for rows of H and L values. Products of
 // other threads may be running. gemm_mv_form() looks W up in the table of the packed matrices and
 // checks it as the first product would: on the engine's thread.
 struct MvForm { int kind, cols; };
 MvForm gemm_mv_form(const Mat& W);
-void gemm_mv_load(MvForm W, int nr, bool decoded);
+void gemm_mv_load(MvForm W, int nr, bool decoded, bool tiny = false);
 void batch_load(int H, int L);
 long long gemm_launch_count();   // GEMM kernel launches queued so far by this module (tests)
 struct GemmPlan { int config, bk, bm, bn, threads, blocks, occupancy /*blocks per SM*/, regs; };

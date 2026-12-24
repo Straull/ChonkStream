@@ -72,6 +72,9 @@ void settings_reset_cache();
 // ---- small Win32 helpers shared by the tool modules
 std::wstring widen(const std::string& s);
 std::string narrow(const std::wstring& s);
+// Reads a whole file. A backup or a scan may hold it for a moment: tried again for 0.3 s. false: missing (it does not exist), or it
+// cannot be read now; then nothing may be concluded from it, and nothing written over it.
+bool read_whole_file(const std::string& path, std::string& out, bool& missing);
 bool atomic_write_file(const std::string& path, const std::string& data);
 bool make_dirs(const std::string& path);
 bool is_directory(const std::string& path);

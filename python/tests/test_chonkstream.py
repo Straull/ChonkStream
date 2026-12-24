@@ -1,4 +1,5 @@
 """Tests against the mock server:   python -m unittest discover -s tests   (in the python folder; no model, no network)"""
+import datetime
 import json
 import os
 import sys
@@ -102,6 +103,36 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ChonkStreamError) as e:
             self.c.chat("x")
         self.assertIsNone(e.exception.messages)
+
+    def test_tool_results_and_exceptions(self):
+        def when(a: int, b: int) -> dict:
+            ran.append(a)
+            return {"when": datetime.date(2026, 1, 2), "path": {"x"}}
+        when.__name__ = "add"
+        ran: list = []
+        a, _ = self.c.run_tools("go", [when])                       # a result that JSON does not know is still a result
+        self.assertTrue(a.text.startswith('{"when": "2026-01-02"'), a.text)
+        self.assertEqual(ran, [2])
+
+        def mistake(a: int, b: int) -> int:
+            raise ValueError("a bug of the function")
+        mistake.__name__ = "add"
+        with self.assertRaisesRegex(ValueError, "a bug of the function") as e:
+            self.c.run_tools("go", [mistake])
+        self.assertEqual(len(e.exception.messages), 5)
+
+    def test_cut_call_has_a_result(self):
+        a, msgs = self.c.run_tools("cut", [add])
+        self.assertEqual((a.finish_reason, [m["role"] for m in msgs]), ("length", ["user", "assistant", "tool", "tool", "tool"]))
+        self.assertIn("not run", msgs[-1]["content"])
+
+    def test_error_text_and_lost_connection(self):
+        self.assertEqual(str(ChonkStreamError("too large", 413, 413)), "too large (413, 413)")      # an older server sent numbers
+        with self.assertRaises(ChonkStreamError) as e:              # the server ends in the middle of the stream
+            self.c.stream("hang up").result()
+        self.assertEqual(e.exception.status, 0)
+        with self.assertRaises(ChonkStreamError):                   # ... and of a JSON answer
+            self.c.chat("hang up")
 
     def test_tokens_and_sessions(self):
         self.assertEqual(self.c.detokenize(self.c.tokenize("ab")), "ab")

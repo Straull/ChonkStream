@@ -27,7 +27,7 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 | | Needed | Notes |
 |---|---|---|
 | Operating system | Windows 11, 64-bit | Windows 10 has never been tried. Nothing else is supported. |
-| Graphics card | NVIDIA, **16 GB of VRAM**, recent driver | Tested on an RTX 5070 Ti. Smaller cards were never tried and will very likely not load the model. |
+| Graphics card | NVIDIA GeForce RTX 30 series, RTX A series or newer, **16 GB of VRAM**, recent driver | Tested on an RTX 5070 Ti. Older cards (compute capability below 8.0) cannot run the engine. Smaller cards were never tried and will very likely not load the model. |
 | Processor | x86-64-v3 (**AVX2, FMA, BMI2**); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended | The default build runs on both: at start-up it selects the AVX-512 kernel for the experts in RAM, or the AVX2 fallback when the processor or Windows does not provide AVX-512, with identical results. Developed and measured on AMD Zen 5 (Ryzen 9000 series) only: no processor without AVX-512 has been tried, the AVX2 kernel was run forced on that machine ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#other-hardware)). CPUs without AVX2, FMA or BMI2 cannot run ChonkStream. |
 | Memory | **32 GB of RAM** | Less was never tried. More free RAM = faster answers. |
 | Disk | an **NVMe SSD** with about **225 GB free** if everything is on one drive (about 175 GB without the second expert file) | 63.3 GB for the model; if you build from source, about 1.3 GB for the compiler and build. The optional expert file needs 49.6 GB plus a 60 GB margin (about 110 GB) free while it is built; the optional second expert file, built after it, needs about 110 GB free too (its largest possible size, 49.7 GB, plus a 60 GB margin) and keeps 46.5 GB. Afterwards about 160 GB stay used (113 GB without the second file). A hard disk (HDD) is far too slow. |
@@ -75,7 +75,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
 3. **Model download (63.3 GB):** downloads the 7 files of `mistralai/NemoChonk-Nano-95B-A7B-Preview` at pinned
    revision `8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07` with HTTP `Range` resume (`.part` files) and SHA-256
    verification on every file. Verified files are recorded in `install.state.json` next to the script so reruns do not
-   re-download or re-hash them; the model folder itself holds only the 7 model files.
+   re-download or re-hash them; the model folder itself holds only the 7 model files. A file of your own with one of these
+   names is never deleted: it is kept as `.old`, `.old2` and so on, and the plan says so. Another `.safetensors` file in
+   that folder is named with a warning, because the engine would read it too.
 4. **NVIDIA NVRTC DLLs (76 MB, no Python):** calls `tools\get_nvrtc.ps1` to download NVIDIA's
    `nvidia-cuda-nvrtc-cu12==12.9.86` wheel directly from PyPI, verifies its pinned SHA-256, and extracts
    `nvrtc64_120_0.dll` and `nvrtc-builtins64_129.dll` into `dist\`.
@@ -83,7 +85,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
    - If you downloaded a prebuilt release ZIP, `dist\nc.exe`, `dist\nc-sandbox.exe`, `dist\xf_expfile.exe` and
      `dist\xf_expfile2.exe` are already present — no compiler is downloaded.
    - If you downloaded the source repository, `install.ps1` downloads `llvm-mingw-20261215-ucrt-x86_64.zip` (191 MB,
-     pinned SHA-256) into `C:\nc-tc` (changeable with `-ToolchainDir`), builds `nc.exe`, `xf_expfile.exe` and
+     pinned SHA-256) into `C:\nc-tc` (changeable with `-ToolchainDir`; if that folder already holds an `llvm-mingw` that
+     is not this compiler, it stops before any download and touches nothing), builds `nc.exe`, `xf_expfile.exe` and
      `xf_expfile2.exe`, and copies `nc.exe` and `nc-sandbox.exe` into `dist\`.
 6. **The two optional expert files**, built one after the other from the model files (both resumable if
    interrupted, both verified after the build):
@@ -178,7 +181,7 @@ Then your browser opens the chat page. Type a message and press Enter.
 | See the state of the engine beside the clock | [the notification-area icon](USAGE.md#the-notification-area-icon) |
 | See what a PC can run | `powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1`: a verdict, settings and an estimate from the measurements of 1.1.0 |
 | See the disk space used, check the files | `powershell -ExecutionPolicy Bypass -File .\tools\storage.ps1` ([below](#storage)) |
-| Use expert files in another place | `.\start.bat -ExpertFile E:\nc-data\experts.ncx` and `-ExpertFile2 E:\nc-data\experts2.ncx` (remembered) |
+| Use expert files in another place | `.\start.bat -ExpertFile E:\nc-data\experts.ncx` and `-ExpertFile2 E:\nc-data\experts2.ncx` (remembered when the file is there) |
 | See what `start.bat` would run | `.\start.bat -PrintOnly` |
 | See the engine's technical log | `.\start.bat -ShowLog`, or read `logs\engine.log` |
 | Forget the remembered folders | `.\start.bat -Forget` |
@@ -194,8 +197,8 @@ it starts and uses what it finds.
 **With a release ZIP**, `update.ps1` does the work and can undo it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip -DryRun   # shows the plan
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.3.1-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip -DryRun   # shows the plan
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip
 powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 ```
 
@@ -209,12 +212,17 @@ powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 - `-Fetch -Version vX.Y.Z` downloads that release first, after a question. This was never tried.
 - The engine must be stopped. `-Yes` answers every question.
 - If the update is cut (power, closed window), the folder holds files of both versions. The next start and the next run of
-  `update.ps1` say so: run the same command again to finish, or `-Rollback`. An update made by `update.ps1` of 1.3.0 or
+  `update.ps1` say so: run the same command again to finish, or `-Rollback`. A `-Rollback` that was cut or could not
+  replace a file is announced too, and has to be finished before the next update. An update made by `update.ps1` of 1.3.0 or
   earlier leaves no such notice; there, run `-Rollback` first, then the update again.
 
 An installation of 1.1.0 has no `update.ps1`: take it from the new ZIP, or unpack the new ZIP over the folder once.
 
 **With a source checkout**, stop the engine, run `git pull`, then `.\start.bat -Rebuild`.
+
+**If you installed from the repository ZIP** (**Code > Download ZIP**), use `update.ps1` with the repository ZIP of the new
+version, then `.\start.bat -Rebuild`. The release ZIP works too, but it renews the finished engine and the scripts, not
+the sources: `-Rebuild` then stops until the sources are of the same version.
 
 Then:
 
@@ -222,14 +230,16 @@ Then:
    start-up `the expert file is not used: ...` (or `the second expert file is not used: ...`) and runs without it.
    Delete that file then and run `.\install.ps1` again. Coming from 1.0.1, run `.\install.ps1` once to build
    `data\experts2.ncx` (46.5 GB more, on a processor with AVX-512 only), or pass `-SkipExpertFile2`.
-2. The first start after an update compiles the GPU kernels again, once, and is slower. With 1.3.0 it was ready after about 20
-   s instead of 14, and its first long prompt (4K tokens) took about 19 s instead of 4 (one run). Later starts are normal.
+2. The first start after an update to 1.4.0 compiles the GPU kernels again, once, and is slower. With 1.3.0 such a start was ready after
+   about 20 s instead of 14, and its first long prompt (4K tokens) took about 19 s instead of 4 (one run). Later starts are normal.
 3. **If you start the server with `--allow-remote` and have no key, add one before the update**: since 1.3.0 it does not start without
    a key of at least 20 characters. `dist\nc.exe newkey` of the new version makes one; put it in `NC_API_KEY`
    ([how](USAGE.md#use-the-engine-from-another-computer)). Visitors then get the model and nothing else.
 4. Snapshots saved in the library of the page fit only the build that wrote them. Read those documents again.
+5. Since 1.4.0 two data files lie beside `nc.exe`: `experts-guess.bin` (23 MB) and `experts-topics.bin` (2 MB). `update.ps1` brings
+   them, and a source checkout has them in `assets\`. Without them the engine works, a little slower, and says so.
 
-What changes in behaviour: [with 1.3.1](../CHANGELOG.md#131-2026-12-23), [with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and
+What changes in behaviour: [with 1.4.0](../CHANGELOG.md#before-you-update-to-140), [with 1.3.1](../CHANGELOG.md#131-2026-12-23), [with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and
 [with 1.2.0](../CHANGELOG.md#know-this-before-you-update) if you come from an older version.
 
 ## Storage
@@ -240,8 +250,8 @@ changes nothing without a question.
 | Option | What it does |
 |---|---|
 | `-Verify` | computes the SHA-256 of the model and of the expert files, in the background; can be stopped and continued |
-| `-Reclaim Safe` | deletes the kernel cache, the logs and the benchmark results, and nothing else that lies in these folders. Other names: `Build`, `ExpertFile`, `ExpertFile2`, `Toolchain` |
-| `-MoveData -Destination DIR` | moves the expert files to another folder or drive, with `-IncludeModel` also the model; copies are checked before the original is deleted. If it is stopped, run the same command again. The copy was tested within one drive only |
+| `-Reclaim Safe` | deletes the kernel cache, the logs and the benchmark results, and nothing else that lies in these folders. Other names: `Build`, `ExpertFile`, `ExpertFile2`, `Toolchain` (needed again only to build the engine: `tools\setup_toolchain.ps1 -NoPython`) |
+| `-MoveData -Destination DIR` | moves the expert files to another folder or drive, with `-IncludeModel` also the model (its own files only; what else is in that folder stays and is named); copies are checked before the original is deleted. If it is stopped, run the same command again. The copy was tested within one drive only |
 | `-WhatIf` | shows what would happen |
 
 ---
@@ -261,7 +271,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1              # one ques
 | `Engine` | the files of the release, logs, settings and update backups (with the sources in the folder: only the build outputs and local files) | asked |
 | `Toolchain` | the build tools, about 1 GB, if you built from source: `llvm-mingw`, `nvrtc` and the `venv` of `setup_toolchain.ps1`, not the rest of that folder | asked |
 | `KernelCache` | the compiled GPU kernels | asked |
-| `ExpertFiles` | both expert files, 96 GB | asked |
+| `ExpertFiles` | both expert files, 96 GB, and a [guess map](USAGE.md#switches-of-the-token-path) of your own in `data\` | asked |
 | `Sessions` | your chats, snapshots, recorded runs, tool settings, session files and learnt statistics | kept unless named |
 | `Model` | the 63.3 GB of model files | kept unless named |
 
@@ -293,6 +303,7 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | `fatal: tiers: cannot pin the RAM arena: ...` | not enough free RAM at start-up | close large programs, or `.\start.bat -RamGB 8` |
 | `fatal: NVRTC not found: put nvrtc64_*.dll ...` | the engine cannot find NVIDIA's kernel compiler DLLs | run `powershell -ExecutionPolicy Bypass -File tools\get_nvrtc.ps1 -OutDir dist` (or `.\install.ps1`) |
 | `fatal: nvcuda.dll not found: an NVIDIA driver is required` | no NVIDIA driver | install the current driver from nvidia.com |
+| `fatal: this graphics card is too old for ChonkStream` | the card is older than the RTX 30 series | none: the engine needs compute capability 8.0 or higher |
 | `fatal: CUDA error ...` or `NVRTC compile failed` | driver too old or GPU in a bad state | update the NVIDIA driver; restart the PC |
 | `fatal: checkpoint: ... truncated download?`, `no *.safetensors file in ...`, `has no params.json` | model folder wrong or incomplete | run `powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir <folder>`, or re-run `.\install.ps1` to resume/verify |
 | `no expert file found` / `the expert file is not used: ...` | expert file not built yet, or does not match these model files | the engine runs anyway, a little slower; build or rebuild the file (`.\install.ps1` or manual step 5 below) |
@@ -304,12 +315,14 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | The answer reached the length limit | the limit in Settings is too low | **Continue**, or raise the limit |
 | **The engine is busy with other requests** | another program is using the same engine | wait a moment; the engine answers one request at a time |
 | `host_not_allowed` | the page was opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/`, or start with `--allow-host NAME` |
+| `dist\nc.exe is missing from this release folder` | it was not unpacked, or the antivirus took it (the program is not signed) | look into the quarantine of the antivirus, unpack the ZIP again |
+| `tensor "..." appears twice` | the model folder holds other weights beside the model | move every other `.safetensors` file out of it |
 | Answers are much slower than usual | other programs use the GPU, RAM or SSD, or cold usage statistics | close them; keep `dist\usage.bin` |
 | The first start or the first long prompt is slow | installation or update: the GPU kernels are compiled once | wait; the next start is normal |
 | `would be open to other computers` | `--allow-remote` without a good key | make one with `dist\nc.exe newkey` ([how](USAGE.md#use-the-engine-from-another-computer)) |
 | The screen freezes or flickers after you lowered `--vram-reserve-mb` | the display needs the VRAM left free (1 GB by default) | go back to the default ([USAGE.md](USAGE.md#using-all-the-memory)) |
 
-Still stuck: run `.\start.bat -SelfTest`, then `powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1`. The
+Still stuck: stop the engine and run `.\start.bat -SelfTest`, then `powershell -ExecutionPolicy Bypass -File .\tools\bugreport.ps1`. The
 script shows every file of the report in full and writes it only after your yes; it sends nothing. It keeps only the
 engine's own status lines, so no prompt and no answer, and replaces names, folders, addresses and keys. Read the files
 before you share them.
@@ -384,7 +397,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 $env:NC_TC = 'C:\nc-tc'
 . .\env.ps1
 & .\build.ps1 nc            # compiles the engine: build\nc.exe
-& tools\make_dist.ps1       # dist\ = nc.exe, nc-sandbox.exe and the two NVRTC DLLs
+& tools\make_dist.ps1       # dist\ = nc.exe, nc-sandbox.exe, the guess map, the library of routings, the two NVRTC DLLs
 ```
 
 **Which CPU the build targets.** Nothing to set: the default build targets x86-64-v3 (AVX2, FMA, BMI2) and chooses

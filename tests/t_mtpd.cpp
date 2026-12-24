@@ -196,7 +196,7 @@ struct Rig {
         eo.bell = eo.early_cpu = eo.ffn1 = true;
         eo.two_rows = true;
         eo.mtp = mtp;
-        if (mtp) { eo.slab_cols = true; eo.expert_tail = 7; eo.graphs = true; }       // with the head, the steps of one token run the experts beside the mixer
+        if (mtp) { eo.slab_cols = true; eo.expert_tail = 7; eo.graphs = true; eo.gpu_reader_mb = 24; eo.chain_gates = true; }       // with the head, the steps of one token run the experts beside the mixer
         eo.mtp_experts = 8;
         eo.mtp_window = window;
         eo.vram_reserve = reserve;

@@ -286,6 +286,7 @@ bool fork_run(const std::string& id, const HttpCall& c, HttpReply& r) {
     if (!read_body(c, r, b)) return true;
     Run run;
     if (!recorder().load(id, run, false)) return refuse(r, 404, "no such run", "not_found");
+    if (agent_runs().count(id)) return refuse(r, 409, "a run of the agent mode cannot be forked: its tools work only in the private copy of its task. It can be replayed; for other work start a new task");
     const int64_t n = b.int_or("step", 0);
     if (n < 1 || n > (int64_t)run.steps.size()) return refuse(r, 400, "\"step\" must be a step of the run (1 to " + std::to_string(run.steps.size()) + ")");
     const Step& s = run.steps[(size_t)n - 1];
@@ -535,6 +536,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
         j.max_steps = (int)st;
         j.max_minutes = (int)mi;
         j.attempts = 0;
+        j.not_before = j.wait_ms = 0;
         if (!j.run.empty()) recorder().pin(j.run, true);
         set_state(j, "queued");
     } else if (act == "decide") {

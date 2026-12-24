@@ -1,6 +1,7 @@
 // t_ffn1 — the single-launch FFN with a column-stored second matrix (src/gpu/linear.h "SINGLE-LAUNCH FFN") against
 // the two-launch ffn() on the row-major matrix: tmp = act(W1 x) and y must be BIT-IDENTICAL (every float compared as
-// its 32-bit pattern), for B = 1..4.
+// its 32-bit pattern), for B = 1..4. The same for the form in two launches on the column-stored matrix (linear_tune.ffn_cols), which
+// takes B = 1 and 2 and hidden widths that are multiples of 1024 and leaves the rest to the single launch.
 //   t_ffn1.exe                          synthetic shapes and adversarial inputs, negative controls (tiny GPU memory)
 //   t_ffn1.exe --real <ckpt> [--npz F]  + every dense FFN and shared expert of the checkpoint on the traced FFN inputs
 //                                       b<k>.f of F (default build\e2_real.npz) and on adversarial transforms of them;
@@ -56,17 +57,26 @@ static long compare(const Pair& p, const std::vector<f32>& x, int B, f32 clamp, 
     gpu::upload(dx, x.data(), nx * 4);
     gpu::fill8(t2, 0xA5, nh * 4); gpu::fill8(y2, 0x5A, nx * 4);
     gpu::ffn(p.w1, p.w2r, dx, t1, y1, B, clamp);
-    gpu::ffn_s(p.w1, p.w2c, dx, t2, y2, B, clamp, stat);
     std::vector<u32> a(nh), b(nh), c(nx), d(nx);
-    gpu::download(a.data(), t1, nh * 4); gpu::download(b.data(), t2, nh * 4);
-    gpu::download(c.data(), y1, nx * 4); gpu::download(d.data(), y2, nx * 4);
-    long bad = 0; size_t z = 0;
-    for (size_t i = 0; i < nh; i++) { bad += a[i] != b[i]; z += a[i] == 0; }
-    long bady = 0;
-    for (size_t i = 0; i < nx; i++) bady += c[i] != d[i];
-    if ((bad || bady) && !quiet) {
-        for (size_t i = 0; i < nx; i++) if (c[i] != d[i]) { printf("  first y difference at %zu: %08x (old) %08x (new)\n", i, c[i], d[i]); break; }
-        printf("  %ld tmp and %ld y words differ (D %d H %d B %d)\n", bad, bady, p.D, p.H, B);
+    gpu::download(a.data(), t1, nh * 4); gpu::download(c.data(), y1, nx * 4);
+    long bad = 0, bady = 0; size_t z = 0;
+    for (size_t i = 0; i < nh; i++) z += a[i] == 0;
+    const gpu::LinearTune& T = gpu::linear_tune;
+    const bool two = !T.ffn1_fault && !T.ffn1_rpl;             // (faults and the geometry are the single launch's)
+    for (int form = 0; form < (two ? 2 : 1); form++) {
+        gpu::linear_tune.ffn_cols = form == 1;
+        if (form) { gpu::fill8(t2, 0xA5, nh * 4); gpu::fill8(y2, 0x5A, nx * 4); }
+        gpu::ffn_s(p.w1, p.w2c, dx, t2, y2, B, clamp, stat);
+        gpu::linear_tune.ffn_cols = false;
+        gpu::download(b.data(), t2, nh * 4); gpu::download(d.data(), y2, nx * 4);
+        long bh = 0, by = 0;
+        for (size_t i = 0; i < nh; i++) bh += a[i] != b[i];
+        for (size_t i = 0; i < nx; i++) by += c[i] != d[i];
+        if ((bh || by) && !quiet) {
+            for (size_t i = 0; i < nx; i++) if (c[i] != d[i]) { printf("  first y difference at %zu: %08x (old) %08x (new)\n", i, c[i], d[i]); break; }
+            printf("  %s: %ld tmp and %ld y words differ (D %d H %d B %d)\n", form ? "two launches" : "single launch", bh, by, p.D, p.H, B);
+        }
+        bad += bh; bady += by;
     }
     if (zr) *zr = (double)z / (double)nh;
     for (gpu::dptr q : {dx, t1, t2, y1, y2}) gpu::release(q);
@@ -125,6 +135,7 @@ static void synthetic() {
         }
         p.rel();
     }
+    EXPECT(gpu::ffn_cols_stats().split >= 7 * 8);              // {1024, 2048}, {3072, 4096}, {3072, 12288} at B = 1, 2 and {2048, 32768}: 8 inputs or more each
     printf("synthetic: %d shapes x B 1..4 x 8 inputs done\n", (int)(sizeof(shapes) / sizeof(shapes[0])));
 }
 
@@ -311,10 +322,10 @@ static void real(const char* ckdir, const std::string& npzpath, const std::vecto
     gpu::Event e0 = gpu::event_create(false, true), e1 = gpu::event_create(false, true);
     // arms: kind 0 = two launches on the row-major W2 (kernel C), 1 = column-stored W2 with linear_tune.ffn1_mode /
     // ffn1_fault (mode 0 single launch, 1 kernel C W1 + column kernel, 2 phase 1 only; fault bits 4/8/16: timing knobs),
-    // 2 = kernel C W1 alone (no activation)
+    // 2 = kernel C W1 alone (no activation), 3 = column-stored W2 with linear_tune.ffn_cols
     struct Arm { std::string name; int kind, mode, fault, rpl = 0, lps = 0, cb = 0, minb = 0; };
     std::vector<Arm> arms = {{"two launches (kernel C)", 0, 0, 0}, {"single launch", 1, 0, 0}, {"kernel C W1 + column W2", 1, 1, 0},
-                             {"single launch, phase 1 only", 1, 2, 0}, {"kernel C W1 only", 2, 0, 0}};
+                             {"single launch, phase 1 only", 1, 2, 0}, {"kernel C W1 only", 2, 0, 0}, {"--ffn-cols on", 3, 0, 0}};
     for (const std::string& e : g_extra_arms) {
         int f[6] = {0, 0, 0, 0, 0, 0}, nf = 0;     // mode:fault[:rows per lane:blocks per item:loads:min blocks]
         for (size_t p = 0; p <= e.size() && nf < 6;) { f[nf++] = atoi(e.c_str() + p); size_t q = e.find(':', p); if (q == std::string::npos) break; p = q + 1; }
@@ -328,6 +339,7 @@ static void real(const char* ckdir, const std::string& npzpath, const std::vecto
                 const int ai = (rep & 1) ? NA - 1 - a0 : a0;
                 const Arm& A = arms[(size_t)ai];
                 gpu::linear_tune.ffn1_mode = A.mode;
+                gpu::linear_tune.ffn_cols = A.kind == 3;
                 gpu::linear_tune.ffn1_fault = A.fault & 31;
                 gpu::linear_tune.ffn1_w2pre = (A.fault & 32) != 0;      // timing arm 0:32: phase 1 prefetches the W2 columns
                 gpu::linear_tune.ffn1_rpl = A.rpl; gpu::linear_tune.ffn1_lps = A.lps; gpu::linear_tune.ffn1_cb = A.cb; gpu::linear_tune.ffn1_minb = A.minb;
@@ -340,6 +352,7 @@ static void real(const char* ckdir, const std::string& npzpath, const std::vecto
                 gpu::record(e1);
                 gpu::event_wait(e1);
                 gpu::linear_tune.ffn1_mode = 0;
+                gpu::linear_tune.ffn_cols = false;
                 gpu::linear_tune.ffn1_fault = 0;
                 gpu::linear_tune.ffn1_w2pre = false;
                 gpu::linear_tune.ffn1_rpl = gpu::linear_tune.ffn1_lps = gpu::linear_tune.ffn1_cb = gpu::linear_tune.ffn1_minb = 0;

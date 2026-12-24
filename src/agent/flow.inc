@@ -54,6 +54,15 @@ Value agent_brief(const Job& j) {
 }
 size_t inbox_size(const Job& j) { const Value* v = j.agent.get("inbox"); return v ? v->a.size() : 0; }
 
+Value not_run(const Value& call) {                                 // the result of a call that will not run any more
+    Value m = Value::object();
+    const Value* f = call.get("function");
+    m.set("role", str("tool"));
+    m.set("tool_call_id", str(call.str_or("id", "")));
+    m.set("name", str(f ? f->str_or("name", "") : ""));
+    m.set("content", str("This call was not run."));
+    return m;
+}
 // Adds words of the server or of the person to the conversation. The chat format wants the roles user and assistant in turn;
 // after tool results the words go to the end of the last one, outside its markers.
 void agent_say(Job& j, const std::string& text) {
@@ -61,15 +70,8 @@ void agent_say(Job& j, const std::string& text) {
     const std::string role = last.str_or("role", "");
     if (role == "assistant" && last.get("tool_calls")) {          // calls that will not run any more still need a result
         const std::vector<Value> calls = last.get("tool_calls")->a;
-        for (size_t k = 0; k < calls.size(); k++) {
-            Value m = Value::object();
-            const Value* f = calls[k].get("function");
-            m.set("role", str("tool"));
-            m.set("tool_call_id", str(calls[k].str_or("id", "")));
-            m.set("name", str(f ? f->str_or("name", "") : ""));
-            m.set("content", str("This call was not run.\n" + (k + 1 == calls.size() ? text : std::string())));
-            j.messages.push_back(std::move(m));
-        }
+        for (const Value& c : calls) j.messages.push_back(not_run(c));
+        j.messages.back().set("content", str("This call was not run.\n" + text));
     } else if (role == "assistant") j.messages.push_back(message("user", text));
     else last.set("content", str(last.str_or("content", "") + "\n" + text));
 }
@@ -82,8 +84,19 @@ bool agent_approved(const Job& j) {
     }
     return false;
 }
+// A task that was cancelled or stopped inside a tool call lost its calls: those without a result get one, or the model would go on
+// from a conversation that ends with its own call.
+void agent_close_calls(Job& j) {
+    size_t i = j.messages.size(), done = 0;
+    while (i > 0 && j.messages[i - 1].str_or("role", "") == "tool") { i--; done++; }
+    const Value* cs = i > 0 && j.messages[i - 1].str_or("role", "") == "assistant" ? j.messages[i - 1].get("tool_calls") : nullptr;
+    if (!cs) return;
+    const std::vector<Value> calls = cs->a;                    // the results stand in the order of the calls
+    for (size_t k = done; k < calls.size(); k++) j.messages.push_back(not_run(calls[k]));
+}
 // g_mu held, before a step of the model: what the person wrote meanwhile
 void agent_before_step(Job& j) {
+    agent_close_calls(j);
     if (agent_phase(j) == "approve") j.agent.set("phase", str("plan"));      // the model works again: what it answers is a new plan, and a question
     const bool last_part = (j.max_steps >= 15 && j.max_steps - j.steps <= 5) || j.active_ms > (long long)j.max_minutes * 54000;
     if (last_part && agent_phase(j) == "work" && !j.agent.bool_or("warned", false)) {
@@ -483,6 +496,7 @@ bool agent_go_on(Job& j, HttpReply& r, int64_t steps, int64_t minutes) {
     j.max_steps = (int)steps;
     j.max_minutes = (int)minutes;
     j.attempts = 0;
+    j.not_before = j.wait_ms = 0;
     agent_reset_loops(j);
     j.agent.set("reason_code", str(""));
     if (!j.run.empty()) recorder().pin(j.run, true);

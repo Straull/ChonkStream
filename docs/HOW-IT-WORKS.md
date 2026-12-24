@@ -4,6 +4,11 @@ How a 63 GB mixture-of-experts model runs on a 16 GB GPU and 32 GB of RAM: the t
 expert files, 12-bit packing, the path of one token, the attention cache, prompt ingestion and the compiled kernels.
 Measured speeds are in [PERFORMANCE.md](PERFORMANCE.md); the options named here are in [USAGE.md](USAGE.md).
 
+Version 1.4.0 queues the work of several layers [before their routing is known](#gates-queued-before-the-routing), guesses
+[which experts come next](#fewer-bytes-per-token) and reads them early, keeps RAM experts in [slots of several
+sizes](#compact-expert-records), comes with a [library of routings](#what-moves-between-the-tiers) that is on by default, and reads
+[prompts of 8,192 tokens or more](#very-long-prompts) faster. No token changes.
+
 Version 1.3.0 reads [fewer bytes per token](#fewer-bytes-per-token), submits each layer as [one CUDA
 graph](#one-graph-per-block) with the [experts beside the mixer](#experts-beside-the-mixer), fills the
 [VRAM that is really free](#the-vram-that-is-really-free), reads prompts faster ([short](#the-supply-of-experts) and
@@ -17,8 +22,8 @@ engine, [a server with tools, a sandbox and one network exit](#around-the-engine
 changes to the engine leave every generated token of a text request as it was.
 
 Version 1.1.0 added six mechanisms, each described below: [compact expert records](#compact-expert-records) in the
-RAM arena, the [two-pass output head](#the-two-pass-output-head), [dense feed-forward layers in one
-launch](#dense-feed-forward-layers-in-one-launch), the [doorbell with queue-ahead](#the-doorbell-with-queue-ahead),
+RAM arena, the [two-pass output head](#the-two-pass-output-head), [dense feed-forward layers by
+columns](#dense-feed-forward-layers-by-columns), the [doorbell with queue-ahead](#the-doorbell-with-queue-ahead),
 the engine's own [kernel cache](#compiled-kernels-and-the-kernel-cache) and the [graded ingestion
 reader](#the-graded-ingestion-reader). None of them changes a generated token or a logit.
 
@@ -40,8 +45,9 @@ This is an overview. The full contract between modules is [DESIGN.md](DESIGN.md)
 - [The doorbell with queue-ahead](#the-doorbell-with-queue-ahead)
 - [Experts beside the mixer](#experts-beside-the-mixer)
 - [One graph per block](#one-graph-per-block)
+- [Gates queued before the routing](#gates-queued-before-the-routing)
 - [Fewer bytes per token](#fewer-bytes-per-token)
-- [Dense feed-forward layers in one launch](#dense-feed-forward-layers-in-one-launch)
+- [Dense feed-forward layers by columns](#dense-feed-forward-layers-by-columns)
 - [The two-pass output head](#the-two-pass-output-head)
 - [The draft head](#the-draft-head)
 - [The speculative head](#the-speculative-head)
@@ -107,7 +113,8 @@ usage file decides which ones are worth memory.
 
 - **GPU (16 GB):** the dense weights of all 40 blocks and the output head (6.1 GB), the expert slab (on the tested
   card 2,528 slots, 8.45 GB, when 1 GB is left to the desktop, the default; 2,784 slots, 9.3 GB, with
-  `--vram-reserve-mb 256`; 2,496 and 2,720 with 1.2.0, whose [draft head](#the-draft-head) takes some of the room; 2,560 and 2,907 with 1.3.0), and
+  `--vram-reserve-mb 256`; 2,496 and 2,720 with 1.2.0, whose [draft head](#the-draft-head) takes some of the room; 2,560 and 2,907 with 1.3.0; 2,528 and 2,900 with
+  1.4.0), and
   the attention caches, which grow with the context.
 - **CPU and RAM:** routing, sampler, tokenizer and scheduler; the arena (by default the available RAM minus 3 GB)
   with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores;
@@ -116,6 +123,10 @@ usage file decides which ones are worth memory.
   experts are in RAM (1.0.1: 6,765 to 6,915 in 21.1 to 21.5 GiB), and 7,039 at 21 GiB against 6,746.
 - **NVMe SSD:** `experts2.ncx` and `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one
   read of 3.3 MB or less.
+
+With 1.4.0, a 20 GiB arena, a 256 MB VRAM reserve and the library of routings: 99.38 % of the lookups need no on-demand read
+(1.73 misses per token), with 2,900 experts in VRAM and 6,843 in RAM. At default settings, with a 20.3 to 21.0 GiB arena: 2,528
+and about 7,140 experts, 99.36 % and 1.80 misses.
 
 With 1.3.0, a 20 GiB arena and a 256 MB VRAM reserve, 2,907 experts live in VRAM and 6,704 in RAM: 67.04 % of the experts.
 99.15 % of the lookups need no on-demand read (2.38 misses per token; 65.72 % from VRAM, 33.42 % from RAM). At default
@@ -199,9 +210,12 @@ record: every dropped column holds only zero codes, every kept byte is identical
 
 **Where compact records are used.** In the RAM arena only. The CPU kernel evaluates a compact record directly; the
 VRAM slab keeps full records, so a promotion from RAM to VRAM first expands the record (the dropped units come back
-as zero rows, which gives the same results). The arena keeps one slot size, the largest compact record rounded up
-to a 4,096-byte sector, so placement and eviction work as before, and more experts fit in the same arena
-(7,039 at 21 GiB against 6,746 in 1.0.1). A miss reads only the record's own length. The second
+as zero rows, which gives the same results). A record is rounded up to 4,096-byte sectors, and the arena has slots of up to
+16 sizes (`--ram-classes 16`): at 20 GiB it holds 6,843 experts, against 6,704 in slots of the largest size. A record goes
+into any slot that is large enough; a new expert takes the place of the coldest one among those slots. The sizes and
+their shares follow the experts that the usage file expects in the RAM. Without that file, or after a very short history,
+there is one size: shares taken from all experts left too few large slots and made tokens slower. A miss reads only the
+record's own length. The second
 file, `data\experts2.ncx` (about 46.5 GB, built from `data\experts.ncx` by `xf_expfile2.exe`), holds every expert in
 this form; its format is in [EXPFILE.md](EXPFILE.md#9-the-second-file-dataexperts2ncx-compact-records).
 
@@ -248,8 +262,8 @@ For each of the 28 mixture-of-experts layers:
    waiting behind a gate that the host opens with one store ([the doorbell](#the-doorbell-with-queue-ahead)).
 
 Everything is queued on one GPU stream; correctness rests on that order. A layer costs roughly the longer of the GPU's
-mixer work and the CPU's expert work. The dense feed-forward layers and the shared experts each run as [one kernel
-launch](#dense-feed-forward-layers-in-one-launch). After the last layer the output head produces the logits ([in two
+mixer work and the CPU's expert work. The dense feed-forward layers and the shared experts read [only the columns
+they need](#dense-feed-forward-layers-by-columns). After the last layer the output head produces the logits ([in two
 passes](#the-two-pass-output-head) since 1.1.0), the candidates for sampling are selected on the GPU, and only those
 are copied back. Since 1.2.0 a [draft head](#the-draft-head) proposes the token first and the certified head checks it
 a little later. While the GPU computes the output head, the hottest RAM experts are [promoted to
@@ -317,7 +331,8 @@ host has written the list, which it normally does while the large product of the
 - **A list that comes too late.** The gate waits 6 ms. After that it hands over an empty list and says so; the experts compute
   nothing, and the host queues them again in the old order. If the layer's own doorbell gate gave up, the host releases the
   experts with an empty list and queues them again with the rest.
-- **An expert whose record has just arrived** and is not yet stored by columns is computed in the old order, behind the others.
+- **An expert whose record has just arrived** and is not yet stored by columns is computed in the old order, behind the others. With
+  `--chain-gates on` this hardly occurs.
 - Steps of two tokens (`--mtp-spec on`) do the same with graphs on; without graphs they keep the old order, as passes of several
   rows and the ingestion of prompts always do.
 
@@ -340,8 +355,32 @@ expert, and the GPU experts beside the end of the mixer.
 - **Steps aside** for passes of several rows (`--lookup`), the pieces of the certified head, the ingestion of prompts and the
   measuring options. If the driver has no graph API or refuses a graph, a line on stderr says so and everything is launched one by one.
 
-Around 100 to 300 graphs are built during the first tokens, about 0.2 ms each. They take about 0.13 MB of video memory each, so there
-are at most 384; then the one not launched for longest makes room, unless all of them are in use.
+Around 70 to 150 graphs are built during the first tokens, 0.2 to 1 ms each. One of 20 kernels takes about 0.13 MB of video memory,
+one of four blocks about 0.3 MB. There are at most 384 and at most 64 MB of them; then the one not launched for longest makes room,
+unless all of them are in use.
+
+## Gates queued before the routing
+
+The GPU can only start a graph when the host has submitted it, and between two graphs it idles for about 10 µs. In a step of one
+token the [doorbell](#the-doorbell-with-queue-ahead) still needed one graph per layer, because the gate carried the layer's routing:
+which rows of the routed sum are on the GPU, and the weights. With `--chain-gates on` (the default since 1.4.0) the gate reads these
+from host memory once the doorbell has rung. So the gates of the next layers, and everything behind them, are queued before the
+host has seen what those layers route, up to four layers in one graph. For each layer the host routes, writes mask and weights, lets
+the CPU experts finish and rings. About 26 of the 27 gates of a step are queued that way.
+
+- **A gate that gives up** closes the ones behind it: they see the word it left and end at once. The host hears of it, tells the
+  experts queued beside those gates to compute nothing, and queues the layer again as described for the doorbell.
+- **The host can take back what it queued** when a layer needs a kernel of its own first, which happens when an expert's record has just
+  arrived in the slab. It writes a number into the doorbell that is higher than that of every gate queued, and all of them give up. To
+  make this rare, promoted experts change over to the VRAM between two steps, and their second matrix is turned there.
+- **The pieces of the [draft head](#the-draft-head)'s certified pass** run while the GPU waits for the SSD. They are a branch beside
+  the gate that asks the host which of them to compute. Should the answer not come within 10 ms, nothing is computed and the host repeats the
+  whole pass before a token is shown.
+- **More runs side by side in such a graph:** the experts start beside the large product of the mixer instead of behind it, and a
+  second reader fetches the output projection and the first matrix of the shared expert while the state is updated.
+
+Steps of two tokens, steps in which the look-ahead reads from the SSD, and `--graphs off` keep one gate at a time. The kernels
+compute the same bits in every case.
 
 ## Fewer bytes per token
 
@@ -357,22 +396,46 @@ Two more changes of 1.3.0 leave out work whose result is known. Neither changes 
   page-locked RAM (76 MB in all). In a text of 500 tokens that starts with an empty table about half of the tokens are
   found.
 
-While the CPU threads wait for the next layer, they read the RAM experts that the routing prediction expects there into the
-processor's caches (`--warm on`).
+While the CPU threads wait for the next layer, they read the RAM experts that will probably be needed there into the
+processor's caches (`--warm on`); an expert whose first matrix is already in the L3 cache takes about half the time. The names
+come from two places. One is the routing prediction of the GPU, which pauses while few experts are loaded from the SSD. The other
+costs the GPU nothing (`--warm-guess 6`): the processor sees the output of every router anyway, and a linear map turns the 48 best
+scores of one layer, the experts of the two layers before it and the experts used lately into scores for the next layer. The first
+layer is guessed from the embedding of the token. On sixteen texts that the map was not made from, its six names per layer (twelve
+for the first) hold 54 % of the RAM experts really used; the past use alone gives 27 %. A wrong name costs a little memory traffic
+and never changes a result. The map is one file of 23 MB, `experts-guess.bin` beside `nc.exe`. It holds fitted weights and no text, and
+`tools\route_map\route_map.py` makes it from the prompts beside it. Without the file, or with a damaged one, the guess is off.
+A step of two tokens (the speculative head) guesses for both: each expert keeps the better of its two scores, and twice as many
+names are read, at most 24.
 
-## Dense feed-forward layers in one launch
+A better list comes a little later (`--late-lookahead on`, the default since 1.4.0). While the GPU computes the shared expert of a layer,
+it also multiplies the streams, as they are by then, with a copy of the next layer's router in 4 bits per weight (22 MB for all layers).
+About 70 % of its first names are right. It replaces the guess of the processor as soon as it arrives, which is also while the host waits for the SSD.
+It names experts in RAM only. The look-ahead that reads from the SSD (`--lookahead`) then runs only after a prompt of 1,024 tokens or
+more, where many experts still come from there.
+
+<a id="dense-feed-forward-layers-in-one-launch"></a>
+
+## Dense feed-forward layers by columns
 
 Four blocks of the model have a dense feed-forward layer (12,288 hidden units), and the 28 mixture-of-experts blocks
 each have a shared expert (4,096 hidden units); their weights are FP8. In 1.0.1 each ran as two kernel launches: the
-first matrix with the activation, then the second matrix. With `--ffn1 on` (the default) each runs as one launch.
+first matrix with the activation, then the second matrix. Since 1.1.0 the second one reads only what it needs.
 
 The activation gives exactly +0 for every non-positive input, and a large share of the hidden units are +0 on any
 token. The second matrix is therefore stored by columns (the same bytes, no second copy), and the kernel reads only
 the columns of hidden units that are not +0. A skipped term would have been `fma(w, +0, p)`, which equals `p` except
 that it can turn a -0 running sum into +0; every output is formed as +0 plus its terms, so that sign never reaches
 it. The activation never returns -0, NaN or infinity, and the FP8 weights are finite (checked at upload), so the
-results are bit for bit those of the two launches. The layer-major ingestion pass needs the second matrix by rows:
-it makes row copies, one block at a time. `--ffn1 off` restores the two launches.
+results are bit for bit those of the product by rows. The layer-major ingestion pass needs the second matrix by rows:
+it makes row copies, one block at a time. `--ffn1 off` restores the two launches of 1.0.1, which read every row.
+
+Until 1.3 both products ran in one launch, whose thread blocks took the parts of the second as the hidden units became
+known. Each thread block read the columns for its own batch row, so a step of two tokens read a column twice when both
+needed it. With `--ffn-cols on` (the default) there are two launches again: the ordinary matrix product, then a kernel in
+which every group of 32 threads lists the columns of its part that are not zero for some row, and reads each of them once
+for all rows. The additions and their order are those of the single launch, so the bits are too. The single launch
+remains for batches of three or four rows, for hidden widths that are not a multiple of 1,024 and for `--ffn-cols off`.
 
 ## The two-pass output head
 
@@ -447,7 +510,8 @@ checkpoint has an extra block (MTP, multi-token prediction) that guesses the tok
 
 1. **Guess.** After a token is drawn, the extra block runs on it and on the final hidden state before it. It uses the 256 of
    its 512 experts that count most, coded again in 2 bits per weight and kept in VRAM; the others are left out. A 1-bit
-   ranking picks the best rows of the output head. The random number of the next draw is already known, so the guess is the
+   ranking picks the best rows of the output head. It reads a quarter of them: the rows lie in 4,096 groups of 64 similar ones, and the
+   centres of the groups say which are worth reading. The groups are computed from the weights at the start (about 1.5 s with this option). The random number of the next draw is already known, so the guess is the
    token the sampler would draw with it. 32 repetitions with noise on the logits vote; the share of the votes is the
    confidence.
 2. **Two tokens in one step.** When the confidence reaches 0.5, the drawn token and the guess go through all 40 blocks
@@ -494,6 +558,13 @@ router's output reads part of the mixer's matrix (4), and the kernel behind the 
 shared expert (16). The first one pays only when the gate really waits, so it is used only in blocks with an SSD read
 or at least 6 experts on the CPU. `--gpu-ahead 0` turns it off.
 
+Extra blocks make their kernel longer. The reader (`--gpu-reader 24`) is therefore a kernel of its own, on a branch of the block's
+[graph](#one-graph-per-block) that nothing waits for: it starts with the routed sum and reads the up projection, the next router
+and 24 MB of the next mixer matrix while the short kernels run. It takes every third group of four rows (every second one with
+`--chain-gates off`), so the mixer product finds cached and uncached rows side by side, and that product marks what it loads itself as
+the first to leave the cache. Where the launches go out as graphs it replaces the places 1 and 4 of `--gpu-ahead`;
+elsewhere these stay in force.
+
 ## What moves between the tiers
 
 The engine keeps a heat for each expert: a count of its uses that fades with a half-life of 50 tokens and starts from
@@ -513,9 +584,22 @@ the usage file. These rules decide where an expert is held and when it is read, 
 
 - **Back into RAM.** Since 1.3.0 an expert that a promotion pushed out of VRAM is read back into RAM between two tokens,
   while no step waits for the SSD (`--read-back 2`). One load in six had been such an expert coming back.
+- **A library of routings** (`--topics auto`, on by default since 1.4.0). A conversation says little about its topic in its first
+  tokens. The library is a file of 2 MB, `experts-topics.bin` beside `nc.exe`: for 143 recorded texts (code, mathematics,
+  science, history, advice, French and other languages, stories, everyday questions) it says how often each expert was used, one
+  byte per expert and text. After 20, 40, 60, 100, 200 and 350 tokens, and after a prompt read in one pass, the engine compares the experts
+  the conversation has used with those of the recorded texts. The experts of the texts most like it leave RAM last, and those
+  that are on the SSD are read back first. This is computed on a thread of its own, and your own history counts too: with a long
+  one the library only refines. Without any history the library also gives the first placement.
+  From a prompt of 1,024 tokens on, earlier turns of the conversation included, the library stays out until the next
+  conversation: such a prompt has shown which experts the text needs, and the library would push them out of RAM.
+  The file was made from recordings of the model at work, on prompts written for it (`tools\topics`). It holds no weight and no
+  text, and nothing about your conversations is added to it. It cannot change a token. On a subject that none of the 143 texts
+  resembles it may cost a little time instead of saving some. With a missing, damaged or foreign file the engine works as without
+  one. `--topics off` turns it off, and [`nc topics`](USAGE.md#other-commands) makes a library of your own.
 
-`--evict-by heat`, `--promote-margin 3`, `--promote-stream off`, `--promote-tail off`, `--ingest-heat legacy` and
-`--read-back 0` restore the rules of 1.1.0.
+`--evict-by heat`, `--promote-margin 3`, `--promote-stream off`, `--promote-tail off`, `--ingest-heat legacy`,
+`--read-back 0` and `--topics off` restore the rules of 1.1.0.
 
 ## The VRAM that is really free
 
@@ -659,7 +743,22 @@ Version 1.3.0 goes on, again with the same results:
 - **Zero activations** of the routed experts are skipped, and a segment is cut into larger parts (at most 21,846 tokens).
 - **The first block** computes its input product once per distinct token.
 
-What each change was worth: [PERFORMANCE.md](PERFORMANCE.md#what-the-changes-of-130-were-worth) for 1.3.0, and
+Version 1.4.0, still with the same results:
+
+- **The second matrices of the dense and shared FFNs** no longer need that former kernel. Their inputs are the activations,
+  some of them so small (2^-120 and below) that they fell outside the bound in most blocks, and the product was then done
+  twice over. Their scales are now kept apart and applied to the sums, as in token steps, which is right for every
+  input. The dense FFN's matrix is unpacked as a whole: a third at a time gave the card too little to do.
+- **Routed experts on two streams.** The last pieces of a product leave part of the card empty. From segments of 8,192 tokens
+  on, consecutive parts of 8,192 rows go to two streams in turn, so that the next part starts in that space. This takes 128 MB
+  of VRAM during the pass; without them the parts follow each other as before.
+- **The last block** computes only what the state of its mixer needs, group of 2,048 tokens by group: since 1.2.0 this
+  held for a whole segment or not at all, and the queries and the output gate were computed for nothing.
+- **Fewer, larger submissions.** Windows leaves the card idle for a moment between two submissions. The pass now hands its work
+  over 4,096 tokens at a time instead of 2,048, and starts the mixer of a block while the processor still routes the last tokens.
+
+What each change was worth: PERFORMANCE.md for [1.4.0](PERFORMANCE.md#what-the-changes-of-140-were-worth) and
+[1.3.0](PERFORMANCE.md#what-the-changes-of-130-were-worth), and
 [for 1.2.0](PERFORMANCE.md#contexts-beyond-262144-tokens).
 
 ## Images
@@ -758,7 +857,9 @@ ref\              numpy reference model (ncref.py) and tiny synthetic checkpoint
 docs\             SPEC.md and spec\ (the model), DESIGN.md (the engine), EXPFILE.md, PREFILL-DESIGN.md,
                   ckpt_inventory.txt (the list of the checkpoint's tensors)
 probe\            hardware probe
-assets\           params.nano.json, a stand-in configuration rebuilt from the model's published values, for tests
+assets\           params.nano.json, a stand-in configuration rebuilt from the model's published values, for tests;
+                  experts-guess.bin, the map of the expert guess (made by tools\route_map); experts-topics.bin, the
+                  library of routings (made by tools\topics)
 ```
 
 ## Repository layout
@@ -777,7 +878,7 @@ ref\                  numpy reference model (ncref.py), tiny synthetic checkpoin
 docs\                 these documents, img\, and the design documents (SPEC, DESIGN, EXPFILE, ...)
 tools\                toolchain set-up, distribution folder, expert-file tools (expfile\, expfile2\), sandbox helper
                       (sandbox\), notification-area icon (tray\), hardware fit, storage and bug-report scripts, demo
-                      recorder (demo\), helpers
+                      recorder (demo\), the map of the expert guess (route_map\), helpers
 probe\                hardware probe
 bench\                benchmark suite (run_bench.ps1, summarize.py, prompts\), charts (plot.py), diagrams
                       (make_architecture.py), fidelity\ and the trial tasks of the agent mode (agent\)

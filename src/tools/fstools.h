@@ -43,6 +43,13 @@ std::string fs_read_bytes(const Settings& s, std::string_view path, size_t max, 
 // The entries of a folder by its tool path: names, "/" at the end of a folder's name; links are left out.
 std::vector<std::string> fs_names(const Settings& s, std::string_view path);
 
+// The text of a file as UTF-8. enc says what it was: "" = UTF-8; "UTF-16" (with its mark, as ">" of Windows PowerShell writes
+// it); "Windows-1252" for a file with bytes that are not UTF-8: each line that has some is read as that, like in the chat page.
+std::string text_utf8(std::string data, std::string& enc);
+// What a call of fs_write does to the text that is there already, for its card and for fs_write itself. refuse: not empty when
+// the call would spoil the file.
+std::vector<std::string> fs_write_notes(const Settings& s, const tj::Value& args, std::string& refuse);
+
 // Simple wildcard match on a file name (* and ?), case-insensitive (ASCII).
 bool glob_match(std::string_view pattern, std::string_view name);
 

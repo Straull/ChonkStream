@@ -1,35 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="t">Generation speed by kind of prompt</title>
-<desc id="d">Generation speed in tokens per second for each prompt: code: 97.16; French: 104.97; story: 114.78; mathematics: 105.73; all prompts: 105.36.</desc>
+<desc id="d">Generation speed in tokens per second for each prompt: code: 112.53; French: 117.54; story: 128.84; mathematics: 118.99; all prompts: 118.24.</desc>
 <rect width="800" height="420" fill="#ffffff"/>
 <text x="24.0" y="34.0" font-size="17" fill="#1f2328" text-anchor="start" font-weight="600">Generation speed by kind of prompt</text>
-<text x="24.0" y="389.0" font-size="12.5" fill="#59636e" text-anchor="start">Version 1.3.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; --ram-gb 20 --vram-reserve-mb 256, speculative head off,</text>
-<text x="24.0" y="406.0" font-size="12.5" fill="#59636e" text-anchor="start">learnt statistics, 256 generated tokens, fixed seeds, median of 3 runs per prompt (all prompts: 12 runs). Higher is better.</text>
-<line x1="124.2" y1="68.0" x2="124.2" y2="329.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
-<text x="124.2" y="349.0" font-size="12.5" fill="#59636e" text-anchor="middle">0</text>
-<line x1="237.4" y1="68.0" x2="237.4" y2="329.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
-<text x="237.4" y="349.0" font-size="12.5" fill="#59636e" text-anchor="middle">25</text>
-<line x1="350.5" y1="68.0" x2="350.5" y2="329.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
-<text x="350.5" y="349.0" font-size="12.5" fill="#59636e" text-anchor="middle">50</text>
-<line x1="463.7" y1="68.0" x2="463.7" y2="329.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
-<text x="463.7" y="349.0" font-size="12.5" fill="#59636e" text-anchor="middle">75</text>
-<line x1="576.8" y1="68.0" x2="576.8" y2="329.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
-<text x="576.8" y="349.0" font-size="12.5" fill="#59636e" text-anchor="middle">100</text>
-<line x1="690.0" y1="68.0" x2="690.0" y2="329.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
-<text x="690.0" y="349.0" font-size="12.5" fill="#59636e" text-anchor="middle">125</text>
-<text x="407.1" y="369.0" font-size="12.5" fill="#59636e" text-anchor="middle">generation speed (tokens per second)</text>
-<path d="M124.2,93.9 H560.0 a4.0,4.0 0 0 1 4.0,4.0 V113.9 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
-<text x="112.2" y="110.4" font-size="13.5" fill="#1f2328" text-anchor="end">code</text>
-<path d="M124.2,157.6 H595.3 a4.0,4.0 0 0 1 4.0,4.0 V177.6 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
-<text x="112.2" y="174.1" font-size="13.5" fill="#1f2328" text-anchor="end">French</text>
-<path d="M124.2,221.4 H639.7 a4.0,4.0 0 0 1 4.0,4.0 V241.4 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
-<text x="112.2" y="237.9" font-size="13.5" fill="#1f2328" text-anchor="end">story</text>
-<path d="M124.2,285.1 H598.8 a4.0,4.0 0 0 1 4.0,4.0 V305.1 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
-<text x="112.2" y="301.6" font-size="13.5" fill="#1f2328" text-anchor="end">mathematics</text>
-<line x1="601.1" y1="60.0" x2="601.1" y2="329.0" stroke="#59636e" stroke-width="1.5" stroke-dasharray="6 4" stroke-linecap="butt"/>
-<text x="601.1" y="54.0" font-size="12.5" fill="#59636e" text-anchor="middle">all prompts: 105.36</text>
-<text x="609.1" y="110.4" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">97.16</text>
-<text x="607.3" y="174.1" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">104.97</text>
-<text x="651.7" y="237.9" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">114.78</text>
-<text x="610.8" y="301.6" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">105.73</text>
+<text x="24.0" y="372.0" font-size="12.5" fill="#59636e" text-anchor="start">Version 1.4.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; --ram-gb 20 --vram-reserve-mb 256, speculative head off,</text>
+<text x="24.0" y="389.0" font-size="12.5" fill="#59636e" text-anchor="start">learnt statistics and the shipped library of routings, 256 generated tokens, fixed seeds, median of 2 runs per prompt. Higher</text>
+<text x="24.0" y="406.0" font-size="12.5" fill="#59636e" text-anchor="start">is better.</text>
+<line x1="124.2" y1="68.0" x2="124.2" y2="312.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="124.2" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">0</text>
+<line x1="312.8" y1="68.0" x2="312.8" y2="312.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
+<text x="312.8" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">50</text>
+<line x1="501.4" y1="68.0" x2="501.4" y2="312.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
+<text x="501.4" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">100</text>
+<line x1="690.0" y1="68.0" x2="690.0" y2="312.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
+<text x="690.0" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">150</text>
+<text x="407.1" y="352.0" font-size="12.5" fill="#59636e" text-anchor="middle">generation speed (tokens per second)</text>
+<path d="M124.2,91.8 H544.7 a4.0,4.0 0 0 1 4.0,4.0 V111.8 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
+<text x="112.2" y="108.2" font-size="13.5" fill="#1f2328" text-anchor="end">code</text>
+<path d="M124.2,151.2 H563.6 a4.0,4.0 0 0 1 4.0,4.0 V171.2 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
+<text x="112.2" y="167.8" font-size="13.5" fill="#1f2328" text-anchor="end">French</text>
+<path d="M124.2,210.8 H606.2 a4.0,4.0 0 0 1 4.0,4.0 V230.8 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
+<text x="112.2" y="227.2" font-size="13.5" fill="#1f2328" text-anchor="end">story</text>
+<path d="M124.2,270.2 H569.0 a4.0,4.0 0 0 1 4.0,4.0 V290.2 a4.0,4.0 0 0 1 -4.0,4.0 H124.2 Z" fill="#257de0"/>
+<text x="112.2" y="286.8" font-size="13.5" fill="#1f2328" text-anchor="end">mathematics</text>
+<line x1="570.2" y1="60.0" x2="570.2" y2="312.0" stroke="#59636e" stroke-width="1.5" stroke-dasharray="6 4" stroke-linecap="butt"/>
+<text x="570.2" y="54.0" font-size="12.5" fill="#59636e" text-anchor="middle">all prompts: 118.24</text>
+<text x="578.2" y="108.2" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">112.53</text>
+<text x="575.6" y="167.8" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">117.54</text>
+<text x="618.2" y="227.2" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">128.84</text>
+<text x="581.0" y="286.8" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">118.99</text>
 </svg>

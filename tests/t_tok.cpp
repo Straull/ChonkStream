@@ -956,6 +956,26 @@ static void test_chat(const Tekken& t) {
     EXPECT(!chat_error({{"user", "x"}, {"assistant", ""}, {"assistant", "y"}}, "high").empty());
     EXPECT(t.decode(build_prompt(t, {{"user", "x"}, {"assistant", ""}, {"user", "go on"}}, "low"), true) ==
            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]x[/INST]</s>[INST]go on[/INST]");
+    // a tool loop that was given up: the next user message follows tool results, or calls without results. An empty answer is rendered
+    for (const bool result : {true, false}) {
+        std::vector<ChatMessage> open = {{"user", "x"}, as}, closed;
+        if (result) open.push_back({"tool", "20"});
+        closed = open;
+        open.push_back({"user", "stop"});
+        closed.push_back({"assistant", ""});
+        closed.push_back({"user", "stop"});
+        EXPECT(chat_error(open, "low").empty() && chat_implied_turn(open, open.size() - 1) && !chat_implied_turn(closed, closed.size() - 1));
+        const std::vector<int> want = build_prompt(t, closed, "low");
+        EXPECT(build_prompt(t, open, "low") == want);
+        std::vector<PromptEmbedRef> refs;
+        PromptCounts pc;
+        EXPECT(build_prompt_mm(t, open, "low", 10, 12, 13, {}, refs) == want && build_prompt_counted(t, open, "low", 10, 12, 13, {}, refs, pc) == want);
+        open.push_back({"assistant", "ok"});
+        open.push_back({"user", "again"});
+        EXPECT(chat_error(open, "low").empty());
+        open.push_back({"user", "twice"});
+        EXPECT(!chat_error(open, "low").empty());
+    }
     EXPECT(!chat_error({{"user", "x"}, {"developer", "y"}}, "high").empty());
     EXPECT(!chat_error({{"user", "x"}, {"assistant", "y"}, {"assistant", "z"}}, "high").empty());
     EXPECT(chat_error({{"user", "x"}, {"assistant", "y"}, {"user", "z"}}, "max").empty());

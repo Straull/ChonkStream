@@ -1,6 +1,7 @@
 // t_graph - launches replayed as CUDA graphs (src/gpu/graph.h) against the same launches one by one. Needs a GPU, a few MB of VRAM.
 //   t_graph [--gap]     --gap: also the time of a chain of small kernels both ways (measurement)
 #include "../src/gpu/graph.h"
+#include "../src/gpu/small.h"
 
 #include <cstdio>
 #include <cstring>
@@ -161,6 +162,106 @@ int main(int argc, char** argv) {
         }
         if (mode) check(!bad && gpu::graphs_available() == (mode == 1), "a side branch whose gate the host opens, %s", mode == 1 ? "in a graph" : "the graph refused: launched one by one");
     }
+    // two blocks in one graph: two branches that the next block's first kernel waits for, one that only the end waits for, whose gate and
+    // the first branch's gates the host opens in the order of the stream
+    for (int mode = 0; mode < 3; mode++) {
+        gpu::graphs_clear(true);
+        gpu::graph_tune.fail_at = mode == 2;
+        dptr oks = gpu::alloc(16);
+        int bad = 0;
+        for (int i = 0; i < 8; i++) {
+            start(k);
+            gpu::fill8(k.z, 3, (size_t)k.n * 4);
+            gpu::sync();
+            const u32 bell0 = k.seq + 1;
+            k.seq += 3;
+            if (!mode) *k.bell = k.seq;
+            int n = k.n, half = n / 2, one = 1;
+            const u32 g = (u32)((n + 255) / 256), g2 = (u32)((half + 255) / 256);
+            u32 mul = 5, add = (u32)i;
+            const Odd o{0x123456789ull, 7, 1, 2};
+            const u8 sh = 3;
+            const dptr spare = oks + 12;
+            dptr x = k.x, y = k.y, z = k.z, z2 = k.z + (dptr)half * 4;
+            {
+                gpu::GraphScope s(mode > 0, 21);
+                gpu::launch1(k.s1, g, 256u, x, n, mul, add);
+                for (int b = 0; b < 2; b++) {
+                    gpu::graph_fork();
+                    gpu::launch1(k.s1, g, 256u, y, n, mul, add);
+                    if (gpu::graph_open()) {
+                        gpu::GraphAside apart(true);
+                        gpu::launch1(k.s1, 1u, 32u, spare, one, mul, add);       // (nobody reads it)
+                    }
+                    {
+                        gpu::GraphSide side;                                      // beside the launch above
+                        const u32 w = bell0 + (u32)b;
+                        dptr at = oks + (dptr)b * 4;
+                        gpu::launch1(k.hold, 1, 32u, k.bell_d, w, at);
+                        gpu::launch1(k.s2, g2, 256u, z, sh, o, x, half);
+                    }
+                    gpu::launch1(k.s2, g, 256u, y, sh, o, x, n);
+                    {
+                        gpu::GraphSide side(gpu::Side::here);                     // reads y, which nothing changes before the join
+                        gpu::launch1(k.s2, g2, 256u, z2, sh, o, y, half);
+                    }
+                    gpu::launch1(k.s1, 1u, 32u, k.ok, one, mul, add);
+                    if (b == 0) {
+                        gpu::GraphSide side(gpu::Side::loose);
+                        const u32 w = bell0 + 2;
+                        dptr at = oks + 8;
+                        gpu::launch1(k.hold, 1, 32u, k.bell_d, w, at);
+                    }
+                    gpu::graph_join();
+                    gpu::launch1(k.s2, g, 256u, y, sh, o, z, n);                  // needs both halves of z
+                    gpu::launch1(k.s1, g, 256u, x, n, mul, add);
+                }
+                gpu::flush();
+                *k.bell = k.seq;
+            }
+            gpu::sync();
+            u32 shut[3];
+            gpu::download(shut, oks, 12);
+            const std::vector<u32> zz = gpu::download_vec<u32>(z, (size_t)n);
+            u64 h = digest(k);
+            for (u32 v : zz) h = (h ^ v) * 0x100000001B3ull;
+            if (!mode) ref[i] = h;
+            bad += shut[0] != 1 || shut[1] != 1 || shut[2] != 1 || h != ref[i];
+        }
+        gpu::release(oks);
+        if (mode) check(!bad, "two blocks with branches that meet at the next block, %s", mode == 1 ? "in one graph" : "launched one by one");
+    }
+    // launches that belong to no sequence: only inside a graph, beside it, and the sequence is the same with and without them
+    for (int mode = 0; mode < 3; mode++) {               // 0 the reference, 1 graphs, 2 the first graph refused
+        gpu::graphs_clear(true);
+        gpu::graph_tune.fail_at = mode == 2;
+        const gpu::GraphStats a = gpu::graph_stats();
+        int bad = 0;
+        u32 marks = 0;
+        gpu::fill8(k.ok, 0, 4);
+        for (int i = 0; i < 8; i++) {
+            start(k);
+            {
+                gpu::GraphScope s(mode > 0, 30);
+                const gpu::L2Range r[2] = {{k.y, (size_t)k.n * 4 & ~(size_t)31, 1u << 20, 1u << 20}, {k.z, 128 * 100, 128, 256 * 4}};
+                gpu::read_aside(r, 2);
+                if (gpu::graph_open()) {
+                    gpu::GraphAside apart;
+                    int one = 1;
+                    u32 mul = 1, add = 1;
+                    gpu::launch1(k.s1, 1u, 32u, k.ok, one, mul, add);          // counts itself
+                }
+                block(k, 21);
+            }
+            const u64 h = digest(k);
+            if (!mode) ref[i] = h;
+            bad += h != ref[i];
+        }
+        gpu::download(&marks, k.ok, 4);
+        const u64 aside = gpu::graph_stats().aside - a.aside;
+        if (mode) check(!bad && marks == (mode == 1 ? 7u : 0u) && aside == 2 * marks, "kernels aside, %s: %u of 8 batches had them", mode == 1 ? "graphs" : "the graph refused", marks);
+        else check(!aside, "read_aside outside a scope does nothing");
+    }
     gpu::graphs_clear(true);
     gpu::graph_tune.fail_at = 2;
     run("the second graph refused", true);
@@ -170,7 +271,7 @@ int main(int argc, char** argv) {
     gpu::graph_tune.max_variants = 1;
     run("one graph per key at most", true);
     gpu::graph_tune.max_variants = 24;
-    for (int nk : {2, 8, 24}) {   // the memory of many graphs, and the ledger (gpu::device_bytes)
+    for (int nk : {2, 8, 24, 96}) {   // the memory of many graphs, and the ledger (gpu::device_bytes)
         gpu::graphs_clear(true);
         gpu::sync();
         const u64 held = gpu::device_bytes(), built = gpu::graph_stats().built;
@@ -197,6 +298,12 @@ int main(int argc, char** argv) {
         const u64 d = gpu::graph_stats().dropped - dropped, most = gpu::device_bytes() - held;
         gpu::graphs_clear(true);
         gpu::graph_tune.max_graphs = 384;
+        gpu::graph_tune.max_bytes = 600 << 10;
+        run("at most 600 KB of graphs", true);
+        const long long kept = gpu::graph_stats().bytes;
+        gpu::graphs_clear(true);
+        check(kept > 200 << 10 && kept <= 600 << 10 && gpu::graph_stats().bytes == 0 && gpu::graph_stats().exist == 0, "%lld KB of them at the end", kept >> 10);
+        gpu::graph_tune.max_bytes = 64ll << 20;
         const u64 one = gpu::device_bytes();
         { for (int i = 0; i < 2; i++) { gpu::GraphScope s(true, 7); block(k, 0); } }
         check(d > 0 && most <= 6 * (gpu::device_bytes() - one) && one == held, "%llu graphs made room for others", (unsigned long long)d);

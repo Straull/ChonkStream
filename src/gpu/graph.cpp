@@ -34,12 +34,13 @@ int(__stdcall* pParam)(void*, size_t, size_t*, size_t*) = nullptr;
 struct Held {
     Fn f;
     u32 dim[7];
-    int dep;                                             // the held launch it depends on, -1: none
-    bool side;
+    int dep[3];                                          // the held launches it depends on, -1: none
+    bool side, aside;
     u32 a0, n;                                           // arguments: offs[a0 .. a0 + n) in the byte buffer
     u32 b0, b1;                                          // their bytes
 };
-const long long kGraphBytes = 128 << 10;                  // about what the driver takes for one (540 graphs of about 19 kernels: 60 to 80 MB)
+// about what the driver takes for one (t_graph: 160 graphs of 2, 8, 24 and 96 kernels)
+long long graph_bytes(size_t kernels) { return (88ll << 10) + 2400ll * (long long)kernels; }
 struct Graph {
     u64 id = 0;                                          // hash of (function, dependency) over the sequence
     void *g = nullptr, *ex = nullptr;                    // null: met once, not built
@@ -47,16 +48,20 @@ struct Graph {
     std::vector<Held> h;                                 // what every node has now
     std::vector<u8> bytes;
     u64 last = 0;                                        // GraphStats::launched when it was last looked up
-    ~Graph() { if (ex) { pExDestroy(ex); device_note(-kGraphBytes); } if (g) pDestroy(g); }
+    ~Graph();
 };
 struct Region {
-    bool open = false, paused = false, side = false;
+    bool open = false, paused = false, aside = false, behind = false;
+    Side side = Side::none;
     u32 key = 0, batch_key = 0;
     std::vector<Held> h;
     std::vector<u32> offs;
     std::vector<u8> bytes;
     u64 id = 0;
-    int last = -1, last_side = -1, fork = -2;            // -2: graph_fork() not called in this batch
+    int last = -1, fork = -2;                            // -2: graph_fork() not called in this batch
+    int last_side[4] = {-1, -1, -1, -1};                 // the last launch of every branch
+    bool join = false, joined = false;                   // the next launch of the main sequence waits for the branches; one did
+    u32 n_aside = 0;
 };
 thread_local Region t_r;
 
@@ -66,7 +71,15 @@ std::string g_why;
 auto& g_sizes = *new std::unordered_map<Fn, std::vector<u32>>();       // argument sizes of a kernel
 auto& g_graphs = *new std::unordered_map<u32, std::vector<std::unique_ptr<Graph>>>();       // (never destroyed at exit: the driver may be gone)
 GraphStats g_st;
-int g_built = 0;                                         // graphs that exist
+Graph::~Graph() {
+    if (ex) {
+        pExDestroy(ex);
+        device_note(-graph_bytes(node.size()));
+        g_st.exist--;
+        g_st.bytes -= graph_bytes(node.size());
+    }
+    if (g) pDestroy(g);
+}
 
 bool ready_locked() {
     if (g_state >= 0) return g_state == 1;
@@ -99,8 +112,11 @@ void reset(Region& r) {
     r.offs.clear();
     r.bytes.clear();
     r.id = 0xCBF29CE484222325ull;
-    r.last = r.last_side = -1;
+    r.last = -1;
     r.fork = -2;
+    for (int& s : r.last_side) s = -1;
+    r.join = r.joined = false;
+    r.n_aside = 0;
 }
 void args_of(const Held& h, const Region& r, std::vector<void*>& a) {
     a.resize((size_t)h.n + 1);
@@ -114,9 +130,9 @@ bool refused(int e, const char* what) {                  // true: graphs are off
     fprintf(stderr, "gpu: %s: the kernels are launched one by one from now on\n", g_why.c_str());
     return true;
 }
-// room for one more graph under GraphTune::max_graphs (caller holds g_mu)
-bool make_room() {
-    if (g_built < graph_tune.max_graphs) return true;
+// room for one more graph of n kernels under GraphTune::max_graphs and max_bytes (caller holds g_mu)
+bool make_room(size_t n) {
+    if (g_st.exist < graph_tune.max_graphs && g_st.bytes + graph_bytes(n) <= graph_tune.max_bytes) return true;
     std::vector<std::unique_ptr<Graph>>* in = nullptr;
     size_t at = 0;
     u64 oldest = ~0ull;
@@ -128,9 +144,8 @@ bool make_room() {
     std::unique_ptr<Graph> met(new Graph());
     met->id = (*in)[at]->id;
     (*in)[at] = std::move(met);
-    g_built--;
     g_st.dropped++;
-    return true;
+    return make_room(n);
 }
 bool build(Graph& g, const Region& r, std::vector<void*>& a) {
     Timer t;
@@ -142,16 +157,20 @@ bool build(Graph& g, const Region& r, std::vector<void*>& a) {
         args_of(h, r, a);
         NodeParams p{h.f, {}, a.data(), nullptr, nullptr, nullptr};
         memcpy(p.dim, h.dim, sizeof p.dim);
-        if (refused(pAdd(&g.node[i], g.g, h.dep >= 0 ? &g.node[(size_t)h.dep] : nullptr, h.dep >= 0, &p), "cuGraphAddKernelNode")) return false;
+        void* on[3];
+        size_t n = 0;
+        for (int d : h.dep) if (d >= 0) on[n++] = g.node[(size_t)d];
+        if (refused(pAdd(&g.node[i], g.g, n ? on : nullptr, n, &p), "cuGraphAddKernelNode")) return false;
     }
     void* ex = nullptr;
     if (refused(pInst(&ex, g.g, 0), "cuGraphInstantiateWithFlags")) return false;
     g.ex = ex;
-    device_note(kGraphBytes);
+    device_note(graph_bytes(r.h.size()));
+    g_st.exist++;
+    g_st.bytes += graph_bytes(r.h.size());
     g.h = r.h;
     g.bytes = r.bytes;
     g_st.built++;
-    g_built++;
     g_st.build_ms += t.ms();
     return true;
 }
@@ -181,9 +200,9 @@ Graph* graph_for(const Region& r, std::vector<void*>& a) {
         return nullptr;
     }
     g->last = g_st.launched;
-    if (!g->ex) return make_room() && build(*g, r, a) ? g : nullptr;
+    if (!g->ex) return make_room(r.h.size()) && build(*g, r, a) ? g : nullptr;
     for (size_t i = 0; i < r.h.size(); i++)              // (equal hashes)
-        if (g->h[i].f != r.h[i].f || g->h[i].dep != r.h[i].dep || g->h[i].b0 != r.h[i].b0 || g->h[i].b1 != r.h[i].b1) return nullptr;
+        if (g->h[i].f != r.h[i].f || memcmp(g->h[i].dep, r.h[i].dep, sizeof g->h[i].dep) || g->h[i].b0 != r.h[i].b0 || g->h[i].b1 != r.h[i].b1) return nullptr;
     return update(*g, r, a) ? g : nullptr;
 }
 } // namespace
@@ -199,7 +218,6 @@ void graphs_clear(bool forget_refusal) {
     graph_cut();
     std::lock_guard<std::mutex> lk(g_mu);
     g_graphs.clear();
-    g_built = 0;
     if (forget_refusal) g_state = -1;
 }
 
@@ -207,7 +225,7 @@ bool graph_take(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared
     Region& r = t_r;
     if (!r.open || r.paused) return false;
     if (r.h.empty()) r.batch_key = r.key;
-    Held h{f, {gx, gy, gz, bx, by, bz, shared_bytes}, -1, r.side, (u32)r.offs.size(), 0, (u32)r.bytes.size(), 0};
+    Held h{f, {gx, gy, gz, bx, by, bz, shared_bytes}, {-1, -1, -1}, r.side != Side::none, r.aside, (u32)r.offs.size(), 0, (u32)r.bytes.size(), 0};
     {
         std::lock_guard<std::mutex> lk(g_mu);
         const std::vector<u32>& z = sizes_of(f);
@@ -221,14 +239,26 @@ bool graph_take(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared
     }
     h.b1 = (u32)r.bytes.size();
     const int me = (int)r.h.size();
-    if (r.side) {
-        h.dep = r.last_side >= 0 ? r.last_side : r.fork == -2 ? r.last : r.fork;
-        r.last_side = me;
+    if (r.aside) {
+        r.n_aside++;
+        if (r.behind) h.dep[0] = r.last;
+    } else if (r.side != Side::none) {
+        int& s = r.last_side[(int)r.side];
+        h.dep[0] = s >= 0 ? s : r.side == Side::fork && r.fork != -2 ? r.fork : r.last;
+        s = me;
     } else {
-        h.dep = r.last;
+        h.dep[0] = r.last;
         r.last = me;
+        if (r.join) {
+            int &a = r.last_side[(int)Side::fork], &b = r.last_side[(int)Side::here];
+            h.dep[1] = a;
+            h.dep[2] = b;
+            r.joined |= a >= 0 || b >= 0;
+            a = b = -1;
+            r.join = false;
+        }
     }
-    const u64 v[2] = {(u64)(size_t)f, (u64)(u32)h.dep};
+    const u64 v[4] = {(u64)(size_t)f, (u64)(u32)h.dep[0], (u64)(u32)h.dep[1], (u64)(u32)h.dep[2]};
     for (u64 x : v) for (int i = 0; i < 64; i += 16) r.id = (r.id ^ (x >> i & 0xFFFF)) * 0x100000001B3ull;
     r.h.push_back(h);
     return true;
@@ -244,15 +274,16 @@ void graph_cut() {
             if (!refused(pLaunch(g->ex, current_stream()), "cuGraphLaunch")) {
                 g_st.launched++;
                 g_st.nodes += r.h.size();
+                g_st.aside += r.n_aside;
                 reset(r);
                 return;
             }
         }
-        g_st.single += r.h.size();
+        g_st.single += r.h.size() - r.n_aside;
     }
-    for (int s = 0; s < 2; s++)                          // the side branch last: what it waits for may need the host, which waits for the rest
+    for (int s = 0; s < (r.joined ? 1 : 2); s++)         // the side branches last: what they wait for may need the host, which waits for the rest
         for (const Held& h : r.h) {
-            if (h.side != (s == 1)) continue;
+            if (h.aside || (!r.joined && h.side != (s == 1))) continue;
             args_of(h, r, a);
             launch_now(h.f, h.dim[0], h.dim[1], h.dim[2], h.dim[3], h.dim[4], h.dim[5], h.dim[6], a.data());
         }
@@ -263,7 +294,8 @@ GraphScope::GraphScope(bool on, u32 key) : mine(on && !t_r.open && graphs_availa
     if (!mine) return;
     reset(t_r);
     t_r.open = true;
-    t_r.paused = t_r.side = false;
+    t_r.paused = t_r.aside = t_r.behind = false;
+    t_r.side = Side::none;
     t_r.key = key;
 }
 GraphScope::~GraphScope() {
@@ -279,8 +311,11 @@ GraphPause::GraphPause(bool on) : was(t_r.paused) {
     t_r.paused = true;
 }
 GraphPause::~GraphPause() { t_r.paused = was; }
-void graph_fork() { t_r.fork = t_r.last; }
-GraphSide::GraphSide() { t_r.side = true; }
-GraphSide::~GraphSide() { t_r.side = false; }
+void graph_fork() { t_r.fork = t_r.last; t_r.last_side[(int)Side::fork] = -1; }
+void graph_join() { t_r.join = true; }
+GraphSide::GraphSide(Side branch) { t_r.side = branch; t_r.last_side[(int)Side::loose] = -1; }
+GraphSide::~GraphSide() { t_r.side = Side::none; }
+GraphAside::GraphAside(bool behind) { t_r.aside = true; t_r.behind = behind; }
+GraphAside::~GraphAside() { t_r.aside = t_r.behind = false; }
 
 } // namespace nc::gpu

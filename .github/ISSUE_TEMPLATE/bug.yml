@@ -12,7 +12,7 @@ body:
     attributes:
       label: Version
       description: Name of the release zip, or the commit of your own build (git rev-parse HEAD).
-      placeholder: ChonkStream-v1.3.1-win-x64.zip
+      placeholder: ChonkStream-v1.4.0-win-x64.zip
     validations:
       required: true
   - type: textarea

@@ -2,7 +2,7 @@
 // checkpoint and the real expert files (both opened read-only; mutated copies are SPARSE copies of their heads in the
 // scratch directory given on the command line).
 //
-//   t_cxtier.exe <scratch dir> [--part all|seq|fail|open|misc|perf]
+//   t_cxtier.exe <scratch dir> [--part all|seq|sizes|fail|open|misc|perf]
 //
 // The reference of every row is canon::eval_canonical of the expert's checkpoint bytes, read by the test itself through
 // its own unbuffered handles (expert_locs); the reference of every compact arena slot is the record read by the test
@@ -166,6 +166,7 @@ struct SeqOut {
     int n_ram = 0;
     size_t stride = 0;
     bool tables = true, compact = false, x2_end = false, x1_end = false;
+    bool sizes = false;                      // slots of several sizes: compared through ram_canonical
     Tiers::Stats st;
     std::string status;
 };
@@ -190,7 +191,11 @@ static void check_bytes(Tiers& T, gpu::ExpertSlab* slab, SeqOut& o, int max_each
         const Tiers::Tier t = T.tier_of(g);
         if (t == Tiers::RAM && (max_each == 0 || nr < max_each)) {
             const u8* slot = T.ram_base() + (size_t)T.slot_of(g) * T.ram_stride();
-            if (T.compact_arena()) {
+            if (o.sizes) {
+                T.ram_canonical(g, dev.data());
+                cx::to_canonical(G->read_compact(g).data(), can.data());
+                o.ram_bad += memcmp(dev.data(), can.data(), G->rec) != 0;
+            } else if (T.compact_arena()) {
                 const std::vector<u8> c = G->read_compact(g);
                 o.ram_bad += memcmp(c.data(), slot, c.size()) != 0;
             } else {
@@ -238,6 +243,7 @@ static SeqOut run_seq(TierOptions o, const SeqCfg& sc) {
         out.compact = T.compact_arena();
         out.n_ram = T.n_ram_slots();
         out.stride = T.ram_stride();
+        out.sizes = o.ram_classes > 1;
         T.load_initial();
         check_bytes(T, slab, out, 24);
         Rng g(sc.seed);
@@ -638,6 +644,68 @@ static void part_open() {
     DeleteFileW(widen(cp).c_str());
 }
 
+// TierOptions::ram_classes: slots of 16 sizes
+static void part_sizes() {
+    printf("---- slots of several sizes\n");
+    SeqCfg sc;
+    sc.n_ord = 4;
+    sc.steps = 60;
+    sc.arena_bytes = 420 * 3203072ull;
+    const int NG = sc.n_ord * G->cfg.n_experts;
+    const std::string usage = G->dir + "\\cx_sizes_usage.bin";
+    std::vector<int> by;                     // the shortest records first
+    for (int g = 0; g < NG; g++) by.push_back(g);
+    std::stable_sort(by.begin(), by.end(), [](int a, int b) { return G->t2[(size_t)a].length < G->t2[(size_t)b].length; });
+    // a history of `used` experts: every fourth of the order above first, or the shortest records first
+    auto history = [&](int used, bool shortest) {
+        DeleteFileW(widen(usage).c_str());
+        std::vector<u32> cnt((size_t)NG, 0);
+        for (int i = 0; i < used; i++) cnt[(size_t)by[(size_t)(shortest ? i : i * 4 % NG + i * 4 / NG)]] = (u32)(NG + 1 - i);
+        TierOptions q = opts(true, true);
+        q.usage_path = usage;
+        q.n_moe = sc.n_ord;
+        q.ram_bytes = 40 * 3203072ull;
+        q.verbose = false;
+        Tiers T(G->ck, nullptr, *G->cpu, q);
+        T.add_counts(cnt.data(), 1, true);
+        T.save_usage(true);
+    };
+    TierOptions o = opts(true, true);
+    o.ram_classes = 16;
+    o.usage_path = usage;
+    auto good = [](const SeqOut& s, const SeqOut& raw) { return same_rows(s, raw) && s.bad_ref == 0 && bytes_ok(s) && s.st.promotions > 0 && s.st.fills > 0; };
+    const SeqOut R = run_seq(opts(true, false), sc);
+    const SeqOut One = run_seq(o, sc);
+    report("CX-13: 16 slot sizes asked for, no usage file: one size", good(One, R) && One.stride % 4096 == 0 && One.n_ram == (int)(sc.arena_bytes / One.stride), brief(One));
+    history(300, false);
+    const SeqOut T = run_seq(o, sc);
+    report("CX-13a: the same with a history of fewer experts than the arena holds: one size", good(T, R) && T.n_ram == One.n_ram && T.stride == One.stride, brief(T));
+    history(NG, false);
+    const SeqOut S = run_seq(o, sc);
+    report("CX-13b: 16 slot sizes after a usage history: more records in the same bytes, rows bit-identical to the raw arena's, slots hold the file's records",
+           good(S, R) && S.n_ram > One.n_ram && S.stride < One.stride, strf("(one size: %d) ", One.n_ram) + brief(S));
+    {   // Windows refuses the arena: the sizes are chosen again for the smaller one
+        TierOptions o2 = o;
+        o2.debug_commit_limit = sc.arena_bytes * 6 / 10;
+        const SeqOut L = run_seq(o2, sc);
+        const int one = (int)(L.stride * (size_t)L.n_ram / One.stride);
+        report("CX-14: 16 slot sizes, the arena is refused at first: a smaller one in several sizes, rows bit-identical",
+               good(L, R) && L.n_ram * L.stride <= o2.debug_commit_limit && L.n_ram > one && L.stride < One.stride, strf("(one size: %d) ", one) + brief(L));
+    }
+    {   // it cannot be pinned whole: the small slots at its end go first
+        TierOptions o2 = o;
+        o2.debug_lock_limit = sc.arena_bytes * 7 / 10;
+        const SeqOut L = run_seq(o2, sc);
+        report("CX-14a: 16 slot sizes, the arena cannot be pinned whole: the prefix, rows bit-identical",
+               good(L, R) && L.st.arena_reduced > 0 && L.n_ram * L.stride <= o2.debug_lock_limit, brief(L));
+    }
+    history(NG, true);
+    const SeqOut U = run_seq(o, sc);
+    report("CX-15: 16 slot sizes after a history of short records: the sizes follow it (more records still), rows bit-identical", good(U, R) && U.n_ram > S.n_ram,
+           strf("(records of every length: %d) ", S.n_ram) + brief(U));
+    DeleteFileW(widen(usage).c_str());
+}
+
 static void part_misc() {
     printf("---- the generic CPU path and an arena of a few records\n");
     {   // the smallest arena: top_k compact records; every step of top_k misses must find its slots
@@ -733,7 +801,7 @@ static void part_perf() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) die("usage: t_cxtier <scratch dir> [--part all|seq|fail|open|misc|perf]");
+    if (argc < 2) die("usage: t_cxtier <scratch dir> [--part all|seq|sizes|fail|open|misc|perf]");
     std::string part = "all";
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--part") && i + 1 < argc) part = argv[++i];
@@ -757,6 +825,7 @@ int main(int argc, char** argv) {
     printf("checkpoint %s; files %s, %s; CPU %d threads; GPU %s\n", env, h.xf1.c_str(), h.xf2.c_str(), cpu.threads(), gpu::device_name());
     Timer t;
     if (part == "all" || part == "seq") part_seq();
+    if (part == "all" || part == "sizes") part_sizes();
     if (part == "all" || part == "fail") part_fail();
     if (part == "all" || part == "open") part_open();
     if (part == "all" || part == "misc") part_misc();

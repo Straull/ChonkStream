@@ -65,7 +65,10 @@ void   head2_select(const Head2Mat& m, dptr x, f32 delta, dptr U, dptr scratch, 
 // Steps 2-5 of head2_select after any first pass: U = the values to select on (upper bounds for a certified result),
 // part[np] = the first pass's partial maxima (key = order-preserving value << 32 | ~row). window > 0: the threshold is
 // the largest key's value - window instead of (exact logit of that row) + delta: a ranking without proof.
-void   head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr part, int np, dptr scratch, int cap2, dptr out, int cap);
+// order: which row U[i] belongs to when a first pass keeps the rows in another order, or reads a part of them: row perm[i] for the n
+// first ones, or with a list of groups of 64 places row perm[64 list[i / 64] + i % 64].
+struct RankOrder { dptr perm = 0, list = 0; int n = 0; };
+void   head2_tail(const Head2Mat& m, dptr x, f32 delta, f32 window, dptr U, dptr part, int np, dptr scratch, int cap2, dptr out, int cap, const RankOrder& order = RankOrder());
 // the bound constants for a row structure (cols / 32 blocks, at most max_exc exceptions per row); exposed for tests
 void   head2_constants(int cols, int max_exc, float* k1, float* k2, float* kabs, float* bmax);
 // TEST ONLY: the coarse value a_r and bound B_r of every row (2 * rows floats at ab: a then B), one launch

@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "gpu/cuda.h"
 #include "load/json.h"
 #include "server/api.h"
 #include "server/guard.h"
@@ -124,8 +125,6 @@ struct Mock : Generator {
     }
     std::string check(const ChatRequest& r) const override {
         if (r.cont && r.messages.back().role == "assistant") return "";      // A11: a partial answer to continue
-        if (sessions && r.messages.back().role == "system") return "";                // A13: a prefix to save
-        if (r.messages.back().role != "user" && r.messages.back().role != "tool") return "the last message must come from the user";
         return "";
     }
     static long long now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
@@ -945,9 +944,13 @@ static void test_basic(Fixture& f) {
     CHECK(r.status == 500 && r.body.find("mock exception") != std::string::npos, "throw: %d %s", r.status, r.body.c_str());
     r = roundtrip(P, req(P, "POST", "/v1/chat/completions", chat_body("nofinish", false)));
     CHECK(r.status == 500 && r.body.find("without finishing") != std::string::npos, "nofinish: %d %s", r.status, r.body.c_str());
-    // Generator::check
-    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"}]}"));
-    CHECK(r.status == 400 && r.body.find("last message") != std::string::npos, "check(): %d %s", r.status, r.body.c_str());
+    // the last message is one the model can answer
+    for (const char* last : {"{\"role\":\"assistant\",\"content\":\"b\"}", "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"f\"}}]}"}) {
+        r = roundtrip(P, req(P, "POST", "/v1/chat/completions", std::string("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},") + last + "]}"));
+        CHECK(r.status == 400 && r.body.find("last message") != std::string::npos && r.body.find("invalid_conversation") != std::string::npos, "%s: %d %s", last, r.status, r.body.c_str());
+    }
+    r = roundtrip(P, req(P, "POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"system\",\"content\":\"a\"}]}"));
+    CHECK(r.status == 400, "only a system message: %d %s", r.status, r.body.c_str());
     // the server is still healthy after the failures
     r = roundtrip(P, req(P, "GET", "/health"));
     CHECK(r.status == 200 && r.body.find("\"busy\":false") != std::string::npos, "health after errors: %s", r.body.c_str());
@@ -1137,6 +1140,18 @@ static void test_errors(Fixture& f) {
         c.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 3000000\r\n\r\n");
         Resp rr = c.read(3000);
         CHECK(rr.status == 413, "oversized Content-Length: %d", rr.status);
+        Json e;                              // the layout of every other error: a client library reads "code" as a text
+        CHECK(parse_json(rr.body, e) && e.at("error").at("code").is_string() && e.at("error").at("code").as_string() == "too_large" && e.at("error").at("param").is_null(),
+              "error of the HTTP layer: %s", rr.body.c_str());
+    }
+    {   // a client that sends all of its body before it reads: the answer still arrives
+        Cli c(P);
+        const size_t n = (size_t)24 << 20;
+        bool sent = c.send_all(strf("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n", n));
+        const std::string piece(65536, 'a');
+        for (size_t i = 0; i < n && sent; i += piece.size()) sent = c.send_all(piece);
+        Resp rr = c.read(5000);
+        CHECK(sent && rr.status == 413, "24 MB in pieces: sent %d, %d", (int)sent, rr.status);
     }
     {
         Cli c(P);
@@ -1157,6 +1172,8 @@ static void test_errors(Fixture& f) {
     }
     r = roundtrip(P, req(P, "GET", "/health"));
     CHECK(r.status == 200, "alive after protocol errors");
+    // a card without the instructions of the kernels is refused by name (gpu::init)
+    CHECK(gpu::arch_error("RTX 3090", 8, 6).empty() && gpu::arch_error("RTX 5070 Ti", 12, 0).empty() && gpu::arch_error("TITAN RTX", 7, 5).find("TITAN RTX") != std::string::npos, "arch_error");
 }
 
 static void test_big_prompt(Fixture& f) {
@@ -2554,6 +2571,7 @@ static void test_night_api() {
     printf("[1.2] loading state, request ids, /v1/requests, cancel, hook routes\n");
     hooks::add_route("/api/testhook", [](const hooks::HttpCall& c, hooks::HttpReply& r) {
         if (c.path == "/api/testhook/no") return false;
+        if (c.path == "/api/testhook/die") Json::parse("{", 1);      // nc::Json is fatal on an error (base.h, SoftErrors)
         r.body = "{\"method\":\"" + c.method + "\",\"ready\":" + (c.engine_ready ? "true" : "false") + ",\"body\":" + (c.body.empty() ? "null" : c.body) + "}";
         return true;
     });
@@ -2593,6 +2611,9 @@ static void test_night_api() {
     CHECK(r.status == 403, "hook POST from another site: %d", r.status);
     r = roundtrip(P, req(P, "GET", "/api/testhook/no"));
     CHECK(r.status == 404, "hook declines: %d", r.status);
+    r = roundtrip(P, req(P, "GET", "/api/testhook/die"));
+    CHECK(r.status == 500 && parse_json(r.body, j) && j.at("error").at("type").as_string() == "server_error" && roundtrip(P, req(P, "GET", "/health")).status == 200,
+          "a fatal error in a request ends the request, not the server: %d %s", r.status, r.body.c_str());
     r = roundtrip(P, req(P, "GET", "/api/testhookx"));
     CHECK(r.status == 404, "prefix is not a word prefix: %d", r.status);
     // /v1/requests and cancel: one running (streamed), one queued
@@ -2979,6 +3000,8 @@ static void test_night_sessions() {
     CHECK(r.status == 201 && r.body.find("\"from\":1") != std::string::npos, "save messages: %d %s", r.status, r.body.c_str());
     r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"d\",\"messages\":[{\"role\":\"user\",\"content\":\"doc\"}]}"));
     CHECK(r.status == 400, "messages ending with user: %d", r.status);
+    r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"d\",\"continue\":true,\"messages\":[{\"role\":\"user\",\"content\":\"doc\"},{\"role\":\"assistant\",\"content\":\"\"}]}"));
+    CHECK(r.status == 400 && r.body.find("\"param\":\"continue\"") != std::string::npos, "a snapshot of a partial answer: %d %s", r.status, r.body.c_str());
     r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"taken\"}"));
     CHECK(r.status == 409 && r.body.find("name_taken") != std::string::npos, "name taken: %d", r.status);
     r = roundtrip(P, req(P, "POST", "/api/sessions", "{\"name\":\"../x\"}"));
@@ -3120,6 +3143,17 @@ static void test_night_sampling() {
         o2 += sn.push("y");
         o2 += sn.flush();
         CHECK(o2 == "abxy" && !sn.matched(), "stop flush: '%s'", o2.c_str());
+        // a continued answer: the stop string began before the cut
+        struct Case { const char *sent, *next, *want; bool hit; };
+        for (const auto& [sent, next, want, hit] : std::vector<Case>{{"The answer.</en", "d>more", "", true}, {"The answer.\n", "\nTranslation: x", "", true},
+                                                     {"The answer.</en", "try> more", "try> more", false}, {"The answer.", " Yes</end>", " Yes", true}, {"a</end>", "b", "b", false}, {"", "x</end>", "x", true}}) {
+            StopMatcher sc({"</end>", "\n\nTranslation"});
+            sc.resume(sent);
+            std::string o3;
+            for (const char* c = next; *c && !sc.matched(); c++) o3 += sc.push(std::string(1, *c));
+            o3 += sc.flush();
+            CHECK(o3 == want && sc.matched() == hit, "stop after '%s' then '%s': '%s' %d", sent, next, o3.c_str(), (int)sc.matched());
+        }
     }
     Fixture f(test_options());
     const int P = f.port;

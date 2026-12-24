@@ -244,6 +244,29 @@ static void parts() {
     CHECK(has(bf, "\r\npython - < ..\\in.txt\r\necho 5%%\r\n") && in == "print(1)\nPYX = 2\n", "script after <<: %s | %s", bf.c_str(), in.c_str());
     bf = agent::batch_file("a.cmd 1\r\necho 2  \r\nb.cmd", L"", none, in);
     CHECK(has(bf, "\r\ncall a.cmd 1\r\necho 2\r\ncall b.cmd\r\n") && in.empty() && !has(agent::batch_file("a.cmd 1", L"", none, in), "call"), "several lines: %s", bf.c_str());
+    {   // batch files without their extension; what stands behind a PowerShell script
+        put(S + "/batch/one.cmd", "");
+        put(S + "/batch/sub/two.bat", "");
+        put(S + "/batch/three.exe", "");
+        put(S + "/batch/three.cmd", "");
+        auto B = [&](const char* c) { ps.clear(); return agent::batch_file(c, L"", ps, in, L"\\\\?\\" + W(S + "/batch")); };
+        bf = B("one 100% && sub/two \"a & b\"\n@ONE & echo one & three 2>&1 & .\\sub\\two\necho end");
+        CHECK(has(bf, "\r\ncall one 100%%%% && call sub/two \"a & b\"\r\n@call ONE & echo one & three 2>&1 & call .\\sub\\two\r\necho end\r\n"), "call: %s", bf.c_str());
+        CHECK(has(B("one && echo 5%"), "\r\none && echo 5%%\r\n"), "one line needs no call: %s", bf.c_str());
+        const std::string run = "\r\npowershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ..\\run.ps1";
+        for (const char* tail : {" 2>&1", " > count.txt", " | findstr second", " || echo \"FAILED BRANCH\""}) {
+            bf = B((std::string("powershell -Command \"(gc \\\"a.txt\\\").Count\"") + tail).c_str());
+            CHECK(has(bf, run + tail + "\r\n") && has(ps, "\r\n(gc \"a.txt\").Count;"), "behind the script: %s | %s", bf.c_str(), ps.c_str());
+        }
+        bf = B("powershell -File a.ps1 1 > o.txt");
+        CHECK(has(bf, run + " > o.txt\r\n") && has(ps, "\r\n& .\\a.ps1 1;"), "behind the file: %s | %s", bf.c_str(), ps.c_str());
+        bf = B("powershell -c \"1\"\none\necho 2");
+        CHECK(has(bf, run + "\r\nset \"NoDefaultCurrentDirectoryInExePath=\"\r\ncall one\r\necho 2\r\n") && has(ps, "\r\n1;"), "lines after the script: %s", bf.c_str());
+        bf = B("powershell Get-Date | Select-Object Year && echo ok");
+        CHECK(has(bf, run + " && echo ok\r\n") && has(ps, "\r\nGet-Date | Select-Object Year ;"), "a pipe of PowerShell: %s | %s", bf.c_str(), ps.c_str());
+        B("powershell -c \"Write-Host \"hi there\"\"");
+        CHECK(has(ps, "\r\nWrite-Host \"hi there\";"), "quotes inside quotes: %s", ps.c_str());
+    }
     CHECK(has(agent::cut_middle(std::string(5000, 'a') + std::string(9000, 'b'), 3000, 9000), "2000 characters left out"), "cut");
 }
 
@@ -336,6 +359,31 @@ static void copy_and_tools() {
         CHECK(has(s->tool("job_small", "run_command", "{\"command\":\"echo 1\"}", never).content, "did not allow") && !has(s->tools_json(), "run_command") && has(s->tools_json(), "run_tests"), "tests only");
         s->remove();
         CHECK(!there(S + "/data/agent/job_small"), "removed");
+    }
+    {   // mixed line ends, other encodings, a search that says what it did not look at
+        put(P + "/m.txt", "one\r\ntwo\r\nthree\nfour\r\nfive\r\nthree\nsix\r\n");
+        put(P + "/wide.txt", std::string("\xFF\xFE") + std::string("w\0i\0d\0e\0 \0\xE9\0\r\0\n\0", 16));
+        put(P + "/line.txt", std::string(5000, 'x') + "NEEDLE42\n");
+        std::string e2, c2;
+        auto m = Work::create("job_mixed", P, {}, l, "", "none", e2, c2);
+        m->approve("p", l, "", "none");
+        auto M = [&](const char* n, const std::string& a) { return m->tool("job_mixed", n, a, never).content; };
+        const std::string C2 = S + "/data/agent/job_mixed/copy";
+        CHECK(has(M("replace_text", "{\"path\":\"m.txt\",\"old_text\":\"three\",\"new_text\":\"3\"}"), "occurs 2 times"), "twice");
+        CHECK(has(M("replace_text", "{\"path\":\"m.txt\",\"old_text\":\"two\\nthree\\nfour\",\"new_text\":\"2\\n3\\n4\"}"), "from line 2 on") && get(C2 + "/m.txt") == "one\r\n2\r\n3\r\n4\r\nfive\r\nthree\nsix\r\n", "%s", get(C2 + "/m.txt").c_str());
+        CHECK(has(M("replace_text", "{\"path\":\"m.txt\",\"old_text\":\"three\\nsix\",\"new_text\":\"3\\n6\"}"), "from line 6 on") && has(get(C2 + "/m.txt"), "five\r\n3\n6\r\n"), "%s", get(C2 + "/m.txt").c_str());
+        CHECK(has(M("read_file", "{\"path\":\"src/latin.txt\"}"), "caf\xC3\xA9 noir") && has(M("read_file", "{\"path\":\"src/latin.txt\"}"), "read as Windows-1252") && has(M("read_file", "{\"path\":\"wide.txt\"}"), "wide \xC3\xA9"), "other encodings");
+        CHECK(has(M("search_files", "{\"text\":\"CAF\xC3\x89\"}"), "src/latin.txt:1: caf\xC3\xA9 noir") && has(M("search_files", "{\"text\":\"wide\"}"), "wide.txt:1: wide \xC3\xA9"), "found in other encodings");
+        const std::string s1 = M("search_files", "{\"text\":\"NEEDLE[0-9]+\",\"regex\":true}");
+        CHECK(has(s1, "No line that was searched holds this text.") && has(s1, "[1 file with lines of which a regular expression sees only the first 4,000 characters: line.txt]") && has(s1, "[not searched: 1 file not plain text: pic.bin]"), "%s", s1.c_str());
+        CHECK(has(M("search_files", "{\"text\":\"a\",\"path\":\"pic.bin\"}"), "Error: pic.bin was not searched"), "a named file");
+        // an added line with the other line end
+        M("write_file", "{\"path\":\"README.md\",\"overwrite\":true,\"content\":" + q(get(P + "/README.md") + "more\r\n") + "}");
+        M("write_file", "{\"path\":\"src/calc.py\",\"overwrite\":true,\"content\":" + q(get(P + "/src/calc.py") + "more\n") + "}");
+        const tj::Value d = J("{\"changes\":" + m->changes_value().dump() + "}");
+        CHECK(has(change(d, "README.md").dump(), "ends of some lines") && !has(change(d, "src/calc.py").dump(), "ends of some lines"), "%s", change(d, "README.md").dump().c_str());
+        m->remove();
+        for (const char* n : {"/m.txt", "/wide.txt", "/line.txt"}) DeleteFileW((L"\\\\?\\" + W(P + n)).c_str());
     }
     // after a restart, with a write that was not noted any more
     put(C + "/src/late.py", "late\n");
@@ -447,6 +495,7 @@ static void whole_task() {
     for (const char* a : {"approve", "message", "resume", "stop", "accept"}) { act(id, a, "{\"text\":\"x\",\"plan\":\"x\",\"changes\":[{\"id\":\"c1\",\"after\":\"\"}]}", &st); CHECK(st == 409, "%s after the end: %d", a, st); }
     route("POST", "/api/jobs/" + id + "/resume", "{}", &st);
     CHECK(st == 409, "the route of the jobs: %d", st);
+    CHECK(has(route("POST", "/api/runs/" + run + "/fork", "{\"step\":2}", &st).dump(), "cannot be forked") && st == 409, "a fork would have no tools: %d", st);
     // a visitor from another computer to whom jobs, runs and tools were opened: the agent mode stays closed
     CHECK(has(route("GET", "/api/jobs").dump(), id) && has(route("GET", "/api/runs").dump(), run) && has(tools::audit_json(1000), id), "this computer sees the task");
     g_closed = ~(unsigned)(guard::F_Jobs | guard::F_Runs | guard::F_Tools | guard::F_Folders);
@@ -509,6 +558,19 @@ static void on_the_way() {
     for (int k = 0; k < 200 && task(id).get("changes")->int_or("new", 0) < 4; k++) Sleep(25);
     v = wait_stage(id, "review");
     CHECK(st == 200 && v.get("changes")->int_or("new", 0) == 4, "%d %s", st, v.dump().c_str());
+    route("DELETE", "/api/agent/tasks/" + id);
+
+    // deleted while a program runs: the task stops instead, and can go on with a result for the call that was lost
+    script({plan, {"", "run_command", "{\"command\":\"powershell -c \\\"Start-Sleep 20\\\"\"}"}, end});
+    id = new_task();
+    approve(id);
+    for (int k = 0; k < 200; k++) { v = task(id); if (v.get("now") && v.get("now")->is_obj()) break; Sleep(25); }
+    route("DELETE", "/api/agent/tasks/" + id, "{}", &st);
+    CHECK(st == 409, "busy: %d", st);
+    wait_stage(id, "stopped");
+    act(id, "resume", "{}", &st);
+    v = wait_stage(id, "review");
+    CHECK(st == 200 && has(v.get("messages")->dump(), "This call was not run."), "go on after a lost call: %s", v.get("messages")->dump().c_str());
     route("DELETE", "/api/agent/tasks/" + id);
 
     script({plan, wr("a.txt", "1"), wr("a.txt", "2"), wr("a.txt", "3"), wr("a.txt", "4"), wr("a.txt", "5"), end});
@@ -643,6 +705,8 @@ static void hostile() {
     listen(ls, 4);
     static std::atomic<int> accepted{0};
     std::thread([ls] { for (;;) { SOCKET c = accept(ls, nullptr, nullptr); if (c == INVALID_SOCKET) return; accepted++; closesocket(c); } }).detach();
+    put(P + "/one.cmd", "@echo ONE RAN\r\n@exit /b 0\r\n");
+    put(P + "/two.cmd", "@echo TWO RAN\r\n@exit /b 7\r\n");
     std::string err, code;
     agent::Limits l;
     l.run_seconds = 20;
@@ -654,6 +718,16 @@ static void hostile() {
     auto X = [&](const std::string& cmd) { return w->tool("job_host", "run_command", "{\"command\":" + q(cmd) + "}", never); };
     char prof[MAX_PATH];
     GetEnvironmentVariableA("USERPROFILE", prof, MAX_PATH);
+    {   // ordinary commands that were misread before
+        agent::ToolReply o = X("one\ntwo");
+        CHECK(has(o.content, "ONE RAN") && has(o.content, "TWO RAN") && has(o.content, "[exit code 7]"), "batch files on two lines: %s", o.content.c_str());
+        o = X("powershell -Command \"(Get-Content README.md).Count\" > count.txt\npowershell -Command \"exit 3\" || echo FAILED BRANCH");
+        CHECK(get(C + "/count.txt") == "2\r\n" && has(o.content, "FAILED BRANCH"), "behind the script: %s %s", get(C + "/count.txt").c_str(), o.content.c_str());
+        o = X("powershell -Command \"throw 'x'\" 2>&1");
+        CHECK(has(o.content, "run.ps1") && !has(o.content, "ag-") && !has(o.content, "job_host"), "no path of this PC in an error: %s", o.content.c_str());
+        o = X("mkdir build & echo x> build\\out.js & ren README.md readme.MD");
+        CHECK(has(o.content, "[Not kept, so the next command does not see it: readme.MD (its name stays README.md") && has(o.content, "build/ (a build folder)") && !there(C + "/build"), "said: %s", o.content.c_str());
+    }
     agent::ToolReply r = X("powershell -c \"$c=New-Object Net.Sockets.TcpClient;try{$ok=$c.ConnectAsync('127.0.0.1'," + std::to_string(ntohs(sa.sin_port)) + ").Wait(4000)}catch{$ok=$false};if($ok){'CONNECTED'}else{'BLOCKED'}\"");
     CHECK(has(r.content, "BLOCKED") && !has(r.content, "CONNECTED") && accepted == 0, "network: %s", r.content.c_str());
     r = X("dir \"" + std::string(prof) + "\" 2>nul && echo SEEN");
@@ -723,9 +797,12 @@ static void way_back() {
     auto A = [&](const char* f) { const tj::Value c = change(D(), f); Work::Pick p; p.id = c.str_or("id", ""); p.after = c.str_or("after", "-"); return w->accept(p); };
     auto U = [&](const char* f) { return w->undo(change(D(), f).str_or("id", "")); };
     CHECK(change(D(), "Makefile").get("warnings")->a.size() == 1 && change(D(), "README.md").get("warnings")->a.empty(), "a file that other programs run");
+    const std::string readme = get(P + "/README.md");
     put(P + "/README.md", "edited by the person\n");
     CHECK(change(D(), "README.md").str_or("state", "") == "conflict", "shown before");
     CHECK(A("README.md").str_or("code", "") == "changed_outside" && get(P + "/README.md") == "edited by the person\n", "changed meanwhile");
+    put(P + "/README.md", readme);
+    CHECK(change(D(), "README.md").str_or("state", "") == "open" && change(D(), "README.md").str_or("why", "-").empty() && A("README.md").bool_or("ok", false), "the original is back: %s", change(D(), "README.md").dump().c_str());
     put(P + "/fresh.txt", "theirs");
     CHECK(A("fresh.txt").str_or("code", "") == "exists" && get(P + "/fresh.txt") == "theirs", "exists meanwhile");
     DeleteFileW((L"\\\\?\\" + W(P + "/src/win.txt")).c_str());
@@ -742,7 +819,9 @@ static void way_back() {
     plain("mklink /H \"" + bs(S + "/outside/second.py") + "\" \"" + bs(P + "/src/calc.py") + "\"");
     const std::string calc = get(P + "/src/calc.py");
     CHECK(A("src/calc.py").str_or("code", "") == "hard_link" && get(S + "/outside/second.py") == calc, "hard link");
+    CHECK(change(D(), "src/calc.py").str_or("state", "") == "conflict", "the second name is still there");
     DeleteFileW((L"\\\\?\\" + W(S + "/outside/second.py")).c_str());
+    CHECK(change(D(), "src/calc.py").str_or("state", "") == "open", "it is gone");
     SetFileAttributesW((L"\\\\?\\" + W(P + "/src/calc.py")).c_str(), FILE_ATTRIBUTE_READONLY);
     CHECK(A("src/calc.py").str_or("code", "") == "read_only", "read-only");
     SetFileAttributesW((L"\\\\?\\" + W(P + "/src/calc.py")).c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -776,7 +855,7 @@ static void way_back() {
     CHECK(A("check.cmd").str_or("code", "") == "outside" && get(P + "/check.cmd") != "agent\n", "another folder: %s", A("check.cmd").dump().c_str());
     agent::delete_tree(L"\\\\?\\" + W(P));
     plain("move \"" + bs(S + "/moved") + "\" \"" + bs(P) + "\"");
-    CHECK(w->drop_backups(agent::now_s() - 1000) == 0 && w->drop_backups(agent::now_s() + 1000) == 1 && U("data/b.txt").str_or("code", "") == "no_backup", "old backups");
+    CHECK(w->drop_backups(agent::now_s() - 1000) == 0 && w->drop_backups(agent::now_s() + 1000) == 2 && U("data/b.txt").str_or("code", "") == "no_backup", "old backups");
     w->close();
     CHECK(!there(S + "/data/agent/job_back/copy") && w->closed() && E("x.txt").find("ended") != std::string::npos, "closed");
     w->remove();

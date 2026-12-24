@@ -11,7 +11,9 @@
 //       number in the doorbell; a release that races with the limit (every outcome must be one of the two complete
 //       ones). Conditional launches: with the run-if word at 0 (or any value but 1) the stream writes of residual /
 //       residual_n and the readback do nothing at all, with 1 they give the bytes of the unconditional launch, a
-//       read-only pass always runs.
+//       read-only pass always runs. The gate whose mask and weights come from host memory (moe_sum_rmsnorm_chained): four of them queued
+//       at once and released one after the other, given up in the middle by the limit or by a higher number in the bell; the product
+//       with 4-bit weights (hint_mv) against host arithmetic.
 //   L   OTHER BLOCK LAYOUTS than the one of the default tiny checkpoint (a dense feed-forward block between two MoE
 //       blocks, MoE first / last / consecutive, consecutive attention blocks, an attention block without feed-forward
 //       and two plain blocks in a row between MoE blocks; dense and sparse attention): checkpoints written with
@@ -276,6 +278,115 @@ static void test_gate() {
             check(bad == 0 && rel > 0 && gave > 0, "width %d: release racing with a 300 us limit, 150 launches: %d released and exact, %d gave up and wrote nothing, "
                   "%d inconsistent", n, rel, gave, bad);
         }
+    }
+    // ---- gates queued one behind the other before their masks, weights and rows exist
+    for (int n : {32, 768, 3000}) {
+        const int k = n == 32 ? 4 : 10, N = 4;
+        GateRig g(n, k);
+        gpu::dptr arg_d = 0, y = gpu::alloc_n<f32>((size_t)N * n);
+        u32* arg = (u32*)gpu::alloc_mapped(256, &arg_d);
+        const std::vector<f32> sent((size_t)N * n, -777.0f);
+        std::mt19937 r3(31u + (u32)n);
+        std::uniform_real_distribution<f32> d(-2.0f, 2.0f);
+        u32 gate = 100;
+        int bad = 0;
+        std::string detail;
+        for (int stop = 0; stop <= 2 * N; stop++) {        // the gate that is not released: by the limit (0 .. N - 1), by a higher number (N .. 2 N - 1), none
+            const int at = stop < 2 * N ? stop % N : N;
+            g.sentinel();
+            gpu::upload_vec(y, sent);
+            u32 one = 1;
+            gpu::upload(g.run_d, &one, 4);
+            const u32 first = gate + 1;
+            for (int i = 0; i < N; i++) {
+                gpu::moe_sum_rmsnorm_chained(g.yg, g.yc_d, arg_d, k, g.gain, y + (gpu::dptr)i * n * 4, n, 1e-5f, g.bell(stop < N ? 3000 : 100000), ++gate, g.spin_d);
+                gpu::RunIfScope ri(g.run_d);
+                gpu::to_host(g.gain, arg_d + 128, 1, g.res_d + 4, gate);           // its flag: the gate was passed
+            }
+            gpu::flush();
+            struct Rel { u32 mask; std::vector<f32> w, rows; };
+            std::vector<Rel> rel;
+            for (int i = 0; i < at; i++) {
+                const u32 mask = r3() & ((1u << k) - 1u);
+                g.fill_cpu_rows();
+                for (f32& w : g.w) w = d(r3);
+                arg[0] = mask;
+                memcpy(arg + 1, g.w.data(), (size_t)k * 4);
+                std::atomic_thread_fence(std::memory_order_release);
+                *g.bell_h = first + (u32)i;
+                gpu::spin_u32(g.res_h + 1, first + (u32)i, 2.0);
+                rel.push_back({mask, g.w, std::vector<f32>(g.yc_h, g.yc_h + (size_t)k * n)});
+            }
+            const double t0 = now_us();
+            if (stop >= N && stop < 2 * N) *g.bell_h = ++gate;
+            gpu::sync();
+            const double wall = now_us() - t0;
+            const std::vector<f32> got = gpu::download_vec<f32>(y, (size_t)N * n);
+            u32 run = 9;
+            gpu::download(&run, g.run_d, 4);
+            std::vector<std::vector<f32>> want;
+            for (const Rel& r : rel) {
+                memcpy(g.yc_h, r.rows.data(), r.rows.size() * 4);
+                gpu::moe_sum_rmsnorm(g.yg, g.yc_d, r.mask, r.w.data(), k, g.gain, 0, g.y_ref, n, 1e-5f);
+                want.push_back(gpu::download_vec<f32>(g.y_ref, (size_t)n));
+            }
+            bool ok = *g.res_h == 2 * (first + (u32)std::min(at, N - 1)) + (at < N) && run == (at == N) && (stop < N || wall < 20000.0);
+            for (int i = 0; i < N; i++) ok = ok && !memcmp(got.data() + (size_t)i * n, i < at ? want[(size_t)i].data() : sent.data(), (size_t)n * 4);
+            if (!ok) { bad++; detail += strf(" stop %d: result word %u, run word %u, %.0f us;", stop, (unsigned)*g.res_h, run, wall); }
+        }
+        check(bad == 0, "width %d: 4 gates queued ahead: each reads its own mask, weights and rows (= the kernel without a gate); when one is not released, by the limit or "
+              "a higher number in the bell, it and those behind it write nothing and only it answers%s", n, detail.c_str());
+        gpu::free_pinned(arg);
+        gpu::release(y);
+    }
+    // ---- the product with 4-bit weights
+    for (int cols : {1024, 3072}) for (int fp8 : {0, 1}) {
+        const int rows = 72, used = 64;
+        std::mt19937 r4(5u + (u32)cols);
+        std::normal_distribution<f32> d(0.0f, 1.0f);
+        std::vector<f32> x(2 * (size_t)cols), ref(2 * (size_t)used), W((size_t)rows * cols);
+        for (f32& v : x) v = d(r4);
+        HostMat m;
+        m.kind = fp8 ? MatKind::FP8 : MatKind::BF16;
+        m.rows = rows;
+        m.cols = cols;
+        if (fp8) { m.w.resize(W.size()); m.s.assign(W.size() / 32, 120); } else m.w.resize(2 * W.size());
+        for (size_t i = 0; i < W.size(); i++) {
+            if (fp8) { m.w[i] = f32_to_e4m3(d(r4)); W[i] = std::ldexp(e4m3_to_f32(m.w[i]), 120 - 127); }
+            else { const u16 b = f32_to_bf16(0.01f * d(r4)); memcpy(&m.w[2 * i], &b, 2); W[i] = bf16_to_f32(b); }
+        }
+        std::vector<u8> h;
+        const bool packed = gpu::hint_pack(m, used, h);
+        double num = 0, den = 0, slip = 0;
+        if (packed) {
+            const gpu::dptr hd = gpu::alloc(h.size()), xd = gpu::upload_new(x), yd = gpu::alloc_n<f32>(2 * (size_t)used);
+            gpu::upload(hd, h.data(), h.size());
+            gpu::hint_mv(hd, used, cols, xd, yd, 2);
+            const std::vector<f32> y = gpu::download_vec<f32>(yd, 2 * (size_t)used);
+            for (int b = 0; b < 2; b++) {
+                f32 mx = 0;
+                for (int c = 0; c < cols; c++) mx = std::max(mx, std::fabs(x[(size_t)b * cols + c]));
+                for (int r = 0; r < used; r++) {
+                    double e = 0;
+                    long long q = 0;
+                    f32 st;
+                    memcpy(&st, &h[(size_t)used * cols / 2 + 4 * (size_t)r], 4);
+                    for (int c = 0; c < cols; c++) {
+                        const f32 v = x[(size_t)b * cols + c];
+                        e += (double)W[(size_t)r * cols + c] * v;
+                        const int code = h[(size_t)r * (cols / 2) + c / 2] >> (c & 1 ? 4 : 0) & 15;
+                        q += (long long)(code - 8) * (long long)std::nearbyint(v * (127.f / mx));
+                    }
+                    const double g = y[(size_t)b * used + r], p = (double)q * st * mx / 127.0;
+                    slip = std::max(slip, std::fabs(g - p) / (std::fabs(p) + 1e-3 * st));
+                    num += (g - e) * (g - e);
+                    den += e * e;
+                }
+            }
+            for (gpu::dptr p : {hd, xd, yd}) gpu::release(p);
+        }
+        check(packed && slip < 1e-5 && num < 0.03 * den, "hint_mv, %d columns, %s: the whole-number sums of the codes (%.1e), squared error %.3f of the product's square", cols, fp8 ? "FP8" : "BF16", slip,
+              den > 0 ? num / den : 1.0);
     }
     // ---- conditional launches
     for (int H : {96, 3072}) {

@@ -115,6 +115,7 @@ void slab_set_cols(ExpertSlab*, bool on);
 bool slab_cols(const ExpertSlab*);
 bool slab_slot_cols(const ExpertSlab*, int slot);
 int  slab_turn(ExpertSlab*, int least = 1);
+void slab_turn(ExpertSlab*, const int* slots, int n);      // these slots, whose copies are complete (whatever stream wrote them)
 bool slab_can_cols(int latent, int hidden, int top_k);
 
 // z[b][latent] = sum_{k < n[b]} weights[b*top_k + k] * W2 act(W1 r[b]) of slot slots[b*top_k + k]
@@ -162,7 +163,10 @@ void experts_early_release(ExpertSlab*, u32 ticket, int n, const int* slots, con
 int  experts_early_outcome(const ExpertSlab*, u32 ticket);
 void experts_early_prepare(ExpertSlab*, bool pair = false);                   // compiles the kernels now rather than at the first use
 bool slab_ready(const ExpertSlab*, int slot);              // the slot holds a record with W2 by columns
-struct EarlyTune { int rows = 128; };                      // output rows per thread block of the second kernel: 64 or 128 (time only)
+struct EarlyTune {                                         // time only
+    int rows = 128;                                        // output rows per thread block of the second kernel: 64 or 128
+    bool pair_pipe = false;                                // two inputs: the first kernel issues the loads of its next rows early (nc --ffn-cols)
+};
 extern EarlyTune early_tune;
 
 int    slab_slots(const ExpertSlab*);                      // current number of slots (reduced by slab_shrink)

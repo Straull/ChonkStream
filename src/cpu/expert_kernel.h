@@ -145,6 +145,8 @@ struct Tuning {                      // defaults are the measured optimum on the
     bool touch_w2         = true;    // pull the needed W2 lines into L1/L2 with a dense pass of plain loads before decoding
     int  next_w1_prefetch = 8192;    // bytes of the NEXT task's W1 stream software-prefetched while W2 is decoded (0 = off)
     bool vec_quant        = true;    // evaluate_each: quantise the input with the vectorised loop where the kernel has one (same bits)
+    bool spread_warm      = true;    // evaluate_each: tasks whose codes WarmList has read are spread between the others, so that the
+                                     // threads do not all wait for the memory at once (same partials, same order of the sums)
     bool tail             = false;   // evaluate_each: the last tasks of a call are claimed only by a thread that is free to run them,
                                      // and an expert's partials are added as soon as ITS tasks are complete (same order, same bits)
     int  w1_kernel        = 1;       // 1 = integer VNNI on 3 base-256 digits of x ("i24", default), 0 = fp32 (vpermps + FMA)
@@ -258,6 +260,7 @@ public:
     // What the helpers prefetch into the caches while they wait for the next call (warmlist.h). warm() replaces the list and
     // starts it; every evaluate call stops it; warm_resume() goes on with what is left of it. Caller's thread. Time only.
     void warm(const WarmRange* r, int n);
+    void warm_stop();                // the helpers end the piece they are at, the caller does not wait for them
     void warm_resume();
     void warm_quiesce();             // stops it and waits until no helper reads the memory: before that is freed
 

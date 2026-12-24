@@ -242,7 +242,7 @@ did not read, is used as it is (`t_tier` S1-9n: such records reach the results).
 read from the file against its XXH64 before it is used (re-read from the shards and the file dropped on a mismatch,
 `t_tier` S1-4, S1-5, S1-9); measured cost: 0.14 ms of I/O-thread time per record (`t_tier --xf-perf`: one-miss step 0.857
 -> 0.983 ms, as much as the conversion the file saves), so it is a diagnostic, not the default. After any copy or move of
-the file run `build\xf_expfile.exe verify --checksums` (8 s), which checks every record.
+the file run `build\xf_expfile.exe verify --checksums` (8 s; `dist\` instead of `build\` with the release ZIP), which checks every record.
 
 **Statistics** (`nc run|bench`): the start-up line says whether the file is used and why not; the load line counts the
 experts read from it; the provider's "SSD reads:" line gives the reads served by the file, the fallbacks, the records

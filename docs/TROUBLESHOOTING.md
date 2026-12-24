@@ -51,9 +51,10 @@ reduced, the run continues with fewer experts in RAM and is slower.
 **"expert file ... not used: ...; experts are read from the checkpoint shards".**
 The file is incomplete, damaged or was built from another checkpoint. The engine works without it, about 6 % slower
 at 17 GiB and 14 % slower at 6 GiB; the JSON report says `degraded` when a file was found but is not in use (a
-missing file is not reported as degraded: the start-up log says `expert file: none found`). Check it with
-`build\xf_expfile.exe info` and `verify --checksums`; if a build was interrupted, run `build\xf_expfile.exe build`
-again to complete it. The engine checks only a few records when it opens the file: after copying or moving it, run
+missing file is not reported as degraded: the start-up log says `expert file: none found`). Check it from the
+ChonkStream folder with `dist\xf_expfile.exe info` and `dist\xf_expfile.exe verify --checksums` (built from source:
+`build\` instead of `dist\`; a file in another place: add `--file E:\nc-data\experts.ncx`). If a build was interrupted,
+run `install.ps1` again: it completes the file. The engine checks only a few records when it opens the file: after copying or moving it, run
 `verify --checksums`, or run the engine with `--expfile-verify` (each record checked as it is read; a bad record is
 re-read from the checkpoint and the file is dropped).
 
@@ -62,8 +63,8 @@ second expert file (`data\experts2.ncx`) is missing, incomplete, damaged, or was
 checkpoint; or the engine does not meet its conditions (the AVX-512 CPU kernel, at least 3 CPU expert threads,
 `--rank-sum on`). The engine runs with full records in the RAM arena, as 1.0.1 did: same results, fewer experts in
 RAM, a little slower. On a processor without AVX-512 this is expected and the second file is of no use (the installer
-does not build it there). Check the file with `build\xf_expfile2.exe info` and `verify`; if a build was interrupted,
-run `build\xf_expfile2.exe build` again until it exits with code 0 (code 3 means "not finished"; [INSTALL.md, step
+does not build it there). Check the file with `dist\xf_expfile2.exe info` and `verify` (built from source: `build\`; another place: `--file`); if a build was interrupted,
+run `install.ps1` again, or `xf_expfile2.exe build` until it exits with code 0 (code 3 means "not finished"; [INSTALL.md, step
 5](INSTALL.md#step-5-build-the-expert-files-recommended)). A warning that the compact file is "no longer used after a
 failed read" means a read failed while the engine ran: that run goes on, slower, with identical results and a
 `degraded` report; verify or rebuild the file before the next run, or start with `--expfile2 off`.
@@ -108,7 +109,7 @@ tools\make_dist.ps1`). A program in Desktop, Downloads or Documents itself is re
 own.
 
 **An MCP server stays in the state `failed`, `new` or `changed`.** `new` and `changed` wait for your review in the
-Tools settings. `failed`: read `<data>\logs\mcp-<name>.log`. During its first start a server has no network and no
+Tools settings. `failed`: read `<data>\logs\mcp-<name>.log`. A server that ended four times stays `failed` until `nc serve` starts again. During its first start a server has no network and no
 folder, so one that needs them to list its tools cannot be approved
 ([why](SECURITY-MODEL.md#mcp-servers-approved-once-then-pinned)). `npx` and `uvx` are refused: install the server and
 start the installed file.
@@ -180,8 +181,12 @@ so only in a log line (`ingest: N tokens NOT ingested by the pass (host memory: 
 keeps 1.5 GB.
 
 **The PC runs out of memory while a very long prompt is read.** The engine keeps at least `--ingest-keep-gb` (1.5 GB) of RAM
-available when the pass starts, but other programs can take it meanwhile: with a million tokens, 2.9 GB were
+available when the pass starts, but other programs can take it meanwhile: with a million tokens and 1.3.0, 2.9 GB were
 left at the lowest with `--ram-gb 20` (more than 24 GiB free at the start) and 2.4 GB with `--ram-gb 17` (21.3 GiB free). Close other programs, or give the experts less with `--ram-gb`.
+
+**A grey line says that `experts-guess.bin` or `experts-topics.bin` is missing.** These two data files of 1.4.0 belong beside
+`nc.exe`. The answers are the same without them, a little slower. Take them from the release ZIP, or run `update.ps1` with it
+again.
 
 **A line says that generation goes on without `--mtp-spec`.** The [speculative head](USAGE.md#the-speculative-head) did not
 get its VRAM, or a request uses something it does not work with. The answer is the same.
@@ -249,5 +254,5 @@ to run on other configurations, but no speed can be promised.
 | **A hybrid processor, two core complexes, more than 64 logical CPUs** | Untested. The engine thread goes to the last usable core, which may be an efficiency core or on the other core complex; try `--thread-placement off` and compare |
 | **A faster SSD, or two** | Misses are about 97 % SSD transfer time, so a faster drive helps directly. Two drives are not used by the engine today |
 | **A SATA SSD, a hard disk, two-drive setups** | Untested; every miss is a 3.3 MB random read, and the speed figures assume reads of about 1 ms each |
-| **A GPU of another generation** | Kernels are compiled at start-up for the card found, but only the RTX 5070 Ti was tested |
+| **A GPU of another generation** | Kernels are compiled at start-up for the card found, but only the RTX 5070 Ti was tested. The card needs compute capability 8.0 or higher (GeForce RTX 30 series, RTX A series, or newer): on an older one, such as a Titan RTX, a Quadro RTX or a Tesla T4, the engine says so and ends before it loads the model |
 | **Linux, macOS, AMD or Intel graphics** | Not supported |

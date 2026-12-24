@@ -32,6 +32,13 @@ void set_kernel_cache(const std::vector<std::string>& candidates, u64 max_bytes)
 std::string kernel_cache_dir();     // after init(): the folder chosen by set_kernel_cache, "" = the driver's default
 std::string kernel_cache_desc();    // after init(): one line, e.g. "C:\x\kernel-cache (engine folder, limit 512 MB)"
 const char* device_name();
+// "" or why this card cannot run the engine: the kernels need compute capability 8.0 (__reduce_or_sync, cp.async). init() refuses it
+// at once, before the long loading of the model.
+inline std::string arch_error(const char* name, int major, int minor) {
+    if (major >= 8) return "";
+    return strf("this graphics card is too old for ChonkStream: %s has compute capability %d.%d, and 8.0 or higher is needed (GeForce RTX 30 series, "
+                "RTX A series, or newer). A newer driver does not help", name, major, minor);
+}
 int arch();                       // compute capability of the card, major * 10 + minor (12 x 10 = 120 for sm_120)
 
 // Device loss. A sticky CUDA error (launch failure, illegal address, device removed or reset, ...) leaves the context

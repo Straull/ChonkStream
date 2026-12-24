@@ -1,0 +1,35 @@
+{
+ "version": "1.4.0",
+ "by_prompt": {
+  "code": 112.53,
+  "fr": 117.54,
+  "story": 128.84,
+  "math": 118.99
+ },
+ "all_prompts": 118.24,
+ "runs_per_prompt": 2,
+ "ingestion": [
+  [
+   4113,
+   1171.0
+  ],
+  [
+   16394,
+   2020.0
+  ],
+  [
+   66066,
+   2081.0
+  ],
+  [
+   1045097,
+   2004.4,
+   "17 GiB"
+  ]
+ ],
+ "ingestion_runs": "median of 2 runs, the million tokens one run with --ram-gb 17 (dashed)",
+ "experts_vram": 2900,
+ "experts_ram": 6843,
+ "served": 99.38,
+ "misses": 1.73
+}

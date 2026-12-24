@@ -59,7 +59,7 @@ static void put(const std::string& p, const std::string& s) { write_file_atomic(
 static std::string get(const std::string& p) { std::vector<char> b; return file_exists(p) && read_file(p, b) ? std::string(b.data(), b.size()) : ""; }
 
 // ---- a scripted model: answers[k] is given to the k-th request (the last one again and again)
-struct Script { std::string content, tool, args; };
+struct Script { std::string content, tool, args, how = ""; };       // how: "vram" | "context" (cut), "503" (refused)
 static std::vector<Script> g_script;
 static std::vector<tj::Value> g_asked;
 static int g_ids = 0;
@@ -79,6 +79,8 @@ static LocalAnswer fake_chat(const LocalChat& q) {
     a.id = "chatcmpl-" + std::to_string(++g_ids);
     a.content = s.content;
     a.finish = s.tool.empty() ? "stop" : "tool_calls";
+    if (s.how == "503") { a.outcome = "error"; a.status = 503; a.code = "context_vram_unavailable"; a.message = "Other programs use the VRAM"; return a; }
+    if (!s.how.empty()) { a.finish = "length"; a.usage.stopped_by = s.how; return a; }
     if (!s.tool.empty()) a.calls.push_back({"call_" + std::to_string(g_ids), s.tool, s.args});
     auto t = std::make_shared<RunTrace>();
     for (size_t i = 0; i < 4 + 3 * b.get("messages")->a.size(); i++) t->prompt.push_back((int)i + 100);
@@ -278,6 +280,17 @@ int main(int argc, char** argv) {
     g_script = {{"done", "", ""}};
     g_now.idle_ms = 1000000;
     wait_state(id, "done");
+
+    // other programs hold the VRAM: half an answer is not the result, and the job goes on by itself when there is room again
+    g_asked.clear();
+    g_script = {{"The first half", "", "", "vram"}, {"", "", "", "503"}, {"The whole report", "", ""}};
+    id = new_job("{\"prompt\":\"report\"}");
+    j = wait_state(id, "done");
+    CHECK(last(j) == "The whole report" && j.int_or("steps", 0) == 1 && g_asked.size() == 3 && j.str_or("reason", "x").empty(), "%s", j.dump().c_str());
+    g_asked.clear();
+    g_script = {{"cut", "", "", "context"}};
+    j = wait_state(new_job("{\"prompt\":\"long\"}"), "done");
+    CHECK(j.str_or("reason", "") == "the conversation fills the context", "%s", j.str_or("reason", "").c_str());
 
     printf("[6] fork with recorded results, replay\n");
     g_asked.clear();

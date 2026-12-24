@@ -404,6 +404,7 @@ Keeper request_log_keeper(RequestLog* l) {
 struct Rules { std::map<std::string, int> days; bool keep_pinned = true; long long last_run = 0; };
 Rules g_rules;
 bool g_loaded = false;
+bool g_unread = false;                        // retention.json is there and could not be read: its rules are not known, nothing is deleted or saved
 std::string rules_path() { return tools::data_dir() + "\\retention.json"; }
 
 std::string rules_from(const tj::Value& j, Rules& r, bool from_file = false) {
@@ -431,8 +432,15 @@ Rules rules() {
     }
     Rules r;
     tj::Value j;
-    std::string err;
-    const std::string t = read_all(rules_path());
+    std::string err, t;
+    bool missing = false;
+    if (!tools::read_whole_file(rules_path(), t, missing) && !missing) {        // asked again at the next use
+        std::lock_guard<std::mutex> g(g_mu);
+        if (!g_unread) fprintf(stderr, "warning: retention.json is held by another program: no rule is applied until it can be read\n");
+        g_unread = true;
+        return r;
+    }
+    if (t.compare(0, 3, "\xEF\xBB\xBF") == 0) t.erase(0, 3);        // saved by an editor as "UTF-8 with BOM"
     if (!t.empty() && tj::parse(t, j, err) && j.is_obj()) {
         if (!rules_from(j, r, true).empty()) r = Rules();             // not understood: nothing is deleted
         r.last_run = j.int_or("last_run", 0);
@@ -440,8 +448,10 @@ Rules rules() {
     std::lock_guard<std::mutex> g(g_mu);
     g_rules = r;
     g_loaded = true;
+    g_unread = false;
     return r;
 }
+bool rules_unread() { std::lock_guard<std::mutex> g(g_mu); return !g_loaded && g_unread; }       // after rules()
 // all_kinds: also the kinds without a rule (0)
 std::string rules_json(const Rules& r, bool all_kinds) {
     std::map<std::string, int> m = r.days;
@@ -482,9 +492,10 @@ std::condition_variable g_cv;
 bool g_stop = false;
 void retention_loop() {
     std::unique_lock<std::mutex> lk(g_mu);
-    for (std::chrono::minutes wait(1); !g_cv.wait_for(lk, wait, [] { return g_stop; }); wait = std::chrono::minutes(360)) {
+    for (std::chrono::minutes wait(1); !g_cv.wait_for(lk, wait, [] { return g_stop; });) {
         lk.unlock();
         Rules r = rules();
+        wait = std::chrono::minutes(rules_unread() ? 1 : 360);
         if (!r.days.empty()) {
             apply_rules(r, false);
             r = rules();
@@ -529,10 +540,16 @@ bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
         r.body = std::string("{\"released\":") + (had && why.empty() ? "true" : "false") + ",\"pending\":" + (why.empty() ? "null" : tj::quoted(why)) + "}";
         return true;
     }
+    auto unread = [&] {
+        if (!rules_unread()) return false;
+        r = hooks::error_reply(503, "another program holds retention.json: try again in a moment", "file_busy");
+        return true;
+    };
     if (what == "retention") {
-        if (get) { r.body = rules_json(rules(), true); return true; }
+        if (get) { r.body = rules_json(rules(), true); return unread() || true; }
         if (c.method != "PUT") return not_allowed("GET, PUT");
         Rules n = rules();
+        if (unread()) return true;
         if (const std::string e = rules_from(j, n); !e.empty()) return bad(e);
         if (!save_rules(n)) { r = hooks::error_reply(500, "retention.json could not be written"); return true; }
         r.body = rules_json(n, true);
@@ -543,10 +560,11 @@ bool route(const hooks::HttpCall& c, hooks::HttpReply& r) {
         if (const std::string e = wrong_type(j, {"dry_run"}, {}); !e.empty()) return bad(e);
         const bool dry = j.bool_or("dry_run", false);
         Rules n = rules();
+        if (unread()) return true;
         if (dry) { if (const std::string e = rules_from(j, n); !e.empty()) return bad(e); }
         else if (j.get("days")) return bad("rules are stored with PUT before they are applied; 'days' is only for a dry run");
         r.body = apply_rules(n, dry);
-        if (!dry) { n = rules(); n.last_run = now_ms(); save_rules(n); }
+        if (!dry) { n = rules(); n.last_run = now_ms(); if (!n.days.empty()) save_rules(n); }       // (without rules nothing ran: a file with a mistake in it stays as it is)
         return true;
     }
     if (what != "forget") return false;

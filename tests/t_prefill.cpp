@@ -9,6 +9,8 @@
 //       history, attention caches) of the pass against the stepper's: within an fp32 bound.
 //   T3  invariance, BIT-EXACT: segments 1/2/3/7/mixed/n, micro-batches 1/2/5/64, pexp chunks 1/3/n: h of every row and
 //       every byte of the final state identical.
+//       The same when only some rows are wanted (the last block then computes only its mixer's state for the micro-batches
+//       before them), for submissions of 1, 2 and 3 micro-batches and experts on two streams.
 //   T4  packed-12 decode-once == plain BF16, bit-exact (packing threshold lowered to 0).
 //   T5  continuation: pass(n) then steps(k) vs steps(n + k); steps(n) then pass(k) vs steps(n + k); a pass whose
 //       caches/states start non-empty (pos0 > 0) is also part of T3 (segments).
@@ -792,6 +794,30 @@ int main(int argc, char** argv) {
                 }
                 std::vector<u8> s = state_bytes(m, own);
                 check(h.size() == base.h.size() && !memcmp(h.data(), base.h.data(), h.size() * 4) && s == sbase, "%s: identical (%zu state bytes)", g.what, s.size());
+            }
+            for (int order = 0; order < 2; order++) {
+                Options ob; ob.gemm_order = order;
+                m.reset_cores(own);
+                const std::vector<f32> hall = run_pass(ck, R, ob, ids).h;
+                const std::vector<u8> sall = state_bytes(m, own);
+                struct Want { std::vector<int> rows; int seg, micro, submit, streams_min; bool skip; };
+                const Want ws[] = {{{n - 1}, 0, 8, 2, 0, true}, {{n - 1}, 30, 4, 3, 1, true}, {{n - 1}, 33, 7, 1, 1, true}, {{}, 0, 8, 2, 1, true},
+                                   {{17, 40}, 0, 5, 2, 0, true}, {{n - 1}, 0, 2, 2, 0, true}, {{n - 1}, 0, 8, 2, 1, false}};
+                for (const Want& w : ws) {
+                    Options o = ob;
+                    o.segment = w.seg; o.micro = w.micro; o.submit_mb = w.submit; o.two_streams_min = w.streams_min; o.skip_tail = w.skip;
+                    m.reset_cores(own);
+                    std::vector<f32> h(w.rows.size() * (size_t)c.dim + 1);
+                    Request rq;
+                    rq.ids = ids.data(); rq.n = n; rq.h_rows = w.rows.data(); rq.n_h = (int)w.rows.size(); rq.h_out = h.data();
+                    Prefill pf(ck, R, nullptr, o);
+                    Stats st;
+                    pf.run(rq, &st);
+                    bool same = st.no_room.empty() && state_bytes(m, own) == sall && st.pexp_streams == (w.streams_min ? 2 : 1);
+                    for (size_t i = 0; i < w.rows.size(); i++) same = same && !memcmp(h.data() + i * (size_t)c.dim, hall.data() + (size_t)w.rows[i] * c.dim, (size_t)c.dim * 4);
+                    check(same, "%s order, %zu row(s) wanted, segment %d, micro %d, %d per submission, experts on %d stream(s)%s: those rows and the state identical", order ? "mv" : "seq",
+                          w.rows.size(), st.segment, w.micro, w.submit, st.pexp_streams, w.skip ? "" : ", last block whole");
+                }
             }
             // fault 7 (GDP reset at segment boundaries) must break it
             m.reset_cores(own);

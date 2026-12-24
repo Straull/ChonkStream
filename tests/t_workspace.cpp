@@ -577,6 +577,36 @@ int main() {
         CHECK(http_call(P, "DELETE", "/api/conversations/conv_old", "", auth).status == 200, "delete it");
     }
 
+    // the same for a project and for a prompt: a page that read them earlier cannot bring its old text back, nor delete a file added since
+    {
+        r = http_call(P, "POST", "/api/files", "{\"name\":\"added.txt\",\"text\":\"added elsewhere\"}", auth);
+        CHECK(r.status == 201 && pjson(r.body, j), "file for the project: %d", r.status);
+        const std::string fid = j.string_or("id", "");
+        r = http_call(P, "POST", "/api/projects", "{\"name\":\"Shared\",\"system_prompt\":\"old\"}", auth);
+        CHECK(r.status == 201 && pjson(r.body, j) && j.i64_or("rev", 0) == 1, "a new project has a number: %s", r.body.c_str());
+        const std::string path = "/api/projects/" + j.string_or("id", "");
+        r = http_call(P, "PUT", path, "{\"rev\":1,\"system_prompt\":\"new\",\"file_ids\":[\"" + fid + "\"]}", auth);
+        CHECK(r.status == 200 && pjson(r.body, j) && j.i64_or("rev", 0) == 2, "one more: %s", r.body.c_str());
+        r = http_call(P, "PUT", path, "{\"rev\":1,\"name\":\"Shared\",\"description\":\"d\",\"system_prompt\":\"old\",\"file_ids\":[]}", auth);
+        CHECK(r.status == 409 && r.body.find("\"revision_conflict\"") != std::string::npos, "a stale save of a project: %d %s", r.status, r.body.c_str());
+        r = http_call(P, "GET", path, "", auth);
+        CHECK(pjson(r.body, j) && j.string_or("system_prompt", "") == "new" && j.at("file_ids").size() == 1, "nothing changed: %s", r.body.c_str());
+        CHECK(http_call(P, "GET", "/api/files/" + fid, "", auth).status == 200, "the file is still there");
+        CHECK(http_call(P, "PUT", path, "{\"rev\":\"2\"}", auth).status == 400, "a number that is none");
+        r = http_call(P, "PUT", path, "{\"description\":\"a script\"}", auth);
+        CHECK(r.status == 200 && pjson(r.body, j) && j.i64_or("rev", 0) == 3, "without a number: %s", r.body.c_str());
+        CHECK(http_call(P, "DELETE", path, "", auth).status == 200, "delete the project");
+        r = http_call(P, "POST", "/api/prompts", "{\"name\":\"p\",\"text\":\"old\"}", auth);
+        CHECK(r.status == 201 && pjson(r.body, j) && j.i64_or("rev", 0) == 1, "a new prompt: %d %s", r.status, r.body.c_str());
+        const std::string pp = "/api/prompts/" + j.string_or("id", "");
+        r = http_call(P, "PUT", pp, "{\"rev\":1,\"text\":\"new\"}", auth);
+        CHECK(r.status == 200 && pjson(r.body, j) && j.i64_or("rev", 0) == 2, "one more: %s", r.body.c_str());
+        CHECK(http_call(P, "PUT", pp, "{\"rev\":1,\"text\":\"old\"}", auth).status == 409, "a stale save of a prompt");
+        r = http_call(P, "GET", pp, "", auth);
+        CHECK(pjson(r.body, j) && j.string_or("text", "") == "new", "the prompt is as it was: %s", r.body.c_str());
+        CHECK(http_call(P, "DELETE", pp, "", auth).status == 200, "delete the prompt");
+    }
+
     r = http_call(P, "DELETE", "/api/projects/" + proj_id, "", auth);
     CHECK(r.status == 200, "delete project: %d", r.status);
     r = http_call(P, "GET", "/api/conversations/" + conv_id, "", auth);

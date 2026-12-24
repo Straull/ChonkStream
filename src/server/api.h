@@ -126,6 +126,8 @@
 // (usage.prompt_tokens_details.cached_tokens = the prefix length); otherwise the engine resets and feeds everything.
 // The GDP state cannot be rolled back, so a partial match (e.g. an edited earlier message, a different effort or
 // system prompt, a client that drops the reasoning of earlier turns) costs a full prefill — never a wrong answer.
+// Exception: the engine generator keeps the state from before the last prompt token in RAM and goes back to it after an
+// answer that was stopped or ended at a stop string, and for another try of the same question (Mark in src/main.cpp).
 // Re-tokenising the text of a generated answer does not always give back the sampled ids; the generator should
 // therefore also recognise, at the level of the messages, "the previous conversation + the answer it produced + one
 // user message" and continue from its state (see EngineGenerator in src/main.cpp).
@@ -204,6 +206,7 @@ struct Usage {
     // A15, filled by the generator (< 0 = not known)
     double prompt_ms = -1, generation_ms = -1, tokens_per_second = -1;
     bool prompt_cache_hit = false;
+    std::string stopped_by;              // why an answer with the reason Length ended before max_tokens: "vram" | "context" | ""
     int reproducible = -1;               // A12: -1 = the server decides from the request; 0 / 1 = the generator knows
     std::shared_ptr<const RunTrace> trace;  // filled in when ChatRequest::want_trace
     std::string internals_json;          // "" = none; else a JSON object: the summary of the recording (InternalsRequest)
@@ -526,13 +529,19 @@ class StopMatcher {
   public:
     explicit StopMatcher(std::vector<std::string> stops = {}) : stops_(std::move(stops)) {}
     bool enabled() const { return !stops_.empty(); }
+    // A11: the answer goes on after `sent`, a text the client has already. A stop string that begins in it is recognised; its first
+    // part cannot be taken back. Before the first push().
+    void resume(std::string_view sent);
     std::string push(std::string_view text);
     std::string flush();
     bool matched() const { return matched_ >= 0; }
     const std::string& which() const;            // the matched string ("" if none)
   private:
+    size_t hold() const;                         // the longest end of buf_ that is the beginning of a stop string
+    std::string give(size_t n);                  // the first n bytes of buf_, without those the client has already
     std::vector<std::string> stops_;
     std::string buf_;
+    size_t sent_ = 0;                            // that many bytes at the start of buf_ were sent before (resume)
     int matched_ = -1;
 };
 // Appends `s` as a JSON string literal (with quotes). Invalid UTF-8 becomes U+FFFD; control characters, '"', '\\',

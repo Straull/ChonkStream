@@ -43,17 +43,28 @@ static void test_topics(Harness& H) {
         T.load_initial();
         for (size_t g = 0; g < N; g++) { plain_use[g] = T.use_of((int)g); plain_tier[g] = T.tier_of((int)g); }
     }
-    {   // a file of another checkpoint: as without one
+    const std::string cut = exe_dir() + "/t_tier_topics_cut.bin", damaged = exe_dir() + "/t_tier_topics_damaged.bin", none = exe_dir() + "/no-such-file.bin";
+    {
+        std::vector<u8> b;
+        if (FILE* f = _wfopen(widen(path).c_str(), L"rb")) { u8 t[4096]; size_t n; while ((n = fread(t, 1, sizeof t, f)) > 0) b.insert(b.end(), t, t + n); fclose(f); }
+        auto put = [&](const std::string& p, size_t n) { FILE* f = _wfopen(widen(p).c_str(), L"wb"); ok &= f && fwrite(b.data(), 1, n, f) == n; if (f) fclose(f); };
+        ok &= b.size() > 1000;
+        put(cut, b.size() / 2);
+        if (!b.empty()) b[b.size() / 2] ^= 1;
+        put(damaged, b.size());
+    }
+    refused = true;
+    for (const std::string& file : {foreign, cut, damaged, none}) {   // of another checkpoint, cut, damaged, not there: as without one
         TierOptions x = o;
-        x.topics_path = foreign;
+        x.topics_path = file;
         Tiers T(H.ck, slab, *H.cpu, x);
         T.load_initial();
-        refused = !T.topics_active();
-        st_foreign = T.open_topics(exe_dir() + "/no-such-file.bin");
+        refused &= !T.topics_active();
+        st_foreign = T.open_topics(file);
         refused &= !T.topics_active() && st_foreign.find("ignored") != std::string::npos;
         for (size_t g = 0; g < N; g++) refused &= plain_use[g] == T.use_of((int)g) && plain_tier[g] == T.tier_of((int)g);
     }
-    report("G6a: a foreign or missing library changes nothing", ok && refused, why);
+    report("G6a: a foreign, cut, damaged or missing library changes nothing", ok && refused, why);
 
     o.topics_path = path;
     std::unique_ptr<Tiers> tp(new Tiers(H.ck, slab, *H.cpu, o));
@@ -180,9 +191,39 @@ static void test_topics(Harness& H) {
     int hi = 0;
     for (int e = 0; e < W; e++) hi += T.use_of(W + e) - before[(size_t)(W + e)] > 0.4f;
     report("G6e: after an ingested prompt its topic's experts get the prior at once", hi >= W - 5, strf("(%d of %d)", hi, W));
+    // a prompt that brings the conversation to LONG_PROMPT tokens (its last token is a step): the library stays out until the next
+    // conversation; the rule is part of the state
+    auto read_prompt = [&](int tokens) { T.add_counts(pc.data(), tokens, true); T.topic_step(true); Sleep(25); };
+    auto moved = [&] {                                         // does the library change the counters now?
+        std::vector<f32> u(N);
+        for (size_t g = 0; g < N; g++) u[g] = T.use_of((int)g);
+        T.topic_step();
+        bool any = false;
+        for (size_t g = 0; g < N; g++) any |= u[g] != T.use_of((int)g);
+        return any;
+    };
+    const int most = (int)topics::LONG_PROMPT;
+    T.conversation_end();
+    read_prompt(most - 2);
+    bool rule = !T.long_prompt() && moved();
+    T.promote_drain();
+    T.prefetch_wait();
+    gpu::sync();
+    const auto shorter = T.snapshot();
+    read_prompt(1);
+    rule &= T.long_prompt() && !moved() && !T.state_equal(*shorter);
+    T.restore(*shorter);
+    rule &= !T.long_prompt() && T.state_equal(*shorter);
+    T.conversation_end();
+    read_prompt(most - 1);
+    rule &= T.long_prompt() && !moved();
+    T.conversation_end();
+    read_prompt(400);
+    rule &= !T.long_prompt() && moved();
+    report("G6f: after a prompt of 1,024 tokens or more the library stays out until the next conversation", rule);
     tp.reset();
     H.slab = saved;
     gpu::slab_free(slab);
     DeleteFileW(widen(path).c_str());
-    DeleteFileW(widen(foreign).c_str());
+    for (const std::string& f : {foreign, cut, damaged}) DeleteFileW(widen(f).c_str());
 }

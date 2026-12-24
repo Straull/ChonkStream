@@ -7,7 +7,8 @@ A copy of install.ps1 in a temporary folder is pointed at files of a few hundred
 engine, and the pauses between two attempts are only counted. Checked: a download survives more cuts than there are attempts
 as long as it advances, a dead or refusing server ends it, the log has what a problem report needs and nothing private, and
 the request to keep the PC awake is there during the work and gone after it, also after a failure. Then an installation from
-the sources with a build.ps1 that builds nothing: folders, and which programs end up in dist\\."""
+the sources with a build.ps1 that builds nothing: folders, the compiler (a stand-in ZIP), and which programs end up in dist\\.
+Files that the installer did not write are never deleted: a file of another model, an llvm-mingw folder of somebody else."""
 import hashlib
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -85,6 +87,10 @@ def main():
         os.makedirs(os.path.join(root, "dist"))
         for f in ("nc.exe", "nvrtc64_120_0.dll", "nvrtc-builtins64_129.dll"):
             open(os.path.join(root, "dist", f), "wb").close()
+        shipped = {f: f.encode() * 9 for f in ("experts-guess.bin", "experts-topics.bin")}
+        for f, d in shipped.items():
+            with open(os.path.join(root, "dist", f), "wb") as g:
+                g.write(d)
         # 1 MB = 52 cuts, more than the 30 attempts allowed without progress
         srv.files = {"big.safetensors": os.urandom(1 << 20), "params.json": b"{}\n"}
         with open(os.path.join(ROOT, "install.ps1"), encoding="utf-8-sig") as f:
@@ -132,6 +138,7 @@ def main():
         with open(os.path.join(model, "big.safetensors"), "rb") as f:
             got = f.read()
         check("53 pieces, 52 cuts: every byte is there", got == srv.files["big.safetensors"] and srv.hits["big.safetensors"] == 53 and "Installation complete" in out, (srv.hits, out))
+        check("the guess map and the library of routings stay beside nc.exe as the ZIP brought them", all(open(os.path.join(root, "dist", f), "rb").read() == d for f, d in shipped.items()), os.listdir(os.path.join(root, "dist")))
         check("the PC is kept awake during the work and only then", state and state.group(2) == "80000001" and state.group(3) == "80000000", out)
 
         with open(log, encoding="utf-8") as f:
@@ -140,6 +147,47 @@ def main():
         check("the log tells what happened", all(w in text for w in ("started:", "interrupted at 20000 of 1048576 bytes", "failed:", "SHA-256 verified", "complete (")), text)
         private = [tmp, "private-folder", env["HF_TOKEN"], os.environ.get("USERPROFILE"), os.environ.get("USERNAME"), os.environ.get("COMPUTERNAME")]
         check("the log has no folder, account, PC name or token", not any(p and len(p) >= 3 and re.search(r"(?i)(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(p), text) for p in private), text)
+
+        # the same name, the same size, other content; and params.json.old is taken
+        with open(os.path.join(model, "params.json"), "w") as f:
+            f.write("me!")
+        out = powershell(run % "-DryRun")
+        check("the plan says what happens to a file that differs", "if it is another file: kept as params.json.old2" in out, out)
+        out = powershell(run % "-Yes", **env)
+        kept = [open(os.path.join(model, "params.json" + x)).read() for x in ("", ".old", ".old2")]
+        check("a file of the same size with other content is kept, and the first .old too", kept == ["{}\n", "mine, another model", "me!"], (kept, out))
+
+        # what the plan says before hours of download
+        open(os.path.join(model, "model-00001-of-00014.safetensors"), "wb").close()
+        free = next(c for c in "XYZWVUTSRQPONMLKJ" if not os.path.exists(c + ":\\"))
+        for f in ("xf_expfile.exe", "xf_expfile2.exe"):
+            open(os.path.join(root, "dist", f), "wb").close()
+        out = powershell("& '%s' -DryRun -SkipExpertFile2 -ModelDir '%s\\' -ExpertFile '%s:\\nc\\experts.ncx'; \"CODE $LASTEXITCODE\"" % (script, model, free))
+        check("a drive that is not there ends the plan", "cannot go through" in out and "the drive of -ExpertFile" in out and "CODE 1" in out, out)
+        check("other weights in the model folder are named", "also holds model-00001-of-00014.safetensors" in out and "Model folder : " + model + "\n" in out, out)
+        os.remove(os.path.join(model, "model-00001-of-00014.safetensors"))
+        out = powershell("& '%s' -ModelDir 'D:\\my models\" -DryRun'; \"CODE $LASTEXITCODE\"" % script)
+        check("a path with a quote in it is refused in plain words", "double quote" in out and "CODE 1" in out, out)
+        with open(os.path.join(ROOT, "install.ps1"), encoding="utf-8-sig") as f:
+            real = f.read()
+        full = "return [double]$di.AvailableFreeSpace"
+        assert real.count(full) == 1, "install.ps1 changed: adapt this test"
+        plan = {}
+        for gb in (130, 215, 400):
+            with open(os.path.join(root, "plan.ps1"), "w", encoding="utf-8-sig") as f:
+                f.write(real.replace(full, "return [double]%de9" % gb))
+            out = powershell("& '%s' -DryRun -ModelDir '%s' -ExpertFile '%s' -ExpertFile2 '%s'" % tuple(os.path.join(root, x) for x in ("plan.ps1", "none", "e\\experts.ncx", "e\\experts2.ncx")))
+            plan[gb] = [w in out for w in ("- Build %s (res" % os.path.join(root, "e\\experts.ncx"), "- Build %s from" % os.path.join(root, "e\\experts2.ncx"))]
+        check("the plan counts the model that is still to come", plan == {130: [False, False], 215: [True, False], 400: [True, True]}, (plan, out))
+        with open(os.path.join(root, "plan.ps1"), "w", encoding="utf-8-sig") as f:
+            f.write(src.replace(full, "return [double]5e9"))
+        exp = os.path.join(tmp, "chosen", "experts.ncx")
+        out = powershell("& '%s' -Yes -NoStart -ModelDir '%s' -ExpertFile '%s' -SkipExpertFile2; & '%s' -DryRun" % (os.path.join(root, "plan.ps1"), model, exp, os.path.join(root, "plan.ps1")))
+        check("a chosen place without room yet stays remembered", "not enough free space for expert file" in out and out.count("Expert file  : " + exp) == 2, out)
+        os.remove(os.path.join(root, "dist", "nc.exe"))
+        srv.hits = {}
+        out = powershell(run % "-Yes" + "; \"CODE $LASTEXITCODE\"", **env)
+        check("a release folder without nc.exe stops before the download", "missing from this release folder" in out and "antivirus" in out and "CODE 1" in out and not srv.hits, (srv.hits, out))
 
         # from the sources, with a relative model folder after cd (the .NET calls do not know the folder of PowerShell)
         src2, home = os.path.join(tmp, "from source"), os.path.join(tmp, "home")
@@ -160,6 +208,50 @@ def main():
         os.remove(sandbox)
         out = powershell(cmd)
         check("and a second run puts it back", "Installation complete" in out and os.path.exists(sandbox), out)
+
+        # the compiler: a stand-in ZIP, and a tar that does not work first on the PATH (as the one of Git Bash with C:)
+        name = re.search(r"(?m)^\$LlvmTag\s*= '(\d+)'", src).group(1)
+        name = "llvm-mingw-%s-ucrt-x86_64" % name
+        zp = os.path.join(tmp, "llvm.zip")
+        with zipfile.ZipFile(zp, "w") as z:
+            z.writestr(name + "/bin/clang++.exe", "x")
+            z.writestr(name + "/LICENSE.TXT", "x")
+        with open(zp, "rb") as f:
+            srv.files["llvm.zip"] = f.read()
+        s = src
+        for k, v in (("LlvmUrl", "'%s/llvm.zip'" % base), ("LlvmSize", "[long]%d" % len(srv.files["llvm.zip"])), ("LlvmSha256", "'%s'" % hashlib.sha256(srv.files["llvm.zip"]).hexdigest())):
+            s, n = re.subn(r"(?m)^\$%s\s*=.*$" % k, lambda m: "$%s = %s" % (k, v), s)
+            assert n == 1, "install.ps1 changed: adapt this test"
+        with open(os.path.join(src2, "install.ps1"), "w", encoding="utf-8-sig") as f:
+            f.write(s)
+        os.makedirs(os.path.join(tmp, "bin"))
+        with open(os.path.join(tmp, "bin", "tar.cmd"), "w") as f:
+            f.write("@exit /b 1\n")
+        path = {"PATH": os.path.join(tmp, "bin") + ";" + os.environ["PATH"]}
+        dev = os.path.join(tmp, "dev")
+        theirs = [os.path.join(dev, "llvm-mingw", *x) for x in (("2024-ucrt", "bin", "clang++.exe"), ("my patches", "work.diff"))]
+        for f in theirs:
+            os.makedirs(os.path.dirname(f))
+            open(f, "wb").close()
+
+        def install(tc, model="rel"):
+            for f in ("nc.exe", "nc-sandbox.exe"):
+                for d in ("dist", "build"):
+                    if os.path.exists(os.path.join(src2, d, f)):
+                        os.remove(os.path.join(src2, d, f))
+            srv.hits = {}
+            return powershell("Set-Location '%s'; .\\install.ps1 -ModelDir 'models\\%s' -ToolchainDir '%s' -SkipExpertFile -NoStart -Yes" % (src2, model, tc), **path)
+        out = install(dev, "new")
+        check("an llvm-mingw folder of somebody else: it stops before the download and touches nothing", "cannot go through" in out and "It is left as it is" in out and not srv.hits and all(os.path.exists(f) for f in theirs), (srv.hits, out))
+        tc = os.path.join(tmp, "new tc")
+        out = install(tc)
+        check("the compiler is unpacked with the tar of Windows, and nothing is left over", "Installation complete" in out and sorted(os.listdir(tc)) == ["llvm-mingw", "nvrtc"] and os.path.exists(os.path.join(tc, "llvm-mingw", "bin", "clang++.exe")), (os.listdir(tc), out))
+        for ext, left in ((".zip.part", []), (".zip", [name + ".zip"])):
+            tc = os.path.join(tmp, "tc" + ext)
+            os.makedirs(tc)
+            shutil.copyfile(zp, os.path.join(tc, name + ext))
+            out = install(tc)
+            check("an archive that is there (%s) is not downloaded again" % ext, "Installation complete" in out and "llvm.zip" not in srv.hits and sorted(os.listdir(tc)) == sorted(left + ["llvm-mingw", "nvrtc"]), (srv.hits, os.listdir(tc), out))
 
         # the same loop in tools/get_nvrtc.ps1, taken out of the script
         srv.hits = {}

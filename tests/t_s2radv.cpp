@@ -133,13 +133,26 @@ struct RigOpt {
     bool keep = false;                     // promotions keep their victim in RAM (T_DEMOTING on the way)
     bool pressure = false;                 // T4: hand-over granularity of one chunk, no headroom
 };
+// the tier provider, noting the MoE blocks whose RAM residents the pass has released (ingest_consumed): from then on
+// their slots may take experts that the shrinking slab dropped, although the tables change only at the end of the pass
+struct Watched : TierProvider {
+    using TierProvider::TierProvider;
+    std::vector<u8> released;
+    void ingest_begin() override { released.clear(); TierProvider::ingest_begin(); }
+    void ingest_consumed(int mo) override {
+        if ((size_t)mo >= released.size()) released.resize((size_t)mo + 1);
+        released[(size_t)mo] = 1;
+        TierProvider::ingest_consumed(mo);
+    }
+    bool is_released(int mo) const { return (size_t)mo < released.size() && released[(size_t)mo]; }
+};
 struct Rig {
     Checkpoint ck;
     std::unique_ptr<Engine> eng;
     std::unique_ptr<DirectProvider> dp;
     std::unique_ptr<CpuExperts> cpu;
     std::unique_ptr<Tiers> tiers;
-    std::unique_ptr<TierProvider> tp;
+    std::unique_ptr<Watched> tp;
     std::vector<std::vector<u8>> canon;    // checkpoint bytes of every managed expert (read by the test itself)
     size_t rec = 0;
     Rig(const std::string& dir, Mode m, const RigOpt& ro) : ck(Checkpoint::open(dir)) {
@@ -175,7 +188,7 @@ struct Rig {
         po.rebalance_moves = 2;
         po.lookahead_off_loads = 0;
         po.lookahead_on_loads = 0;
-        tp.reset(new TierProvider(*tiers, po));
+        tp.reset(new Watched(*tiers, po));
         eng->set_provider(tp.get());
         TierProvider* t = tp.get();
         eng->set_vram_vacate([t](int keep) { return t->vacate_vram(keep); });
@@ -217,6 +230,7 @@ static bool audit(const Tiers& T, const Engine& eng, std::string* why) {
 struct Probe {
     Rig* r = nullptr;
     int polls = 0, cancel_at = -1;
+    bool skip_released = false;                  // T4: RAM slots that the pass may already have given to dropped experts
     int bad_quiet = 0, bad_table = 0, bad_slab = 0, bad_ram = 0;
     u64 slab_checked = 0, ram_checked = 0;
     std::vector<std::pair<int, int>> first;      // (tier, slot) of every expert at the first poll
@@ -235,7 +249,7 @@ struct Probe {
                 gpu::download(buf.data(), gpu::slab_slot_ptr(r->eng->slab(), T.slot_of(g)), r->rec);
                 slab_checked++;
                 if (memcmp(buf.data(), r->canon[(size_t)g].data(), r->rec)) bad_slab++;
-            } else if (T.ram_resident(g)) {
+            } else if (T.ram_resident(g) && !(skip_released && r->tp->is_released(g / T.experts_per_ordinal()))) {
                 T.ram_canonical(g, buf.data());
                 ram_checked++;
                 if (memcmp(buf.data(), r->canon[(size_t)g].data(), r->rec)) bad_ram++;
@@ -728,6 +742,7 @@ int main(int argc, char** argv) {
             const int h0 = B.eng->kv_stats().handovers;
             Probe pr;
             pr.r = &B;
+            pr.skip_released = true;
             io.cancel = [&pr] { return pr(); };
             gpu::attn_dbg_set_mem_free(fake_free, &ff);
             const int gb = B.eng->ingest(ids.data() + n0, n, io, &sb);
@@ -737,9 +752,16 @@ int main(int argc, char** argv) {
             const bool tab = audit(*B.tiers, *B.eng, &why);
             const bool same = gb == n && state_of(*A.eng) == state_of(*B.eng);
             auto la = A.steps(ids.data() + n0 + n, G), lb = B.steps(ids.data() + n0 + n, G);
+            B.tiers->promote_drain();
+            B.tiers->prefetch_wait();
+            Probe after;                                               // every slot, the kept experts included
+            after.r = &B;
+            after();
+            check(after.clean() && after.ram_checked > 0, "after the pass and %d steps: %llu slab slots and %llu RAM records, wrong: %d and %d", G,
+                  (unsigned long long)after.slab_checked, (unsigned long long)after.ram_checked, after.bad_slab, after.bad_ram);
             check(gb == n && hand >= 1 && sb.slab_during < sb.slab_before && same && la == lb && tab && pr.clean() && pr.slab_checked > 0,
-                  "%d tokens ingested at position %d: %d hand-over(s) inside ingest (slab %d -> %d -> %d slots), probe %d polls clean: %s; state and %d continuation rows %s the "
-                  "twin's; tables %s (twin %.1f s, %.0f tokens/s)", n, n0, hand, sb.slab_before, sb.slab_during, sb.slab_after, pr.polls, pr.clean() ? "yes" : "NO", G,
+                  "%d tokens ingested at position %d: %d hand-over(s) inside ingest (slab %d -> %d -> %d slots), probe %d polls (%d not quiescent, %d table changes, %d slots and %d RAM records wrong); state and %d continuation rows %s the "
+                  "twin's; tables %s (twin %.1f s, %.0f tokens/s)", n, n0, hand, sb.slab_before, sb.slab_during, sb.slab_after, pr.polls, pr.bad_quiet, pr.bad_table, pr.bad_slab, pr.bad_ram, G,
                   same && la == lb ? "identical to" : "DIFFER from", tab ? "consistent" : why.c_str(), sec_a, n / std::max(1e-9, sec_a));
         }
     }
@@ -763,7 +785,7 @@ int main(int argc, char** argv) {
         auto run = [&](const std::string& extra) {
             DeleteFileA(json.c_str());
             DeleteFileA(usage.c_str());
-            const std::string cmd = strf("\"\"%s\" bench --ckpt \"%s\" --ids %s --tokens 2 --json \"%s\" --usage \"%s\" --expfile off --gpu-experts 8 --quiet %s > \"%s\" 2>&1\"",
+            const std::string cmd = strf("\"\"%s\" bench --ckpt \"%s\" --ids %s --tokens 2 --json \"%s\" --usage \"%s\" --expfile off --topics off --route-map off --gpu-experts 8 --quiet %s > \"%s\" 2>&1\"",
                                          nc_exe.c_str(), dir.c_str(), ids_arg.c_str(), json.c_str(), usage.c_str(), extra.c_str(), log.c_str());
             Out o{system(cmd.c_str()), "", false, NAN, "", ""};
             if (FILE* f = fopen(log.c_str(), "rb")) { char b[4096]; size_t k; while ((k = fread(b, 1, sizeof b, f)) > 0) o.log.append(b, k); fclose(f); }

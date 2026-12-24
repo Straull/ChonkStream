@@ -1,0 +1,138 @@
+# Prompts that tools/route_map/route_map.py makes the map of --warm-guess from. All of them were written for this purpose.
+# Keep them out of any speed comparison of --warm-guess, and keep the prompts of bench/ out of this file.
+# One prompt per section: "== name seed effort", then its text.
+
+== py_todo 9001 low
+Write a small command-line to-do list in Python that stores its items in a JSON file. It needs the commands add, done, list and purge, a priority from 1 to 3, and a clear message when the file is damaged. Use argparse and only the standard library.
+
+== cpp_matrix 9002 high
+Write a C++20 class template for a dense matrix with move semantics, bounds checks in debug builds and a cache-friendly multiplication. Show how to use it with double and explain the loop order you chose.
+
+== js_debounce 9003 low
+Write a debounce function and a throttle function in plain JavaScript, with TypeScript types as comments. Show on a search field and on a scroll handler which one to use, and why.
+
+== sql_sales 9004 low
+I have the tables orders(id, customer_id, created_at, total) and customers(id, name, country). Write PostgreSQL queries for the monthly revenue per country, the customers who came back within thirty days, and a running total per customer. Explain the window functions.
+
+== rust_shapes 9005 high
+Write a Rust module with a trait Shape, three implementations, and a function that sorts a vector of boxed shapes by area. Handle invalid sizes with a Result and add unit tests.
+
+== bash_backup 9006 low
+Write a Bash script that backs up a folder to a dated archive, keeps the seven newest archives, and stops with a readable error when the disk is almost full. Explain each option of set that you use.
+
+== py_bug 9007 high
+This Python function should return the longest word of a text, but it sometimes returns an empty string:
+
+def longest(text):
+    best = ""
+    for w in text.split(" "):
+        if len(w) >= len(best):
+            best = w.strip(".,;")
+    return best
+
+Find every problem, explain them one by one and give a corrected version with tests.
+
+== html_card 9008 low
+Write the HTML and CSS of a responsive product card with a picture, a title, a price, a star rating and a button. It must work with the keyboard and in dark mode. No framework.
+
+== go_worker 9009 low
+Write a worker pool in Go that downloads a list of addresses with at most five requests at a time, a timeout per request and a summary at the end. Explain how the channels are closed.
+
+== py_pandas 9010 high
+I have a CSV of temperatures with the columns station, timestamp and celsius; some rows are missing or repeated. Show with pandas how to clean it, compute daily means per station, and plot the hottest week. Explain the choices you make for the gaps.
+
+== git_help 9011 low
+I committed a big video to my git repository three commits ago and I have not pushed yet. How do I remove it from the history without losing my other changes? Give the commands and what to check after each one.
+
+== math_series 9101 high
+Show that the harmonic series diverges, then find how many terms are needed at least for its partial sum to exceed 10. Explain the estimate you use.
+
+== math_matrix 9102 high
+Find the eigenvalues and eigenvectors of the matrix with rows (4, 1) and (2, 3). Use them to compute its tenth power, and check the result on the vector (1, 0).
+
+== math_triangle 9103 high
+In a triangle, two sides measure 7 and 9 and the angle between them is 60 degrees. Compute the third side, the area, the radius of the inscribed circle and the length of the median to the longest side.
+
+== math_train 9104 low
+Two trains leave stations 360 km apart at the same time and travel towards each other at 80 and 100 km/h. A bird flies between them at 150 km/h until they meet. How far does the bird fly? Then solve it again when the second train leaves half an hour late.
+
+== math_integral 9105 high
+Compute the integral of x squared times the logarithm of x between 1 and e, then the area between the curves y = x^2 and y = 2x + 3. Show the steps and check one result numerically.
+
+== stats_ab 9106 high
+A web page had 120 sign-ups from 2,400 visitors, and a new version had 156 from 2,500. Is the difference significant? Explain the test in simple words, compute it, and say what you would check before trusting it.
+
+== logic_hats 9107 high
+Three friends each wear a red or a blue hat and see only the hats of the others. They are told that at least one hat is red. After two rounds of silence all three call their colour at once. Which colours are they, and why?
+
+== sci_tides 9201 low
+Why are there two high tides a day and not one, and why are they stronger at new moon? Explain it to a teenager who lives by the sea, with a simple experiment to try at home.
+
+== sci_vaccine 9202 high
+Explain how an mRNA vaccine works, from the injection to the memory cells, and answer three common worries about it calmly and precisely.
+
+== sci_battery 9203 low
+What happens inside a lithium-ion battery when it is charged, and why does it age faster when it is hot or kept full? Give practical advice for a phone and for an electric car.
+
+== hist_silk 9204 high
+Describe the Silk Road between the second century BC and the fourteenth century: the routes, the goods, the ideas that travelled with them, and why it lost its importance.
+
+== econ_rates 9205 low
+How does a central bank slow down rising prices by raising its interest rate? Follow the effect step by step, from the banks to a family that wants to buy a flat, and mention what can go wrong.
+
+== fr_marais 9301 high
+Écris un article de vulgarisation sur les marais salants : comment on y récolte le sel, le rôle du soleil et du vent, les oiseaux qui y vivent, et ce qui menace ce métier aujourd'hui.
+
+== fr_courriel 9302 low
+Aide-moi à écrire un courriel à mon propriétaire : le chauffe-eau est en panne depuis quatre jours, j'ai déjà appelé deux fois, et j'aimerais une réparation rapide et une petite réduction de loyer. Le ton doit rester poli mais ferme.
+
+== fr_recette 9303 low
+Donne-moi une recette de tarte aux poireaux pour six personnes, avec les quantités, les étapes, les temps de cuisson et deux variantes, dont une sans produits laitiers.
+
+== fr_nouvelle 9304 low
+Écris une courte nouvelle dans laquelle un facteur de montagne découvre une lettre adressée à lui-même, postée cinquante ans plus tôt. Soigne les descriptions et garde une fin ouverte.
+
+== fr_python 9305 high
+Écris une fonction Python qui vérifie si un numéro de carte de bibliothèque de dix chiffres est valide, le dernier chiffre étant une clé calculée modulo 9. Explique le raisonnement en français et ajoute quelques tests.
+
+== fr_histoire 9306 high
+Raconte la construction du canal du Midi : pourquoi il a été voulu, les difficultés techniques, l'alimentation en eau et ses effets sur la région.
+
+== es_viaje 9401 low
+Prepara un plan de tres días en Sevilla para una pareja que viaja con poco dinero en abril: qué ver, dónde comer bien sin gastar mucho y cómo evitar las colas.
+
+== de_garten 9402 low
+Ich habe einen kleinen Balkon nach Norden mit wenig Sonne. Welche Pflanzen wachsen dort gut, wie oft muss ich sie gießen, und was kann ich im Winter tun?
+
+== it_caffe 9403 low
+Spiega come preparare un buon caffè con la moka, gli errori più comuni e perché l'acqua non deve bollire troppo forte.
+
+== story_robot 9501 low
+Write a bedtime story about a small repair robot that is afraid of the dark and has to fix the lamp of the moon. Use simple words, some humour and a kind ending.
+
+== story_letter 9502 low
+Write two letters between a glassblower in Venice and her sister, who has sailed to Lisbon in 1602. Each letter hides one thing that the writer does not dare to say.
+
+== story_heist 9503 low
+Write the first scene of a comic crime novel in which four retired teachers plan to steal back a painting from a hotel. Mostly dialogue, each with a distinct voice.
+
+== essay_remote 9504 high
+Write a balanced essay on working from home: what it changes for productivity, for young employees, for cities and for friendships. Finish with your own reasoned conclusion.
+
+== chat_exam 9601 low
+i have an oral exam on friday and i get so nervous that my mind goes blank. what can i do in the days before and in the first two minutes? please be honest, not just "breathe"
+
+== chat_bike 9602 low
+my bike chain keeps slipping when i push hard uphill. what should i check first, and can i fix it myself with basic tools?
+
+== json_recipes 9603 low
+Turn this into a JSON array with the fields name, minutes, vegetarian and ingredients: "Lentil soup takes 40 minutes and needs lentils, carrots, an onion and cumin. Chicken curry is ready in 35 minutes with chicken, coconut milk, curry paste and rice. For the omelette count 10 minutes, three eggs, butter and chives." Return only the JSON.
+
+== sum_meeting 9604 low
+Summarise this meeting in five bullet points and list who does what. "Ana said the new depot opens in March, not February, because the floor is still wet. Bilal wants two more vans; Chen thinks one is enough if the routes are planned again, and will bring figures on Monday. The heating bill went up by a fifth. Ana will call the supplier. Nobody has answered the school that asked for a visit, so Bilal will write to them today. The summer party is moved to the second of June."
+
+== translate 9605 low
+Translate into French and into German, then explain two choices you made: "By the time the ferry reached the island, the wind had dropped and the whole village had come down to the harbour, some with lanterns, some with nothing but their curiosity."
+
+== compare_db 9606 high
+Compare PostgreSQL, SQLite and a plain folder of JSON files for a desktop application used by one person with about 50,000 records. Give a table, then a recommendation and the situation that would change it.

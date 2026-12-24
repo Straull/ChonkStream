@@ -4,7 +4,8 @@
 //   A. the two-row kernels at the real model's dimensions against their one-row forms: mixer step, attention around every length
 //      where the split of the context changes, routed sum with its gate, GPU experts, CPU experts (both record layouts);
 //   B. the engine on tiny checkpoints with the tier manager (VRAM, RAM and SSD experts, promotions): logits of every position,
-//      the final state and the usage counts, for right and wrong second tokens at random and at every split length.
+//      the final state and the usage counts, for right and wrong second tokens at random and at every split length;
+//      and Engine::rewind from the end to the middle.
 // Needs NC_ROOT and NC_PY (env.ps1) for B. No option.
 #include <algorithm>
 #include <cstdio>
@@ -249,6 +250,7 @@ struct Setup {
     int tail = 0, tail_fault = 0;      // EngineOptions::expert_tail (then three steps in four take one token), _fault
     bool tail_stream = false;          // promotions on their own stream, right behind the last MoE block
     int graphs = 1;                    // EngineOptions::graphs; 2: refused after some of them
+    int chain = 0;                     // EngineOptions::chain_gates; 10 / 11: and every third of them fails that way (bell_fault)
 };
 
 // everything a sequence leaves: mixer states, attention caches, usage counts
@@ -291,7 +293,7 @@ static void test_engine(const std::string& dir, const char* model, int T, const 
     // mode: -1 the reference (one token per step); 0 every second token wrong; 1 right except one in four, and a wrong
     // one at every split length; 2 the same shifted by one position
     for (int mode : {-1, 0, 1, 2}) {
-        if (u.tail && mode == 0 && !u.graphs) continue;                                                  // (hardly a step of one token)
+        if ((u.tail && mode == 0 && !u.graphs) || (u.chain && mode == 0)) continue;                                                  // (hardly a step of one token)
         EngineOptions eo;
         eo.verbose = false;
         eo.max_ctx = T + 8;
@@ -302,10 +304,13 @@ static void test_engine(const std::string& dir, const char* model, int T, const 
         eo.lookahead = u.lookahead;
         eo.two_rows = mode >= 0;
         if (mode >= 0) { eo.fuse_db = true; eo.slab_cols = true; eo.mix0_cache = 40; }      // against the reference without them; fewer entries than token ids
-        if (mode >= 0) { eo.expert_tail = u.tail ? u.tail | 4 : 0; eo.expert_tail_fault = u.tail_fault; eo.graphs = u.graphs > 0; }
+        gpu::early_tune.pair_pipe = mode == 0 || mode == 2;
+        if (mode >= 0) { eo.expert_tail = u.tail ? u.tail | 4 : 0; eo.expert_tail_fault = u.tail_fault; eo.graphs = u.graphs > 0; eo.gpu_reader_mb = 24; eo.chain_gates = u.chain > 0; }
         gpu::graphs_clear(true);
-        gpu::graph_tune.fail_at = mode >= 0 && u.graphs == 2 ? 7 : 0;
+        gpu::graph_tune.fail_at = mode >= 0 && u.graphs == 2 ? (u.chain ? 12 : 7) : 0;
         const gpu::GraphStats g0 = gpu::graph_stats();
+        if (u.chain) eo.bell_limit_us = 100000;          // (kernels are compiled at their first use, while the gate before them waits)
+        if (u.chain >= 10) { eo.bell_fault = u.chain; eo.bell_fault_every = 3; eo.bell_limit_us = 1000; }
         if (u.tail_fault) { eo.expert_tail_limit_us = 300; eo.bell_limit_us = 2000; }
         if (u.fault) { eo.bell_fault = 2; eo.bell_fault_every = u.fault; eo.bell_limit_us = 1000; }
         Engine eng(ck, eo);
@@ -335,8 +340,11 @@ static void test_engine(const std::string& dir, const char* model, int T, const 
             if (cd) for (int i = 0; i < cd->n; i++) ok = ok && !memcmp(&cd->val[i], &base[(size_t)p][(size_t)cd->id[i]], 4);
             if (!ok) { bad++; if (first < 0) first = p; }
         };
+        std::vector<f32> saved;              // Engine::state_save half way
+        int saved_at = -1;
         for (int p = 0; p < T;) {
             std::string why;
+            if (saved_at < 0 && mode > 0 && p >= T / 2) { eng.state_save(saved); saved_at = p; }
             if (mode < 0 || p + 1 >= T || (mode == 2 && p == 0) || (mode > 0 && (u.tail ? q() % 4 != 0 : q() % 16 == 0))) { row(eng.step_cands(ids[(size_t)p], u.delta), p); p++; continue; }
             if (!eng.pair_ready(&why)) die("t_pair: %s", why.c_str());
             bool edge = false;
@@ -357,7 +365,8 @@ static void test_engine(const std::string& dir, const char* model, int T, const 
             const bool st = same(f.gdp, fin.gdp) && f.att == fin.att, cnt = f.total == fin.total && f.conv == fin.conv;
             const bool heat = same(f.heat, fin.heat) && same(f.use, fin.use);      // kept tokens are counted one token early: only mode 0 is bit-exact
             const EngineStats& s = eng.stats();
-            check(!bad && st && cnt && (heat || mode > 0) && s.pair.steps > 0 && (!u.bell || s.bell.gates > 0) && (s.bell.given_up > 0) == (u.fault > 0 || u.tail_fault > 0) &&
+            check(!bad && st && cnt && (heat || mode > 0) && s.pair.steps > 0 && (!u.bell || s.bell.gates > 0) && (s.bell.given_up > 0) == (u.fault > 0 || u.tail_fault > 0 || u.chain == 11) &&
+                      ((s.bell.chained > 0) == (u.chain > 0) || (u.chain && u.graphs == 2)) && (u.chain != 10 || s.bell.cut > 0) &&
                       (s.tail.blocks > 0) == (u.tail > 0) && (s.tail.given_up > 0) == (u.tail_fault > 0) &&
                       s.mix0_miss > 0 && (T < 600 || s.mix0_hits > 0) && (gpu::graph_stats().launched > g0.launched) == (u.graphs > 0) &&
                       gpu::graphs_available() == (u.graphs != 2),
@@ -371,10 +380,21 @@ static void test_engine(const std::string& dir, const char* model, int T, const 
         if (mode >= 0 && u.tail)
             printf("        experts beside the mixer: %llu blocks, %llu experts, %llu queued after the routing, %llu lists too late\n", (unsigned long long)eng.stats().tail.blocks,
                    (unsigned long long)eng.stats().tail.pairs, (unsigned long long)eng.stats().tail.late_pairs, (unsigned long long)eng.stats().tail.given_up);
+        if (mode >= 0 && u.chain)
+            printf("        gates queued ahead: %llu in %llu batches, given up by the host %llu times, by themselves %llu times\n", (unsigned long long)eng.stats().bell.chained,
+                   (unsigned long long)eng.stats().bell.chains, (unsigned long long)eng.stats().bell.cut, (unsigned long long)eng.stats().bell.given_up);
         if (mode >= 0) {
             const gpu::GraphStats g = gpu::graph_stats();
             printf("        graphs: %llu, launched %llu times with %llu kernels, %llu of them with new arguments; %llu kernels alone\n", (unsigned long long)(g.built - g0.built),
                    (unsigned long long)(g.launched - g0.launched), (unsigned long long)(g.nodes - g0.nodes), (unsigned long long)(g.updated - g0.updated), (unsigned long long)(g.single - g0.single));
+        }
+        if (saved_at >= 0) {                 // back to it from the end: the same rows and the same state again
+            bad = 0;
+            first = -1;
+            eng.rewind(saved, saved_at);
+            for (int p = saved_at; p < T; p++) row(eng.step_cands(ids[(size_t)p], u.delta), p);
+            const Final f2 = final_state(eng, tiers);
+            check(!bad && eng.pos() == T && same(f2.gdp, fin.gdp) && f2.att == fin.att, "back to position %d of %d and on again: %d rows differ", saved_at, T, bad);
         }
         eng.set_provider(nullptr);
     }
@@ -404,6 +424,12 @@ int main() {
         test_engine(dir, name, 64, {"experts beside the GDP mixer, every fifth list and every third gate too late", true, true, true, 0, -4.0f, 3, 1, 5, true});
         test_engine(dir, name, 64, {"the same on a second stream, without graphs", true, true, true, 0, -4.0f, 3, 1, 5, true, 0});
         test_engine(dir, name, 64, {"experts beside the mixer, a graph refused on the way", true, true, true, 3, -4.0f, 3, 3, 0, false, 2});
+        test_engine(dir, name, topk == 8 ? 64 : 600, {"gates queued ahead", true, true, true, 0, -4.0f, 0, 3, 0, true, 1, 1});
+        test_engine(dir, name, 64, {"gates queued ahead, promotions in the middle of a step", true, true, true, 0, -4.0f, 0, 3, 0, false, 1, 1});
+        test_engine(dir, name, 64, {"gates queued ahead, every third dropped by the host", true, true, true, 0, -4.0f, 0, 3, 0, true, 1, 10});
+        test_engine(dir, name, 64, {"gates queued ahead, every third never released", true, true, true, 0, -4.0f, 0, 3, 0, true, 1, 11});
+        test_engine(dir, name, 64, {"gates queued ahead, a graph refused on the way", true, true, true, 0, -4.0f, 0, 3, 0, true, 2, 1});
+        test_engine(dir, name, 64, {"gates queued ahead, every fifth list too late", true, true, true, 0, -4.0f, 0, 3, 5, true, 1, 1});
     }
     gpu::sync();
     printf("%d checks, %d failed\nALL: %s\n", g_checks, g_fails, g_fails ? "FAIL" : "PASS");

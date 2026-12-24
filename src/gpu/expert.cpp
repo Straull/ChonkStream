@@ -539,13 +539,31 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
         hs[m] = pow2f(-k - 1);
     }
     const int r0 = rg * R1, rn = min(R1, HIDDEN - r0);
+#if PIPE
+    uint4 wn[RU1]; u32 wsn[RU1];                             // as ey_p1: the loads of the next RU1 rows go out before the current ones are used
+    if (active)
+        for (int u = 0; u < RU1; ++u) {
+            const size_t row = (size_t)(r0 + min(u, rn - 1));
+            wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+            wsn[u] = S[row * NB1 + lane];
+        }
+#endif
     for (int rl = 0; rl < rn; rl += RU1) {
         uint4 wa[RU1]; u32 ws[RU1];
         if (active) {
             for (int u = 0; u < RU1; ++u) {
+#if PIPE
+                wa[u] = wn[u]; ws[u] = wsn[u];
+                const size_t row = (size_t)(r0 + min(rl + RU1 + u, rn - 1));
+                if (rl + RU1 < rn) {
+                    wn[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
+                    wsn[u] = S[row * NB1 + lane];
+                }
+#else
                 const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
                 wa[u] = *(const uint4*)(W + row * (LATENT / 2) + 16 * lane);
                 ws[u] = S[row * NB1 + lane];
+#endif
             }
         }
         for (int u = 0; u < RU1; ++u) {
@@ -886,13 +904,13 @@ struct ExpertSlab {
     // experts_early_*
     struct Early {
         Fn gate = nullptr, y1 = nullptr, c2[2] = {};
-        Fn gate2 = nullptr, g1 = nullptr;             // two inputs
+        Fn gate2 = nullptr, g1[2] = {};               // two inputs; g1: without and with EarlyTune::pair_pipe
         u32 nblk1 = 0, seq = 0;
         u8* host = nullptr;       // host-mapped: the word of the gates | the outcomes | the lists
         dptr dev = 0, list = 0;   // its device address; the list the kernels read
     } early;
 };
-constexpr int EARLY_RING = 8;     // tickets whose list and outcome are kept
+constexpr int EARLY_RING = 32;    // tickets whose list and outcome are kept (more than the engine queues ahead)
 constexpr int TURNN = 4;          // records turned by one launch
 
 static const size_t SLAB_CHUNK_BYTES = (size_t)1 << 30;
@@ -1101,6 +1119,7 @@ static void turn_slots(ExpertSlab* s, const int* slots, int n) {
     }
     if (k) run();
 }
+void slab_turn(ExpertSlab* s, const int* slots, int n) { if (s->cols && n > 0) turn_slots(s, slots, n); }
 int slab_turn(ExpertSlab* s, int least) {
     if (!s->cols) return 0;
     std::vector<int> v;
@@ -1375,17 +1394,22 @@ static void early_init(ExpertSlab* s) {
 static void early_init_pair(ExpertSlab* s) {
     early_init(s);
     ExpertSlab::Early& e = s->early;
-    if (e.g1) return;
+    Fn& g1 = e.g1[early_tune.pair_pipe ? 1 : 0];
+    if (g1) return;
     e.gate2 = function(compile("expertg2", EXPERTG_KSRC, {strf("MAXP=%d", s->maxp), "PAIR=1"}), "ey_gate");
     const std::string src = std::string(EXPERTY_KSRC) + EXPERTY2_KSRC;
     const int nb1 = s->latent / 32, nb2 = s->hidden / 32;
-    e.g1 = function(compile("expertye2", src.c_str(), {
+    g1 = function(compile("expertye2", src.c_str(), {
         "LISTED=1", strf("LATENT=%d", s->latent), strf("HIDDEN=%d", s->hidden), strf("NB1=%d", nb1), strf("NB2=%d", nb2), strf("NW2=%d", (nb2 + 31) / 32),
         strf("NT2=%d", (nb2 + 1) / 2), "R1=32", "RU1=4", "R2=4", "RU2=4", strf("NBLK1=%u", e.nblk1), strf("NBLK2=%d", (s->latent + 3) / 4), strf("MAXP=%d", s->maxp),
         strf("W1S_OFF=%zuull", (size_t)s->hidden * (s->latent / 2)), strf("W2_OFF=%zuull", s->w2_off),
-        strf("W2S_OFF=%zuull", s->w2_off + (size_t)s->latent * (s->hidden / 2)), strf("REC_BYTES=%zuull", s->rec_bytes), "PIPE=0", "W2PRE=0"}), "ey_g1");
+        strf("W2S_OFF=%zuull", s->w2_off + (size_t)s->latent * (s->hidden / 2)), strf("REC_BYTES=%zuull", s->rec_bytes), strf("PIPE=%d", early_tune.pair_pipe ? 1 : 0), "W2PRE=0"}), "ey_g1");
 }
-void experts_early_prepare(ExpertSlab* s, bool pair) { if (pair) early_init_pair(s); else early_init(s); }
+void experts_early_prepare(ExpertSlab* s, bool pair) {
+    if (pair) { early_init_pair(s); return; }
+    early_init(s);
+    if (!s->y1) y_init(s, 1);                               // for the first expert that comes too late for a list
+}
 u32 experts_early_queue(ExpertSlab* s, dptr r, dptr Y, f32 clamp, u32 limit_us, int r_stride) {
     if (!r || !Y || (r & 3) || (Y & 15)) die("experts_early_queue: r must be a 4-byte aligned and Y a 16-byte aligned non-null device pointer");
     if (!(clamp > 0.0f) || !(clamp <= 1024.0f)) die("experts_early_queue: clamp = %g must be in (0, 1024]", (double)clamp);
@@ -1406,7 +1430,7 @@ u32 experts_early_queue(ExpertSlab* s, dptr r, dptr Y, f32 clamp, u32 limit_us, 
     if (pair) {
         dptr lg = e.list + 16 * (dptr)s->maxp;
         void* a1[] = {&lg, &r, &r_stride, &s->g, &tc, &clamp};
-        launch(e.g1, (u32)np * e.nblk1, 1, 1, 32, 1, 1, 0, a1);
+        launch(e.g1[early_tune.pair_pipe ? 1 : 0], (u32)np * e.nblk1, 1, 1, 32, 1, 1, 0, a1);
     } else {
         void* a1[] = {&e.list, &r, &s->g, &tc, &clamp};
         launch(e.y1, (u32)np * e.nblk1, 1, 1, 32, 1, 1, 0, a1);

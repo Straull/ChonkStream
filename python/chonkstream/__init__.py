@@ -22,4 +22,4 @@ from .internals import Recording, TokenRecord
 
 __all__ = ["Answer", "ChatStream", "ChonkStreamError", "Client", "Event", "Recording", "TokenRecord",
            "ToolCall", "ToolError", "tool_schema"]
-__version__ = "1.3.1"
+__version__ = "1.4.0"

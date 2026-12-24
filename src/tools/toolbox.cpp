@@ -738,7 +738,7 @@ void register_builtins() {
     d = ToolDef();
     d.name = "fs_read"; d.risk = "read"; d.offered = has_folder;
     d.description = [](const Settings& s) {
-        return "Read a text file (UTF-8). Paths are \"<folder>/<relative path>\"; allowed folders: " + folders_text(s, false) +
+        return "Read a text file. Paths are \"<folder>/<relative path>\"; allowed folders: " + folders_text(s, false) +
                ". Long files are read in parts with offset (bytes).";
     };
     d.parameters = [](const Settings&) {
@@ -780,6 +780,7 @@ void register_builtins() {
         if (!e.empty()) { c.refuse = e; c.refuse_code = e.rfind("path_not_allowed", 0) == 0 || e.find("not an allowed") != std::string::npos ? "path_not_allowed" : ""; return c; }
         c.ask = true;
         c.summary = "Write " + std::to_string(cv->s.size()) + " bytes to " + disp + " (" + mode + ")\n\n" + cut_summary(cv->s, 4000, c.hidden);
+        c.warnings = fs_write_notes(s, a, c.refuse);
         return c;
     };
     d.run = [](const Settings& s, const tj::Value& a, const CallCtx&) { return fs_write(s, a); };

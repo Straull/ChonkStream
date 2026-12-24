@@ -44,6 +44,26 @@ bool make_dirs(const std::string& path) {
     if (CreateDirectoryW(widen(path).c_str(), nullptr)) return true;
     return GetLastError() == ERROR_ALREADY_EXISTS && is_directory(path);
 }
+bool read_whole_file(const std::string& path, std::string& out, bool& missing) {
+    out.clear();
+    missing = false;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int k = 0; k < 10; k++) {
+        h = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const DWORD e = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) { missing = true; return false; }
+        if (e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) break;
+        Sleep(30);
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char b[65536];
+    DWORD n = 0;
+    BOOL ok;
+    while ((ok = ReadFile(h, b, sizeof b, &n, nullptr)) && n) out.append(b, n);
+    CloseHandle(h);
+    if (!ok) out.clear();
+    return ok;
+}
 bool atomic_write_file(const std::string& path, const std::string& data) {
     std::string tmp = path + ".tmp" + std::to_string(GetCurrentThreadId());
     std::wstring wt = widen(tmp);

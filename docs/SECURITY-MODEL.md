@@ -255,6 +255,9 @@ shows harmless tools at first and other ones later. So ChonkStream remembers wha
    the name, description or parameters of a tool. Restarting ChonkStream does not approve anything. If the server
    becomes again what you approved, it works again.
 
+A local server that ends by itself is started again, three times at most, and compared again each time. One that no longer
+reads what it is sent is ended at the time limit of the call, then started again in the same way.
+
 If you refuse a server, it stays off until the next start of `nc serve`. If `mcp.lock` is damaged or was edited so
 that its hashes no longer fit, everything in it that cannot be read must be approved again. To forget every approval,
 delete the file.
@@ -399,8 +402,9 @@ not a question per step but a place it cannot leave:
   give it the model can only read the copy. It covers nothing else: the web, MCP servers and all other tools do not exist in
   this mode, whatever the tool settings say, and what a file says cannot widen it. It ends with the work.
 - **Programs** run in the sandbox at level 1: no network, no file of yours. Each sees a throwaway copy of the copy. What
-  the test command writes is dropped; regular files that another command wrote go into the copy, never links. Limits of time,
-  memory, processes, output and disk end a program.
+  the test command writes is dropped; regular files that another command wrote go into the copy, never links, and not what the
+  copy leaves out: build folders, ignored files, names of secrets. The model is told which files were not kept. Limits of
+  time, memory, processes, output and disk end a program.
 - **The page** shows everything that the model, a file or a program says as plain text, and writes out invisible characters and
   those that reorder a line (`[U+202E]`). Accepting several changes at once leaves out deletions, scripts, settings, changed
   tests, files changed in the meantime, and every change that is not shown in full (not text, bytes that are not UTF-8,
@@ -446,6 +450,8 @@ for it could keep the server busy for ever. The registry (above) remains.
   nobody.
 - `fs_write` refuses a name with characters that turn the direction of the text (`photo<U+202E>gpj.bat` looks like a picture).
   When the text of any call holds such characters, or others that cannot be seen, its card says so.
+- `fs_write` does not add UTF-8 text to a file in another encoding. When it replaces such a file, or when the new text holds
+  the sign for unreadable letters (U+FFFD), its card says so. The line ends of the file are kept. There is no backup.
 - `fs_write` refuses a file that has a second name on the disk (a hard link), because the other name may be outside the
   folder. Names that Windows keeps for devices (`CON`, `NUL`, `COM1`...) are refused.
 - `nc mcp`, which lets another program use the model, opens a file only when its path lies in a folder of

@@ -89,6 +89,7 @@ static bool is_tchar(unsigned char c) {
     return strchr("!#$%&'*+-.^_`|~", c) != nullptr && c != 0;
 }
 
+// {"error":{message, type, param, code}}, the layout of every other error (docs/API.md)
 static std::string error_json(int status, const std::string& msg) {
     std::string r = "{\"error\":{\"message\":\"";
     for (char c : msg) {
@@ -96,7 +97,20 @@ static std::string error_json(int status, const std::string& msg) {
         else if ((unsigned char)c < 0x20) r += ' ';
         else r += c;
     }
-    r += "\",\"type\":\"invalid_request_error\",\"code\":" + std::to_string(status) + "}}";
+    const char* code = "bad_request";
+    switch (status) {
+    case 403: code = "refused"; break;
+    case 408: code = "request_timeout"; break;
+    case 413: code = "too_large"; break;
+    case 414: code = "uri_too_long"; break;
+    case 431: code = "headers_too_large"; break;
+    case 500: code = "internal_error"; break;
+    case 501: code = "not_implemented"; break;
+    case 503: code = "server_busy"; break;
+    case 505: code = "http_version_not_supported"; break;
+    }
+    const char* type = status == 403 ? "permission_error" : status == 503 ? "overloaded_error" : status >= 500 ? "server_error" : "invalid_request_error";
+    r += std::string("\",\"type\":\"") + type + "\",\"param\":null,\"code\":\"" + code + "\"}}";
     return r;
 }
 
@@ -723,11 +737,15 @@ void Server::Impl::close_socket(SOCKET s, int drain_ms) {
     shutdown(s, SD_SEND);
     if (drain_ms > 0) {
         // read what the client still sends (e.g. an unread body) so that closing does not reset the connection
-        // before it has read our response
-        auto deadline = Clock::now() + std::chrono::milliseconds(drain_ms);
+        // before it has read our response: most clients read it only when their whole body is out. For drain_ms of silence, and
+        // after an error for at most 10 s and 256 MB
+        const bool long_one = drain_ms >= 1000;
+        const auto silence = std::chrono::milliseconds(drain_ms);
+        const auto last = Clock::now() + (long_one ? std::chrono::milliseconds(10000) : silence);
+        auto deadline = std::min(last, Clock::now() + silence);
         size_t drained = 0;
-        char buf[16384];
-        while (drained < ((size_t)1 << 20) && !self->is_stopping()) {
+        char buf[65536];
+        while (drained < (size_t)(long_one ? 256 : 1) << 20 && !self->is_stopping()) {
             auto now = Clock::now();
             if (now >= deadline) break;
             long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
@@ -737,7 +755,7 @@ void Server::Impl::close_socket(SOCKET s, int drain_ms) {
             if (r < 0) break;
             if (r == 0) continue;
             int k = recv(s, buf, sizeof buf, 0);
-            if (k > 0) { drained += (size_t)k; continue; }
+            if (k > 0) { drained += (size_t)k; if (long_one) deadline = std::min(last, Clock::now() + silence); continue; }
             if (k < 0 && WSAGetLastError() == WSAEWOULDBLOCK) continue;
             break;
         }
@@ -909,7 +927,7 @@ void Server::Impl::worker_loop() {
         bool idle = false;
         {
             Conn conn(this, c.s, c.peer, c.served);
-            idle = conn.serve();
+            try { idle = conn.serve(); } catch (const std::exception&) { conn.close_ = true; }      // no memory for a body: this connection ends, not the server
             served = conn.served_;
             // after an error response the client may still be sending (e.g. an oversized body): drain longer
             if (!conn.gone_ && !self->is_stopping()) drain = conn.close_ ? 1000 : 200;
