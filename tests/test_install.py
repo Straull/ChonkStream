@@ -115,7 +115,8 @@ def main():
     srv.files, srv.hits, srv.dead, srv.refuse = {}, {}, set(), set()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = "http://127.0.0.1:%d" % srv.server_address[1]
-    tmp = tempfile.mkdtemp(prefix="nc_install_")
+    # the long form: on GitHub TEMP has a short name in it (RUNNER~1), and the installer writes full paths into its settings
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="nc_install_"))
     try:
         root, model = os.path.join(tmp, "engine"), os.path.join(tmp, "private-folder", "model")
         os.makedirs(os.path.join(root, "dist"))
