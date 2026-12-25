@@ -139,7 +139,9 @@ struct Calc {
             }
             return fail("unknown name '" + name + "'");
         }
-        return fail(std::string("unexpected character '") + c + "'");
+        size_t n = 1;                                            // the whole character, not its first byte
+        while (p + n < s.size() && ((unsigned char)s[p + n] & 0xC0) == 0x80) n++;
+        return fail("unexpected character '" + std::string(s.substr(p, n)) + "'");
     }
 };
 } // namespace

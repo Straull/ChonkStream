@@ -32,5 +32,44 @@
  "experts_ram": 6790,
  "served": 99.37,
  "misses": 1.77,
- "ingestion_version": "1.4.0"
+ "ingestion_version": "1.4.0",
+ "real_use": {
+  "depth": {
+   "title": "Generation speed against the length of the context",
+   "x": "tokens",
+   "x_label": "tokens in front of the answer (logarithmic scale)",
+   "y_label": "tokens per second",
+   "caption": "Version 1.6.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; default settings, no learnt statistics, speculative head off. Source code of this project, one question about it. 4K to 256K: median of 2 runs; 512K: one run, 2,048 tokens (dashed). The 256-token points are one run each. All of the longer answers is thinking. Higher is better.",
+   "series": [
+    {"name": "over an answer of 4,096 tokens",
+     "points": [[4067, 118.1, 116.3, 119.9], [16383, 117.8, 116.3, 119.3], [65567, 114.9, 113.6, 116.2], [131087, 113.1, 112.2, 114.1], [255733, 107.1, 103.5, 110.8], [512549, 89.7, 89.7, 89.7, "one run, 2,048 tokens"]]},
+    {"name": "over an answer of 256 tokens",
+     "points": [[6109, 84.5], [18422, 86.1], [34801, 85.2], [67675, 80.4], [132974, 91.4]]}
+   ]
+  },
+  "first-token": {
+   "title": "Waiting time for the first token against the length of the prompt",
+   "x": "tokens",
+   "x_label": "length of the prompt (tokens, logarithmic scale)",
+   "y_label": "seconds until the first token",
+   "caption": "Version 1.6.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; default settings, no learnt statistics, speculative head off. Source code of this project, all of it new to the engine; median of 2 runs, 512K one run (dashed). The first token begins the thinking, not the answer. Lower is better.",
+   "series": [
+    {"name": "first token",
+     "points": [[4067, 4.0], [16383, 8.5], [65567, 32.1], [131087, 63.1], [255733, 122.6], [512549, 252.1, 252.1, 252.1, "one run"]]}
+   ]
+  },
+  "answer": {
+   "title": "Generation speed over the length of an answer",
+   "x": ["1 to 256", "257 to 1,024", "1,025 to 2,048", "2,049 to 4,096", "4,097 to 8,192"],
+   "x_label": "part of the answer (tokens, thinking included)",
+   "y_label": "tokens per second",
+   "caption": "Version 1.6.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; default settings, no learnt statistics, speculative head off. Median of all answers, bars from lowest to highest. Coding: three tasks with 10,099 to 13,017 tokens of source code, 9 runs. Contexts: 4K to 256K, 10 runs of 4,096 tokens. All of it is thinking. Higher is better.",
+   "series": [
+    {"name": "coding",
+     "points": [[0, 75.6, 73.8, 80.9], [1, 122.1, 119.6, 125.5], [2, 126.1, 121.5, 128.8], [3, 121.2, 118.2, 127.4], [4, 122.6, 113.1, 126.8]]},
+    {"name": "contexts of 4K to 256K",
+     "points": [[0, 72.3, 58.4, 78.8], [1, 114.6, 102.8, 124.1], [2, 117.3, 114.4, 125.8], [3, 121.3, 107.6, 125.7]]}
+   ]
+  }
+ }
 }

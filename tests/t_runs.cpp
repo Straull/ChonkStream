@@ -204,6 +204,28 @@ int main(int argc, char** argv) {
         CloseHandle(h);
     }
 
+    {   // a step that could not be written: the later ones are whole all the same
+        const std::string p = D + "\\runs\\" + r2.str_or("id", "") + ".jsonl";
+        const ChatMessage e1{"assistant", "E", "", {}, {}}, u3{"user", "the question that is lost", "", {}, {}}, f1{"assistant", "F", "", {}, {}}, u4{"user", "last", "", {}, {}};
+        const std::vector<ChatMessage> before{u1, a1, {"tool", "other", "", {}, {}}, {"assistant", "D", "", {}, {}}, u2, e1, u3};
+        const HANDLE h = CreateFileA(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        ask(before, "F", "");
+        CloseHandle(h);
+        std::vector<ChatMessage> after = before;
+        after.push_back(f1);
+        after.push_back(u4);
+        ask(after, "G", "");
+        CHECK(h != INVALID_HANDLE_VALUE && runs::recorder().load(r2.str_or("id", ""), run, true) && run.steps.size() == 3, "%zu steps", run.steps.size());
+        const runs::Step& s = run.steps.back();
+        CHECK(s.messages.size() == after.size() && !s.holes && s.trace && s.exact && s.messages[6].str_or("content", "") == u3.content, "after a lost step: %zu messages, %s", s.messages.size(), s.why.c_str());
+        // a file of 1.5.0 with such a hole: no job is made from half a conversation
+        put(D + "\\runs\\run_hole.jsonl", "{\"t\":\"run\",\"id\":\"run_hole\"}\n{\"t\":\"step\",\"n\":1,\"messages\":[\"0011\"],\"outcome\":\"completed\"}\n");
+        int code = 0;
+        route("POST", "/api/runs/run_hole/fork", "{\"step\":1}", &code);
+        CHECK(code == 409, "fork of a step with a hole: %d", code);
+        DeleteFileA((D + "\\runs\\run_hole.jsonl").c_str());
+    }
+
     printf("[3] a job reads what was allowed, asks for the rest, survives a restart\n");
     start();
     g_script = {{"", "calculator", "{\"expression\":\"2+2\"}"}, {"", "fs_read", "{\"path\":\"notes/a.md\"}"}, {"", "fs_write", "{\"path\":\"notes/out/r.txt\",\"content\":\"X\"}"}, {"finished", "", ""}};
@@ -266,6 +288,30 @@ int main(int argc, char** argv) {
         wait_state(cid, "done");
         CHECK(file_exists(S + "\\notes\\out\\new.txt"), "done after the yes");
         DeleteFileA((S + "\\notes\\out\\new.txt").c_str());
+    }
+    runs::stop();
+    {   // cancelled while a call ran, and the server ended first: it stays cancelled
+        const std::string cid = "job_0123456789abcdef0123456a", p = D + "\\runs\\jobs\\" + cid + ".json";
+        const std::string head = "{\"id\":\"" + cid + "\",\"title\":\"c\",\"created\":1,\"state\":\"running\",\"steps\":1,\"params\":{},\"seed\":1,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools_json\":\"\"";
+        put(p, head + ",\"want\":\"cancel\"}");
+        runs::open(D, true, 1);
+        CHECK(route("GET", "/api/jobs/" + cid).str_or("state", "") == "cancelled", "a cancel outlives the server");
+        // another program holds the file at the start: the job is there as soon as it can be read
+        const HANDLE h = CreateFileA(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        runs::open(D, true, 1);
+        const bool hidden = route("GET", "/api/jobs").dump().find(cid) == std::string::npos;
+        CloseHandle(h);
+        bool back = false;
+        for (int k = 0; k < 100 && !back; k++) { back = route("GET", "/api/jobs").dump().find(cid) != std::string::npos; if (!back) Sleep(50); }
+        CHECK(h != INVALID_HANDLE_VALUE && hidden && back, "a held job file: %d %d", hidden, back);
+    }
+    start();
+    {   // a character that the calculator does not know: a tool error that the model can read, not the end of the job
+        g_asked.clear();
+        g_script = {{"", "calculator", "{\"expression\":\"2 * \xCF\x80 * 5\"}"}, {"31.4", "", ""}};
+        j = wait_state(new_job("{\"prompt\":\"area\",\"tools\":[\"calculator\"]}"), "done");
+        const std::string all = j.dump();
+        CHECK(tj::utf8_sanitize(all) == all && last(j, 1).find("\xCF\x80") != std::string::npos, "%s", last(j, 1).c_str());
     }
     g_asked.clear();
     g_script = {{"", "calculator", "{\"expression\":\"1\"}"}};

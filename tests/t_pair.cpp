@@ -207,6 +207,25 @@ static void test_experts() {
     }
     check(!bad && same(a, b), "GPU experts, W2 by %s: %zu pairs of %d records for two inputs: %d rows differ from one input at a time or from the CPU", cols ? "columns" : "rows", slot.size(), N, bad);
     }
+    // ---- experts queued ahead for two inputs; then the slab gives its memory back, and a ticket that takes the same place in the ring is
+    // cancelled without a list, as the engine does when a gate gives up: the card must not read the records of the first one
+    {
+        gpu::experts_early_prepare(s, true);
+        gpu::fill8(Y, 0, 2 * K * L * 4);
+        auto ticket = [&](int n) {
+            const u32 t = gpu::experts_early_queue(s, xd, Y, 16.0f, 100000, 1280);
+            gpu::flush();
+            gpu::experts_early_release(s, t, n, n ? slot.data() : nullptr, n ? row.data() : nullptr, n ? in.data() : nullptr);
+            gpu::sync();
+            return gpu::experts_early_outcome(s, t) == 1;
+        };
+        bool all = ticket((int)slot.size());
+        const std::vector<f32> a = get(Y, 2 * K * L), b = get(Z, 2 * K * L);
+        const bool bits = same(a, b);
+        gpu::slab_shrink(s, 0);
+        for (int i = 0; i < 40; i++) all = ticket(0) && all;       // more than the ring has places
+        check(all && bits && same(get(Y, 2 * K * L), a), "GPU experts queued ahead for two inputs: the same bits, and 40 cancelled tickets after the slab was given back%s", "");
+    }
     // ---- the routed sum, plain and behind a gate
     const std::vector<f32> w = noise(r, 2 * K), gain = noise(r, L);
     const u32 mask[2] = {0x155, 0x0F3};

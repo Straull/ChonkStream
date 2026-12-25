@@ -23,28 +23,29 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
     int index = 0;                                  // counts user messages and assistant messages without tool calls
     for (size_t i = 0; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
+        const size_t at = m.index >= 0 ? (size_t)m.index : i;          // as the client counts
         if (m.role == "system") {
-            if (i != 0) return strf("message %zu: a system message is only accepted as the first message", i);
+            if (i != 0) return strf("message %zu: a system message is only accepted as the first message", at);
             if (!m.reasoning.empty() || !m.tool_calls.empty()) return "the system message cannot carry reasoning or tool calls";
             continue;
         }
         if (m.role != "user" && m.role != "assistant" && m.role != "tool")
-            return strf("message %zu: only system, user, assistant and tool roles are supported, got '%s'", i, m.role.c_str());
+            return strf("message %zu: only system, user, assistant and tool roles are supported, got '%s'", at, m.role.c_str());
         if (m.role != "assistant" && (!m.reasoning.empty() || !m.tool_calls.empty()))
-            return strf("message %zu: only assistant messages can carry reasoning or tool calls", i);
+            return strf("message %zu: only assistant messages can carry reasoning or tool calls", at);
         if (m.role == "assistant") {
             // An answer that ended while the model was still thinking has no text. A client that does not know "reasoning_content"
             // sends it back empty: a turn with nothing in it. As the last message there is nothing it could mean.
             if (i + 1 == messages.size() && m.content.empty() && m.reasoning.empty() && m.tool_calls.empty())
-                return strf("message %zu: the last assistant message needs content or tool calls", i);
+                return strf("message %zu: the last assistant message needs content or tool calls", at);
             for (const ToolCall& c : m.tool_calls)
-                if (c.name.empty()) return strf("message %zu: tool call without a name", i);
+                if (c.name.empty()) return strf("message %zu: tool call without a name", at);
         }
         if (chat_implied_turn(messages, i)) index++;
         if (m.role == "user" || (m.role == "assistant" && m.tool_calls.empty())) {
             if ((m.role == "user") != (index % 2 == 0))
                 return strf("message %zu: after the optional system message, roles must alternate user and assistant "
-                            "(tool calls and tool results excepted); put texts that follow each other into one message", i);
+                            "(tool calls and tool results excepted); put answers that follow each other into one message", at);
             index++;
         }
     }
@@ -240,7 +241,7 @@ std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatM
     for (size_t i = sys ? 1 : 0; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
         PromptCounts::Msg e;
-        e.index = (int)i;
+        e.index = messages[i].index >= 0 ? messages[i].index : (int)i;
         e.role = m.role;
         const size_t a = ids.size();
         if (chat_implied_turn(messages, i)) ids.push_back(tok.eos);

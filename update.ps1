@@ -1,10 +1,10 @@
 # update.ps1 - ChonkStream: updates this installation from a release ZIP, keeps the previous version for a rollback.
 # It never downloads anything by itself: you give the ZIP, or you ask for a download explicitly with -Fetch.
 #
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip -DryRun
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.6.0-win-x64.zip
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.6.0-win-x64.zip -DryRun
 #   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.5.0      downloads that release, then updates
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.6.0      downloads that release, then updates
 #
 # What it does, in order:
 #  1. checks the ZIP against a checksum file when there is one: -Sums FILE, else SHA256SUMS (or SHA256SUMS.txt) in the
@@ -291,6 +291,18 @@ function Write-Manifest([string]$Ver, [string[]]$Files) {
 }
 
 # ---------------------------------------------------------------------------------------------- rollback
+# start.settings.json as it was before the update, except the places and the port: they stay as they are now, because the big
+# files may have been moved since then
+function Restore-Settings([string]$Kept) {
+    $old = $null; $now = $null; $differs = $false
+    try { $old = Get-Content -LiteralPath $Kept -Raw | ConvertFrom-Json; $now = Get-Content -LiteralPath $SettingsFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
+    if ($old -and $now) {
+        foreach ($k in 'ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'Port') {
+            if ($null -ne $now.$k -and [string]$now.$k -ne [string]$old.$k) { $old | Add-Member -NotePropertyName $k -NotePropertyValue $now.$k -Force; $differs = $true }
+        }
+    }
+    if ($differs) { ($old | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } else { Copy-Item -LiteralPath $Kept -Destination $SettingsFile -Force }
+}
 function Invoke-Rollback {
     $rjf = Join-Path $Backup 'rollback.json'
     if (-not (Test-Path -LiteralPath $rjf)) { Write-Say "No previous version is kept ($rjf not found): nothing to roll back." 'Yellow'; exit 1 }
@@ -298,7 +310,7 @@ function Invoke-Rollback {
     $files = Join-Path $Backup 'files'
     $added = @($rb.added | Where-Object { $_ }); $back = @(@($rb.replaced) + @($rb.removed) | Where-Object { $_ })
     Write-Say ''; Write-Say ("Roll back from {0} to {1} (update of {2})" -f $rb.to, $rb.from, $rb.date) 'Cyan'
-    Write-Say ("  {0} file(s) put back, {1} file(s) the update added removed{2}" -f $back.Count, $added.Count, $(if ($rb.settings) { ', start.settings.json as it was before the update' } else { '' }))
+    Write-Say ("  {0} file(s) put back, {1} file(s) the update added removed{2}" -f $back.Count, $added.Count, $(if ($rb.settings) { ', start.settings.json as it was before the update (the remembered folders stay as they are now)' } else { '' }))
     if ($DryRun) { foreach ($f in $back) { Write-Say "  restore $f" 'DarkGray' }; foreach ($f in $added) { Write-Say "  remove  $f" 'DarkGray' }; Write-Say 'Dry run: nothing changed.' 'Cyan'; exit 0 }
     if (Test-EngineRunning) { exit 1 }
     if (-not (Confirm-Step 'Roll back now?')) { Write-Say 'Nothing changed.'; exit 0 }
@@ -318,7 +330,7 @@ function Invoke-Rollback {
         try { Copy-Item -LiteralPath $src -Destination $dst -Force } catch { $bad++; Write-Say "  cannot restore $dst ($($_.Exception.Message))" 'Red' }
     }
     $sb = Join-Path $Backup 'start.settings.json'
-    if ($rb.settings -and (Test-Path -LiteralPath $sb)) { Copy-Item -LiteralPath $sb -Destination $SettingsFile -Force }
+    if ($rb.settings -and (Test-Path -LiteralPath $sb)) { Restore-Settings $sb }
     $mb = Join-Path $Backup 'installed-files.json'
     if (Test-Path -LiteralPath $mb) { Copy-Item -LiteralPath $mb -Destination $Manifest -Force } elseif (Test-Path -LiteralPath $Manifest) { Remove-Item -LiteralPath $Manifest -Force }
     if ($bad) { Write-Say "$bad file(s) could not be restored; data\previous-version\ is kept so that you can run -Rollback again." 'Red'; exit 1 }

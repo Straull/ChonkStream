@@ -21,9 +21,10 @@
 namespace nc::retrieval {
 
 // ---- building blocks (exposed for the tests)
-// Lower-cased runs of ASCII letters, digits, '_' and non-ASCII bytes; a run that holds '_' or a lower-to-upper /
+// Lower-cased runs (accents and other alphabets too) of letters, digits and '_'; a run that holds '_' or a lower-to-upper /
 // letter-to-digit change also gives its parts ("parseHttpRequest_v2" -> parsehttprequest_v2 parse http request v2).
-// Runs longer than 64 bytes are skipped.
+// Runs longer than 64 characters are skipped. Typographic apostrophes, quotes, dashes, spaces and symbols separate words like
+// their ASCII forms. Chinese and Japanese put no space between words: such text gives each pair of neighbours (one character alone: itself).
 void split_terms(std::string_view text, std::vector<std::string>& out);
 struct Span { size_t off = 0, len = 0; int start_line = 1, end_line = 1; };
 std::vector<Span> chunk_text(std::string_view text, size_t target = 6000);

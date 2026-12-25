@@ -86,7 +86,8 @@ $Steps = New-Object System.Collections.Generic.List[object]
 $StepsFile = Join-Path $Out 'steps.json'
 function Save-Steps { [System.IO.File]::WriteAllText($StepsFile, (Protect-Text (ConvertTo-Json -InputObject ([object[]]$Steps.ToArray()) -Depth 4)), (New-Object System.Text.UTF8Encoding($false))) }
 
-function Format-Arg([string]$a) { if ($a -match '[\s"]' -or $a -eq '') { return '"' + $a.Replace('"', '\"') + '"' } return $a }
+# a folder that ends in "\" would take the closing quotation mark with it: backslashes before a mark are doubled
+function Format-Arg([string]$a) { if ($a -match '[\s"]' -or $a -eq '') { return '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' } return $a }
 
 function Invoke-Native([string]$exe, [string[]]$argv, [string]$log) {
     # runs exe with argv, stdout + stderr into $log (scrubbed), returns the exit code; waits for the process

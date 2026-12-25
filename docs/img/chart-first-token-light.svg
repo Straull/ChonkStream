@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title id="t">Waiting time for the first token against the length of the prompt</title>
+<desc id="d">Seconds until the first token. first token: 4,067 tokens: 4.0; 16,383 tokens: 8.5; 65,567 tokens: 32.1; 131,087 tokens: 63.1; 255,733 tokens: 122.6; 512,549 tokens: 252.1 (one run).</desc>
+<rect width="800" height="420" fill="#ffffff"/>
+<text x="24.0" y="34.0" font-size="17" fill="#1f2328" text-anchor="start" font-weight="600">Waiting time for the first token against the length of the prompt</text>
+<text x="24.0" y="372.0" font-size="12.5" fill="#59636e" text-anchor="start">Version 1.6.0. RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, 32 GB RAM; default settings, no learnt statistics, speculative head off.</text>
+<text x="24.0" y="389.0" font-size="12.5" fill="#59636e" text-anchor="start">Source code of this project, all of it new to the engine; median of 2 runs, 512K one run (dashed). The first token begins the</text>
+<text x="24.0" y="406.0" font-size="12.5" fill="#59636e" text-anchor="start">thinking, not the answer. Lower is better.</text>
+<line x1="78.0" y1="312.0" x2="760.0" y2="312.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="70.0" y="316.5" font-size="12.5" fill="#59636e" text-anchor="end">0</text>
+<line x1="78.0" y1="233.3" x2="760.0" y2="233.3" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
+<text x="70.0" y="237.8" font-size="12.5" fill="#59636e" text-anchor="end">100</text>
+<line x1="78.0" y1="154.7" x2="760.0" y2="154.7" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
+<text x="70.0" y="159.2" font-size="12.5" fill="#59636e" text-anchor="end">200</text>
+<line x1="78.0" y1="76.0" x2="760.0" y2="76.0" stroke="#e8e8e8" stroke-width="1" stroke-linecap="butt"/>
+<text x="70.0" y="80.5" font-size="12.5" fill="#59636e" text-anchor="end">300</text>
+<line x1="120.6" y1="312.0" x2="120.6" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="120.6" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">4K</text>
+<line x1="205.9" y1="312.0" x2="205.9" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="205.9" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">8K</text>
+<line x1="291.1" y1="312.0" x2="291.1" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="291.1" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">16K</text>
+<line x1="376.4" y1="312.0" x2="376.4" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="376.4" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">32K</text>
+<line x1="461.6" y1="312.0" x2="461.6" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="461.6" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">64K</text>
+<line x1="546.9" y1="312.0" x2="546.9" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="546.9" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">128K</text>
+<line x1="632.1" y1="312.0" x2="632.1" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="632.1" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">256K</text>
+<line x1="717.4" y1="312.0" x2="717.4" y2="317.0" stroke="#bdbdbd" stroke-width="1" stroke-linecap="butt"/>
+<text x="717.4" y="332.0" font-size="12.5" fill="#59636e" text-anchor="middle">512K</text>
+<text x="419.0" y="352.0" font-size="12.5" fill="#59636e" text-anchor="middle">length of the prompt (tokens, logarithmic scale)</text>
+<text x="78.0" y="64.0" font-size="12.5" fill="#59636e" text-anchor="start">seconds until the first token</text>
+<line x1="119.8" y1="308.9" x2="291.1" y2="305.3" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<line x1="291.1" y1="305.3" x2="461.7" y2="286.7" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<line x1="461.7" y1="286.7" x2="546.9" y2="262.4" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<line x1="546.9" y1="262.4" x2="629.1" y2="215.6" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<line x1="629.1" y1="215.6" x2="714.6" y2="113.7" stroke="#257de0" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round"/>
+<circle cx="119.8" cy="308.9" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="291.1" cy="305.3" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="461.7" cy="286.7" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="546.9" cy="262.4" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="629.1" cy="215.6" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="714.6" cy="113.7" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="119.8" y="297.9" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">4.0</text>
+<text x="291.1" y="294.3" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">8.5</text>
+<text x="461.7" y="275.7" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">32.1</text>
+<text x="546.9" y="251.4" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">63.1</text>
+<text x="629.1" y="204.6" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">122.6</text>
+<text x="714.6" y="102.7" font-size="13.5" fill="#1f2328" text-anchor="middle" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">252.1</text>
+</svg>

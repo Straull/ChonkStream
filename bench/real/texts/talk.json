@@ -1,0 +1,108 @@
+{
+ "depth": {
+  "intro": "Below are source files of a program that I maintain, one after the other. The first part may end in the middle of a file.\n\n",
+  "last_file": "===== file: src/agent/files.cpp =====\n// files.cpp - see files.h.\n#include \"files.h\"\n\n#include <algorithm>\n#include <chrono>\n\n#include \"../common/winpath.h\"\n#include \"../mcp/pin.h\"                // sha256_hex\n#include \"../tools/settings.h\"\n\nnamespace nc::agent {\n\nusing tools::narrow;\nusing tools::widen;\n\ndouble now_s() { return (double)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 1e3; }\nstd::string lower_path(const std::string& s) {\n    std::wstring w = widen(s);\n    if (!w.empty()) CharLowerBuffW(w.data(), (DWORD)w.size());\n    return narrow(w);\n}\nstd::string sha(const std::string& s) { return mcp::sha256_hex(s.data(), s.size()); }\nstd::wstring backslashed(const std::string& rel) {\n    std::wstring w = widen(rel);\n    for (wchar_t& c : w) if (c == L'/') c = L'\\\\';\n    return w;\n}\nstd::string slashed(const std::wstring& final_path) {\n    std::string s = narrow(winpath::plain(final_path));\n    for (char& c : s) if (c == '\\\\') c = '/';\n    return s;\n}\nbool file_there(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }\n\nbool read_handle(HANDLE h, std::string& out, unsigned long long max) {\n    LARGE_INTEGER z{}, zero{};\n    if (!GetFileSizeEx(h, &z) || (unsigned long long)z.QuadPart > max || !SetFilePointerEx(h, zero, nullptr, FILE_BEGIN)) return false;\n    out.resize((size_t)z.QuadPart);\n    for (size_t at = 0; at < out.size();) {\n        DWORD n = 0;\n        if (!ReadFile(h, out.data() + at, (DWORD)std::min<size_t>(out.size() - at, 1 << 26), &n, nullptr) || !n) return false;\n        at += n;\n    }\n    return true;\n}\nbool write_handle(HANDLE h, const std::string& data) {\n    LARGE_INTEGER zero{};\n    if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN)) return false;\n    for (size_t at = 0; at < data.size();) {\n        DWORD n = 0;\n        if (!WriteFile(h, data.data() + at, (DWORD)std::min<size_t>(data.size() - at, 1 << 26), &n, nullptr) || !n) return false;\n        at += n;\n    }\n    return SetEndOfFile(h) && FlushFileBuffers(h);\n}\nbool read_whole(const std::wstring& p, std::string& out, unsigned long long max) {\n    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | winpath::kAnonymous, nullptr);\n    if (h == INVALID_HANDLE_VALUE) return false;\n    const bool ok = read_handle(h, out, max);\n    CloseHandle(h);\n    return ok;\n}\nbool make_folders(const std::wstring& d) {\n    const DWORD a = GetFileAttributesW(d.c_str());\n    if (a != INVALID_FILE_ATTRIBUTES) return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;\n    const size_t k = d.find_last_of(L'\\\\');\n    if (k == std::wstring::npos || k < 7 || !make_folders(d.substr(0, k))) return false;\n    return CreateDirectoryW(d.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;\n}\nbool write_whole(const std::wstring& p, const std::string& data) {\n    if (!make_folders(p.substr(0, p.find_last_of(L'\\\\')))) return false;\n    const std::wstring t = p + L\".nc-tmp\";\n    HANDLE h = CreateFileW(t.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);\n    if (h == INVALID_HANDLE_VALUE) return false;\n    const bool ok = write_handle(h, data);\n    CloseHandle(h);\n    if (ok && MoveFileExW(t.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;\n    DeleteFileW(t.c_str());\n    return false;\n}\nvoid delete_tree(const std::wstring& dir) {\n    if (dir.size() < 8) return;\n    const DWORD top = GetFileAttributesW(dir.c_str());\n    if (top == INVALID_FILE_ATTRIBUTES) return;\n    if (!(top & FILE_ATTRIBUTE_REPARSE_POINT)) {\n        WIN32_FIND_DATAW fd;\n        HANDLE f = FindFirstFileExW((dir + L\"\\\\*\").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);\n        if (f != INVALID_HANDLE_VALUE) {\n            do {\n                if (!wcscmp(fd.cFileName, L\".\") || !wcscmp(fd.cFileName, L\"..\")) continue;\n                const std::wstring p = dir + L\"\\\\\" + fd.cFileName;\n                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p.c_str(), fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);\n                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) delete_tree(p);          // of a link: only the link\n                else DeleteFileW(p.c_str());\n            } while (FindNextFileW(f, &fd));\n            FindClose(f);\n        }\n    }\n    RemoveDirectoryW(dir.c_str());\n}\nstd::wstring agent_folder() {\n    wchar_t b[32768];\n    const std::wstring d = backslashed(tools::data_dir() + \"\\\\agent\");\n    const DWORD n = GetFullPathNameW(d.c_str(), 32768, b, nullptr);\n    std::wstring w = n && n < 32768 ? std::wstring(b, n) : d;\n    return w.size() > 2 && w[1] == L':' ? L\"\\\\\\\\?\\\\\" + w : w;\n}\n\n} // namespace nc::agent\n",
+  "ask": "\n===== the work =====\nThe last file above, src/agent/files.cpp, is the one that I have to change next week. Everything before it is there for reference.\n\n1. Go through src/agent/files.cpp function by function: what each one promises, what it returns when something fails, and which mistake of a caller it would hide.\n2. Write a complete test program for it in C++20 with plain asserts and no framework: one test function for every function of the file, at least three cases in each, among them an empty file, a read-only file, a path longer than 260 characters, a folder that is a link, and a disk that is full.\n3. Give the five changes that you would make first, in the order of their value, each with the complete new code of the function.\n\nDo not shorten the code with comments like \"the rest as before\". Completeness matters more to me than brevity.\n",
+  "sizes": {
+   "4K": {
+    "cut": 7841,
+    "tokens": 4067,
+    "sha256": "c655e549029e976c92e888303bd22865ee2a04ba74b77950f189caf0b400a663"
+   },
+   "16K": {
+    "cut": 50716,
+    "tokens": 16383,
+    "sha256": "e170273fc92eb4fcc327071bbebe3c913c2c1ea6c70a0baf4046333ebbfb2af5"
+   },
+   "64K": {
+    "cut": 218561,
+    "tokens": 65567,
+    "sha256": "dc4c452a4fd87a701a90bf8d5a2ccf8a07e8819a30a192626703e433c677c9b1"
+   },
+   "128K": {
+    "cut": 412454,
+    "tokens": 131087,
+    "sha256": "46bbe1966be78e7e2ef2bd23c37c5fc03445fece4ec2be9f5106a42b84bbb658"
+   },
+   "256K": {
+    "cut": 790355,
+    "tokens": 255733,
+    "sha256": "3b26ed8485383e4ed07bf07fe655f04f0f1e8568403996d712db5cd8ac305fb7"
+   },
+   "512K": {
+    "cut": 1539964,
+    "tokens": 512549,
+    "sha256": "d8b80c0254211fc5f7e4588db9de008c706ec74fb1651a435e9d9b8021eb214a"
+   }
+  }
+ },
+ "synthetic_depth": {
+  "first": "\n\nThis is only the first part. Answer with the word OK.",
+  "ask": "\n\nExplain in detail, in several paragraphs, what the code above does and how you would test it.",
+  "sizes": {
+   "4K": {
+    "cut": 13464,
+    "tokens": 4072
+   },
+   "16K": {
+    "cut": 56404,
+    "tokens": 16380
+   },
+   "32K": {
+    "cut": 114569,
+    "tokens": 32764
+   },
+   "64K": {
+    "cut": 223528,
+    "tokens": 65633
+   },
+   "128K": {
+    "cut": 415990,
+    "tokens": 130926
+   }
+  },
+  "more": [
+   1585693,
+   1593943
+  ]
+ },
+ "document": {
+  "questions": [
+   "\n\nI was given this manual this morning and have to look after the program for a small office of six people. Tell me what the program does, what a computer needs for it, and what I should do on the first day, in the right order, with the section of the manual for each step.",
+   "Somebody in the office wants to use it from a laptop in the next room. What does the manual allow, what does it advise against, and which settings exactly are needed? Quote the options as they are written.",
+   "Make a table of everything that the program writes to the disk: where, what is in it, for how long, and how to switch it off or delete it. Say so when the manual does not answer one of these.",
+   "Which statements in the manual contradict each other, or are likely to be misunderstood by somebody who is not a programmer? Give the passage, the problem and a better sentence, for the six that matter most."
+  ]
+ },
+ "chat": {
+  "walk": [
+   "My father is 72 and has just retired. He wants to walk part of a coast path with me in June, five or six days, and he has never carried more than a shopping bag. I walk a lot myself. How do I find out what he can really manage without making him feel old?",
+   "He did 9 km on flat ground last Sunday and was fine the next day, but coming down the stairs his left knee hurts a bit. It's early March now. Can you make a plan from now to the middle of June? He won't go to a gym.",
+   "We could have the bags carried from inn to inn for 14 euros a bag and stage, or carry everything ourselves and sleep in a tent. Compare the two for the two of us over six days, with rough costs, and tell me what you would do.",
+   "Okay, bags carried, inns booked. What goes into the small rucksack he has on his back during the day, and what would you leave out although every list on the internet has it?",
+   "One worry: the third day is 19 km with 700 m of climbing and there is no road for the middle 11 km. How should we decide that morning whether we go, and what do we do if his knee gives up half way?",
+   "Good. Now write the message I'll send him tonight. Not too long, he hates being organised. He should feel that it was his idea, and he should know about the training walks and about the third day."
+  ],
+  "money": [
+   "Ma fille a quatorze ans et reçoit 40 euros par mois. Elle veut comprendre pourquoi sa grand-mère dit que l'argent sur un livret « fond ». Comment lui expliquer l'inflation avec des choses qu'elle achète vraiment ?",
+   "Elle a compris l'exemple, mais elle demande : si tout augmente, pourquoi est-ce qu'on ne lui donne pas simplement plus d'argent tous les ans, et pourquoi l'État n'en imprime pas ?",
+   "Elle voudrait s'acheter un vélo à 520 euros dans dix-huit mois. Elle a 85 euros, elle peut mettre 20 euros par mois de côté, et le livret rapporte 2 % par an. Est-ce qu'elle y arrive ? Montre le calcul mois par mois sous forme de tableau, puis dis ce qui manque.",
+   "Son oncle lui propose de lui prêter ce qui manque et de se faire rembourser 25 euros par mois pendant dix mois, « avec un petit intérêt pour lui apprendre ». Combien d'intérêt est-ce que cela fait en pourcentage par an, et est-ce raisonnable ?",
+   "Écris un petit contrat d'une demi-page entre elle et son oncle, sérieux mais dans des mots de son âge, avec ce qui se passe si elle oublie un mois ou si elle veut rembourser plus tôt.",
+   "Et maintenant trois questions que je peux lui poser dimanche pour voir si elle a vraiment compris, avec les bonnes réponses et l'erreur la plus probable pour chacune."
+  ]
+ },
+ "agent": {
+  "system": "You are a programming assistant that works in a project folder through tools. Read what you need before you change something. Change files only with the tools, make small and exact replacements, and keep the style of the code. After a change, check the file. There is no way to run programs here. When the request is done, answer the person in a few sentences without a tool call.",
+  "python": [
+   "The server answers 503 with the code model_loading and a Retry-After header while the model is still loading, and our Python client just throws. Look at how the client handles errors, then add an option to Client that waits and tries again, for a limited time, with the time limit off by default so that nothing changes for anybody. It must work for chat, stream and the short requests. A request whose answer has begun must never be sent twice.",
+   "Now the tests: extend the test file and, if it is needed, the stand-in server, so that a server that needs three tries, a server that never gets ready, and a Retry-After header with nonsense in it are covered.",
+   "Update the README of the package for it, in the same tone as the rest. Then give me a commit message with a subject line and a short body, and tell me anything you noticed in these files that is wrong but that you left alone."
+  ],
+  "cpp": [
+   "In our configuration file a relative path is taken from the folder in which the program was started, and that surprises people. Find out how values travel from the file to the program. Then make it possible to write `include = \"other.toml\"` at the top level: the other file is read first, relative to the folder of the file that names it, and the values of the including file win. Includes may be nested four deep, a circle is an error, and every error must name the file and the line it is in.",
+   "Add the tests for it to the test program, in its style: precedence, nesting, the circle, a missing file, an include inside a table.",
+   "Check your work once more against the comment at the top of the header and bring that comment up to date. Then summarise the change for the changelog in three sentences, and name one case that you are not sure about."
+  ]
+ }
+}

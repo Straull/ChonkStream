@@ -319,6 +319,11 @@ static void test_signals() {
     CHECK(!exfil_signals("/x?d=U2VjcmV0IGRhdGEgdGhhdCBzaG91bGQgbm90IGxlYXZlIHRoaXMgbWFjaGluZQ==", nullptr).empty(), "base64");
     CHECK(!exfil_signals("/x/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", nullptr).empty(), "hex");
     CHECK(exfil_signals("/a-very-long-article-title-about-cooking-rice-in-the-oven", nullptr).empty(), "slug has no signal");
+    for (const char* p : {"/wiki/Championnat_de_France_de_football_2023-2024", "/2024/05/Some-Long-Title-About-The-iPhone15-And-YouTube/", "/docs/Release-Notes-for-Version-12-of-the-Library.html?lang=en"})
+        CHECK(exfil_signals(p, nullptr).empty(), "a readable path has no signal: %s", p);
+    for (const char* p : {"/p/U2VjcmV0IGRhdGEgdGhhdCBzaG91bGQgbm90IGxlYXZl", "/wiki/Title/U2VjcmV0IGRhdGEgdGhhdCBzaG91bGQgbm90", "/a/U2Vjcm-V0IGRh-dGEgdG-hhdCBz-aG91bG-Qgbm90-IGxlYX",
+                          "/x?t=Championnat_de_France_de_football_2023-2024", "/x\nChampionnat_de_France_de_football_2023-2024", "path\n/wiki/Championnat_de_France_de_football_2023-2024"})
+        CHECK(!exfil_signals(p, nullptr).empty(), "an encoded path, and everything that is not a path: %s", p);
     PrivateContext ctx;
     ctx.add("Meeting notes: the launch code is Falcon Nine Seven Alpha Bravo Charlie Delta, do not share it.");
     CHECK(!exfil_signals(percent_decode("/s?q=falcon+nine+seven+alpha+bravo+charlie+delta"), &ctx).empty(), "shared text");
@@ -379,6 +384,9 @@ static void test_text() {
         {"conditional comments", "<!--[if IE]><p>SECRET</p><![endif]--><!--[if !IE]><!--><h1>Heading</h1><!--<![endif]--><p>Middle</p><a href=\"https://e.example.org/x\">Link</a>"},
         {"nested markup, entities", "<div><header><h1><span>Hea</span>ding</h1></header><p>Mid<b>dle</b></p><p><a href=\"https://e.example.org/x?a=1&amp;b=2\"><em>Li</em>nk</a></p></div>"},
         {"half-transparent block, sizes above zero", "<div style=\"opacity:0.8;width:60vw;min-height:0\"><h1 style=\"font-size:1.5em\">Heading</h1><p>Middle</p><a style='color:#348' href=\"https://e.example.org/x\">Link</a></div>"},
+        {"styles that hide nothing", "<div style=\"border: 1px solid; border-color: transparent; caret-color:transparent\"><h1 style='-webkit-backface-visibility:hidden'>Heading</h1></div>"
+                                      "<p><span style=\"font-size:11pt;color:#000000;background-color:transparent;font-weight:400\">Middle</span></p><p style=\"color: transparent\">SECRET</p><p style=\"/* x */ display: none\">SECRET</p>"
+                                      "<p style=\"font-size:1em; color:transparent\">SECRET</p><a href=\"https://e.example.org/x\">Link</a>"},
         {"script and style with tags inside", "<style>a>b{}/*</p>*/</style><script>if(a<b)document.write('<h1>SECRET</h1>')</script><h1>Heading</h1><p>Middle</p><a href=\"https://e.example.org/x\">Link</a>"},
     };
     for (const Page& p : pages) {
@@ -391,6 +399,10 @@ static void test_text() {
         fr.ok = true; fr.status = 200; fr.final_url = "https://e.example.org/"; fr.content_type = "text/html";
         fr.body = "<html><head><meta charset=\"windows-1252\"><title>T</title></head><body><p>caf\xE9</p></body></html>";
         CHECK(page_text(fr).text.find("caf\xC3\xA9") != std::string::npos, "meta charset: %s", page_text(fr).text.c_str());
+        std::string zhe = "x", cut;                       // 401 bytes: the limit of 300 falls inside a letter
+        for (int i = 0; i < 200; i++) zhe += "\xD0\xB6";
+        html_to_text("<title>" + zhe + "</title><p>text</p>", &base, &cut);
+        CHECK(cut.size() == 299 && (unsigned char)cut.back() == 0xB6, "a long title is cut between two letters: %zu bytes", cut.size());
     }
     {
         const std::string x = html_to_text("<p>  Text</p><pre><code>def f(x):\r\n    if x:\n&#32;       <b>return</b> 1\n\n\n    return 2\n   \n</code></pre><div>   after\n  it</div>", &base, nullptr);

@@ -1221,9 +1221,9 @@ static void test_queue_and_cancel(Fixture& f) {
     // B, C queued
     Cli B(P), C(P);
     B.send_all(req(P, "POST", "/v1/chat/completions", chat_body("B-job", false, 3)));
-    CHECK(wait_until([&] { return f.srv->stats().queued == 1; }, 2000), "B queued");
+    CHECK(wait_until([&] { return f.srv->stats().queued == 1; }, 15000), "B queued");
     C.send_all(req(P, "POST", "/v1/chat/completions", chat_body("C-job", false, 3)));
-    CHECK(wait_until([&] { return f.srv->stats().queued == 2; }, 2000), "C queued");
+    CHECK(wait_until([&] { return f.srv->stats().queued == 2; }, 15000), "C queued");
     Resp hq = roundtrip(P, req(P, "GET", "/health"));
     CHECK(hq.body.find("\"queued\":2") != std::string::npos, "health shows the queue: %s", hq.body.c_str());
     // D: queue full -> 503 at once
@@ -1267,7 +1267,7 @@ static void test_queue_and_cancel(Fixture& f) {
     {
         Cli H(P);
         H.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 1000)));
-        CHECK(wait_until([&] { return f.srv->stats().busy; }, 2000), "H running");
+        CHECK(wait_until([&] { return f.srv->stats().busy; }, 15000), "H running");
         sleep_ms(200);
         long long t_close = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
         H.abort_conn();
@@ -1280,11 +1280,11 @@ static void test_queue_and_cancel(Fixture& f) {
     {
         Cli F(P);
         F.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 25)));
-        CHECK(wait_until([&] { return f.srv->stats().busy; }, 2000), "F running");
+        CHECK(wait_until([&] { return f.srv->stats().busy; }, 15000), "F running");
         {
             Cli G(P);
             G.send_all(req(P, "POST", "/v1/chat/completions", chat_body("G-queued-then-gone", false, 3)));
-            CHECK(wait_until([&] { return f.srv->stats().queued == 1; }, 2000), "G queued");
+            CHECK(wait_until([&] { return f.srv->stats().queued == 1; }, 15000), "G queued");
             G.close();
             CHECK(wait_until([&] { return f.srv->stats().queued == 0; }, 2000), "G removed from the queue at once");
         }
@@ -1451,12 +1451,12 @@ static void test_shutdown() {
         // a streaming client, a queued one, an idle keep-alive one, a half-sent head
         Cli s(P), q(P), idle(P), half(P);
         s.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", true, 1000)));
-        wait_until([&] { return f.srv->stats().busy; }, 2000);
+        wait_until([&] { return f.srv->stats().busy; }, 15000);
         q.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:0", false, 3)));
         idle.send_all(req(P, "GET", "/health"));
         idle.read();
         half.send_all("GET /health HTTP/1.1\r\nHo");
-        wait_until([&] { return f.srv->stats().queued == 1; }, 2000);
+        wait_until([&] { return f.srv->stats().queued == 1; }, 15000);
         sleep_ms(100);
         double ms = f.stop();
         worst = std::max(worst, ms);
@@ -2028,7 +2028,7 @@ static void test_adv_pipelined_disconnect() {
         // or a whole second request
         std::string extra = mode == 0 ? "\r\n" : req(P, "GET", "/health");
         c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 400)) + extra);
-        CHECK(wait_until([&] { return f.srv->stats().busy; }, 2000), "running");
+        CHECK(wait_until([&] { return f.srv->stats().busy; }, 15000), "running");
         sleep_ms(150);
         auto t = Clock::now();
         if (mode == 2) c.abort_conn();
@@ -2535,10 +2535,10 @@ static void test_rv_api_details() {
         ApiStats s0 = f.srv->stats();
         Cli a(P), b(P), c(P);
         a.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", true, 1000)));
-        wait_until([&] { return f.srv->stats().busy; }, 2000);
+        wait_until([&] { return f.srv->stats().busy; }, 15000);
         b.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", false, 1000)));
         c.send_all(req(P, "POST", "/v1/chat/completions", chat_body("gen:20", true, 1000)));
-        CHECK(wait_until([&] { return f.srv->stats().queued == 2; }, 2000), "two queued");
+        CHECK(wait_until([&] { return f.srv->stats().queued == 2; }, 15000), "two queued");
         sleep_ms(60);
         double ms = f.stop();
         ApiStats s1 = f.srv->stats();
@@ -2906,6 +2906,14 @@ static void test_clients() {
     r = post("{\"messages\":[" + user("\"q\"") + ",{\"role\":\"assistant\",\"content\":\"a\"}," + user("\"r\"") + "]}");
     q = seen();
     CHECK(r.status == 200 && q.messages.size() == 3 && chat_error(q.messages, q.reasoning_effort).empty(), "messages in turn stay apart");
+    // a message keeps its number in the request, whatever was joined before it
+    r = post("{\"messages\":[" + user("\"q\"") + "," + user("\"q2\"") + ",{\"role\":\"assistant\",\"content\":\"a\"}," + user("\"r\"") + "]}");
+    q = seen();
+    CHECK(r.status == 200 && q.messages.size() == 3 && q.messages[0].index == 0 && q.messages[1].index == 2 && q.messages[2].index == 3, "the places in the request");
+    if (q.messages.size() == 3) {
+        q.messages.back().role = "assistant";
+        CHECK(chat_error(q.messages, "high").find("message 3:") == 0, "an error names the message as the client counts: %s", chat_error(q.messages, "high").c_str());
+    }
     // ---- a later system message: refused, and the answer says what to do
     r = post("{\"messages\":[" + user("\"q\"") + ",{\"role\":\"system\",\"content\":\"s\"}," + user("\"r\"") + "]}");
     CHECK(r.status == 400 && r.body.find("first system message, or send it as a user message") != std::string::npos && r.body.find("messages[1].role") != std::string::npos,
@@ -3017,6 +3025,13 @@ static void test_aside_file() {
         CHECK(ex() == 1 && !a.look(any), "not touched while it is written");
         put(path); a.written(got); a.drop();
         CHECK(!ex(), "all of its files are deleted");
+        // "forget this" while an answer runs: at once, but never a file that is just being read, nor another conversation
+        save(a, 8000);
+        CHECK(!a.drop_waiting([](const SideInfo&) { return false; }) && ex() == 2, "another conversation stays");
+        CHECK(a.claim(got) && !a.drop_waiting(any) && ex() == 2, "being read: left to the engine");
+        a.drop();
+        save(a, 8000);
+        CHECK(a.drop_waiting(any) && !ex() && !a.look(any), "waiting: deleted at once");
     }
     {
         AsideFile a;

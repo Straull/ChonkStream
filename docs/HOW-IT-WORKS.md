@@ -152,8 +152,8 @@ With 1.1.0, a 21 GiB arena and a 256 MB VRAM reserve, 2,784 experts lived in VRA
 traffic. In the benchmark's generation runs at that setting a generated token had 3.48 misses on
 average among its 280 routed experts: 98.76 % of the expert lookups were served without a demand read
 from the SSD (67.96 % from VRAM, 30.78 % from RAM, 0.02 % by a
-lookahead read already under way; at default settings 98.72 % and 3.60 misses per token; conditions in
-[PERFORMANCE.md](PERFORMANCE.md#how-often-the-ssd-is-needed)). Version 1.0.1 at the same setting: 2,784 and 6,746
+lookahead read already under way; at default settings 98.72 % and 3.60 misses per token; conditions in the
+[history](history/PERFORMANCE-1.0-to-1.5.md#how-often-the-ssd-is-needed)). Version 1.0.1 at the same setting: 2,784 and 6,746
 experts, 66.48 %, 3.66 misses per token, 98.69 % of the lookups without a demand read. Holding every expert that is
 not in VRAM would take an arena of about 40 GB.
 
@@ -554,7 +554,7 @@ routing, the sums of the experts, the output head) runs once per row with the ar
 state is put back behind the last row that was kept.
 
 It takes 32 MB of VRAM for each proposed token, and the draft head is not used with it: both propose the next tokens.
-Measured gains: [PERFORMANCE.md](PERFORMANCE.md#what-the-changes-of-120-were-worth).
+Measured gains: [history of the measurements](history/PERFORMANCE-1.0-to-1.5.md#what-the-changes-of-120-were-worth).
 
 ## Weights read ahead on the GPU
 
@@ -770,9 +770,9 @@ Version 1.4.0, still with the same results:
 - **Fewer, larger submissions.** Windows leaves the card idle for a moment between two submissions. The pass now hands its work
   over 4,096 tokens at a time instead of 2,048, and starts the mixer of a block while the processor still routes the last tokens.
 
-What each change was worth: PERFORMANCE.md for [1.4.0](PERFORMANCE.md#what-the-changes-of-140-were-worth) and
-[1.3.0](PERFORMANCE.md#what-the-changes-of-130-were-worth), and
-[for 1.2.0](PERFORMANCE.md#contexts-beyond-262144-tokens).
+What each change was worth, in the history of the measurements: [1.4.0](history/PERFORMANCE-1.0-to-1.5.md#what-the-changes-of-140-were-worth),
+[1.3.0](history/PERFORMANCE-1.0-to-1.5.md#what-the-changes-of-130-were-worth) and
+[1.2.0](history/PERFORMANCE-1.0-to-1.5.md#contexts-beyond-262144-tokens).
 
 ## Images
 

@@ -86,6 +86,8 @@ static const Expect ROUTES[] = {
     {"/api/tools/settings", "private", "settings"},
     {"/api/tools/call", "private", "tools"},
     {"/api/tools/untrusted/{conversation}", "private", "tools"},
+    {"/api/tools/programs", "private", "never"},
+    {"/api/tools/programs/{conversation}", "private", "never"},
     {"/api/tools/approvals", "private", "tools"},
     {"/api/tools/approvals/{id}", "private", "tools"},
     {"/api/tools/audit", "private", "tools"},

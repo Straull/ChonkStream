@@ -236,7 +236,8 @@ them on and allow them ([SECURITY-MODEL.md](SECURITY-MODEL.md)).
 data folder](USAGE.md#the-data-folder)), in clear text; `usage.bin` next to `nc.exe` (per-expert statistics, no text;
 do not publish it); session files where you saved them; the expert files in `data\` or where you put them; the
 compiled GPU kernels in `kernel-cache\` next to `nc.exe` (a few MB per engine and driver version, at most 512 MB; safe
-to delete, they are compiled again at the next start); nothing is written into the model folder.
+to delete, they are compiled again at the next start); the small copy of Python for [Calculate with
+Python](USAGE.md#calculate-with-python) in `%LOCALAPPDATA%\Programs\ChonkStream Python`; nothing is written into the model folder.
 
 **Why must the toolchain path be short?**
 Windows' 260-character path limit breaks pip and deep toolchain trees. `C:\nc-tc` works.

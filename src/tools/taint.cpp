@@ -230,6 +230,7 @@ struct Record {
     std::vector<Item> items;
     std::set<std::string> keys;                         // also of the items dropped from the list
     long long dropped = 0;
+    std::set<std::string> dropped_kinds;                // so that a page that was read does not leave with its line
     unsigned long long used = 0;
     bool unsaved = false;                               // its file could not be written: it stays in memory
 };
@@ -261,7 +262,9 @@ void put(Record& r, Item it) {
     r.items.push_back(std::move(it));
     if (r.items.size() > kMaxItems) {                   // the oldest piece without a passage goes first
         auto d = std::find_if(r.items.begin(), r.items.end(), [](const Item& x) { return x.passages.empty(); });
-        r.items.erase(d == r.items.end() ? r.items.begin() : d);
+        if (d == r.items.end()) d = r.items.begin();
+        r.dropped_kinds.insert(d->kind);
+        r.items.erase(d);
         r.dropped++;
     }
 }
@@ -295,6 +298,9 @@ Record& get(const std::string& conv) {
                 put(r, std::move(i));
             }
             r.dropped += v.int_or("dropped", 0);
+            const tj::Value* dk = v.get("dropped_kinds");
+            if (dk && dk->is_arr()) { for (auto& k : dk->a) r.dropped_kinds.insert(k.is_str() && valid_kind(k.s) ? k.s : "unknown"); }
+            else if (r.dropped > 0) r.dropped_kinds.insert("unknown");      // written before 1.6.0
         } else if (st != 0) {
             Item i;
             i.kind = "unknown";
@@ -309,7 +315,9 @@ Record& get(const std::string& conv) {
 }
 void save(const std::string& conv, Record& r) {
     if (conv.empty()) return;                            // calls without a conversation id: this process only
-    std::string o = "{\"version\":1,\"conversation\":" + tj::quoted(conv) + ",\"dropped\":" + std::to_string(r.dropped) + ",\"sources\":[";
+    std::string o = "{\"version\":1,\"conversation\":" + tj::quoted(conv) + ",\"dropped\":" + std::to_string(r.dropped) + ",\"dropped_kinds\":[";
+    for (auto& k : r.dropped_kinds) o += std::string(o.back() == '[' ? "" : ",") + tj::quoted(k);
+    o += "],\"sources\":[";
     for (size_t k = 0; k < r.items.size(); k++) {
         const Item& i = r.items[k];
         o += std::string(k ? "," : "") + "\n{\"kind\":" + tj::quoted(i.kind) + ",\"source\":" + tj::quoted(i.source) + ",\"key\":" + tj::quoted(i.key) +
@@ -382,7 +390,10 @@ std::vector<Source> sources(const std::string& conv) {
     std::lock_guard<std::mutex> g(g_mu);
     std::vector<Source> out;
     std::set<std::string> seen;
-    for (auto& i : get(conv).items) if (seen.insert(i.kind + "\n" + i.source).second) out.push_back({i.kind, i.source});
+    std::set<std::string> kinds;
+    const Record& r = get(conv);
+    for (auto& i : r.items) { kinds.insert(i.kind); if (seen.insert(i.kind + "\n" + i.source).second) out.push_back({i.kind, i.source}); }
+    for (auto& k : r.dropped_kinds) if (!kinds.count(k)) out.push_back({k, "an earlier piece that is no longer listed"});
     return out;
 }
 

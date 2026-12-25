@@ -19,7 +19,8 @@
 //                                    dry_run the stored rules are applied
 //
 // Retention: <data>\retention.json; every rule is off until the user sets it. The rules are applied one minute after the start
-// and then every six hours. Conversations go with all that was made from them, as with "forget this".
+// and then every six hours. Conversations go with all that was made from them, as with "forget this", but for a snapshot that another
+// conversation names: that stays. A dry run names the snapshots that would go.
 //
 // Deleting a file does not erase it physically: an SSD keeps old blocks for a while, and Windows may have copies (shadow
 // copies, backups, the page file). The page and the documents say so.
@@ -57,7 +58,12 @@ struct Item {
     bool optional = false, selected = true;
     int others = 0;                         // other conversations that need it
 };
-struct Expired { long long count = 0, failed = 0; unsigned long long bytes = 0; std::vector<std::string> names; };
+struct Expired {
+    long long count = 0, failed = 0;
+    unsigned long long bytes = 0;
+    std::vector<std::string> names;
+    std::vector<Item> with;                 // the snapshots that go with these conversations
+};
 struct Keeper {
     std::string kind;
     std::function<void(const Trace&, std::vector<Item>&)> find;                    // the items of a conversation (reads only)

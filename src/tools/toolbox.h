@@ -9,15 +9,18 @@
 // tools.json is kept in the file and has no effect). Once a conversation holds text from outside (taint.h), every call in it is in the STRICT tier: it asks,
 // whatever its risk, "always allow" neither applies nor is offered, and the card carries the sources and the passages
 // that look like instructions. Every result is marked as untrusted for the model (net::wrap_untrusted), except what the
-// engine wrote itself. Approvals live in memory for 5 minutes and are used once. Every finished call (done, denied, expired)
+// engine wrote itself. One exception to "exec always asks", and only for run_python: the user said "do not ask again in this chat"
+// for the programs of the option "Calculate with Python" (chat_permit.h). Approvals live in memory for 5 minutes and are used once. Every finished call (done, denied, expired)
 // is one line of <data>\tools\audit.jsonl (rotated at 16 MB, 5 files kept). Tool output given back to the model is cut
 // at 100,000 characters.
 #pragma once
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "../common/jsonl.h"
+#include "program_input.h"
 #include "settings.h"
 #include "tjson.h"
 #include "types.h"
@@ -38,6 +41,15 @@ struct JobCall {
     std::vector<std::string> cards;          // questions of this very call that the user has answered with yes (hashes)
     std::vector<std::string> hosts, urls;    // ... and what those questions were about (reask_host, reask_url)
     std::string warning;                     // not empty: the call asks in any case, with this line first on the card
+    // Asked several times a second while a program or a tool of a local MCP server runs; true ends it: the body is then {"status":"stopped"}.
+    std::function<bool()> stop;
+};
+
+// Where a call or an answer comes from, when it is not a job.
+struct From {
+    bool page = false;                              // the chat page on this computer (HttpCall::page)
+    std::shared_ptr<const ProgramInput> program;    // "program" of the request: run_python of the option "Calculate with Python"
+    std::function<bool()> gone;                     // the client has left: a program is then ended. Valid during the call only
 };
 
 struct CallCtx {
@@ -49,6 +61,8 @@ struct CallCtx {
     bool signals_approved = false;             // web_search: the user has seen the signals of this very query
     bool strict = false;                        // the conversation holds text from outside
     int reasks = 0;                             // questions asked again during this call (bounded)
+    std::function<bool()> stop;                 // JobCall::stop, or From::gone for a program
+    std::shared_ptr<const ProgramInput> program;
 };
 
 struct Check {
@@ -87,8 +101,8 @@ std::string cut_summary(const std::string& s, size_t n, size_t& hidden);
 // tools are registered on first use of any function below.
 void add_tool(ToolDef d);
 
-// GET /api/tools body
-std::string tools_list_json();
+// GET /api/tools body. page: as From::page
+std::string tools_list_json(bool page = false);
 // What a tool reaches besides itself, as families of guard.h: F_Mcp for the tool of an MCP server, F_Folders for one that
 // reads or writes the folders of the settings, 0 for the others and for an unknown name.
 unsigned tool_reach(const std::string& name);
@@ -96,7 +110,7 @@ unsigned tool_reach(const std::string& name);
 // (attachments of a chat that is not in the workspace store); it can only make the call stricter.
 std::string tool_call(const std::string& call_id, const std::string& name, const std::string& arguments,
                       const std::string& conversation_id, const std::string& project = "", const tj::Value* untrusted = nullptr,
-                      const JobCall* job = nullptr);
+                      const JobCall* job = nullptr, const From* from = nullptr);
 // With `job`, a needs_approval body has no approval_id; it has "card" (the hash of the question), "reask_host" and
 // "reask_url": the call is made again with them in JobCall once the user has said yes.
 
@@ -112,9 +126,15 @@ bool holds_private_text(const std::string& conversation_id);
 struct ToolEvent { std::string call_id, conversation_id, name, arguments, decision; const std::string& body; };
 void set_tool_observer(std::function<void(const ToolEvent&)> f);
 // POST /api/tools/approvals/{id}: sets status (200, 400, 404, 410) and returns the body
-std::string approval_decide(const std::string& approval_id, const std::string& decision, int& status);
-// GET /api/tools/approvals body
-std::string approvals_json();
+std::string approval_decide(const std::string& approval_id, const std::string& decision, int& status, const From& from = {});
+// GET /api/tools/approvals body. page: as From::page
+std::string approvals_json(bool page = false);
+// "Do not ask again in this chat": GET and DELETE /api/tools/programs/{chat}; the number of chats that had it, for DELETE /api/tools/programs
+std::string programs_json(const std::string& conversation_id);
+std::string programs_ask_again(const std::string& conversation_id);
+size_t programs_ask_again_all(const std::string& why = "");
+// After new tool settings: ends it everywhere when Python is off or the sandbox is not at its strictest setting.
+void programs_settings_changed(const Settings& s);
 // A line of the audit log for a decision that is not a tool call (an MCP server that is new, changed, approved, refused).
 void audit_event(const std::string& what, const std::string& risk, const char* decision, const std::string& detail);
 // A line of the audit log for a call that this registry does not know: a step of the agent mode (src/agent).

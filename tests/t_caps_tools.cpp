@@ -210,6 +210,8 @@ int main(int argc, char** argv) {
         CHECK(tools::calc_eval("123456789*987654321", v, e) && tools::calc_format(v) == "1.21932631112635e+17 (rounded to 15 digits)", "%s", tools::calc_format(v).c_str());
         CHECK(!tools::calc_eval("1/0", v, e), "div0");
         CHECK(!tools::calc_eval("2 +", v, e), "syntax");
+        e.clear();
+        CHECK(!tools::calc_eval("2 * \xCF\x80 * 5", v, e) && e.find("'\xCF\x80'") != std::string::npos, "the whole character: %s", e.c_str());
         tj::Value r = call("calculator", R"j({"expression": "sin(pi/2) + ln(e) + log10(1000)"})j");
         CHECK(r.str_or("status", "") == "done" && r.str_or("content", "") == "5" && !r.bool_or("is_error", true), "%s", r.dump().c_str());
         tj::Value bad = call("calculator", "{not json");

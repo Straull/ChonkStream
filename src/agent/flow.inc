@@ -64,16 +64,19 @@ Value not_run(const Value& call) {                                 // the result
     return m;
 }
 // Adds words of the server or of the person to the conversation. The chat format wants the roles user and assistant in turn;
-// after tool results the words go to the end of the last one, outside its markers.
+// after tool results the words go to the end of the last one, outside its markers; "words_at" says where they begin, because they stay
+// when the result is left out later (agent_error).
 void agent_say(Job& j, const std::string& text) {
-    Value& last = j.messages.back();
-    const std::string role = last.str_or("role", "");
-    if (role == "assistant" && last.get("tool_calls")) {          // calls that will not run any more still need a result
-        const std::vector<Value> calls = last.get("tool_calls")->a;
+    const std::string role = j.messages.back().str_or("role", "");
+    if (role == "assistant" && !j.messages.back().get("tool_calls")) return j.messages.push_back(message("user", text));
+    if (role == "assistant") {                                    // calls that will not run any more still need a result
+        const std::vector<Value> calls = j.messages.back().get("tool_calls")->a;
         for (const Value& c : calls) j.messages.push_back(not_run(c));
-        j.messages.back().set("content", str("This call was not run.\n" + text));
-    } else if (role == "assistant") j.messages.push_back(message("user", text));
-    else last.set("content", str(last.str_or("content", "") + "\n" + text));
+    }
+    Value& last = j.messages.back();
+    const std::string t = last.str_or("content", "");
+    if (last.str_or("role", "") == "tool" && !last.get("words_at")) last.set("words_at", Value::integer((int64_t)t.size()));
+    last.set("content", str(t + "\n" + text));
 }
 // Was a plan of this task ever approved? Only then a message in the review gives the same permission again.
 bool agent_approved(const Job& j) {
@@ -168,9 +171,12 @@ bool agent_error(Job& j, const LocalAnswer& a) {
     size_t saved = 0;
     for (size_t i = 0; i + 6 < j.messages.size(); i++) {           // the results of old tool calls go first
         Value& m = j.messages[i];
-        if (m.str_or("role", "") != "tool" || m.str_or("content", "").size() < 600) continue;
-        saved += m.str_or("content", "").size();
-        m.set("content", str(ag::texts::kShortened));
+        const std::string t = m.str_or("content", "");
+        const size_t own = std::min(t.size(), (size_t)m.int_or("words_at", (int64_t)t.size()));      // the result; behind it the words of the person
+        if (m.str_or("role", "") != "tool" || own < 600) continue;
+        saved += own;
+        m.set("content", str(ag::texts::kShortened + t.substr(own)));
+        if (own < t.size()) m.set("words_at", Value::integer((int64_t)strlen(ag::texts::kShortened)));
     }
     if (saved < 4000) { agent_stop(j, "context", "the conversation does not fit into the context any more"); return true; }
     drop_state_file(j.snapshot);
@@ -266,15 +272,18 @@ void agent_tool(Job& j) {
 }
 
 // ------------------------------------------------------------------------------------------------ start, clean-up
-void agent_open(Job& j) {                                          // g_mu held, at the start of the server
+bool agent_open(Job& j) {                                          // g_mu held, at the start of the server
     std::string err;
-    j.work = ag::Work::open(j.id, err);
-    if (j.work && j.work->closed() == (agent_phase(j) == "closed")) return;
+    bool busy = false;
+    j.work = ag::Work::open(j.id, err, &busy);
+    if (busy) return false;                                        // not "gone": closing it now would delete work that nobody has reviewed
+    if (j.work && j.work->closed() == (agent_phase(j) == "closed")) return true;
     if (j.work) j.work->close();
     j.agent.set("phase", str("closed"));
     j.agent.set("reason_code", str("error"));
     if (!finished(j)) set_state(j, "failed", err.empty() ? "the copy of this task is gone" : err);
     else save(j);
+    return true;
 }
 void agent_orphans() {                                             // g_mu held; a job file that cannot be read keeps its folder
     ag::sweep_orphans([](const std::string& id) { return g_jobs.count(id) || file_exists(job_path(id)); });
@@ -605,7 +614,7 @@ bool agent_action(const std::shared_ptr<Job>& hold, const std::string& act, cons
     const bool going = stage == "planning" || stage == "working";
     if (act == "pause" || act == "stop") {
         if (act == "pause" ? !going : stage == "stopped" || stage == "review") return refuse(r, 409, act == "pause" ? "the task is not working" : "the task has stopped already");
-        if (j.busy) j.want = act;                                  // the thread ends the step, and a program that runs
+        if (j.busy) ask_for(j, act);                               // the thread ends the step, and a program that runs
         else set_state(j, act == "pause" ? "paused" : "stopped", "by you");
     } else if (act == "message") {
         const std::string t = tj::utf8_sanitize(strip_space(b.str_or("text", "")));
@@ -646,7 +655,7 @@ bool agent_route(const HttpCall& c, HttpReply& r) {
         if (c.method == "POST") return agent_create(c, r);
         if (!is_get(c)) return wrong_method(r, "GET, POST");
         std::vector<std::shared_ptr<Job>> v;
-        { std::lock_guard<std::mutex> g(g_mu); for (auto& [id, j] : g_jobs) if (j->work) v.push_back(j); }
+        { std::lock_guard<std::mutex> g(g_mu); load_held(); for (auto& [id, j] : g_jobs) if (j->work) v.push_back(j); }
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a->created > b->created; });
         std::string o;
         for (auto& j : v) o += (o.empty() ? "" : ",") + agent_view(*j, false).dump();
@@ -660,7 +669,7 @@ bool agent_route(const HttpCall& c, HttpReply& r) {
         if (is_get(c)) { reply(r, 200, agent_view(*j, true).dump()); return true; }
         if (c.method != "DELETE") return wrong_method(r, "GET, DELETE");
         std::lock_guard<std::mutex> g(g_mu);
-        if (j->busy) { j->want = "cancel"; return refuse(r, 409, "the task is working: it is being stopped, remove it in a moment", "busy"); }
+        if (j->busy) { ask_for(*j, "cancel"); return refuse(r, 409, "the task is working: it is being stopped, remove it in a moment", "busy"); }
         if (!remove_job(*j)) return refuse(r, 409, "the file of the task is in use, remove it in a moment", "busy");
         agent_log(p[1], "agent_delete", "user_allow_once", "{}");
         reply(r, 200, "{\"deleted\":true}");

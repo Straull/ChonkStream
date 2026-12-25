@@ -10,6 +10,7 @@
 #include <mutex>
 #include <vector>
 
+#include "python_small.h"
 #include "sandbox_client.h"
 
 namespace nc::tools {
@@ -174,7 +175,7 @@ std::string clean_call_id(const std::string& call_id) {
 }
 
 ToolOut run_sandboxed(const Settings& s, const std::wstring& program, std::vector<std::wstring> args, const std::string& stdin_data, const std::wstring& stdin_file,
-                      const std::vector<std::wstring>& extra_grants, const std::string& call_id) {
+                      const std::vector<std::wstring>& extra_grants, const std::string& call_id, const std::function<bool()>& stop, const ProgramInput* in = nullptr) {
     sandbox_cleanup_once();
     nc::sandbox::Request q;
     q.level = s.exec_scratch_write ? 1 : 0;
@@ -188,7 +189,16 @@ ToolOut run_sandboxed(const Settings& s, const std::wstring& program, std::vecto
     make_dirs(runs);
     q.scratch_base = widen(runs);
     q.log_file = widen(data_dir() + "\\tools\\sandbox.jsonl");
-    q.call_id = widen(clean_call_id(call_id));
+    q.call_id = in ? program_run_id(call_id) : widen(clean_call_id(call_id));
+    struct Folder { std::wstring d; ~Folder() { if (!d.empty()) delete_run_folder(d); } } folder;      // of a run with files: gone on every way out
+    if (in) {
+        const std::wstring d = q.scratch_base + L"\\" + q.call_id;
+        std::string e;
+        if (!CreateDirectoryW(d.c_str(), nullptr)) return ToolOut::error("The folder of the run could not be made (is the drive full?).");
+        folder.d = d;
+        if (!program_input_write(*in, d, e)) return ToolOut::error("The program did not run: " + e + ".");
+        q.scratch_ready = true;
+    }
     q.mem_mb = (unsigned)s.memory_mb;
     q.cpu_s = q.wall_s = (unsigned)s.timeout_s;
     q.procs = 16;
@@ -197,7 +207,14 @@ ToolOut run_sandboxed(const Settings& s, const std::wstring& program, std::vecto
     q.send_stdin = true;
     q.stdin_data = stdin_data;
     q.stdin_file = stdin_file;
+    q.stop = stop;
     nc::sandbox::Result r = nc::sandbox::run(q);
+    if (r.stopped) {
+        nc::sandbox::cleanup_stale(L"", L"");      // the broker was ended: its programs ended with it, the access is removed here
+        ToolOut o = ToolOut::error("stopped");
+        o.stopped = true;
+        return o;
+    }
     if (!r.ran) {
         std::string m = "The sandbox refused to run the program (" + r.refused + ")";
         for (auto& [p, why] : r.denied) m += "\n  " + p + ": " + why;
@@ -210,6 +227,7 @@ ToolOut run_sandboxed(const Settings& s, const std::wstring& program, std::vecto
         if (!out.empty() && out.back() != '\n') out += '\n';
         out += tj::utf8_sanitize(r.err);
     }
+    if (in) out = program_output_cut(out, in->max_chars);
     if (r.out_truncated || r.err_truncated) out += "\n[output cut at 1 MB]";
     if (!out.empty() && out.back() != '\n') out += '\n';
     bool timed = std::find(r.limits_hit.begin(), r.limits_hit.end(), "wall_time") != r.limits_hit.end() ||
@@ -224,7 +242,7 @@ ToolOut run_sandboxed(const Settings& s, const std::wstring& program, std::vecto
 
 } // namespace
 
-ToolOut run_powershell(const Settings& s, const tj::Value& args, const std::string& call_id) {
+ToolOut run_powershell(const Settings& s, const tj::Value& args, const std::string& call_id, const std::function<bool()>& stop) {
     if (!s.exec_powershell) return ToolOut::error("run_powershell is turned off in the tool settings");
     const tj::Value* sc = args.get("script");
     if (!sc || !sc->is_str() || sc->s.empty()) return ToolOut::error("\"script\" must be a non-empty string");
@@ -238,10 +256,10 @@ ToolOut run_powershell(const Settings& s, const tj::Value& args, const std::stri
                          "[void](New-PSDrive -Name scratch -PSProvider FileSystem -Root $PSScriptRoot -Scope Global);Set-Location scratch:;"
                          "& {" + sc->s + "\n}\nexit $LASTEXITCODE\n";
     return run_sandboxed(s, widen(ps), {L"-NoLogo", L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"Bypass", L"-File", L"script.ps1"},
-                         script, L"script.ps1", {}, call_id);
+                         script, L"script.ps1", {}, call_id, stop);
 }
 
-ToolOut run_python(const Settings& s, const tj::Value& args, const std::string& call_id) {
+static ToolOut run_python_(const Settings& s, const tj::Value& args, const std::string& call_id, const std::function<bool()>& stop, const ProgramInput* in) {
     if (!s.exec_python) return ToolOut::error("run_python is turned off in the tool settings");
     const tj::Value* sc = args.get("code");
     if (!sc || !sc->is_str() || sc->s.empty()) return ToolOut::error("\"code\" must be a non-empty string");
@@ -251,9 +269,20 @@ ToolOut run_python(const Settings& s, const tj::Value& args, const std::string& 
     std::vector<std::wstring> grants;
     if (!readable_by_app_packages(dir)) {   // the interpreter and its standard library
         if (personal_folder(dir)) return ToolOut::error("python.exe is directly in a personal folder: the sandbox does not open that folder. Install Python in a folder of its own.");
+        if (in) {
+            std::string why;
+            const std::string small = small_python(py, small_python_base(), why);
+            if (!small.empty()) { wpy = widen(small); dir = parent_of(wpy); }
+            else fprintf(stderr, "tools: no small copy of Python, programs start slower: %s\n", why.c_str());
+        }
         grants.push_back(dir);
     }
-    return run_sandboxed(s, wpy, {L"-I", L"-X", L"utf8", L"-"}, sc->s + "\n", L"", grants, call_id);
+    return run_sandboxed(s, wpy, {L"-I", L"-X", L"utf8", L"-"}, sc->s + "\n", L"", grants, call_id, stop, in);
+}
+ToolOut run_python(const Settings& s, const tj::Value& args, const std::string& call_id, const std::function<bool()>& stop, const ProgramInput* in) {
+    ToolOut t = run_python_(s, args, call_id, stop, in);
+    if (in && !t.stopped) t.after = program_runs_left(in->left);
+    return t;
 }
 
 } // namespace nc::tools

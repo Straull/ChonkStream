@@ -1005,6 +1005,9 @@ void ApiServer::Impl::handle_hook(const hooks::Route& rt, http::Request& rq, htt
     c.query = rq.query;
     c.engine_ready = is_ready();
     c.closed = opt.door.closed(who.remote);
+    const std::string* site = rq.header("sec-fetch-site");       // a browser sets it, a page cannot
+    c.page = !who.remote && site && *site == "same-origin";
+    c.gone = [&ex] { return ex.client_gone() || ex.stopping(); };
     if (rq.method == "POST" || rq.method == "PUT") {
         if (rq.body.empty()) c.body = "{}";
         else {
@@ -1249,6 +1252,7 @@ void ApiServer::Impl::queue_vram(const std::string& mode, double gb) {
 // why it is not done yet (it still happens, when the running answer ends).
 std::string ApiServer::Impl::drop_state(Generator::StateMatch match) {
     if (!is_ready()) return "";
+    gen.drop_waiting(match);
     auto job = std::make_shared<Job>();
     job->req.id = "job-" + hex24(++id_counter);
     job->kind = "state_drop";
@@ -1259,7 +1263,15 @@ std::string ApiServer::Impl::drop_state(Generator::StateMatch match) {
     {
         std::lock_guard<std::mutex> g(qm);
         if (stopping) return "";
-        if (!current && queue.empty() && !gen.state_matches(match)) return "";
+        // held now, or about to be: by the chat that runs or by one that waits (what another kind of job leaves is not known here)
+        auto may_hold = [&](const Job& j) {
+            if (j.kind != "chat") return true;
+            SavedConv c;
+            c.msgs = j.req.messages;
+            c.conv_id = j.req.conversation;
+            return match(c, j.req.incognito);
+        };
+        if (!(current && may_hold(*current)) && std::none_of(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return may_hold(*j); }) && !gen.state_matches(match)) return "";
         queue.push_front(job);
         yield_low();
     }
@@ -1464,6 +1476,7 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         const Json* role = m.find("role");
         if (!role || !role->is_string()) return B(p + ".role must be a string", p + ".role");
         ChatMessage cm;
+        cm.index = (int)i;
         cm.role = role->as_string();
         if (cm.role == "developer") cm.role = "system";
         if (cm.role != "system" && cm.role != "user" && cm.role != "assistant" && cm.role != "tool")

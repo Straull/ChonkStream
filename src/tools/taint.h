@@ -53,7 +53,8 @@ void forget(const std::string& conversation);          // the conversation was d
 // {"sources":[{"kind","source","passages":N}],"more_sources":N,"passages":[{"kind","source","text","why"}],
 //  "more_passages":N,"note":".."}: what the approval card shows (the latest sources, the most alarming passages)
 std::string card_json(const std::string& conversation);
-// [{"kind","source"}], every distinct source, oldest first (the "untrusted" member of the stored conversation)
+// [{"kind","source"}], every distinct source, oldest first (the "untrusted" member of the stored conversation). A long conversation keeps
+// the latest 400 pieces; of the others at least the kind stays.
 struct Source { std::string kind, source; };
 std::vector<Source> sources(const std::string& conversation);
 std::string source_json(const std::string& kind, const std::string& source, int passages = -1);

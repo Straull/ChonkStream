@@ -34,7 +34,7 @@
 #include "../common/version.h"
 #endif
 #ifndef NC_VERSION
-#define NC_VERSION "1.5.0"
+#define NC_VERSION "1.6.0"
 #endif
 
 namespace nc::mcp {
@@ -69,8 +69,9 @@ struct Transport {
     virtual bool open(std::string& err) = 0;
     // sends a request and waits for its answer: result receives the "result" member. A JSON-RPC error is a failure
     // ("MCP error code: message"). session_lost: the HTTP server forgot the session (404).
+    // stop: true gives the request up (local servers).
     virtual bool request(const std::string& method, const tj::Value& params, tj::Value& result, std::string& err,
-                         int timeout_ms, bool* session_lost) = 0;
+                         int timeout_ms, bool* session_lost, const std::function<bool()>& stop = {}) = 0;
     virtual void notify(const std::string& method, const tj::Value& params) = 0;
     virtual void close() = 0;
     virtual void reset_session() {}
@@ -392,7 +393,7 @@ class Stdio : public Transport {
         return true;
     }
 
-    bool request(const std::string& method, const tj::Value& params, tj::Value& result, std::string& err, int timeout_ms, bool*) override {
+    bool request(const std::string& method, const tj::Value& params, tj::Value& result, std::string& err, int timeout_ms, bool*, const std::function<bool()>& stop) override {
         int64_t id = next_++;
         tj::Value m = tj::Value::object();
         m.set("jsonrpc", tj::Value::string("2.0"));
@@ -425,9 +426,10 @@ class Stdio : public Transport {
             }
             if (dead_) { waiting_.erase(id); err = dead_why_; return false; }
             if (broken_ && taken_ < line) { waiting_.erase(id); err = "cannot write to the MCP server"; return false; }
-            if ((stopping && stopping->load()) || std::chrono::steady_clock::now() >= until) {
+            const bool given_up = stop && stop();
+            if ((stopping && stopping->load()) || given_up || std::chrono::steady_clock::now() >= until) {
                 waiting_.erase(id);
-                if (!(stopping && stopping->load()) && taken_ < line) {        // it does not read: nothing more can be asked of it
+                if (!(stopping && stopping->load()) && !given_up && taken_ < line) {        // it does not read: nothing more can be asked of it
                     err = killed_ = "the MCP server did not read what was sent to it for " + std::to_string(timeout_ms / 1000) + " s and was ended";
                     lk.unlock();
                     end_now();
@@ -436,9 +438,9 @@ class Stdio : public Transport {
                 lk.unlock();
                 tj::Value p = tj::Value::object();
                 p.set("requestId", tj::Value::integer(id));
-                p.set("reason", tj::Value::string("timeout"));
+                p.set("reason", tj::Value::string(given_up ? "stopped" : "timeout"));
                 notify("notifications/cancelled", p);
-                err = stopping && stopping->load() ? "the MCP client is stopping"
+                err = stopping && stopping->load() ? "the MCP client is stopping" : given_up ? "stopped"
                                                    : "the MCP server did not answer within " + std::to_string(timeout_ms / 1000) + " s";
                 return false;
             }
@@ -623,7 +625,7 @@ class Http : public Transport {
     bool open(std::string&) override { return true; }
     void reset_session() override { std::lock_guard<std::mutex> g(mu_); session_.clear(); }
 
-    bool request(const std::string& method, const tj::Value& params, tj::Value& result, std::string& err, int timeout_ms, bool* lost) override {
+    bool request(const std::string& method, const tj::Value& params, tj::Value& result, std::string& err, int timeout_ms, bool* lost, const std::function<bool()>&) override {
         int64_t id = next_++;
         tj::Value m = tj::Value::object();
         m.set("jsonrpc", tj::Value::string("2.0"));
@@ -866,7 +868,7 @@ void register_tool(const ServerConf& conf, const PinnedTool& t, const std::strin
         c.sends_out = out;
         return c;
     };
-    d.run = [srv, tool](const tools::Settings&, const tj::Value& a, const tools::CallCtx&) { return call_tool(srv, tool, a); };
+    d.run = [srv, tool](const tools::Settings&, const tj::Value& a, const tools::CallCtx& c) { return call_tool(srv, tool, a, c.stop); };
     tools::add_tool(std::move(d));
 }
 
@@ -1053,22 +1055,6 @@ void run_server(std::shared_ptr<Server> sp) {
     }
 }
 
-std::string read_text_file(const std::string& path, bool& exists) {
-    exists = false;
-    HANDLE h = CreateFileW(tools::widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return "";
-    exists = true;
-    LARGE_INTEGER sz{};
-    GetFileSizeEx(h, &sz);
-    std::string t((size_t)std::min<long long>(sz.QuadPart, 4ll << 20), '\0');
-    DWORD rd = 0;
-    if (!t.empty()) ReadFile(h, t.data(), (DWORD)t.size(), &rd, nullptr);
-    CloseHandle(h);
-    t.resize(rd);
-    if (t.size() >= 3 && (unsigned char)t[0] == 0xEF && (unsigned char)t[1] == 0xBB && (unsigned char)t[2] == 0xBF) t.erase(0, 3);
-    return t;
-}
-
 bool string_map(const tj::Value* v, const char* what, std::vector<std::pair<std::string, std::string>>& out, std::string& err) {
     if (!v || v->is_null()) return true;
     if (!v->is_obj()) { err = std::string("\"") + what + "\" must be an object of strings"; return false; }
@@ -1166,10 +1152,15 @@ void start(bool on) {
         g_servers.clear();
         g_config_error.clear();
         g_on.store(on);
-        bool exists = false;
-        std::string path = tools::data_dir() + "\\mcp.json";
-        std::string text = read_text_file(path, exists);
-        if (!exists) return;
+        bool missing = false;
+        std::string text;
+        if (!tools::read_whole_file(tools::data_dir() + "\\mcp.json", text, missing)) {
+            if (missing) return;
+            g_config_error = "mcp.json could not be read (another program holds it): no server was started. Start nc serve again";
+            log_line(g_config_error);
+            return;
+        }
+        if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
         std::vector<ServerConf> confs;
         std::string err;
         if (!parse_config(text, confs, err)) { g_config_error = err; log_line(err); return; }
@@ -1297,7 +1288,7 @@ std::vector<std::string> server_warnings(const std::string& server) {
     return s ? sandbox_warnings(s->conf) : std::vector<std::string>();
 }
 
-tools::ToolOut call_tool(const std::string& server, const std::string& tool, const tj::Value& args) {
+tools::ToolOut call_tool(const std::string& server, const std::string& tool, const tj::Value& args, const std::function<bool()>& stop) {
     auto s = find_server(server);
     std::shared_ptr<Transport> t;
     // the server said that its tools changed: they are compared with the approved ones before anything is sent to it
@@ -1309,7 +1300,7 @@ tools::ToolOut call_tool(const std::string& server, const std::string& tool, con
     tj::Value r;
     std::string err;
     bool lost = false;
-    bool ok = t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost);
+    bool ok = t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost, stop);
     if (!ok && lost) {
         // the HTTP server forgot the session: start a new one, once. It may be another program now: its tools are compared again
         std::string e2;
@@ -1317,8 +1308,13 @@ tools::ToolOut call_tool(const std::string& server, const std::string& tool, con
         else {
             s->relist.store(true);
             if (!still_approved(*s)) err = "its tools are not the ones you approved: it is stopped until you review it (Settings, Tools, MCP servers)";
-            else { lost = false; ok = t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost); }
+            else { lost = false; ok = t->request("tools/call", p, r, err, s->conf.timeout_s * 1000, &lost, stop); }
         }
+    }
+    if (!ok && !s->conf.http && stop && stop()) {
+        tools::ToolOut o = tools::ToolOut::error("stopped");
+        o.stopped = true;
+        return o;
     }
     if (!ok) return tools::ToolOut::error("The MCP server \"" + server + "\" failed: " + err);
     std::string text;

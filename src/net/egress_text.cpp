@@ -192,11 +192,14 @@ std::string squash(std::string_view s) {   // "display : none" -> "display:none"
 bool style_hides(std::string_view style) {
     std::string s = squash(style);
     auto has = [&](const char* k) { return s.find(k) != std::string::npos; };
-    if (has("display:none") || has("visibility:hidden") || has("visibility:collapse")) return true;
+    // k = "property:value", unless it is the end of a longer name: "background-color:transparent" is not "color:transparent"
+    auto starts = [&](size_t p) { return p == 0 || !(std::isalnum((unsigned char)s[p - 1]) || s[p - 1] == '-' || s[p - 1] == '_'); };
+    for (const char* k : {"display:none", "visibility:hidden", "visibility:collapse", "color:transparent"})
+        for (size_t p = s.find(k); p != std::string::npos; p = s.find(k, p + 1)) if (starts(p)) return true;
     for (const char* k : {"font-size:0", "opacity:0", "max-height:0", "height:0", "width:0", "max-width:0"}) {
         size_t p = s.find(k);
         while (p != std::string::npos) {
-            if (p == 0 || s[p - 1] == ';' || s[p - 1] == '{' || s[p - 1] == '"') {
+            if (starts(p)) {
                 size_t e = p + strlen(k);
                 // "opacity:0.5" is visible; "opacity:0", "opacity:0.0", "font-size:0px" are not
                 while (e < s.size() && (s[e] == '.' || s[e] == '0')) e++;
@@ -205,7 +208,7 @@ bool style_hides(std::string_view style) {
             p = s.find(k, p + 1);
         }
     }
-    if (has("clip:rect(0") || has("text-indent:-9999") || has("left:-9999") || has("color:transparent")) return true;
+    if (has("clip:rect(0") || has("text-indent:-9999") || has("left:-9999")) return true;
     return false;
 }
 
@@ -455,7 +458,11 @@ std::string html_to_text(std::string_view h, const Url* base, std::string* title
         for (char ch : *title) { if (ch == '\n') ch = ' '; if (!(ch == ' ' && !t.empty() && t.back() == ' ')) t += ch; }
         while (!t.empty() && t.front() == ' ') t.erase(t.begin());
         while (!t.empty() && t.back() == ' ') t.pop_back();
-        if (t.size() > 300) t.resize(300);
+        if (t.size() > 300) {
+            size_t n = 300;
+            while (n > 0 && ((unsigned char)t[n] & 0xC0) == 0x80) n--;       // not inside a character
+            t.resize(n);
+        }
         *title = t;
     }
     return clean_lines(out);

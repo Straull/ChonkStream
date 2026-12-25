@@ -32,13 +32,18 @@ relative to the marker, instead of the automatic placement). Optional keys of an
 and "label_pos" ("below": under the point; "right": to its right).
 The series of "context" are its "option" values.
 
-With --figures the "domain" and "ingestion" charts of a release are drawn from a small file of its measured values:
+With --figures the "domain" and "ingestion" charts of the short prompts are drawn from a small file of its measured values:
     {"version": "1.4.0",
      "by_prompt": {"code": X, "fr": X, "story": X, "math": X}, "all_prompts": X, "runs_per_prompt": 3,   tokens/s
      "ingestion": [[prompt tokens, tokens/s], ...], "ingestion_runs": "median of 2 runs, ...",
      "ingestion_version": "1.4.0",              optional: the version of these points, when it is not that of the release
      "experts_vram": N, "experts_ram": N, "served": percent, "misses": per token}     for make_architecture.py
 The lines of the two versions before come from published.json beside this script. The memory chart is not drawn that way.
+An optional key "real_use" of the same file holds the charts of the series of real use (bench/real), one entry per chart:
+    {"depth": {"title": "...", "x": "tokens" or the names of the columns, "x_label": "...", "y_label": "...", "caption": "...",
+               "series": [{"name": "...", "points": [[x, y, lowest, highest, note], ...]}, ...]}}
+x is a number of tokens (logarithmic axis) or the number of the column, from 0; lowest, highest and note may be left out. A note
+("one run") makes the line that leads to the point dashed. The files are <prefix>depth-, first-token- and answer-*.svg.
 """
 import argparse
 import json
@@ -514,7 +519,76 @@ def published_charts(fig, earlier):
     return [("domain", domain), ("ingestion", ingestion)]
 
 
-CHARTS = [("memory", chart_memory), ("domain", chart_domain), ("ingestion", chart_ingestion)]
+# ------------------------------------------------------------------ the charts of the series of real use
+def chart_real(c, theme):
+    title, names = c["title"], c["x"] if isinstance(c["x"], list) else None
+    sers = c["series"][:3]
+    pts = [p for s in sers for p in s["points"]]
+    if len(pts) < 2:
+        return None, "fewer than two points"
+    fmt = lambda v: "{:,.0f}".format(v) if v >= 1000 else "%.1f" % v
+    where = lambda x: "tokens %s" % names[x] if names else "%s tokens" % "{:,}".format(x)
+    svg = Svg(theme, title, c["y_label"][0].upper() + c["y_label"][1:] + ". " + ". ".join("%s: %s" % (
+        s["name"], "; ".join("%s: %s%s" % (where(p[0]), fmt(p[1]), " (%s)" % p[4] if len(p) > 4 else "") for p in s["points"])) for s in sers) + ".")
+    bottom = frame(svg, title, c["caption"])
+    t = svg.t
+    L, R, T, B = 78, W - 40, 76 + (22 if len(sers) > 1 else 0), bottom - 46
+    yt = nice_ticks(max(p[3] if len(p) > 3 else p[1] for p in pts) * 1.12, 5)
+    Y = lambda v: B - (B - T) * v / yt[-1]
+    for v in yt:
+        svg.line(L, Y(v), R, Y(v), t["grid"] if v else t["axis"], 1)
+        svg.text(L - 8, Y(v) + 4.5, tick_label(v), size=12.5, color="ink2", anchor="end")
+    if names:
+        band = (R - L) / len(names)
+        X = lambda v: L + band * (v + 0.5)
+        ticks = list(enumerate(names))
+    else:
+        k0 = math.floor(math.log2(min(p[0] for p in pts)) + 0.1) - 0.5
+        k1 = math.ceil(math.log2(max(p[0] for p in pts)) - 0.1) + 0.5
+        X = lambda v: L + (R - L) * (math.log2(v) - k0) / (k1 - k0)
+        ticks = [(2 ** k, "%dK" % (2 ** k // 1024)) for k in range(math.ceil(k0), math.floor(k1) + 1)]
+    for v, lab in ticks:
+        svg.line(X(v), B, X(v), B + 5, t["axis"], 1)
+        svg.text(X(v), B + 20, lab, size=12.5, color="ink2", anchor="middle")
+    svg.text((L + R) / 2, B + 40, c["x_label"], size=12.5, color="ink2", anchor="middle")
+    svg.text(L, T - 12, c["y_label"], size=12.5, color="ink2")
+
+    def marker(cx, cy, i):                                  # circle, square, diamond: the series differ without colour too
+        col, a = t["series"][i], (5.5, 5.2, 7.2)[i]
+        if i == 0:
+            return '<circle cx="%.1f" cy="%.1f" r="%.1f" fill="%s" stroke="%s" stroke-width="2"/>' % (cx, cy, a, col, t["surface"])
+        if i == 1:
+            return '<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" stroke="%s" stroke-width="2"/>' % (cx - a, cy - a, 2 * a, 2 * a, col, t["surface"])
+        return '<path d="M%.1f,%.1f L%.1f,%.1f L%.1f,%.1f L%.1f,%.1f Z" fill="%s" stroke="%s" stroke-width="2"/>' % (cx, cy - a, cx + a, cy, cx, cy + a, cx - a, cy, col, t["surface"])
+
+    if len(sers) > 1:                                       # legend, under the title
+        lx = 30
+        for i, s in enumerate(sers):
+            svg.add(marker(lx, 57, i))
+            svg.text(lx + 12, 61.5, s["name"], size=12.5)
+            lx += 12 + text_w(s["name"], 12.5) + 26
+    # with column names, two series stand a little beside each other, so that their ranges do not cover each other
+    off = lambda i: (i - (len(sers) - 1) / 2) * 16 if names else 0
+    for i, s in enumerate(sers):
+        col = t["series"][i]
+        for a, b in zip(s["points"], s["points"][1:]):
+            svg.line(X(a[0]) + off(i), Y(a[1]), X(b[0]) + off(i), Y(b[1]), col, 2, dash="5 4" if len(b) > 4 else None, cap="round")
+    for i, s in enumerate(sers):
+        for p in s["points"]:
+            x = X(p[0]) + off(i)
+            if len(p) > 3 and abs(Y(p[2]) - Y(p[3])) > 12:   # a range shorter than the marker would be invisible
+                svg.line(x, Y(p[2]), x, Y(p[3]), t["series"][i], 1.5)
+            svg.add(marker(x, Y(p[1]), i))
+    for i, s in enumerate(sers):
+        for p in s["points"]:
+            x, lo, hi = X(p[0]) + off(i), p[2] if len(p) > 3 else p[1], p[3] if len(p) > 3 else p[1]
+            y = Y(hi) - 11 if i == 0 else Y(lo) + 23         # the first series is labelled above, the others below
+            svg.text(x, y, fmt(p[1]), size=13.5, weight="bold", anchor="middle", halo=True)
+    return svg.render(), None
+
+
+CHARTS = [("memory", chart_memory), ("domain", chart_domain), ("ingestion", chart_ingestion),
+          ("depth", chart_real), ("first-token", chart_real), ("answer", chart_real)]
 
 
 def main():
@@ -532,8 +606,9 @@ def main():
     if a.figures:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "published.json"), "r", encoding="utf-8") as fh:
             inputs = dict(published_charts(data, json.load(fh)["versions"]))
+        inputs.update(data.get("real_use") or {})
     else:
-        inputs = {key: data for key, _ in CHARTS}
+        inputs = {key: data for key, fn in CHARTS if fn is not chart_real}
     global DECIMALS, DECIMALS_100
     out = a.out or os.path.dirname(os.path.abspath(src))
     os.makedirs(out, exist_ok=True)

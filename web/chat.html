@@ -427,6 +427,7 @@ details.reason summary {
   align-items: center;
 }
 details.reason summary:hover { color: var(--fg); }
+.long-think { font-size: 14px; line-height: 1.5; color: var(--mut); margin: 0 0 10px; }
 .reason-body {
   margin: 0 0 14px;
   padding-left: 16px;
@@ -586,6 +587,7 @@ body.no-tel .fil i { background: var(--bd); }
 .comp-note { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; min-height: 40px; padding: 5px 10px 5px 18px; font-size: 14px; background: var(--acc-soft); }
 .comp-note + .comp-note { border-top: 1px solid var(--panel); }
 .comp-note[hidden] { display: none; }
+#prog-note { background: none; color: var(--mut); border-bottom: 1px solid var(--bd); }
 .comp-note span { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .comp-note button { min-height: 30px; padding: 2px 6px; }
 .comp-note button.btn { background: none; border-color: transparent; text-decoration: underline; text-decoration-color: var(--ram); text-underline-offset: 3px; }
@@ -1316,6 +1318,13 @@ details.pin-card { display: block; }
 .tool-call summary, .msg-wrap.tool summary { min-height: 36px; display: flex; align-items: center; color: var(--mut); overflow-wrap: anywhere; }
 .tool-call summary:hover, .msg-wrap.tool summary:hover { color: var(--fg); }
 .tool-call summary b { font-weight: 400; }
+.tool-call .code-blk { margin: 2px 0 8px; }
+.tool-call .code-blk pre, .progs .code-blk pre { max-height: 300px; overflow: auto; }
+.progs { margin-top: 6px; font-size: 14px; line-height: 1.5; }
+.progs > summary { min-height: 36px; display: inline-flex; align-items: center; color: var(--mut); }
+.progs > summary:hover { color: var(--fg); }
+.progs > div > b { display: block; margin: 8px 0 4px; font-weight: 600; color: var(--mut); overflow-wrap: anywhere; }
+.progs .code-blk { margin: 0 0 6px; }
 .tool-args, .tool-out { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 13px; margin: 2px 0 8px;
   padding: 10px 12px; border-radius: 9px; background: var(--code-bg); max-height: 300px; overflow: auto; }
 .msg-wrap.tool .bubble.bad summary { color: var(--err); }
@@ -1660,9 +1669,10 @@ body.runs #runs-view { display: flex; }
                 </div></details>
               <details class="fold" id="f-run"><summary><span>Running programs<small id="sum-run" class="no-i18n"></small></span><span class="go"><span class="o">Change</span><span class="c">Fold</span></span></summary>
                 <div class="in">
-                  <div class="msg-note">Programs run in a sandbox: no network at all (internet, local network, this server), a time and memory limit, and they cannot read your files or change anything unless you allow it below. Without the sandbox program (nc-sandbox.exe) nothing runs. Every run asks you first.</div>
+                  <div class="msg-note">Programs run in a sandbox: no network at all (internet, local network, this server), a time and memory limit, and they cannot read your files or change anything unless you allow it below. Without the sandbox program (nc-sandbox.exe) nothing runs. Every run asks you first. Only for "Calculate with Python" can you say in the question that the programs of one chat run without asking.</div>
                   <div class="check-row"><label for="tl-ps">PowerShell scripts (run_powershell)</label><input class="kn" type="checkbox" id="tl-ps"></div>
                   <div class="check-row"><label for="tl-py">Python code (run_python, if python.exe is on PATH)</label><input class="kn" type="checkbox" id="tl-py"></div>
+                  <div class="hint-txt">"Calculate with Python", in the tools of the message box, is fast, and exact when the program computes what you asked. It does not repair a misread question.</div>
                   <div class="check-row"><label for="tl-xread">Programs may read the folders listed above (read only)</label><input class="kn" type="checkbox" id="tl-xread"></div>
                   <div class="check-row"><label for="tl-xwrite">Programs may write in a temporary folder, deleted after each run</label><input class="kn" type="checkbox" id="tl-xwrite"></div>
                   <div class="field-row">
@@ -1697,7 +1707,7 @@ body.runs #runs-view { display: flex; }
             <div class="line stack"><label for="s-preset">Sampler preset<small id="preset-hint"></small></label>
               <span class="preset-row"><select id="s-preset"></select><button class="btn" id="preset-save" title="Save the current values as a new preset">Save as...</button><button class="btn danger" id="preset-del" title="Delete the selected preset">Delete</button></span></div>
             <div class="line"><label for="s-temp">Temperature<small>Higher is more varied</small></label><input id="s-temp" type="number" min="0" max="2" step="0.05" value="0.7"></div>
-            <div class="line"><label for="s-maxt">Longest answer<small id="maxt-now" class="no-i18n"></small></label><input id="s-maxt" type="number" min="1" max="1048576" step="64" placeholder="automatic"></div>
+            <div class="line"><label for="s-maxt">Longest answer<small>In tokens, its reasoning included. Empty: no limit; the answer ends by itself, or when the context is almost full.</small></label><input id="s-maxt" type="number" min="1" max="1048576" step="64" placeholder="no limit"></div>
             <div class="line stack"><label for="s-seed">Seed<small>Locked: every answer uses this seed. Unlocked: the server picks one and the answer's recipe records it.</small></label>
               <span class="seed-row"><input id="s-seed" type="number" min="0" step="1" placeholder="random each answer"><label><input type="checkbox" id="s-seedlock"> Lock</label></span></div>
             <details class="fold" id="f-more"><summary><span>Top-p, min-p, top-k, thinking budget<small id="sum-more" class="no-i18n"></small></span><span class="go"><span class="o">Show</span><span class="c">Fold</span></span></summary>
@@ -1754,13 +1764,16 @@ body.runs #runs-view { display: flex; }
           <div class="comp-note no-i18n" id="ctx-note" role="status" hidden></div>
           <div class="comp-note no-i18n" id="run-note" role="status" hidden></div>
           <div class="comp-note no-i18n" id="queue-note" role="status" hidden></div>
+          <div class="comp-note no-i18n" id="prog-note" role="status" hidden></div>
+          <div class="comp-note no-i18n" id="read-note" role="status" hidden></div>
           <div class="comp-note" id="cmp-chip" hidden><span id="cmp-chip-text"></span><button id="cmp-chip-x" aria-label="Cancel the comparison"><svg class="i"><use href="#i-x"/></svg></button></div>
         </div>
         <div id="slash-menu" role="listbox" aria-label="Commands" hidden></div>
         <!-- A tool asks for permission. Only askApproval() fills and shows this part; no text of the model can make or reach it. -->
-        <div class="unf" id="u-ask" role="group" aria-labelledby="apr-h" aria-describedby="apr-warn apr-summary apr-ut" hidden>
+        <div class="unf" id="u-ask" role="group" aria-labelledby="apr-h" aria-describedby="apr-keep apr-warn apr-summary apr-ut" hidden>
           <div class="ask-head"><h3 id="apr-h">Use this tool?</h3><button class="icon" id="apr-fold" aria-expanded="true" aria-controls="apr-body" title="Fold the question" aria-label="Fold the question"><svg class="i"><use href="#i-d"/></svg></button></div>
           <div class="ask-body" id="apr-body" tabindex="0" role="group" aria-label="What the tool would do">
+            <div class="msg-note no-i18n" id="apr-keep" hidden></div>
             <div class="msg-note bad" id="apr-warn" hidden></div>
             <pre class="apr-summary no-i18n" id="apr-summary"></pre>
             <div class="msg-note bad" id="apr-cut" hidden></div>
@@ -1773,6 +1786,7 @@ body.runs #runs-view { display: flex; }
             <div class="acts">
               <button class="btn" id="apr-deny">Deny</button>
               <button class="primary" id="apr-once">This time</button>
+              <button class="btn no-i18n" id="apr-chatok" hidden></button>
               <button class="btn no-i18n" id="apr-always">Always</button>
             </div>
             <span class="hint-txt no-i18n" id="apr-covers" hidden></span>
@@ -1787,6 +1801,7 @@ body.runs #runs-view { display: flex; }
             <button id="add-doc" hidden title="Documents read once and kept on disk; start a chat on one"><svg class="i"><use href="#i-book"/></svg><span><span>A document already read</span><small>the answer starts at once</small></span></button>
             <button id="add-agent" hidden title="A model that works alone on a private copy of a folder"><svg class="i"><use href="#i-hand"/></svg><span><span>A folder for the agent</span><small>it works on a copy</small></span></button>
             <button id="btn-prompts" title="Prompt library (/prompts)"><svg class="i"><use href="#i-txt"/></svg><span><span>Saved text</span><small>your usual requests</small></span></button>
+            <button id="add-sys" title="Instructions and project of this chat, before its first message too"><svg class="i"><use href="#i-pen"/></svg><span><span>Project and instructions</span><small>what counts for this whole chat</small></span></button>
             <button id="btn-compare" title="Compare two answers: two seeds or two settings, side by side"><svg class="i"><use href="#i-two"/></svg><span><span>Compare two answers</span><small>side by side</small></span></button>
             <button id="btn-retr" hidden aria-pressed="false" title="Sources: answer from a local search index (/sources)"><svg class="i"><use href="#i-find"/></svg><span><span>Sources</span><small>answers that quote your files</small><small id="retr-name" class="no-i18n"></small></span></button>
             <button id="ph-tools" class="only-phone" data-box="u-tools"><svg class="i"><use href="#i-gear"/></svg><span>Tools allowed here: <span id="ph-tools-t" class="no-i18n"></span></span></button>
@@ -2257,7 +2272,7 @@ body.runs #runs-view { display: flex; }
         </div>
         <div><button class="primary" id="eng-apply">Apply</button> <span class="hint-txt" id="eng-game-status" role="status"></span></div>
       </div>
-      <span class="hint-txt" id="eng-nogame">Game mode is not available in this build.</span>
+      <span class="hint-txt" id="eng-nogame">Game mode is not available on this server.</span>
       <h4 class="tl-h">Requests</h4>
       <div id="eng-queue"></div>
     </div>
@@ -2541,6 +2556,7 @@ const BUILTIN_PRESETS = [
 const state = {
   model: "mistral-5-nano",
   ctx: 262144,
+  ctxKnown: false,           // the server has said it
   vision: false,
   workspaceApi: false,
   storageWarn: "",
@@ -2831,7 +2847,7 @@ function samplerFromFields() {
     top_k: Math.max(0, Math.floor(numOrNull($("s-topk").value) ?? 0)),
     seed: lock ? seed : null,
     reasoning_effort: $("effort").value,
-    max_tokens: (() => { const v = numOrNull($("s-maxt").value); return v && v >= 1 ? Math.floor(v) : null; })(),      // null: the server decides
+    max_tokens: (() => { const v = numOrNull($("s-maxt").value); return v && v >= 1 ? Math.floor(v) : null; })(),      // null: no limit (lengthFields)
     max_reasoning_tokens: (() => { const v = numOrNull($("s-rbudget").value); return v && v >= 1 ? Math.floor(v) : null; })()
   };
 }
@@ -2890,12 +2906,14 @@ async function loadPresets() {
     state.presetsApi = false;
     state.presets = lsRead("nc.presets", []);
   }
+  // 2048 without the mark: the page of 1.4.0 wrote it into every preset (as into every chat, see showSettings)
+  for (const p of state.presets) if (p.max_tokens === 2048 && !p.own_limit) p.max_tokens = null;
   renderPresetSelect();
 }
 async function savePresetAs() {
   const name = (prompt("Name of the new preset:", "") || "").trim();
   if (!name) return;
-  const body = Object.assign({ name }, samplerFromFields());
+  const s = samplerFromFields(), body = Object.assign({ name }, s, { own_limit: s.max_tokens ? true : undefined });
   try {
     if (state.presetsApi) {
       const r = await fetch("/api/presets", { method: "POST", headers: authHeaders(true), body: JSON.stringify(body) });
@@ -3066,9 +3084,10 @@ async function shrinkImage(file, maxSide) {
   cv.width = nw; cv.height = nh;
   const cx = cv.getContext("2d");
   cx.imageSmoothingQuality = "high";
+  const mime = (file.type === "image/jpeg" || file.type === "image/webp") ? "image/jpeg" : "image/png";
+  if (mime === "image/jpeg") { cx.fillStyle = "#fff"; cx.fillRect(0, 0, nw, nh); }      // no transparency there: white, as the server does, not black
   cx.drawImage(bmp, 0, 0, nw, nh);
   if (bmp.close) bmp.close();
-  const mime = (file.type === "image/jpeg" || file.type === "image/webp") ? "image/jpeg" : "image/png";
   const blob = await new Promise(res => cv.toBlob(res, mime, 0.92));
   if (!blob) return { blob: file, mime: file.type, w, h };
   return { blob, mime, w: nw, h: nh, from: w + "x" + h };
@@ -4162,12 +4181,12 @@ function untrustedTextEl(text) {
   return box;
 }
 // the strict part of the approval card: the sources in the conversation and the passages that look like instructions
-function untrustedCardEl(u) {
+function untrustedCardEl(u, keep) {
   const box = el("div", "no-i18n");
   u = u && typeof u === "object" ? u : {};
   const from = Array.isArray(u.sources) ? u.sources : [], files = from.length > 0 && !u.more_sources && from.every(s => s && untrustedOwnFile({ kind: s.kind, source: String(s.source || "") }));
   box.appendChild(el("b", "", t(files ? "Strict approval: this conversation holds attached files, which someone else may have written" : "Strict approval: this conversation holds text from outside")));
-  box.appendChild(el("div", "", t("The model may be following that text and not you. \"Always allow\" does not apply here.")));
+  box.appendChild(el("div", "", t(keep ? "The model may be following that text and not you." : "The model may be following that text and not you. \"Always allow\" does not apply here.")));
   const ul = el("ul", "ut-list");
   for (const s of Array.isArray(u.sources) ? u.sources : [])
     ul.appendChild(el("li", "", t(untrustedKind(s && s.kind)) + " · " + String((s && s.source) || "") + (s && s.passages ? " · " + s.passages + " " + t("flagged") : "")));
@@ -4194,8 +4213,8 @@ function untrustedCard(conv) {
   if (!list.length || !(toolsWanted(conv) || (conv.nodes || []).some(m => m.role === "tool"))) return;
   const box = el("details", "pin-card ut-card no-i18n");
   const atts = (conv.nodes || []).flatMap(m => (m && m.attachments) || []), files = !atts.some(a => a && a.outside) && list.every(u => untrustedOwnFile(u));
-  box.appendChild(el("summary", "", t(files ? "This conversation holds attached files, which someone else may have written. Every tool call asks you."
-                                            : "This conversation holds text from outside. Every tool call asks you.") + " (" + list.length + ")"));
+  box.appendChild(el("summary", "", t((files ? "This conversation holds attached files, which someone else may have written." : "This conversation holds text from outside.") +
+    (progIsFree(conv) ? " Every tool call asks you, except the programs of \"Calculate with Python\"." : " Every tool call asks you.")) + " (" + list.length + ")"));
   const ul = el("ul", "ut-list");
   for (const u of list.slice(0, 50)) ul.appendChild(el("li", "", t(untrustedKind(u.kind)) + " · " + u.source));
   if (list.length > 50) ul.appendChild(el("li", "", "+ " + (list.length - 50)));
@@ -4639,7 +4658,7 @@ function renderProjects() {
 }
 
 function renderProjectBar() {
-  const pid = (state.activeConv && state.activeConv.project_id) || state.activeProjectId;
+  const pid = state.activeConv ? state.activeConv.project_id : state.activeProjectId;
   const proj = pid ? findProject(pid) : null;
   const bar = $("proj-bar");
   if (!proj) { bar.classList.remove("show"); return; }
@@ -4751,7 +4770,7 @@ function listCommands(q) {
 // The top bar: the name of the open chat, or the brand on the first screen; and which screen this is
 function syncHead() {
   const c = state.activeConv, empty = !c || (!c.messages.length && !runningIn(c)), lib = !!view();      // another view stands in place of the chat
-  const name = !c || lib ? "" : !empty ? c.title || "New chat" : (findProject(c.project_id) || {}).name || "";
+  const name = !c || lib ? "" : !empty || c.id ? c.title || "New chat" : (findProject(c.project_id) || {}).name || "";
   const first = empty && !lib && $("load-panel").hidden, was = document.body.classList.contains("start");
   document.body.classList.toggle("start", first);
   if (first !== was) autoResize();          // the field is larger there
@@ -4797,6 +4816,11 @@ async function openLib() {
   libShow(true);
   document.body.classList.remove("sb-open");
   $("lib-h").focus();
+  libFill();
+}
+// also when a document, a book or a position changed while the page is shown
+function libFill() {
+  if (view() !== "lib") return;
   $("lv-docs").hidden = $("lv-read").hidden = $("btn-library").hidden;
   $("lv-books").hidden = $("btn-books").hidden;
   const row = (box, title, small, fn) => { const b = btn("", fn, "", "rowb"); b.appendChild(el("span", "", title)); b.appendChild(el("small", "", small)); box.appendChild(b); };
@@ -4873,6 +4897,7 @@ function useStarter(s) {
   box.setSelectionRange(0, 0);
   autoResize();
   box.scrollTop = 0;
+  syncComposer();
   scheduleCount();
 }
 // The server's own mark means that the request had a seed. Without one the seed was drawn and stands in the recipe: with it the answer comes back too.
@@ -4897,6 +4922,8 @@ function fineEl() {
   fine.appendChild(document.createTextNode(L2("ChonkStream is an independent project, not affiliated with Mistral AI.", "ChonkStream est un projet indépendant, sans lien avec Mistral AI.")));
   return fine;
 }
+// the first screen names chats and projects: drawn again when one of them changed
+function redrawStart() { if (state.activeConv && !state.activeConv.messages.length) renderChat(); }
 function projectPage(box, p) {
   const h = el("h2", "no-i18n proj-h"), dot = el("span", "proj-dot"), two = el("div", "two no-i18n"), rule = (p.system_prompt || "").trim(), files = (p.file_ids || []).map(id => state.filesMeta.get(id)).filter(Boolean), chats = state.conversations.filter(x => x.project_id === p.id);
   const col = s => { const x = el("section"); x.appendChild(el("h2", "", s)); two.appendChild(x); return x; };
@@ -4921,7 +4948,7 @@ function renderEmptyState() {
   const l = $("log");
   l.textContent = "";
   const box = el("div", "empty-state"), c = state.activeConv, f = state.features, secret = isIncognito(c);
-  const proj = findProject((c && c.project_id) || state.activeProjectId);
+  const proj = findProject(c ? c.project_id : state.activeProjectId);
   if (proj && !secret) { l.appendChild(projectPage(box, proj)); return; }
   const two = el("div", "two no-i18n");
   const col = h => { const s = el("section"); s.appendChild(el("h2", "", h)); two.appendChild(s); return s; };
@@ -5174,7 +5201,7 @@ function buildMessageEl(msg, opts) {
     return wrap;
   }
   const det = el("details", "reason");
-  det.appendChild(el("summary", "", t(msg.reasoning_truncated ? "Reasoning (thinking budget reached)" : msg.think_ms > 0 ? "Thought for " + fmtSec(msg.think_ms / 1000) : "Reasoning")));
+  det.appendChild(el("summary", "", t(msg.reasoning_truncated && !roomBudget(msg.recipe) ? "Reasoning (thinking budget reached)" : msg.think_ms > 0 ? "Thought for " + fmtSec(msg.think_ms / 1000) : "Reasoning")));
   const rbody = el("div", "reason-body", msg.reasoning || "");
   det.appendChild(rbody);
   if (!msg.reasoning) det.style.display = "none";
@@ -5188,6 +5215,8 @@ function buildMessageEl(msg, opts) {
   bub.appendChild(det); bub.appendChild(body);
   if (msg.tool_calls && msg.tool_calls.length) bub.appendChild(toolCallsEl(msg.tool_calls));
   if (msg.note) bub.appendChild(el("div", "msg-note" + (msg.noteBad ? " bad" : ""), tNote(msg.note)));
+  const progs = progLabelEl(c, msg);
+  if (progs) bub.appendChild(progs);
   foot.appendChild(el("span", "stats", msg.stats || ""));
   const cp = icB("copy", "Copy", () => copyText(msg.content || "", cp), "Copy the answer as Markdown");
   foot.appendChild(cp);
@@ -5247,7 +5276,7 @@ function buildMessageEl(msg, opts) {
     foot.appendChild(b);
   } else if (took) foot.appendChild(el("div", "took no-i18n", took));
   foot.appendChild(more);
-  if (!msg.content && hasCalls(msg) && !msg.note) wrap.classList.add("step");
+  if (!msg.content && hasCalls(msg) && !msg.note && (!opts.isLast || runningIn(c))) wrap.classList.add("step");
   wrap.appendChild(bub);
   wrap.appendChild(foot);
   if (msg.review) wrap.appendChild(reviewCard(msg));
@@ -5308,6 +5337,12 @@ function renderChat(opts) {
     const kids = childrenOf(conv, last.id);
     if (kids.length) row.appendChild(btn("Back to the earlier answer", () => switchBranch(kids[kids.length - 1]), "Show the answer this message had before", "btn"));
     const g = btn(note && last.role === "user" ? "Retry" : "Generate answer", () => regenerateLast(), "Ask the model to answer the last message", "btn");
+    g.disabled = !state.ready || isBusy();
+    row.appendChild(g);
+    l.appendChild(row);
+  } else if (!runningIn(conv) && hasCalls(last) && !last.note) {       // closed at the question of a tool, or while it ran
+    const row = el("div", "turn-note no-i18n"), g = btn(L2("Ask again", "Redemander"), () => regenerateNode(last), L2("Write this answer again; the current one stays as a branch", "Réécrire cette réponse ; l'actuelle reste en branche"), "btn");
+    row.appendChild(el("div", "msg-note", L2("This tool call has no result: the page was closed at the question, or while the tool ran.", "Cet appel d'outil n'a pas de résultat : la page a été fermée à la question, ou pendant que l'outil tournait.")));
     g.disabled = !state.ready || isBusy();
     row.appendChild(g);
     l.appendChild(row);
@@ -6817,6 +6852,7 @@ function showLive(full) {
   state.staleHidden = null;
   $("stale-note").hidden = true;
   freshSchedule();
+  progSync(full);
   document.body.classList.remove("sb-open");
   return true;
 }
@@ -6855,6 +6891,8 @@ async function saveConv(c) {
       if (state.activeConv === c) state.activeConvId = c.id;
     } else {
       const seen = convLabels.get(c) || {}, body = Object.assign({}, c, { rev: c.rev || 0 });
+      const leaf = state.turn && state.turn.conv === c && state.turn.leaf;          // a replay runs: the saved chat keeps its end
+      if (leaf) Object.assign(body, { active_leaf: leaf, messages: pathTo(c, leaf) });
       for (const k of CONV_LABELS) if (body[k] === seen[k]) delete body[k];
       const mine = Object.fromEntries(CONV_LABELS.map(k => [k, c[k]]));
       const saved = await storeUpdateConversation(c.id, body);
@@ -6950,6 +6988,7 @@ async function renameConversation(id, title) {
   setLabel(id, "title", title);
   state.conversations = await storeListConversations();
   renderConversations();
+  redrawStart();
 }
 
 async function deleteConversation(id) {
@@ -6962,6 +7001,7 @@ async function deleteConversation(id) {
   try { for (const f of await storeListFiles()) state.filesMeta.set(f.id, f); } catch (_) {}
   renderProjects();
   renderConversations();
+  redrawStart();
 }
 
 // Deletes one node: its children move up to its parent, so the rest of the branch stays.
@@ -7021,6 +7061,7 @@ async function refreshShared() {
     if (state.activeProjectId && !findProject(state.activeProjectId)) { state.activeProjectId = ""; renderConversations(); }      // deleted there
     renderProjects();
     renderProjectBar();
+    redrawStart();
     scheduleCount();
   } catch (_) {}
 }
@@ -7104,8 +7145,9 @@ async function saveProjectModal() {
   finally { $("pm-save").disabled = false; }
   if (!saved) return;
   state.projects = await storeListProjects();
-  if (!state.editingProjId && saved && saved.id) state.activeProjectId = saved.id;
   closeProjectModal();
+  if (!id) return selectProject(saved.id);       // a new chat in it
+  redrawStart();
   renderProjects();
   renderConversations();
   renderProjectBar();
@@ -7331,7 +7373,7 @@ function requestBody(apiMsgs, s) {
     top_p: s.top_p,
     min_p: s.min_p
   };
-  if (s.max_tokens) b.max_tokens = s.max_tokens;             // no limit of one's own: none is sent, the server uses its own
+  if (s.max_tokens) b.max_tokens = s.max_tokens;             // no limit of one's own: an answer of the chat gets the room there is (lengthFields)
   // only fields that differ from the server's defaults, so a default request is the 1.1.0 request
   if (s.top_k > 0) b.top_k = s.top_k;
   if (s.seed !== null && s.seed !== undefined) b.seed = s.seed;
@@ -7342,6 +7384,33 @@ function samplerFromRecipe(r) {
   return { temperature: r.temperature, top_p: r.top_p, min_p: r.min_p, top_k: r.top_k || 0, seed: r.seed,
            reasoning_effort: r.reasoning_effort || "high", max_tokens: r.max_tokens || null,
            max_reasoning_tokens: r.max_reasoning_tokens || null };
+}
+
+// ------------------------------------------------------------------ The length of an answer: no limit, or a limit that leaves room for the answer
+const LENGTH_FREE = 4096;            // tokens of the context that stay free, so that Continue still works at the end
+const LONG_THINK_MS = 300000;        // of 60 hard questions, 95 % were thought through after 324 s
+// how many tokens of a limit are kept for the answer itself
+function answerRoom(n) { return !(n >= 256) ? 0 : n >= 8000 ? 2000 : Math.floor(n / 4); }
+// What a request gets beside the fields of requestBody(). o: ctx (0: not known), used (tokens of the prompt), thought (tokens of a cut
+// thinking that goes on), writing (the answer itself has begun), budget (a budget of this request alone), exact (made again from its record)
+function lengthFields(s, o) {
+  if (o.exact) return {};
+  if (!s.max_tokens) return o.ctx > 0 ? { max_tokens: Math.max(LENGTH_FREE, Math.floor(o.ctx - o.used - LENGTH_FREE)) } : {};
+  const room = answerRoom(s.max_tokens);
+  if (!room || o.budget || o.writing) return {};
+  const b = (o.thought || 0) + s.max_tokens - room;
+  return s.max_reasoning_tokens && s.max_reasoning_tokens <= b ? {} : { max_reasoning_tokens: b };
+}
+// the budget in a recipe is the one that lengthFields added, not one of the user
+function roomBudget(r) { return !!r && answerRoom(r.max_tokens) > 0 && r.max_reasoning_tokens === r.max_tokens - answerRoom(r.max_tokens); }
+// No limit was chosen, and the room ended while the model still thought: the page makes it answer, as "Stop thinking" does
+function concludeWanted(o) { return o.fin === "length" && !o.limit && !!o.reasoning && !o.content && !o.calls && !o.full && !o.stopped && !o.forced && !o.exact; }
+// After five minutes of thinking: one quiet line, new each minute
+function longThinkText(ms) {
+  if (!(ms >= LONG_THINK_MS)) return "";
+  const n = Math.floor(ms / 60000);
+  return L2("It has been thinking for " + n + " min. A hard question can take long. \"Stop thinking\" makes it answer now.",
+            "Il réfléchit depuis " + n + " min. Une question difficile peut prendre du temps. « Arrêter la réflexion » le fait répondre maintenant.");
 }
 
 // ------------------------------------------------------------------ Measured rates (for the ingestion preview)
@@ -7384,7 +7453,7 @@ function isBusy() { return !!(state.ctl || state.turn); }
 function runningIn(c) { return isBusy() && (!state.turn || state.turn.conv === c); }
 function clearNote(c) { if (state.note && state.note.convId === (c.id || "")) state.note = null; }
 // work that a closed page would lose
-function holdsWork() { return !!($("input").value.trim() || state.pendingAtts.length || state.turn || state.queued || state.unsaved.size || state.drafts.size || state.edits.size || state.transfer || (state.read && (state.read.st === "reading" || state.read.q)) || (typeof agHolds === "function" && agHolds())); }
+function holdsWork() { return !!($("input").value.trim() || state.pendingAtts.length || state.turn || state.queued || state.unsaved.size || state.drafts.size || state.edits.size || state.transfer || state.tlDirty || (state.read && (state.read.st === "reading" || state.read.q)) || (typeof agHolds === "function" && agHolds())); }
 window.addEventListener("beforeunload", e => { if (holdsWork()) { e.preventDefault(); e.returnValue = ""; } });
 
 async function withTurn(conv, fn) {
@@ -7413,16 +7482,18 @@ function endTurn(conv, r, closing) {
   syncComposer();
   if (here || !state.editingNode) renderChat({ bottom });            // the buttons of every chat change
   scheduleCount(0);
-  if (here && !isTypingTarget(document.activeElement) && !anyOverlayOpen()) $("input").focus();      // not behind a dialog
+  const at = document.activeElement, free = !at || at === document.body || !at.checkVisibility();      // never taken from a button that is still there
+  if (here && free && !view() && !anyOverlayOpen()) $("input").focus();
   const q = state.queued;
-  if (!q || q.paused) return;
+  if (!q || q.paused) { readDue(); return; }
   const u = state.unsaved.get(q.conv);
   if (r.lost || state.away || !state.ready) q.paused = "engine";
   else if (u && u.kind !== "failed") q.paused = "unsaved";
   else if (q.conv === conv && (r.error || closing)) q.paused = "error";
-  else { sendQueued(); return; }
+  else { sendQueued(); readDue(); return; }
   syncComposer();
   renderConversations();
+  readDue();
 }
 // Stops the running answer and everything that would follow it in the same turn.
 function stopAnswer() {
@@ -7485,6 +7556,7 @@ function takeBack() {
   state.queued = null;
   toComposer(q.text, q.atts);
   renderConversations();
+  readDue();
 }
 
 // The buttons and notes around the message field, from the state
@@ -7518,10 +7590,14 @@ function syncComposer() {
                                         : L2("Message" + where + " waiting for the running answer: ", "Message" + where + " en attente de la réponse en cours : ") + what,
       (q.paused && q.conv && !run ? [[L2("Send now", "Envoyer maintenant"), sendQueued]] : []).concat([[L2("Take back", "Reprendre"), takeBack, L2("Put it back in the message field", "Le remettre dans le champ du message")]]));
   } else composerNote("queue-note", "");
+  const rd = state.read && state.read.due && state.read.q ? state.read : null;
+  composerNote("read-note", rd ? L2("The question about \u201c" + rd.title + "\u201d goes out after the message that waits.", "La question sur « " + rd.title + " » part après le message en attente.") : "",
+    [[L2("Open", "Ouvrir"), openRead]]);
   setPlaceholder();
   askSync();
   imageNote();
   goneNote();
+  progNote();
   const u = c && state.unsaved.get(c), copy = [L2("Save this version as a copy", "Enregistrer cette version comme copie"), saveAsCopy];
   if (!u) composerNote("save-note", "");
   else if (u.kind === "conflict")
@@ -7586,7 +7662,10 @@ async function regenerateNode(node, opts) {
   if (!state.ready) { $("comp-status").textContent = "The model is not ready yet."; return; }
   setLeaf(c, node.parent);
   $("branch-warn").hidden = true;
-  await withTurn(c, () => runAssistantTurn(c, Object.assign({ savePrompt: true }, opts || {})));
+  await withTurn(c, () => {
+    if (opts && opts.replay) state.turn.leaf = opts.leaf;
+    return runAssistantTurn(c, Object.assign({ savePrompt: true }, opts || {}));
+  });
 }
 async function regenerateIdentically(node) {
   if (!node || !node.recipe) return;
@@ -7714,7 +7793,7 @@ function setGenerating(on) {
 }
 
 // opts: sampler, expectHash (regenerate identically), cont (a node cut by length: continue it in place),
-// compare {group,label}, savePrompt, retryBusy, budget (max_reasoning_tokens override), early (after a thinking stop).
+// compare {group,label}, savePrompt, retryBusy, budget (max_reasoning_tokens override), early (after a thinking stop), near (the room ended while it thought).
 // Returns {node, aborted, error, lost}; lost: the engine went away. Called inside withTurn(); conv need not be the open chat.
 async function runAssistantTurn(conv, opts) {
   opts = opts || {};
@@ -7731,6 +7810,8 @@ async function runAssistantTurn(conv, opts) {
   const sum = el("summary", "", t("Thinking..."));
   const rbody = el("div", "reason-body");
   det.appendChild(sum); det.appendChild(rbody);
+  const longEl = el("div", "long-think");
+  longEl.hidden = true;
   const ing = el("div", "ingest");
   const ingText = el("div", "", t(cont ? "Preparing to continue..." : "Preparing the prompt..."));
   const ingBar = el("div", "bar indet");
@@ -7745,7 +7826,7 @@ async function runAssistantTurn(conv, opts) {
   stopThink.style.display = "none";
   foot.appendChild(stopThink);
   const callsBox = el("div");
-  bub.appendChild(ing); bub.appendChild(det); bub.appendChild(body); bub.appendChild(callsBox);
+  bub.appendChild(ing); bub.appendChild(det); bub.appendChild(longEl); bub.appendChild(body); bub.appendChild(callsBox);
   wrap.appendChild(bub); wrap.appendChild(foot);
   // puts the running answer in the log, after every renderChat() of its chat
   const mount = () => {
@@ -7770,12 +7851,13 @@ async function runAssistantTurn(conv, opts) {
     // the partial answer's own settings; only the length is the current one (the extra tokens allowed)
     s = Object.assign({}, opts.sampler || (cont.recipe ? samplerFromRecipe(cont.recipe) : samplerFromFields()),
                       { max_tokens: samplerFromFields().max_tokens });
+    if (!opts.sampler && roomBudget(cont.recipe)) s.max_reasoning_tokens = null;
   }
   const s0 = s;                               // for the answer after a tool call: the budget below is for this request only
   if (opts.budget) s = Object.assign({}, s, { max_reasoning_tokens: opts.budget });
   const base = cont ? (cont.content || "") : "", rbase = cont ? (cont.reasoning || "") : "";
   let content = "", reasoning = "", usage = null, fin = "", recipe = null, fp = "", sawEnd = false, errMsg = "", aborted = false;
-  let nTok = 0, nReason = 0, progress = null, raf = 0, truncated = false, reqId = "";
+  let nTok = 0, nReason = 0, longSaid = false, kept = false, open = false, progress = null, raf = 0, truncated = false, reqId = "";
   const calls = [], lps = [], mem = { n: 0, t: "", bad: false };
   const t0 = performance.now();
   let tFirst = 0, tThinkEnd = 0;
@@ -7828,6 +7910,10 @@ async function runAssistantTurn(conv, opts) {
       if (det.open) rbody.scrollTop = rbody.scrollHeight;
       sum.textContent = t(tThinkEnd ? "Thought for " + fmtSec((tThinkEnd - tFirst) / 1000) : "Thinking...");
     }
+    const long = stopThink.style.display !== "none" ? longThinkText(now - tFirst) : "";
+    if (longEl.textContent !== long) longEl.textContent = long;
+    longEl.hidden = !long;
+    if (long && !longSaid) { longSaid = true; announce(long); }
     if (base || content) renderStream(body, base + content);
     if (calls.length) { callsBox.textContent = ""; callsBox.appendChild(toolCallsEl(calls)); }
     // an event of the stream can carry several tokens: the speed is the one the server measures (pollHealth)
@@ -7855,6 +7941,14 @@ async function runAssistantTurn(conv, opts) {
     const apiMsgs = await buildApiMessages(conv);
     const reqBody = requestBody(apiMsgs, s);
     await decorateRequest(reqBody, conv, opts);
+    if (state.api12 !== false) {
+      const seen = state.count.conv === conv && state.count.res ? state.count.res.count : 0;
+      const more = lengthFields(s, { ctx: state.ctxKnown ? state.ctx : 0, used: Math.max(seen, estimateTokens(apiMsgs) + (reqBody.tools ? Math.ceil(JSON.stringify(reqBody.tools).length / 3.5) : 0)),
+        thought: cont ? cont.reasoning_tokens : 0, writing: !!base, budget: opts.budget, exact: opts.expectHash !== undefined });
+      kept = !!more.max_reasoning_tokens;
+      open = !!more.max_tokens;                // no limit: this answer ends by itself or at the end of the context
+      Object.assign(reqBody, more);
+    }
     if (cont) reqBody.continue = true;
     if (memWanted(opts)) reqBody.internals = { experts: true, output: "stream" };
     if (opts.savePrompt && state.features.prompt_cache && !isIncognito(conv)) reqBody.save_prompt_state = true;
@@ -7944,7 +8038,6 @@ async function runAssistantTurn(conv, opts) {
   const genSec = tFirst ? (tEnd - tFirst) / 1000 : 0;
   const tps = eng && eng.tokens_per_second ? eng.tokens_per_second : (usage && genSec > 0 ? usage.completion_tokens / genSec : 0);
   if (tps > 0 && !aborted && !errMsg) { state.lastAnswerTps = tps; pushTps(tps); }
-  if (recipe && recipe.max_tokens && !s.max_tokens) { state.autoMax = recipe.max_tokens; maxSay(); }
   learnRates(usage);
   learnVision(usage, picturesOf(prefixConv(conv, { parent: parentId })).slice(-MAX_IMAGES));
   const parts = [];
@@ -7961,8 +8054,11 @@ async function runAssistantTurn(conv, opts) {
   }
   if (cont && cont.stats) parts.unshift("continued");
   let note = "", noteBad = false;
+  const forced = !!(opts.early || opts.near);
   // cut by the end of the context, not by Max tokens: no Continue, the server would refuse it
   const full = fin === "length" && !!eng && (eng.stopped_by === "context" || (eng.stopped_by !== "vram" && usage.prompt_tokens + usage.completion_tokens >= state.ctx));
+  const near = !aborted && !errMsg && state.api12 !== false && concludeWanted({ fin, limit: !open, reasoning: rbase + reasoning, content: base + content, calls: calls.length, full,
+    stopped: !!eng && eng.stopped_by === "vram", forced, exact: opts.expectHash !== undefined });
   if (early) note = "Thinking stopped early.";
   else if (aborted) note = "Stopped.";
   else if (errMsg) { note = errMsg; noteBad = true; }
@@ -7973,17 +8069,22 @@ async function runAssistantTurn(conv, opts) {
     note = "Other programs use the VRAM: there was no room for a longer conversation, so the answer stops here. Close them, then Continue goes on.";
   } else if (full) {
     note = "The conversation fills the context of the engine: there is no room for a longer answer. Use Compact, or start a new chat.";
+  } else if (near) {
+    note = "";                                // it goes on below
+  } else if (fin === "length" && open && (base || content)) {
+    note = "The context is almost full, so the answer stops here. Continue goes on for a short while; Compact or a new chat makes room.";
   } else if (fin === "length") {
     note = (base || content) ? "The answer reached its length limit (Longest answer, in the settings). This number counts the reasoning too. Continue goes on from here. A higher limit leaves more room for the next answers."
                              : "The model used its whole length limit (Longest answer, in the settings) for thinking and wrote no answer. This number counts the reasoning too. Continue lets it go on, or raise the limit, then Regenerate.";
   }
-  if (truncated && !noteBad && !opts.early) note = "The thinking budget was reached: the answer was made to start. " + note;
-  if (cont && eng && eng.continue && (content || reasoning) && !opts.early) {
+  if (truncated && !noteBad && !forced) note = (kept ? "The limit was near, so the thinking was ended and the answer written (Longest answer, in the settings). " : "The thinking budget was reached: the answer was made to start. ") + note;
+  if (cont && eng && eng.continue && (content || reasoning) && !forced) {
     note = (eng.continue === "state" ? "Continued from the engine's state: the same tokens as one uncut answer. "
                                      : "Continued from the text (rendered): not identical to one uncut answer. ") + note;
   }
   if (opts.compare && calls.length && !noteBad) note = "Tool calls are not run in a comparison. " + note;
   if (opts.early && !noteBad) note = "Thinking was stopped early and the answer was made to start (changes the output). " + note;
+  if (opts.near && !noteBad) note = "The context was almost full, so the thinking was ended and the answer written. " + note;
   if (recipe && opts.expectHash !== undefined && !aborted && !errMsg) {
     note = (note ? note + " " : "") + (recipe.output_ids_hash && recipe.output_ids_hash === opts.expectHash
       ? "Identical tokens to the earlier answer (output ids hash " + recipe.output_ids_hash + ")."
@@ -7995,6 +8096,7 @@ async function runAssistantTurn(conv, opts) {
   const thinkMs = tFirst && (reasoning || early) ? Math.round((tThinkEnd || tEnd) - tFirst) : 0;
   let node = null;
   if (opts.replay) {
+    state.turn.leaf = "";
     const old = opts.replay, same = !!recipe && !aborted && !errMsg && !!opts.expectHash && recipe.output_ids_hash === opts.expectHash;
     if (same || !recipe || aborted || errMsg) {             // nothing new to keep: the answer stays as it was, with the end of the chat
       if (same) { old.replay = { same: true, n: usage ? usage.completion_tokens : nTok, at: Date.now() }; if (memKeep(mem)) old.replay.mem = memKeep(mem); }
@@ -8024,7 +8126,7 @@ async function runAssistantTurn(conv, opts) {
       node.reasoning_tokens = (node.reasoning_tokens || 0) + (rtok !== null && rtok !== undefined ? rtok : nReason);
       node.think_ms = (node.think_ms || 0) + thinkMs;
       if (full) node.context_full = true;
-      if (truncated && !opts.early) node.reasoning_truncated = true;
+      if (truncated && !forced) node.reasoning_truncated = true;
       if (opts.early) node.early_stop = true;
       if (lps.length && (node.logprobs || !base)) node.logprobs = (node.logprobs || []).concat(lps);
       const k = memKeep(mem);                 // the strip covers the whole answer or there is none
@@ -8065,6 +8167,7 @@ async function runAssistantTurn(conv, opts) {
     // the stream was cancelled at the user's request: answer now, with a budget of one more thinking token
     return runAssistantTurn(conv, { cont: node, budget: 1, retryBusy: true, early: true, sampler: s, toolDepth: opts.toolDepth });
   }
+  if (near && node && !(state.turn && state.turn.stop)) return runAssistantTurn(conv, { cont: node, budget: 1, retryBusy: true, near: true, sampler: s, toolDepth: opts.toolDepth });
   if (node && !opts.compare && !state.cmpRunning && fin === "tool_calls" && calls.length && !aborted && !errMsg) {
     return runToolCalls(conv, node, Object.assign({}, opts, { sampler: s0 }));
   }
@@ -8185,6 +8288,7 @@ function estimateTokens(msgs) {
     if (typeof c === "string") n += Math.ceil(c.length / 3.5);
     else if (Array.isArray(c)) for (const p of c) n += p.type === "text" ? Math.ceil((p.text || "").length / 3.5) : 1000;
     if (m.reasoning_content) n += Math.ceil(m.reasoning_content.length / 3.5);
+    for (const k of m.tool_calls || []) n += Math.ceil((k.function.name + k.function.arguments).length / 3.5) + 8;
   }
   return n;
 }
@@ -8213,7 +8317,7 @@ async function updateCount() {
       if (r.ok) {
         const j = await r.json();
         if (!here()) return;
-        state.count = { key, res: j, approx: false };
+        state.count = { key, res: j, approx: false, conv };
         renderMeter(state.count);
         return;
       }
@@ -8465,7 +8569,7 @@ async function ncCommand(conv, node) {
   const sys = api.find(x => x.role === "system");
   if (api.length !== users.length + (sys ? 1 : 0) || users.length !== 1) return { why: "Only for a chat of one question and its answer: nc run takes one prompt." };
   if (typeof users[0].content !== "string") return { why: "The question has an image: nc run takes text only." };
-  if (r.max_reasoning_tokens) return { why: "This answer used a thinking budget, which nc run has no option for." };
+  if (r.max_reasoning_tokens && node.reasoning_truncated) return { why: "This answer used a thinking budget, which nc run has no option for." };
   if (r.penalties) return { why: "This answer used penalties or a logit bias, which nc run has no option for." };
   if (node.continued) return { why: "This answer was continued after a cut: nc run makes it in one go with a larger --max-tokens." };
   if (users[0].content.length + (sys ? sys.content.length : 0) > 6000)
@@ -8578,7 +8682,7 @@ async function loadModels() {
     const j = await r.json();
     if (j.data && j.data[0]) {
       state.model = j.data[0].id;
-      state.ctx = j.data[0].context_length || state.ctx;
+      if (j.data[0].context_length) { state.ctx = j.data[0].context_length; state.ctxKnown = true; }
       state.vision = !!j.data[0].vision || state.vision;
       $("model-name").textContent = state.model;
       $("vision-pill").style.display = state.vision ? "" : "none";
@@ -8671,12 +8775,12 @@ async function pollHealth() {
   }
   if (j.access && j.access.key_needed) { lockShow(""); return null; }
   netBar(j.access);
-  if (state.away) { state.away = false; retryUnsaved(); }
+  if (state.away) { state.away = false; retryUnsaved(); state.progFree.clear(); progNote(); progSync(state.activeConv); }      // perhaps started again: then no permission is left
   if (j.model) { state.model = j.model; $("model-name").textContent = j.model; }
   state.vision = !!j.vision;
   $("vision-pill").style.display = state.vision ? "" : "none";
   $("mcp-wait").hidden = !(j.mcp && j.mcp.to_review > 0);
-  if (j.context_length) state.ctx = j.context_length;
+  if (j.context_length) { state.ctx = j.context_length; state.ctxKnown = true; }
   if (j.features) state.features = Object.assign({}, j.features, state.features.tokenize === false ? { tokenize: false } : {});
   // A 1.1.0 server has no "version" object in /health and none of the 1.2 extensions (continue, thinking budget,
   // logprobs, cancel, search...): the controls that need them hide themselves (class needs-api12).
@@ -8703,7 +8807,11 @@ async function pollHealth() {
   if (state.ready && !wasReady) {
     hideLoading();
     state.loading = null;
-    if (state.booted) { await loadModels(); scheduleCount(0); }
+    if (state.booted) {
+      if (!state.editingNode) renderChat();            // the buttons under the messages work from now on
+      await loadModels();
+      scheduleCount(0);
+    }
   }
   j.elsewhere = !!j.busy && at > (state.turnEnd || 0) + 1500;        // just after an answer the server still closes that one
   if (!isBusy()) {
@@ -8965,7 +9073,10 @@ const I18N = { fr: {
   "Is the engine still running?": "Le moteur tourne-t-il encore ?",
   "The answer reached its length limit (Longest answer, in the settings).": "La réponse a atteint sa limite de longueur (Longueur maximale, dans les réglages).", "A higher limit leaves more room for the next answers.": "Une limite plus haute laisse plus de place aux réponses suivantes.",
   "The model used its whole length limit (Longest answer, in the settings) for thinking and wrote no answer.": "Le modèle a utilisé toute sa limite de longueur (Longueur maximale, dans les réglages) pour réfléchir et n'a pas écrit de réponse.",
-  "Continue lets it go on, or raise the limit, then Regenerate.": "Continuer le laisse poursuivre ; sinon augmentez la limite, puis Régénérer.", "automatic": "automatique",
+  "The limit was near, so the thinking was ended and the answer written (Longest answer, in the settings).": "La limite était proche : la réflexion a été arrêtée et la réponse écrite (Longueur maximale, dans les réglages).",
+  "The context was almost full, so the thinking was ended and the answer written.": "Le contexte était presque plein : la réflexion a été arrêtée et la réponse écrite.",
+  "The context is almost full, so the answer stops here.": "Le contexte est presque plein : la réponse s'arrête ici.", "Continue goes on for a short while; Compact or a new chat makes room.": "Continuer la prolonge un peu ; Compacter ou une nouvelle discussion refait de la place.",
+  "Continue lets it go on, or raise the limit, then Regenerate.": "Continuer le laisse poursuivre ; sinon augmentez la limite, puis Régénérer.", "no limit": "sans limite",
   "The answer reached the length limit (Max tokens in Settings).": "La réponse a atteint la limite de longueur (Jetons max dans les Réglages).",
   "The conversation fills the context of the engine: there is no room for a longer answer.": "La conversation remplit le contexte du moteur : il n'y a plus de place pour une réponse plus longue.",
   "Use Compact, or start a new chat.": "Utilisez Compacter, ou commencez une nouvelle discussion.",
@@ -9050,7 +9161,7 @@ const I18N = { fr: {
   "Drop old reasoning": "Retirer l'ancien raisonnement", "Summarise older turns": "Résumer les anciens échanges", "Make the copy": "Faire la copie",
   "Write the summary": "Écrire le résumé", "Start the new conversation": "Commencer la nouvelle discussion", "Engine status": "État du moteur",
   "Game mode": "Mode jeu", "Normal": "Normal", "Apply": "Appliquer", "Requests": "Requêtes", "Cancel": "Annuler",
-  "Game mode is not available in this build.": "Le mode jeu n'est pas disponible dans cette version.",
+  "Game mode is not available on this server.": "Le mode jeu n'est pas disponible sur ce serveur.",
   "Keep a region of the image": "Garder une zone de l'image", "Whole image": "Image entière", "Do not attach": "Ne pas joindre",
   "Attach the selection": "Joindre la sélection", "Crop": "Recadrer", "PDF pages as images": "Pages PDF en images", "Pages": "Pages",
   "Resolution": "Résolution", "Attach the pages": "Joindre les pages", "Self-check": "Auto-vérification", "Dismiss": "Fermer",
@@ -9305,7 +9416,10 @@ const I18N = { fr: {
   "no question needed": "sans question",
   "allowed for the job": "autorisé pour la tâche",
   "recorded result": "résultat enregistré",
-  "allowed once": "autorisé une fois",
+  "This conversation holds attached files, which someone else may have written. Every tool call asks you, except the programs of \"Calculate with Python\".": "Cette discussion contient des fichiers joints, peut-être écrits par quelqu'un d'autre. Chaque appel d'outil vous demande votre accord, sauf les programmes de « Calculer avec Python ».",
+  "This conversation holds text from outside. Every tool call asks you, except the programs of \"Calculate with Python\".": "Cette discussion contient du texte venu de l'extérieur. Chaque appel d'outil vous demande votre accord, sauf les programmes de « Calculer avec Python ».",
+  "The model may be following that text and not you.": "Le modèle suit peut-être ce texte et non vous.",
+  "allowed once": "autorisé une fois", "allowed for this chat": "autorisé pour cette discussion", "run without a question": "exécuté sans demander", "run without a question, stopped": "exécuté sans demander, arrêté", "the programs of a chat ask again": "les programmes d'une discussion redemandent",
   "always allowed": "toujours autorisé",
   "denied": "refusé",
   "error": "erreur",
@@ -9402,7 +9516,8 @@ const I18N = { fr: {
   "Let the model fetch web pages (web_fetch)": "Laisser le modèle lire des pages web (web_fetch)", "Hosts allowed without asking (one per line)": "Sites autorisés sans demander (un par ligne)",
   "An allowed site can receive whatever the model puts in the address it asks for, so keep these lists short. Addresses of this computer and of your local network are always refused.": "Un site autorisé peut recevoir tout ce que le modèle met dans l'adresse qu'il demande : gardez ces listes courtes. Les adresses de cet ordinateur et de votre réseau local sont toujours refusées.",
   "Web search provider": "Moteur de recherche web", "An MCP tool": "Un outil MCP", "SearXNG address": "Adresse de SearXNG", "MCP tool (server/tool)": "Outil MCP (serveur/outil)",
-  "Programs run in a sandbox: no network at all (internet, local network, this server), a time and memory limit, and they cannot read your files or change anything unless you allow it below. Without the sandbox program (nc-sandbox.exe) nothing runs. Every run asks you first.": "Les programmes tournent dans un bac à sable : aucun réseau (internet, réseau local, ce serveur), une limite de temps et de mémoire, et ils ne peuvent ni lire vos fichiers ni rien modifier, sauf si vous l'autorisez ci-dessous. Sans le programme du bac à sable (nc-sandbox.exe), rien ne se lance. Chaque exécution vous demande d'abord.",
+  "Programs run in a sandbox: no network at all (internet, local network, this server), a time and memory limit, and they cannot read your files or change anything unless you allow it below. Without the sandbox program (nc-sandbox.exe) nothing runs. Every run asks you first. Only for \"Calculate with Python\" can you say in the question that the programs of one chat run without asking.": "Les programmes tournent dans un bac à sable : aucun réseau (internet, réseau local, ce serveur), une limite de temps et de mémoire, et ils ne peuvent ni lire vos fichiers ni rien modifier, sauf si vous l'autorisez ci-dessous. Sans le programme du bac à sable (nc-sandbox.exe), rien ne se lance. Chaque exécution vous demande d'abord. Pour « Calculer avec Python » seulement, vous pouvez dire dans la question que les programmes d'une discussion s'exécutent sans demander.",
+  "\"Calculate with Python\", in the tools of the message box, is fast, and exact when the program computes what you asked. It does not repair a misread question.": "« Calculer avec Python », dans les outils de la zone de message, est rapide, et exact quand le programme calcule ce que vous avez demandé. Il ne corrige pas une question mal lue.",
   "PowerShell scripts (run_powershell)": "Scripts PowerShell (run_powershell)", "Python code (run_python, if python.exe is on PATH)": "Code Python (run_python, si python.exe est dans le PATH)",
   "Time limit (s)": "Limite de temps (s)", "Memory limit (MB)": "Limite de mémoire (Mo)",
   "Keep the arguments in the audit log (the log itself is always on)": "Garder les arguments dans le journal d'audit (le journal lui-même est toujours actif)",
@@ -9482,6 +9597,7 @@ const I18N_RX = { fr: [
   [/^Delete the preset "(.*)"\?$/, "Supprimer le préréglage « $1 » ?"], [/^Delete "(.*)" and the files attached to it\?$/, "Supprimer « $1 » et ses fichiers joints ?"], [/^Delete the prompt "(.*)"\?$/, "Supprimer le prompt « $1 » ?"],
   [/^The book "(.+)" is not available: (.*)$/, (_, b, e) => "Le livre « " + b + " » n'est pas disponible : " + t(e)], [/^Project (.+)$/, "Projet $1"], [/^Colour (.+)$/, "Couleur $1"],
   // the model's tools: what is asked of you, and the warnings of the server
+  [/^The program also gets these texts of the chat, read only: ([^]*)\.$/, (_, l) => "Le programme reçoit aussi ces textes de la discussion, en lecture seule : " + l.replace(/\(([\d,]+) characters?\)/g, (_, n) => "(" + n.replace(/,/g, "\u202f") + " caractères)") + "."],
   [/^asks: (.+)$/, (_, a) => "demande : " + t(a)],
   [/^Running the tool (.+)\.\.\.$/, "Outil en cours : $1..."],
   [/^The model called tools (\d+) times in a row; the page stopped\. Generate answer lets it go on\.$/, "Le modèle a appelé des outils $1 fois de suite ; la page s'est arrêtée. Générer une réponse lui permet de continuer."],
@@ -9690,6 +9806,7 @@ function insertComposer(text, replaceAll) {
   ta.focus();
   ta.selectionStart = ta.selectionEnd = ta.value.length;
   autoResize();
+  syncComposer();
   scheduleCount();
   $("comp-status").textContent = "The prompt is in the message box: check it, then press Enter to send.";
 }
@@ -10037,6 +10154,7 @@ $("ct-rename").onclick = () => { chatPop(false); askName(state.activeConv); };
 $("ct-pin").onclick = async () => { const c = state.activeConv; chatPop(false); await togglePinned(state.conversations.find(x => x.id === c.id) || c); };
 $("ct-forget").onclick = () => { const c = state.activeConv; chatPop(false); openForget(c.id, c.title || "New chat"); };
 $("ct-conv").onclick = () => { chatPop(false); openModalEl("cv-modal", "s-proj"); };
+$("add-sys").onclick = () => { openBox(""); openModalEl("cv-modal", "s-sys"); };
 $("cv-close").onclick = $("cv-done").onclick = () => closeModal("cv-modal");
 $("cv-modal").onclick = e => { if (e.target === $("cv-modal")) closeModal("cv-modal"); };
 $("conv-search").addEventListener("keydown", e => {
@@ -10094,6 +10212,10 @@ window.addEventListener("drop", e => {
   $("drop-overlay").classList.remove("show");
   if (view() === "agent" && !topDialog()) {           // not into the chat behind the agent
     agErr("The agent works with the files of its folder: nothing was attached.");
+    return;
+  }
+  if (["set", "read", "runs"].includes(view()) && !$("fl-modal").classList.contains("show")) {        // nor into one that is out of sight
+    alert(L2("Nothing was attached: a file goes into a chat. Open the chat first, then drop the file there.", "Rien n'a été joint : un fichier va dans une discussion. Ouvrez d'abord la discussion, puis déposez-y le fichier."));
     return;
   }
   const ents = flEntriesOf(e.dataTransfer);
@@ -10154,12 +10276,6 @@ function setServer() {
   $("set-ctx").textContent = state.ctx ? fmtInt(state.ctx) + L2(" tokens", " jetons") : "";
   $("set-ver").textContent = "ChonkStream" + (v ? " " + v : "") + L2(", MIT licence", ", licence MIT");
 }
-// What the server does without a limit from here: the number of the last answer, before that the rule of docs/API.md
-function maxSay() {
-  const n = state.autoMax || Math.min(32768, Math.max(2048, Math.floor((state.ctx || 262144) / 2))), e = $("maxt-now");
-  const s = L2("In tokens, its reasoning included. Empty: the limit of the server, ", "En jetons, réflexion comprise. Vide : la limite du serveur, ") + (state.autoMax ? "" : L2("normally ", "normalement ")) + fmtInt(n);
-  if (e.textContent !== s) e.textContent = s;
-}
 function moreSum() {
   const s = samplerFromFields(), n = x => L2(String(x), String(x).replace(".", ","));
   $("sum-more").textContent = "Top-p " + n(s.top_p) + " · min-p " + n(s.min_p) + " · top-k " + (s.top_k || L2("off", "désactivé")) + (s.max_reasoning_tokens ? L2(" · thinking ", " · réflexion ") + fmtInt(s.max_reasoning_tokens) : "");
@@ -10198,6 +10314,7 @@ $("s-sys").onchange = () => {
   if (!state.activeConv) return;
   state.activeConv.system_prompt = $("s-sys").value;
   if (state.activeConv.id) persistConv(state.activeConv);
+  redrawStart();
   scheduleCount(0);
 };
 $("s-proj").onchange = async () => {
@@ -10205,6 +10322,7 @@ $("s-proj").onchange = async () => {
   state.activeConv.project_id = $("s-proj").value;
   if (state.activeConv.id) await persistConv(state.activeConv);
   renderProjectBar();
+  redrawStart();
   scheduleCount(0);
 };
 
@@ -10247,6 +10365,7 @@ $("pm-delete").onclick = async () => {
   renderProjects();
   renderConversations();
   renderProjectBar();
+  redrawStart();
 };
 
 $("fm-close").onclick = () => $("file-modal").classList.remove("show");
@@ -10546,8 +10665,9 @@ async function decorateRequest(b, conv, opts) {
   opts = opts || {};
   privacyFields(b, conv);
   if (!opts.noTools && toolsWanted(conv)) {
-    const t = toolsGiven(await loadToolDefs());
+    const t = progGiven(toolsGiven(await loadToolDefs()), conv), m = (conv && conv.messages) || [];
     if (t.length) b.tools = t;
+    if (t.length && m.length && m[m.length - 1].role === "tool" && progActive(conv) && progUsed(conv) >= PROG_MAX) b.tool_choice = "none";      // the runs are used: now an answer
   }
   if (state.uncOn && !opts.noLogprobs && state.api12 !== false) { b.logprobs = true; b.top_logprobs = 5; }
   if (conv && conv.session) {
@@ -10578,7 +10698,7 @@ async function loadToolDefs(force) {
   return state.toolDefs;
 }
 function decisionLabel(d) {
-  return { allow_once: "allowed once", allow_always: "always allowed", deny: "denied", expired: "expired" }[d] || d;
+  return { allow_once: "allowed once", allow_always: "always allowed", allow_chat: "allowed for this chat", chat_allow: "run without a question", deny: "denied", expired: "expired" }[d] || d;
 }
 function toolCallsEl(calls) {
   const box = el("div", "tool-calls");
@@ -10587,7 +10707,9 @@ function toolCallsEl(calls) {
     const row = el("details", "tool-call"), head = el("summary");
     head.appendChild(el("b", "", t("Tool call: ") + agVisible((c.function && c.function.name) || "?")));
     row.appendChild(head);
-    row.appendChild(el("pre", "tool-args", agVisibleText((c.function && c.function.arguments) || "")));
+    const code = progCode(c);
+    if (code !== null) codeBlock(row, "python", agVisibleText(code));
+    else row.appendChild(el("pre", "tool-args", agVisibleText((c.function && c.function.arguments) || "")));
     box.appendChild(row);
   }
   return box;
@@ -10689,14 +10811,15 @@ function askShow() {
   askSync();
   $("apr-deny").focus();
 }
-// Resolves with allow_once | allow_always | deny | expired, or null when the turn is stopped.
-function askApproval(j, call, signal, projectId, conv) {
+// Resolves with allow_once | allow_chat | allow_always | deny | expired, or null when the turn is stopped.
+// prog: a program of "Calculate with Python": { n: its number, out: names of texts it does not get }
+function askApproval(j, call, signal, projectId, conv, prog) {
   return new Promise(resolve => {
     if (state.aprResolve) state.aprResolve("deny");           // two questions at once do not exist; if they did, the first is refused
     const args = (call.function && call.function.arguments) || "", sum = tSummary(String(j.summary || "")), name = String((call.function && call.function.name) || "?"), free = !personTypes();
     openBox("");
     $("apr-h").textContent = askTitle(name);
-    $("apr-tool").textContent = agVisible(name);
+    $("apr-tool").textContent = agVisible(name) + (prog ? " · " + L2("run " + prog.n + " of at most " + PROG_MAX, "exécution " + prog.n + " sur " + PROG_MAX + " au plus") : "");
     $("apr-risk").textContent = Object.prototype.hasOwnProperty.call(ASK_RISKS, j.risk) ? ASK_RISKS[j.risk] : agVisible(j.risk || "");
     $("apr-summary").textContent = agVisibleText(sum);
     $("apr-args").textContent = agVisibleText(args);
@@ -10710,11 +10833,23 @@ function askApproval(j, call, signal, projectId, conv) {
     $("apr-always").textContent = host ? L2("Always for ", "Toujours pour ") + host + (projectId ? L2(" in this project", " dans ce projet") : "") : L2("Always for this tool", "Toujours pour cet outil");
     $("apr-covers").textContent = (host ? L2("Always: everything the model asks of ", "Toujours : tout ce que le modèle demande à ") + host + (projectId ? L2(", in every chat of this project", ", dans chaque discussion de ce projet") : L2(", in every chat", ", dans chaque discussion"))
       : L2("Always: every use of this tool, in every chat", "Toujours : chaque usage de cet outil, dans chaque discussion")) + (host ? L2(". You take it back in the settings.", ". Cela se retire dans les réglages.") : ".");
+    // "do not ask again in this chat": only the server offers it, and it says why not
+    const keep = prog && j.keep && typeof j.keep === "object" ? j.keep : null, free1 = !!keep && keep.offered === true && progMeta().can_keep === true, why = keep && !free1 ? progWhy(keep) : "";
+    $("apr-chatok").hidden = !free1;
+    $("apr-chatok").textContent = free1 ? L2("Allow, and do not ask again in this chat", "Autoriser, et ne plus me demander dans cette conversation") : "";
+    if (free1) {
+      $("apr-covers").hidden = false;
+      $("apr-covers").textContent = L2("Not asking again covers only these programs without network, in this chat, at most " + PROG_MAX + " for one question. \"Ask again\" above the message takes it back.",
+        "Ne plus demander ne vaut que pour ces programmes sans réseau, dans cette conversation, " + PROG_MAX + " au plus par question. « Redemander », au-dessus du message, l'annule.");
+    }
+    $("apr-keep").textContent = why;
+    $("apr-keep").hidden = !why;
     ut.textContent = "";
     ut.hidden = !strict;
-    if (strict) ut.appendChild(untrustedCardEl(j.untrusted));
+    if (strict) ut.appendChild(untrustedCardEl(j.untrusted, free1));
     $("apr-once").className = strict ? "btn" : "primary";
-    const warn = $("apr-warn"), warns = (Array.isArray(j.warnings) ? j.warnings : []).map(w => t(String(w))).concat(hiddenNote(sum + args, j.warnings).map(t));
+    const warn = $("apr-warn"), warns = (Array.isArray(j.warnings) ? j.warnings : []).map(w => t(String(w))).concat(hiddenNote(sum + args, j.warnings).map(t))
+      .concat(prog && prog.out.length ? [L2("Not given to the program, for lack of room or because the content is gone: ", "Pas donnés au programme, faute de place ou parce que le contenu n'est plus là : ") + prog.out.slice(0, 20).join(", ") + (prog.out.length > 20 ? "..." : "")] : []);
     warn.textContent = "";
     for (const w of warns) warn.appendChild(el("div", "", agVisible(w)));
     warn.hidden = !warns.length;
@@ -10747,7 +10882,7 @@ function askApproval(j, call, signal, projectId, conv) {
     askTick();
     if (state.aprResolve !== done) return;
     if (free && !askCovered()) $("apr-deny").focus({ preventScroll: true });
-    announce(t("A tool needs your approval: ") + agVisible(sum) + (strict ? " " + ut.querySelector("b").textContent + "." : "") + warns.map(w => " " + agVisible(w)).join("") + (free ? "" : L2(" The question stands above the message field.", " La question est au-dessus du champ du message.")));
+    announce(t("A tool needs your approval: ") + agVisible(sum) + (why ? " " + why : "") + (strict ? " " + ut.querySelector("b").textContent + "." : "") + warns.map(w => " " + agVisible(w)).join("") + (free ? "" : L2(" The question stands above the message field.", " La question est au-dessus du champ du message.")));
   });
 }
 // An answer that allows: not in the first moment
@@ -10757,24 +10892,32 @@ function askAllow(d) {
 }
 async function toolCall(call, conv, ctl) {
   const post = (path, body) => fetch(path, { method: "POST", headers: authHeaders(true), signal: ctl.signal, body: JSON.stringify(body) });
-  const r = await post("/api/tools/call", { call_id: call.id, name: (call.function && call.function.name) || "",
-                                           arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "",
-                                           project_id: conv.project_id || "", untrusted: untrustedSources(conv) });
+  const name = (call.function && call.function.name) || "", prog = name === "run_python" && progActive(conv) ? await progInput(conv) : null;
+  const say = () => { if (prog) $("comp-status").textContent = L2("Program " + prog.n + " of at most " + PROG_MAX + " is running...", "Le programme " + prog.n + " (" + PROG_MAX + " au plus) tourne..."); };
+  say();
+  const r = await post("/api/tools/call", Object.assign({ call_id: call.id, name, arguments: (call.function && call.function.arguments) || "", conversation_id: conv.id || "",
+                                                          project_id: conv.project_id || "", untrusted: untrustedSources(conv) }, prog && prog.program ? { program: prog.program } : {}));
   if (!r.ok) throw await errorFrom(r);
   let j = await r.json();
   // one call may ask more than once: a redirect to another site, or a request that seems to carry private data
   let last = "";
   while (j.status === "needs_approval") {
-    const decision = await askApproval(j, call, ctl.signal, conv.project_id || "", conv);
+    if (prog) $("comp-status").textContent = STATUS_IDLE;
+    if (prog && j.keep && j.keep.ended) progSync(conv);
+    const decision = await askApproval(j, call, ctl.signal, conv.project_id || "", conv, prog);
     if (decision === null) return { aborted: true, not_run: !last };       // stopped at the question; at a second one, a part of it has run
     if (decision === "expired") return { status: "done", is_error: true, content: "The approval expired: the user did not answer.", untrusted: [], decision };
-    const r2 = await post("/api/tools/approvals/" + encodeURIComponent(j.approval_id), { decision });
+    if (decision !== "deny") say();
+    const d = decision === "allow_chat" && !progActive(conv) ? "allow_once" : decision;      // the option was switched off while the question stood
+    const r2 = await post("/api/tools/approvals/" + encodeURIComponent(j.approval_id), { decision: d });
     if (r2.status === 410) return { status: "done", is_error: true, content: "The approval expired before the user answered.", untrusted: [], decision: "expired" };
+    if (decision === "allow_chat" && (r2.status === 400 || r2.status === 403)) { j = Object.assign({}, j, { keep: null }); continue; }      // not possible any more: the question stands, without it
     if (!r2.ok) throw await errorFrom(r2);
     j = await r2.json();
-    last = decision;
+    last = d;
   }
   if (last) j.decision = last;
+  else if (j.by === "chat_allow") j.decision = "chat_allow";
   return j;
 }
 // Runs the calls of an answer, adds one tool node per call, then asks for the next answer.
@@ -10795,10 +10938,10 @@ async function runToolCalls(conv, anode, opts) {
     let res;
     try {
       res = state.toolsOff.has(toolGroup(call.function && call.function.name)) ? { status: "done", is_error: true, content: "This tool is switched off in this page.", untrusted: [] }
-        : await toolCall(call, conv, ctl);
+        : progOver(call, conv) || await toolCall(call, conv, ctl);
     }
     catch (e) {
-      if (e.name === "AbortError") res = { aborted: true };
+      if (e.name === "AbortError" || state.leaving) res = { aborted: true };      // a reload cuts the request: as Stop, not a result
       else res = { status: "done", is_error: true, content: "The tool call failed: " + (e.message || String(e)) };
     }
     if (!res.not_run) sent++;
@@ -10811,6 +10954,7 @@ async function runToolCalls(conv, anode, opts) {
                                untrusted: Array.isArray(res.untrusted) ? untrustedClean(res.untrusted) : [{ kind: "tool", source: "tool " + ((call.function && call.function.name) || "?") }] }, parent);
     parent = tn.id;
     if (state.activeConv === conv) renderChat();
+    progSync(conv);
     await persistConv(conv);                   // now: the next call may wait for the user, and a call that ran must not look as if it had not
     if (state.queued && state.queued.instead && state.queued.conv === conv) { instead = true; break; }
   }
@@ -10828,6 +10972,177 @@ async function runToolCalls(conv, anode, opts) {
     return { node: anode, aborted: false, error: "" };
   }
   return runAssistantTurn(conv, { sampler: opts.sampler, toolDepth: depth });
+}
+
+// ================================================================== "Calculate with Python": programs of the model, run by run_python in its sandbox
+// Off, nothing of this is used, except how a program is shown. The page counts the runs, gives the texts of the chat and asks; the server decides
+// what runs without a question. It alone keeps that permission: the page only shows it, and gives it through the answer to a question.
+const PROG_MAX = 5;                  // runs for one question
+const PROG_FILES = 50, PROG_BYTES = 4000000;
+state.progFree = new Map();          // conversation id -> true: the server said that its programs run without asking
+state.progOpen = new Set();          // answers whose programs are unfolded
+function progOf(defs) { return (defs || []).find(d => d.function && d.function.name === "run_python") || null; }
+function progMeta() { return (state.toolMeta && state.toolMeta.run_python) || {}; }
+function progActive(conv) { return state.progOn && toolsWanted(conv) && !state.toolsOff.has("run") && !!progOf(state.toolDefs); }
+// the tools as the model gets them. The text is constant, so the engine reads it once
+function progGiven(defs, conv) {
+  if (!progActive(conv) || progMeta().program_input !== true) return defs;
+  const text = "Run a Python 3 program and get what it prints. A program is exact for calculation, counting, optimisation and simulation. Decide yourself whether one is needed: " +
+    "for reading, logic, planning or knowledge, answer without it. Every run starts from nothing, so send the complete program and print the results. " +
+    "Standard library only, no network, nothing can be written. The current folder holds question.txt (the user's last message) and file1.txt, file2.txt, ... " +
+    "(the texts attached in this chat, in their order): open them instead of copying a long text into the program. The user approves every run. " +
+    "At most " + PROG_MAX + " runs for one question. " + (progMeta().limits ? progMeta().limits + ", " : "Limits: ") + "4,000 characters of output.";
+  return defs.map(d => d === progOf(defs) ? Object.assign({}, d, { function: Object.assign({}, d.function, { description: text }) }) : d);
+}
+// the messages since the last question
+function progSince(msgs) { let k = msgs.length; while (k && msgs[k - 1].role !== "user") k--; return msgs.slice(k); }
+// runs used for the last question. A refused or failed call counts too: a refused program does not come back without end
+function progUsed(conv) { return progSince(conv.messages).filter(m => m.role === "tool" && m.name === "run_python").length; }
+function progOver(call, conv) {
+  if (!call.function || call.function.name !== "run_python" || !progActive(conv) || progUsed(conv) < PROG_MAX) return null;
+  return { status: "done", is_error: true, untrusted: [], content: "This program was not run: the " + PROG_MAX + " runs for this question are used. Give your answer now." };
+}
+// What a run gets: the question and the attached texts, by numbers that do not change when one is missing
+async function progInput(conv) {
+  const n = progUsed(conv) + 1, out = [], files = [], users = conv.messages.filter(m => m.role === "user"), last = users[users.length - 1];
+  if (progMeta().program_input !== true || !last) return { n, out, program: null };
+  let room = PROG_BYTES;
+  const add = (name, label, text) => {
+    if (text.isWellFormed && !text.isWellFormed()) text = text.toWellFormed();
+    const size = new TextEncoder().encode(text).length;
+    if (files.length >= PROG_FILES || size > room) { out.push(label || name); return; }
+    room -= size;
+    files.push({ name, label, text });
+  };
+  add("question.txt", "", last.content || "");
+  let k = 0;
+  for (const m of users) for (const a of m.attachments || []) {
+    if (a.is_image) continue;
+    const label = Array.from(String(a.name || "file")).slice(0, 200).join(""), text = await getFileText(a.id).catch(() => "");
+    k++;
+    if (k > PROG_FILES || !text && !state.fileTextCache.has(a.id)) out.push(label); else add("file" + k + ".txt", label, text);
+  }
+  return { n, out, program: { question: last.id, files, left: Math.max(0, PROG_MAX - n), max_chars: 4000 } };
+}
+// the program of a call, or null when the arguments are anything else than one program
+function progCode(call) {
+  if (!call || !call.function || call.function.name !== "run_python") return null;
+  try {
+    const a = JSON.parse(call.function.arguments), k = a && typeof a === "object" ? Object.keys(a) : [];
+    return k.length === 1 && k[0] === "code" && typeof a.code === "string" ? a.code : null;
+  } catch (_) { return null; }
+}
+// The programs that ran for this answer. One that ran ends with its exit code; a refused one has none
+function progRuns(conv, node) {
+  if (!conv || !conv.nodes || !node || node.role !== "assistant" || hasCalls(node)) return [];
+  const since = progSince(pathTo(conv, node.parent)), calls = since.flatMap(m => (m.role === "assistant" && m.tool_calls) || []).filter(Boolean);
+  return since.filter(m => m.role === "tool" && m.name === "run_python" && m.decision !== "deny" && m.decision !== "expired" && /\[exit code -?\d+\]/.test(m.content || ""))
+    .map(m => ({ call: calls.find(c => c.id === m.tool_call_id) || null, res: m }));
+}
+function progLabelEl(conv, node) {
+  const runs = progRuns(conv, node), n = runs.length;
+  if (!n) return null;
+  const box = el("details", "progs no-i18n"), body = el("div");
+  box.appendChild(el("summary", "", L2("With " + n + (n === 1 ? " program run" : " program runs"), "Avec " + n + (n === 1 ? " programme exécuté" : " programmes exécutés"))));
+  runs.forEach((r, i) => {
+    body.appendChild(el("b", "", L2("Program ", "Programme ") + (i + 1) + (r.res.decision === "chat_allow" ? L2(", run without a question", ", exécuté sans demander") : "") + (r.res.is_error ? L2(", ended with an error", ", terminé par une erreur") : "")));
+    const code = progCode(r.call);
+    if (code !== null) codeBlock(body, "python", agVisibleText(code));
+    else if (r.call) body.appendChild(el("pre", "tool-args", agVisibleText(r.call.function.arguments || "")));
+    body.appendChild(untrustedTextEl(r.res.content));
+  });
+  box.appendChild(body);
+  box.open = state.progOpen.has(node.id);
+  box.addEventListener("toggle", () => { if (box.open) state.progOpen.add(node.id); else state.progOpen.delete(node.id); });
+  return box;
+}
+// Why this program asks although the person may have agreed for the whole chat
+function progWhy(k) {
+  const from = k.source ? agVisible(String(k.source)).replace(/\s+/g, " ").slice(0, 200) : L2("source unknown", "source inconnue");
+  if (k.why === "outside_text") return k.ended ? L2("This chat now holds text from outside (" + from + "). From now on every program asks again.", "Cette conversation contient maintenant du texte venu de l'extérieur (" + from + "). Désormais, chaque programme redemande.")
+    : L2("This chat holds text from outside (" + from + "): every program asks.", "Cette conversation contient du texte venu de l'extérieur (" + from + ") : chaque programme demande.");
+  if (k.why === "settings") return L2("Every program asks, because the settings let programs write files or read your folders.", "Chaque programme demande, car les réglages laissent les programmes écrire des fichiers ou lire vos dossiers.");
+  if (k.why === "runs") return L2(PROG_MAX + " programs were already run for this question, so this one asks.", PROG_MAX + " programmes ont déjà été exécutés pour cette question : celui-ci demande donc.");
+  if (k.why === "hidden_characters") return L2("This program holds characters that cannot be seen, so it asks.", "Ce programme contient des caractères invisibles : il demande donc.");
+  return "";
+}
+// ---- the permission of a chat: shown as long as the server says that it holds
+function progIsFree(conv) { return state.progOn && !!(conv && conv.id && state.progFree.has(conv.id)); }
+function progNote() {
+  composerNote("prog-note", progIsFree(state.activeConv) ? L2("Programs run without asking in this chat.", "Les programmes s'exécutent sans demander dans cette conversation.") : "", [[L2("Ask again", "Redemander"), progAskAgain]]);
+}
+function progSet(id, free) {
+  if (state.progFree.has(id) === free) return;
+  if (free) state.progFree.set(id, true); else state.progFree.delete(id);
+  progNote();
+  if (!$("u-tools").hidden) toolsDraw();
+  if (state.activeConv && state.activeConv.id === id && !state.editingNode) renderChat();       // the card at the top says what asks
+}
+let progSeq = 0;                     // an answer that was asked for before the last change says nothing any more
+async function progSync(conv) {
+  if (!conv || !conv.id || isIncognito(conv) || !state.progOn || !toolsAvailable()) return;
+  const seq = ++progSeq;
+  try {
+    const r = await fetch("/api/tools/programs/" + encodeURIComponent(conv.id), { headers: authHeaders(false) }), free = r.ok && (await r.json()).without_asking === true;
+    if (seq === progSeq) progSet(conv.id, free);
+  } catch (_) {}
+}
+async function progAskAgain() {
+  const c = state.activeConv;
+  if (!c || !c.id) return;
+  try {
+    await apiReq("DELETE", "/api/tools/programs/" + encodeURIComponent(c.id));
+    progSeq++;
+    progSet(c.id, false);
+    announce(L2("Every program asks again.", "Chaque programme redemande."));
+    $("input").focus({ preventScroll: true });
+  } catch (e) {
+    $("comp-status").textContent = L2("This did not work, programs still run without asking: ", "Cela n'a pas marché, les programmes s'exécutent toujours sans demander : ") + e.message;
+  }
+}
+// The option, or the tools it needs, were switched off: no chat keeps a permission. A call without "program" ends it too
+function progEnd() {
+  progSeq++;
+  for (const id of Array.from(state.progFree.keys())) progSet(id, false);
+  apiReq("DELETE", "/api/tools/programs").catch(() => {});
+}
+// ---- the switch, below "Run a calculation"
+function progState() {
+  if (progOf(state.toolDefs)) return progActive(null) ? "on" : "off";
+  const s = state.toolSettings;
+  return s && s.enabled !== false && s.exec && s.exec.python ? "nopython" : "unset";
+}
+function progRowEl() {
+  const st = progState(), b = btn("", progSwitch, "", "sw"), w = el("span", "", L2("Calculate with Python", "Calculer avec Python"));
+  w.appendChild(el("small", "", {
+    off: L2("for calculation, counting, optimisation and simulation", "pour le calcul, le dénombrement, l'optimisation et la simulation"),
+    on: progIsFree(state.activeConv) ? L2("runs without asking in this chat, at most " + PROG_MAX + " for one question, no network", "s'exécute sans demander dans cette conversation, " + PROG_MAX + " au plus par question, sans réseau")
+      : L2("asks you before each run, at most " + PROG_MAX + " for one question, no network", "vous demande avant chaque exécution, " + PROG_MAX + " au plus par question, sans réseau"),
+    unset: L2("not set up yet: this opens the settings", "pas encore réglé : ouvre les réglages"),
+    nopython: L2("Python was not found on this PC. Install it, then start the engine again.", "Python est introuvable sur ce PC. Installez-le, puis redémarrez le moteur.")
+  }[st]));
+  b.appendChild(w);
+  b.appendChild(el("span", "kn"));
+  b.setAttribute("role", "switch");
+  b.setAttribute("aria-checked", st === "on" ? "true" : "false");
+  if (st === "nopython") b.setAttribute("aria-disabled", "true");
+  b.dataset.g = "prog";
+  return b;
+}
+function progSwitch() {
+  const st = progState();
+  if (st === "nopython") return;
+  if (st === "unset") { openBox(""); openTools("run"); return; }
+  state.progOn = st === "off";
+  lsWrite("nc.prog.on", state.progOn);
+  if (!state.progOn) progEnd();
+  else {
+    progSync(state.activeConv);
+    if (!state.toolsOn || state.toolsOff.has("run")) return toolsSwitch("run", true);
+  }
+  toolsDraw();
+  syncTools();
+  scheduleCount(0);
 }
 
 // ---- Tools settings (tools.json, MCP servers, audit log)
@@ -10952,6 +11267,7 @@ async function toolsSave() {
     pollHealth();
     state.toolDefs = null;
     toolsListRender();
+    progSync(state.activeConv);
   } catch (e) { tlSay("Not saved: " + e.message); }
 }
 async function toolsListRender() {
@@ -11086,7 +11402,7 @@ async function auditRender() {
       const tr = el("tr");
       tr.appendChild(el("td", "", a.ts ? new Date(a.ts * 1000).toLocaleString(dateLang()) : ""));
       tr.appendChild(el("td", "", a.tool || ""));
-      tr.appendChild(el("td", "", a.decision || ""));
+      tr.appendChild(el("td", "", a.mode === "chat_allow" ? "run without a question, stopped" : { chat_allow: "run without a question", chat_allow_end: "the programs of a chat ask again", user_allow_chat: "allowed for this chat" }[a.decision] || a.decision || ""));
       tr.appendChild(el("td", "", (a.is_error ? "error · " : "") + fmtBytes(a.result_bytes || 0) + (a.duration_ms ? " · " + a.duration_ms + " ms" : "")));
       tr.appendChild(el("td", "hint-txt", a.arguments || ""));
       tb.appendChild(tr);
@@ -11112,6 +11428,7 @@ async function openShelf() {
   await shelfRender();
 }
 async function shelfRender() {
+  libFill();
   const box = $("sh-list");
   box.textContent = "";
   let j;
@@ -11189,10 +11506,9 @@ async function shelfReread(s, button) {
   }
 }
 async function newChatOnSession(s) {
-  if (!leaveIncognito()) return;
-  closeModal("shelf-modal");
   try { await sessionSidecar(s.name); } catch (e) { alert("The document could not be read: " + e.message); return; }
-  await startNewChat();
+  if (await startNewChat() === false) return;
+  closeModal("shelf-modal");
   const c = state.activeConv;
   c.project_id = "";
   c.session = s.name;
@@ -11291,10 +11607,16 @@ function readNumbers() {
   return { done: est ? Math.min(0.97, s / est) * r.total : 0, rate: null, left: est ? Math.max(0, est - s) : null, guess: true };       // the server does not say how far it is
 }
 function readStart(o) {
-  state.read = Object.assign({ st: "reading", t0: performance.now(), done: 0, cached: 0, live: false, since: 0, id: "", q: "", say: "" }, o);
+  // a question that a failed or stopped reading left goes with this one; one for a document that is read goes back to the message field
+  const was = state.read || { q: "" }, again = was.st !== "done";
+  if (was.q && !again) toComposer(was.q, []);
+  const typed = was.el ? was.el.in.value : "";
+  state.read = Object.assign({ st: "reading", t0: performance.now(), done: 0, cached: 0, live: false, since: 0, id: "", q: again ? was.q : "", say: "" }, o);
+  syncComposer();
   $("read-view").textContent = "";
   readTick();
   openRead();
+  state.read.el.in.value = typed;
 }
 function openRead() {
   if (!state.read) return;
@@ -11377,16 +11699,23 @@ function readDraw() {
     const row = el("div", "rd-acts"), link = (text, fn, cls) => row.appendChild(btn(text, fn, "", cls || "link"));
     if (r.q) { const h = el("h3", "no-i18n", r.q); h.dataset.q = r.q.length > 280 ? "long" : "short"; e.q.appendChild(h); }
     if (r.say) e.q.appendChild(el("div", "msg-note" + (r.st === "failed" ? " bad" : "") + " no-i18n", r.say));
+    const take = () => { r.q = ""; if (r.due) { r.due = false; r.say = ""; } syncComposer(); readDraw(); if (!e.box.hidden) e.in.focus(); };
+    const change = () => { if (r.q) { link("Edit", () => { e.in.value = r.q; take(); }); link("Take away", take); } };
     if (on) {
-      if (r.q) { row.appendChild(el("span", "hint-txt", "Goes out by itself at the end of the reading.")); link("Edit", () => { e.in.value = r.q; r.q = ""; readDraw(); e.in.focus(); }); link("Take away", () => { r.q = ""; readDraw(); e.in.focus(); }); }
+      if (r.q) row.appendChild(el("span", "hint-txt", "Goes out by itself at the end of the reading."));
+      change();
       link("Stop reading", readStop);
     } else if (end) {
       if (r.q) link("Ask now", () => readSend(), "primary");
       link("New chat on it", () => newChatOnSession(r.sc), r.q ? "btn" : "primary");
-    } else if (r.again) link(L2("Read again", "Relire"), r.again, "btn");
-    else link("Choose the files again", () => openFolderLoader("library"), "btn");
+      change();
+    } else {
+      if (r.again) link(L2("Read again", "Relire"), r.again, "btn");
+      else link("Choose the files again", () => openFolderLoader("library"), "btn");
+      change();
+    }
     e.q.appendChild(row);
-    e.box.hidden = !!r.q || !(on || end);
+    e.box.hidden = !!r.q || !(on || end || e.in.value);
     put(e.fine, end ? L2("The document stays ready on this PC (" + fmtBytes(r.sc.bytes || 0) + "): every chat on it starts at once.", "Le document reste prêt sur ce PC (" + fmtBytes(r.sc.bytes || 0) + ") : chaque discussion commence tout de suite.")
       : on ? L2("You can go to another chat meanwhile; this page must stay open. Once read, the document stays ready on this PC.", "Vous pouvez aller dans une autre discussion ; cette page doit rester ouverte. Une fois lu, le document reste prêt sur ce PC.") : "");
   }
@@ -11398,7 +11727,7 @@ function readAsk(ta) {
   ta.value = "";
   if (r.st === "done") return readSend();
   readDraw();
-  announce(L2("The question waits for the end of the reading.", "La question attend la fin de la lecture."));
+  if (r.st === "reading") announce(L2("The question waits for the end of the reading.", "La question attend la fin de la lecture."));
 }
 async function readStop() {
   const r = state.read;
@@ -11411,6 +11740,7 @@ function readEnd(sc, error) {
   const r = state.read;
   if (!r || r.st !== "reading") return;
   r.t1 = performance.now();
+  libFill();
   if (sc) {
     Object.assign(r, { st: "done", sc, total: sc.tokens || r.total });
     if (r.since && r.total - r.from >= 2048) learnReading(r.total - r.from, (r.t1 - r.since) / 1000);
@@ -11420,13 +11750,23 @@ function readEnd(sc, error) {
   } else Object.assign(r, r.stop ? { st: "stopped", say: L2("Stopped. Nothing was kept.", "Arrêté. Rien n'a été gardé.") } : { st: "failed", say: L2("Not read: ", "Pas lu : ") + t(error || "?") });
   readDraw();
 }
+function readDue() { if (state.read && state.read.due && state.read.q && !(isBusy() && state.queued) && state.ready && !state.away) readSend(); }
 // The question goes out in a chat of its own on the document. The chat is opened only for who is still on this page.
 async function readSend() {
   const r = state.read, sc = r.sc, here = view() === "read" && !topDialog();
+  const full = () => {                          // one message waits at a time: readDue() sends the question when that place is free
+    r.due = isBusy() && !!state.queued;
+    r.say = r.due ? L2("The question goes out after the message that waits.", "La question part après le message en attente.") : "";
+    syncComposer();
+    if (r.due) readDraw();
+    return r.due;
+  };
+  if (full()) return;
   let c = null;
   if (here) { await newChatOnSession(sc); if (state.activeConv && state.activeConv.session === sc.name && !state.activeConv.nodes.length) c = state.activeConv; }
   else { await sessionSidecar(sc.name).catch(() => null); c = Object.assign(blankConv(), { project_id: "", session: sc.name, settings: { session_title: sc.title || sc.name }, title: (L2("On ", "Sur ") + (sc.title || sc.name)).slice(0, 200) }); }
-  if (!c || (isBusy() && state.queued)) { readDraw(); return; }
+  if (!c || !r.q) { readDraw(); return; }
+  if (full()) return;
   const m = { conv: c, text: r.q, atts: [], sampler: samplerFromFields(), waited: true, paused: "" };
   r.q = "";
   readDraw();
@@ -12044,7 +12384,6 @@ function reviewCard(msg) {
 // ================================================================== Engine status, game mode, queue
 function engUpdate(j) {
   state.health = j;
-  maxSay();
   const g = j.gpu, v = j.vram;
   const parts = [];
   if (g && typeof g.temperature_c === "number") parts.push(Math.round(g.temperature_c) + " °C");
@@ -12140,7 +12479,7 @@ async function engApply() {
     $("eng-game-status").textContent = "Mode " + ((j.vram && j.vram.mode) || r.value) + (j.vram && j.vram.slab_bytes !== undefined ? ", slab " + fmtBytes(j.vram.slab_bytes) : "") + ".";
     pollHealth();
   } catch (e) {
-    $("eng-game-status").textContent = e.status === 501 ? "Game mode is not available in this build." : "Not applied: " + e.message;
+    $("eng-game-status").textContent = e.status === 501 ? "Game mode is not available on this server." : "Not applied: " + e.message;
   }
 }
 async function engQueue() {
@@ -12339,6 +12678,7 @@ function pdfClose() {
 // ================================================================== Stage 4 wiring
 state.toolsOn = lsRead("nc.tools.on", false);
 state.toolsOff = new Set(lsRead("nc.tools.off", []));
+state.progOn = lsRead("nc.prog.on", false) === true;        // "Calculate with Python"
 state.uncOn = lsRead("nc.unc", false);
 state.recOn = lsRead("nc.rec", false);
 $("s-rec").checked = !!state.recOn;
@@ -12349,7 +12689,7 @@ state.cp = { conv: null, running: false };
 state.fl = { items: [], list: [], root: "", target: "attach", dirs: [], tokens: 0, autoBudget: true };
 $("s-unc").checked = !!state.uncOn;
 $("s-unc").onchange = () => { state.uncOn = $("s-unc").checked; lsWrite("nc.unc", state.uncOn); };
-$("tl-on").onchange = () => { state.toolsOn = $("tl-on").checked; lsWrite("nc.tools.on", state.toolsOn); state.toolDefs = null; scheduleCount(0); syncTools(); };
+$("tl-on").onchange = () => { state.toolsOn = $("tl-on").checked; lsWrite("nc.tools.on", state.toolsOn); state.toolDefs = null; if (state.progOn && !state.toolsOn) progEnd(); scheduleCount(0); syncTools(); };
 $("btn-tools").onclick = () => { openBox(""); openTools(); };
 $("mcp-wait").onclick = async () => { await openTools("mcp"); const c = document.querySelector("#tl-mcp .mcp-review"); if (c) c.scrollIntoView(); };
 $("tl-cancel").onclick = () => { if (state.toolSettings) toolsFill(state.toolSettings); };
@@ -12359,8 +12699,9 @@ $("tl-add-folder").onclick = () => { toolsFolderRow({}).focus(); toolsDirty(true
 $("tl-sprov").onchange = toolsProvChanged;
 $("tl-audit-btn").onclick = auditRender;
 $("apr-once").onclick = () => askAllow("allow_once");
+$("apr-chatok").onclick = () => askAllow("allow_chat");
 $("apr-always").onclick = () => askAllow("allow_always");
-for (const id of ["apr-once", "apr-always"]) $(id).addEventListener("keydown", e => { if (e.repeat) e.preventDefault(); });      // a key that is held down does not allow
+for (const id of ["apr-once", "apr-chatok", "apr-always"]) $(id).addEventListener("keydown", e => { if (e.repeat) e.preventDefault(); });      // a key that is held down does not allow
 $("apr-deny").onclick = () => state.aprResolve && state.aprResolve("deny");
 $("apr-fold").onclick = () => askFold(!$("u-ask").classList.contains("folded"));
 $("ask-bar").onclick = askShow;
@@ -12544,7 +12885,7 @@ $("retr-modal").addEventListener("click", e => { if (e.target === $("retr-modal"
 const RN_ADVANCE = ["fs_list", "fs_read", "fs_search", "retrieval_search", "calculator", "fs_write", "web_fetch", "web_search"];
 const RN_ROLE = { system: "System", user: "You", assistant: "Model", tool: "Tool result" };
 const RN_BY = { policy: "no question needed", job_grant: "allowed for the job", recorded: "recorded result", user_allow_once: "allowed once",
-                user_allow_always: "always allowed", user_deny: "denied" };
+                user_allow_always: "always allowed", user_allow_chat: "allowed for this chat", chat_allow: "run without a question", user_deny: "denied" };
 state.rn = { asked: {}, tab: "jobs", job: "", run: "", runData: null, key: "", timer: 0, edit: false };
 function rnSync(j) {
   const k = j.jobs || {}, n = (k.running || 0) + (k.queued || 0);
@@ -12971,6 +13312,8 @@ function adoptIncognito(c) {
   syncComposer();
   scheduleCount(0);
 }
+window.addEventListener("pagehide", () => { state.leaving = true; });
+window.addEventListener("pageshow", () => { state.leaving = false; });
 window.addEventListener("pagehide", () => { if (isIncognito(state.activeConv)) releaseIncognito(true); });
 
 // The fields that tell the server whose request it is (the tokens are the same with or without them).
@@ -13077,6 +13420,7 @@ async function openBooks() {
   await booksRender();
 }
 async function booksRender() {
+  libFill();
   const box = $("bk-list");
   let list, unread = 0;
   try { const j = await apiReq("GET", "/api/books"); list = j.data || []; unread = j.unreadable || 0; }
@@ -13149,6 +13493,7 @@ async function savePosition() {
   }
   state.books.set(b.id, r);
   closeModal("bp-modal");
+  libFill();
   if ($("bk-modal").classList.contains("show")) booksRender();
   if (bookOf(state.activeConv) && bookOf(state.activeConv).id === b.id) { renderChat(); scheduleCount(0); }
   announce(L2("Position: ", "Position : ") + bookPlaceUi(r));
@@ -13668,6 +14013,7 @@ async function doForget() {
   if (gone.includes(state.activeConvId)) await startNewChat();
   renderProjects();
   renderConversations();
+  redrawStart();
   if (seq !== state.forgetSeq) return;          // the dialog is open for another chat
   $("fg-go").hidden = true;
   $("fg-items").textContent = "";
@@ -13838,6 +14184,14 @@ function ctxCards(c) {
     cards.push(box);
   }
   cards.push(...(bookCard(c) || []), freshCard(c));
+  const rule = (c.system_prompt || "").trim();
+  if (rule && !c.messages.length && !c.session) {       // nothing else shows them before the first message, a summary for example
+    const box = el("div", "pin-card no-i18n");
+    box.appendChild(el("b", "", L2("Instructions of this chat", "Consignes de cette discussion")));
+    box.appendChild(el("span", "hint-txt", rule.length > 400 ? rule.slice(0, 400) + "..." : rule));
+    box.appendChild(el("div", "card-row")).appendChild(btn(L2("Read or change", "Lire ou modifier"), () => openModalEl("cv-modal", "s-sys"), "", "btn"));
+    cards.push(box);
+  }
   syncTools();
   for (const k of cards.reverse()) if (k) l.insertBefore(k, l.firstChild);
 }
@@ -13969,7 +14323,10 @@ function toolsKnown() {
 function toolsDraw() {
   const box = $("tools-rows"), at = box.contains(document.activeElement) ? document.activeElement.dataset.g : "";
   box.textContent = "";
-  for (const [g, names] of toolsKnown()) if (g !== "mcp" || names.length) box.appendChild(toolsRow(g, names));
+  for (const [g, names] of toolsKnown()) {
+    if (g !== "mcp" || names.length) box.appendChild(toolsRow(g, names));
+    if (g === "run") box.appendChild(progRowEl());
+  }
   const f = at && box.querySelector('[data-g="' + at + '"]');
   if (f) f.focus({ preventScroll: true });
 }
@@ -13989,6 +14346,7 @@ function toolsSwitch(g, has) {
   if (all.every(x => state.toolsOff.has(x))) { state.toolsOn = false; state.toolsOff.clear(); }
   lsWrite("nc.tools.on", state.toolsOn);
   lsWrite("nc.tools.off", Array.from(state.toolsOff));
+  if (state.progOn && !progActive(null)) progEnd();
   toolsDraw();
   syncTools();
   scheduleCount(0);
@@ -14049,6 +14407,7 @@ Object.assign(I18N.fr, {
   "Add to the chat": "Ajouter à la discussion", "Files or images": "Fichiers ou images", "or drop them here": "ou déposez-les ici",
   "A folder or long files to read": "Dossier ou longs fichiers à lire", "its length is shown first": "sa longueur est annoncée avant", "A document already read": "Document déjà lu", "the answer starts at once": "la réponse part tout de suite",
   "A folder for the agent": "Dossier confié à l'agent", "it works on a copy": "il travaille sur une copie", "Saved text": "Texte enregistré", "your usual requests": "vos demandes habituelles",
+  "Project and instructions": "Projet et consignes", "what counts for this whole chat": "ce qui vaut pour toute la discussion", "Instructions and project of this chat, before its first message too": "Consignes et projet de cette discussion, même avant le premier message",
   "Compare two answers": "Comparer deux réponses", "side by side": "côte à côte", "answers that quote your files": "des réponses qui citent vos fichiers", "Tools allowed here:": "Outils permis ici :",
   "Thinking time": "Temps de réflexion", "Short": "Brève", "Long": "Longue", "Longest": "Maximale", "answers almost at once": "répond presque aussitôt", "right most of the time": "convient le plus souvent", "for hard problems": "pour les problèmes durs",
   "Short thinking": "Réflexion brève", "Long thinking": "Réflexion longue", "Longest thinking": "Réflexion maximale",
@@ -14068,7 +14427,7 @@ Object.assign(I18N.fr, {
   "How long things are kept": "Durée de conservation", "Chats, files, logs and recordings: without a limit, or for a number of days": "Discussions, fichiers, journaux et enregistrements : sans limite, ou un nombre de jours",
   "One file, not encrypted": "Un seul fichier, non chiffré", "Import a chat": "Importer une discussion", "From a file saved as JSON": "Depuis un fichier enregistré en JSON", "Choose a file": "Choisir un fichier",
   "The first values are right most of the time. A chat keeps its own.": "Les valeurs d'origine conviennent presque toujours. Une discussion garde les siennes.", "Higher is more varied": "Plus haut, plus varié", "Longest answer": "Longueur maximale",
-  "In tokens, its reasoning included": "En jetons, réflexion comprise", "Top-p, min-p, top-k, thinking budget": "Top-p, min-p, top-k, budget de réflexion", "Uncertainty view": "Vue d'incertitude",
+  "In tokens, its reasoning included. Empty: no limit; the answer ends by itself, or when the context is almost full.": "En jetons, réflexion comprise. Vide : sans limite ; la réponse finit d'elle-même, ou quand le contexte est presque plein.", "Top-p, min-p, top-k, thinking budget": "Top-p, min-p, top-k, budget de réflexion", "Uncertainty view": "Vue d'incertitude",
   "Gives the memory of the graphics card back while you play": "Rend la mémoire de la carte graphique pendant que vous jouez", "Other computers": "Autres ordinateurs",
   "Length of a chat": "Longueur d'une discussion", "Chosen when the server starts": "Choisie au démarrage du serveur", "It stays in this browser until you delete it here": "Elle reste dans ce navigateur jusqu'à ce que vous l'effaciez ici",
   "ChonkStream is an independent project, not affiliated with Mistral AI.": "ChonkStream est un projet indépendant, sans lien avec Mistral AI.",

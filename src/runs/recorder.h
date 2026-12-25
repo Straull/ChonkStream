@@ -37,6 +37,7 @@ struct Step {
     double ts = 0;
     std::string id, outcome, finish, content, reasoning, why;       // why: the reason when it cannot be replayed exactly
     bool exact = false;                                              // it can be replayed
+    bool holes = false;                                              // the file lacks some of its messages (a write of 1.5.0 that failed)
     int prompt_tokens = 0, output_tokens = 0;
     tj::Value build, params, calls;                                  // calls: as "tool_calls" of a message
     std::string tools_json;

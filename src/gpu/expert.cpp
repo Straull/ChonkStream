@@ -1454,11 +1454,13 @@ void experts_early_release(ExpertSlab* s, u32 t, int n, const int* slots, const 
         in[p] = p;
         in[s->maxp + p] = rows[p];
     }
-    if (inputs) {                                            // the list of ey_g1: every record once, as experts_run_y_pair
-        u64* gr = (u64*)(in + 2 * s->maxp);
-        i32* go = (i32*)(gr + s->maxp);
+    // The list of ey_g1. Emptied for a release without inputs too: a ticket of two inputs can be cancelled that way, and its place in
+    // the ring still holds the records of an earlier ticket, whose memory may have been given back since.
+    u64* gr = (u64*)(in + 2 * s->maxp);
+    i32* go = (i32*)(gr + s->maxp);
+    for (int q = 0; q < s->maxp; q++) { gr[q] = 0; go[q] = go[s->maxp + q] = -1; }
+    if (inputs) {                                            // every record once, as experts_run_y_pair
         int ng = 0;
-        for (int q = 0; q < s->maxp; q++) { gr[q] = 0; go[q] = go[s->maxp + q] = -1; }
         for (int p = 0; p < n; p++) {
             const int k = inputs[p];
             if (k < 0 || k > 1) die("experts_early_release: pair %d: input %d", p, k);

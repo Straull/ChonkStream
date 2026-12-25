@@ -26,7 +26,7 @@ param(
     [string]$ExpertFile2 = '',
     [string]$ToolchainDir = '',
     [int]$Port = 8080,
-    [double]$RamGB = 0,
+    [string]$RamGB = '',
     [switch]$Console,
     [switch]$PrintOnly,
     [switch]$NoBrowser,
@@ -60,6 +60,17 @@ function Stop-WithHint([string]$Text, [string]$Hint = '') {
     exit 1
 }
 
+function Read-Amount([string]$Text, [string]$Name) {
+    # "12,5" and "12.5" are the same amount: PowerShell alone reads the first one as 125
+    $t = $Text.Trim()
+    if (-not $t) { return 0.0 }
+    if ($t -notmatch '^\d{1,5}([.,]\d+)?$') { Stop-WithHint "$Name $Text is not an amount in GB." "Write it like this:  $Name 12  or  $Name 12.5" }
+    return [double]::Parse($t.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
+}
+$ramAmount = Read-Amount $RamGB '-RamGB'
+$ramThere = 0.0; if ($ramAmount) { try { $ramThere = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB } catch { } }
+if ($ramThere -and $ramAmount -gt $ramThere) { Stop-WithHint ('-RamGB {0} is more than this PC has: {1:N1} GB.' -f $RamGB, $ramThere) 'Leave some RAM for Windows, or start without -RamGB: the engine then takes the free RAM minus 3 GB.' }
+
 # ---------------------------------------------------------------------------------------------- remembered settings
 if ($Forget) {
     if (Test-Path -LiteralPath $SettingsFile) { Remove-Item -LiteralPath $SettingsFile; Write-Say 'Forgot the remembered folders (start.settings.json removed).' }
@@ -72,14 +83,14 @@ if (Test-Path -LiteralPath $SettingsFile) {
         $j = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
         foreach ($k in @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir')) { if ($j.$k) { $saved[$k] = [string]$j.$k } }
         if ($j.SkipExpertFile2 -eq $true) { $saved.SkipExpertFile2 = $true }      # install.ps1's choices, kept as they are
-        if ($null -ne $j.BuildFastFiles) { $saved.BuildFastFiles = [bool]$j.BuildFastFiles }
+        foreach ($k in @('BuildFastFiles', 'ExpertFile2NoUse')) { if ($null -ne $j.$k) { $saved[$k] = [bool]$j.$k } }
     } catch { Write-Say "warning: $SettingsFile is not valid JSON; it is ignored (use -Forget to remove it)." 'Yellow' }
 }
 function Save-Settings {
     $o = [ordered]@{ ModelDir = $script:ModelDir; ExpertFile = $script:ExpertFileSaved; ExpertFile2 = $script:ExpertFile2Saved
                      ToolchainDir = $script:ToolchainDirSaved; SkipExpertFile2 = [bool]$saved.SkipExpertFile2
                      Port = $Port }      # the last port used: read by the tray (tools\tray\nc_tray.cpp), not by this script
-    if ($saved.Contains('BuildFastFiles')) { $o.BuildFastFiles = $saved.BuildFastFiles }
+    foreach ($k in @('BuildFastFiles', 'ExpertFile2NoUse')) { if ($saved.Contains($k)) { $o[$k] = $saved[$k] } }
     try { ($o | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { Write-Say "warning: cannot write $SettingsFile ($($_.Exception.Message))" 'Yellow' }
 }
 
@@ -257,6 +268,7 @@ if (-not $PrintOnly) {
 $dataDef = Join-Path (Split-Path (Split-Path $engine)) 'data'
 $no1 = -not $expArg -and -not $env:NC_EXPFILE -and -not (Test-Path -LiteralPath (Join-Path $dataDef 'experts.ncx'))
 $no2 = -not $x2Env -and -not $env:NC_EXPFILE2 -and -not (Test-Path -LiteralPath (Join-Path $dataDef 'experts2.ncx')) -and -not $saved.SkipExpertFile2
+if ($saved.ExpertFile2NoUse) { $no2 = $false }      # install.ps1 asked the engine: this processor lacks a part of AVX-512
 if ($no2 -and ('NcDoctor.Cpu' -as [type]) -and -not [NcDoctor.Cpu]::IsProcessorFeaturePresent(41)) { $no2 = $false }      # the type comes from doctor.ps1
 if (($no1 -or $no2) -and -not $PrintOnly) {
     $gb = if ($no1 -and $no2) { '96 GB of disk, 160 GB free while it builds' } elseif ($no1) { '50 GB of disk, 110 GB free while it builds' } else { '47 GB of disk, 110 GB free while it builds' }
@@ -361,7 +373,7 @@ function Join-Args([string[]]$a) {
     }) -join ' '
 }
 $common = @('--ckpt', $ModelDir)
-if ($RamGB -gt 0) { $common += @('--ram-gb', ([string]$RamGB).Replace(',', '.')) }
+if ($ramAmount -gt 0) { $common += @('--ram-gb', $ramAmount.ToString([Globalization.CultureInfo]::InvariantCulture)) }
 if ($expArg) { $common += @('--expfile', $expArg) }
 if ($UsageFile) { $common += @('--usage', $UsageFile) }
 # An explicit --expfile PATH turns the engine's compact records (--expfile2) off unless --expfile2 is given: ask for the
@@ -433,6 +445,7 @@ function Start-Child([string]$Exe, [string[]]$ArgList, [string]$Log) {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $psi.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)      # what the engine writes, whatever the code page of this window
     $psi.WorkingDirectory = $Root
     if ($nvrtcEnv) { $psi.EnvironmentVariables['NC_NVRTC'] = $nvrtcEnv }
     if ($x2Env) { $psi.EnvironmentVariables['NC_EXPFILE2'] = $x2Env }
@@ -755,7 +768,7 @@ try {
 } finally {
     if ($script:eng -and -not $script:eng.P.HasExited) { Write-Say 'Stopping the ChonkStream engine (it saves its usage statistics)...' 'Cyan' }
     Stop-Child $script:rel 5 'The relay'
-    Stop-Child $script:eng 30 'The engine'
+    Stop-Child $script:eng 75 'The engine'      # a job may wait for a tool server over HTTP (60 s by default)
     try { [Console]::TreatControlCAsInput = $tcInput } catch {}
     if ($script:eng) { Write-Say 'Stopped.' 'Cyan' }
 }

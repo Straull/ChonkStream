@@ -3,10 +3,12 @@
 //   GET  /api/tools                       the enabled tools as OpenAI tool objects (sorted by name) + meta
 //   GET  /api/tools/settings              tools.json
 //   PUT  /api/tools/settings              replace it (the whole object; folders must exist)
-//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id","project_id","untrusted"} -> done | needs_approval
+//   POST /api/tools/call                  {"call_id","name","arguments","conversation_id","project_id","untrusted","program"} -> done | needs_approval
 //   GET  /api/tools/untrusted/{conversation}   the text from outside a conversation holds: tier, sources, flagged passages
 //   GET  /api/tools/approvals             pending approvals
-//   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"deny"}
+//   POST /api/tools/approvals/{id}        {"decision":"allow_once"|"allow_always"|"allow_chat"|"deny"}
+//   GET, DELETE /api/tools/programs/{conversation}   do the programs of this chat run without a question? DELETE: ask again
+//   DELETE /api/tools/programs            ask again in every chat
 //   GET  /api/tools/audit?limit=100       latest audit lines first
 //   GET  /api/mcp/servers                 the MCP servers of mcp.json, their state, and the review of a server that waits
 //   POST /api/mcp/approvals/{id}          {"decision":"approve"|"deny"}: the answer to such a review. It can only confirm
@@ -40,7 +42,10 @@ void set_tools(bool on) { tools::set_tools_switch(on); }
 void start_mcp(bool on) {
     // access entries left by a sandbox broker that died (crash, power loss) are removed at every server start, on a
     // thread of its own; the first sandboxed program waits for it (sandbox_cleanup_once)
-    std::thread([] { tools::sandbox_cleanup_once(); }).detach();
+    std::thread([] {
+        tools::sandbox_cleanup_once();
+        tools::program_leftovers_remove(tools::widen(tools::data_dir() + "\\tools\\run"));      // texts of a chat do not stay after a crash
+    }).detach();
     mcp::start(on);
 }
 void stop_mcp() { mcp::stop(); }
@@ -84,7 +89,7 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
     const std::string& p = c.path;
     if (p == "/api/tools") {
         if (!is_get(c)) return method_not_allowed(r, "GET");
-        std::string list = tools::tools_list_json(), err;
+        std::string list = tools::tools_list_json(c.page), err;
         if (tj::Value all; c.closed && tj::parse(list, all, err)) {      // another computer: without the tools that are closed to it
             tj::Value open = tj::Value::array(), meta = tj::Value::object();
             for (const tj::Value& t : all.get("tools")->a) {
@@ -113,6 +118,7 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         if (!tj::parse(c.body, j, err)) { r = hooks::error_reply(400, "malformed JSON body: " + err, "invalid_json"); return true; }
         tools::Settings st;
         if (!tools::settings_put(j, st, err)) { r = hooks::error_reply(err == "cannot write tools.json" ? 500 : 400, err); return true; }
+        tools::programs_settings_changed(st);
         json_reply(r, 200, st.to_json().dump());
         return true;
     }
@@ -140,7 +146,14 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         if (conv.size() > 128) { r = hooks::error_reply(400, "\"conversation_id\" is too long"); return true; }
         std::string project = j.str_or("project_id", "");
         if (!project.empty() && !tools::valid_project_id(project)) { r = hooks::error_reply(400, "\"project_id\" must match ^[A-Za-z0-9_-]{1,64}$"); return true; }
-        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv, project, j.get("untrusted")));
+        tools::From from{c.page, nullptr, c.gone};
+        if (const tj::Value* g = j.get("program")) {
+            auto in = std::make_shared<tools::ProgramInput>();
+            if (name->s != "run_python") { r = hooks::error_reply(400, "\"program\" is only for run_python"); return true; }
+            if (!tools::program_input_parse(*g, *in, err)) { r = hooks::error_reply(400, err); return true; }
+            from.program = in;
+        }
+        json_reply(r, 200, tools::tool_call(call_id, name->s, args, conv, project, j.get("untrusted"), nullptr, &from));
         return true;
     }
     if (p.rfind("/api/tools/untrusted/", 0) == 0) {
@@ -150,9 +163,21 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
         json_reply(r, 200, std::string("{\"tier\":\"") + (taint::tainted(conv) ? "strict" : "normal") + "\",\"untrusted\":" + taint::card_json(conv) + "}");
         return true;
     }
+    if (p == "/api/tools/programs" || p.rfind("/api/tools/programs/", 0) == 0) {
+        if (p == "/api/tools/programs") {
+            if (c.method != "DELETE") return method_not_allowed(r, "DELETE");
+            json_reply(r, 200, "{\"ended\":" + std::to_string(tools::programs_ask_again_all()) + "}");
+            return true;
+        }
+        const std::string conv = p.substr(20);
+        if (!is_get(c) && c.method != "DELETE") return method_not_allowed(r, "GET, DELETE");
+        if (!valid_id(conv, 128)) { r = hooks::error_reply(400, "invalid conversation id"); return true; }
+        json_reply(r, 200, is_get(c) ? tools::programs_json(conv) : tools::programs_ask_again(conv));
+        return true;
+    }
     if (p == "/api/tools/approvals") {
         if (!is_get(c)) return method_not_allowed(r, "GET");
-        json_reply(r, 200, tools::approvals_json());
+        json_reply(r, 200, tools::approvals_json(c.page));
         return true;
     }
     if (p.rfind("/api/tools/approvals/", 0) == 0) {
@@ -172,7 +197,7 @@ bool tools_route(const HttpCall& c, HttpReply& r) {
                 for (const tj::Value& q : open.get("data")->a) if (q.str_or("approval_id", "") == id && decision != "deny") need |= tools::tool_reach(q.str_or("tool", ""));
             if (need & c.closed) { r = hooks::error_reply(403, "closed to other computers: " + remote::names(need & c.closed), "closed_to_remote"); return true; }
         }
-        std::string body = tools::approval_decide(id, decision, status);
+        std::string body = tools::approval_decide(id, decision, status, {c.page, nullptr, c.gone});
         json_reply(r, status, body);
         return true;
     }

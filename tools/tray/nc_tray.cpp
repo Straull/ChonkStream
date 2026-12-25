@@ -257,13 +257,46 @@ std::wstring image_path(DWORD pid) {
 bool ieq(const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) == 0; }
 bool istarts(const std::wstring& s, const std::wstring& pre) { return s.size() >= pre.size() && _wcsnicmp(s.c_str(), pre.c_str(), pre.size()) == 0; }
 
-// the engine processes: those under the root folder first; any process of that name if there is none
+// the command line of a process of this account; "" if it cannot be read
+std::wstring command_line(DWORD pid) {
+    struct Text { USHORT bytes, room; wchar_t* p; };               // UNICODE_STRING
+    typedef LONG(WINAPI * Query)(HANDLE, int, void*, ULONG, ULONG*);
+    static const Query query = (Query)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    HANDLE h = query ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    if (!h) return {};
+    std::vector<unsigned long long> b(sizeof(Text) / 8 + 65536 / 8 + 1);
+    ULONG n = 0;
+    std::wstring r;
+    const int kCommandLine = 60;                                    // ProcessCommandLineInformation
+    if (query(h, kCommandLine, b.data(), (ULONG)(b.size() * 8), &n) >= 0) {
+        const Text* t = (const Text*)b.data();
+        if (t->p) r.assign(t->p, t->bytes / sizeof(wchar_t));
+    }
+    CloseHandle(h);
+    return r;
+}
+// "nc.exe serve ..."? nc.exe mcp (started by an editor) and nc.exe run (a chat in a console) are not the server, and another program
+// may have the same name. unread: the answer when the command line cannot be read.
+bool serves(DWORD pid, bool unread) {
+    const std::wstring c = command_line(pid);
+    if (c.empty()) return unread;
+    int n = 0;
+    wchar_t** v = CommandLineToArgvW(c.c_str(), &n);
+    const bool yes = v && n > 1 && ieq(v[1], L"serve");
+    LocalFree(v);
+    return yes;
+}
+
+// the engine processes: those under the root folder first; any server of that name if there is none
 std::vector<Proc> engine_processes() {
     std::vector<Proc> all = list_processes(), mine, any;
+    const bool engine = ieq(g_opt.engine_name, L"nc.exe");          // (a test gives the name of its stand-in)
     for (auto& p : all) {
         if (!ieq(p.name, g_opt.engine_name)) continue;
+        const bool here = istarts(image_path(p.pid), g_opt.root + L"\\");
+        if (engine && !serves(p.pid, here)) continue;
         any.push_back(p);
-        if (istarts(image_path(p.pid), g_opt.root + L"\\")) mine.push_back(p);
+        if (here) mine.push_back(p);
     }
     return mine.empty() ? any : mine;
 }

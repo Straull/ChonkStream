@@ -62,7 +62,7 @@ $alias = @{ 'test' = 't_engine'; 'canon' = 't_canon'; 'kvadv' = 't_kvadv'; 'tier
 # tests that need neither the model nor a generated file, with their arguments ({out} = a scratch folder under build\)
 $checkList = @(
     @('t_tok'), @('t_npzw', '{out}'), @('t_server'), @('t_remote'), @('t_vision'), @('t_workspace'), @('t_context', '{out}'), @('t_ops_config'), @('t_ops_power'), @('t_ops_game'), @('t_load', '--no-real'), @('t_base'), @('t_stream'), @('t_topics', '{out}\topics'), @('t_guess', '{out}\guess'),
-    @('t_caps_tools', '{out}\caps_tools'), @('t_caps_mcp'), @('t_sec'), @('t_runs', '{out}\runs'), @('t_agent', '{out}\agent'), @('t_caps_retrieval', '{out}\caps_retrieval'), @('t_egress'),
+    @('t_caps_tools', '{out}\caps_tools'), @('t_caps_mcp'), @('t_sec'), @('t_programs'), @('t_runs', '{out}\runs'), @('t_agent', '{out}\agent'), @('t_caps_retrieval', '{out}\caps_retrieval'), @('t_egress'),
     @('t_avx2'), @('t_compact', '--no-real'), @('t_attnb'), @('t_attn'), @('t_gdp'), @('t_gemm'), @('t_mix11'), @('t_vram'), @('t_ffn1'), @('t_head2'), @('t_graph'), @('t_pair'), @('t_mtpd'),
     @('t_engine')
 )
@@ -92,7 +92,7 @@ foreach ($t in $Targets) {
         }
     }
 }
-if ($want.Contains('nc') -or $want.Contains('t_caps_tools') -or $want.Contains('t_caps_mcp') -or $want.Contains('t_sec') -or $want.Contains('t_agent')) { $want.Add('nc-sandbox') }   # nc starts tools only through it
+if ($want.Contains('nc') -or $want.Contains('t_caps_tools') -or $want.Contains('t_caps_mcp') -or $want.Contains('t_sec') -or $want.Contains('t_programs') -or $want.Contains('t_agent')) { $want.Add('nc-sandbox') }   # nc starts tools only through it
 $want = @($want | Select-Object -Unique)
 
 # ------------------------------------------------------------------------------------------------ sources

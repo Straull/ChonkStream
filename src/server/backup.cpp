@@ -12,6 +12,7 @@
 #include <set>
 #include <vector>
 
+#include "../tools/chat_permit.h"
 #include "../tools/taint.h"
 #include "../tools/web.h"
 #include "../vision/img_decode.h"
@@ -484,6 +485,7 @@ std::string WorkspaceBackup::commit(Reader& r, Checked& c) {
     for (const std::string& id : conversations) {
         erase(st_.conv_path(id));
         taint::forget(id);
+        permit::chat_deleted(id);
         tools::private_context_forget(id);
     }
     for (auto& [old, id] : c.projects) erase(st_.proj_path(id));

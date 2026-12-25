@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <mutex>
 
+#include "../common/program_dir.h"
 #include "../common/winpath.h"
 
 namespace nc::tools {
@@ -366,17 +367,7 @@ bool store_locked(const Settings& s, std::string& err) {
 }
 } // namespace
 
-std::string default_data_dir() {
-    wchar_t buf[32768];
-    DWORD n = GetModuleFileNameW(nullptr, buf, 32768);
-    std::string exe = narrow(std::wstring(buf, n));
-    size_t cut = exe.find_last_of("\\/");
-    std::string d = cut == std::string::npos ? std::string(".") : exe.substr(0, cut);
-    size_t c2 = d.find_last_of("\\/");
-    std::string leaf = c2 == std::string::npos ? d : d.substr(c2 + 1);
-    if (lower(leaf) == "build" && c2 != std::string::npos) d = d.substr(0, c2);
-    return d + "\\data";
-}
+std::string default_data_dir() { return narrow(program_root()) + "\\data"; }
 std::string data_dir() {
     std::lock_guard<std::mutex> g(g_mu);
     return g_data_dir.empty() ? default_data_dir() : g_data_dir;

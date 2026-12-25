@@ -15,7 +15,7 @@
 #               Hash lists: data\model.sha256.json for the model (nothing is written into the model folder) and
 #               <expert file>.sha256.json beside each expert file. -Only Model|Experts limits the check; -Restart
 #               starts a new pass; -Rebaseline forgets the expert-file baselines.
-# -Reclaim      deletes regenerable parts: KernelCache, Logs, BenchResults (these three = Safe), Build, ExpertFile2,
+# -Reclaim      deletes regenerable parts: KernelCache, Logs, BenchResults (these three = Safe), SmallPython, Build, ExpertFile2,
 #               ExpertFile, Toolchain. Never the model, usage.bin, session files or the remembered settings.
 # -MoveData     moves the expert files (and their hash lists) to -Destination, and with -IncludeModel the model files to
 #               <Destination>\model (only the model: other files of that folder stay and are named); then updates start.settings.json. Another drive: copied, checked, then the
@@ -143,6 +143,7 @@ function Get-OwnFiles([string]$Key, [string]$Path, $Dirs) {
     if ([IO.File]::Exists($Path)) { if (-not (Test-Link $Path)) { $Path }; return }
     $rx = switch ($Key) {
         'KernelCache' { "^$CacheFile$" }
+        'SmallPython' { '^[0-9a-f]{16}(\.part-[0-9a-f]{8}(-old)?)?\\(python\.exe|[^\\]+\.(dll|pyd)|python3\d+\.(zip|_pth))$' }
         'Logs' { '^(engine|relay|install)(\.prev)?\.log$' }
         'BenchResults' { '^(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}-\w+)\\.' }
         'Build' { '^((src|tests|tools|probe)_[^\\]+\.o(\.d|\.log)?|flags\.txt|buildid\.txt)$' }
@@ -162,6 +163,7 @@ function Get-Inventory {
     Add-Inv 'Expert file' @($ExpertFile, "$ExpertFile.sha256.json") 'yes' 'install.ps1 -FastFiles builds it again from the model (49.6 GB; about 8.5 min on the development NVMe, write-bound); the engine runs without it, slower' 'ExpertFile'
     Add-Inv 'Second expert file' @($ExpertFile2, "$ExpertFile2.sha256.json") 'yes' 'install.ps1 -FastFiles builds it again from the first expert file (46.5 GB, several minutes, write-bound); the engine runs without it, slower' 'ExpertFile2'
     Add-Inv 'Kernel cache' $kc 'yes' 'compiled again by the next start (a few seconds once; the first long prompt after it is slower)' 'KernelCache'
+    if ($env:LOCALAPPDATA) { Add-Inv 'Small Python' @((Join-Path $env:LOCALAPPDATA 'Programs\ChonkStream Python')) 'yes' 'copied again from the installed Python by the next program of "Calculate with Python" (a second)' 'SmallPython' }
     Add-Inv 'Logs' @((Join-Path $Root 'logs')) 'yes' 'written again by the next start (only needed for a bug report)' 'Logs'
     Add-Inv 'Benchmark results' @((Join-Path $Root 'bench\results'), (Join-Path $Root 'bench\fidelity\results')) 'yes' 'written again by the next benchmark' 'BenchResults'
     # only programs that build.ps1 knows, and only in a folder with the sources: a build\ folder may be somebody else's
@@ -187,7 +189,7 @@ function Get-Inventory {
     }
     $own = @()
     foreach ($d in @((Join-Path $Root 'data'), (Join-Path $Root 'dist\data'))) {
-        foreach ($n in @('workspace', 'sessions', 'prompt-cache', 'runs', 'agent', 'internals', 'tools', 'retrieval', 'logs')) { $x = Join-Path $d $n; if (Test-Path -LiteralPath $x) { $own += $x } }
+        foreach ($n in @('workspace', 'sessions', 'prompt-cache', 'runs', 'agent', 'internals', 'tools', 'retrieval', 'logs', 'run', 'mcp')) { $x = Join-Path $d $n; if (Test-Path -LiteralPath $x) { $own += $x } }
     }
     Add-Inv 'Chats and their data' $own 'no' 'chats, attachments, snapshots, recorded runs, jobs, tasks of the agent with their copies, recordings, indexes, logs; delete them in the chat page (the cross of a chat, retention rules, Runs, Agent); never deleted here'
     Add-Inv 'Session files' $ses 'no' 'your saved conversations (in the project folder; others are where you saved them); never deleted here'
@@ -392,7 +394,7 @@ function Invoke-Verify {
 function Invoke-Reclaim {
     if (Test-EngineRunning) { exit 1 }
     $want = @()
-    $known = @('Safe', 'KernelCache', 'Logs', 'BenchResults', 'Build', 'ExpertFile2', 'ExpertFile', 'Toolchain')
+    $known = @('Safe', 'KernelCache', 'Logs', 'BenchResults', 'SmallPython', 'Build', 'ExpertFile2', 'ExpertFile', 'Toolchain')
     foreach ($r in @($Reclaim | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })) {      # "A,B" arrives as one string with -File
         $k = $known | Where-Object { $_ -ieq $r } | Select-Object -First 1
         if (-not $k) { Write-Host "Unknown -Reclaim item '$r'. Known: $($known -join ', ')." -ForegroundColor Red; exit 1 }
@@ -403,6 +405,7 @@ function Invoke-Reclaim {
     $distEngine = Test-Path -LiteralPath (Join-Path $Root 'dist\nc.exe')
     $haveClang = Test-Path -LiteralPath (Join-Path $ToolchainDir 'llvm-mingw\bin\clang++.exe')
     $freed = [double]0
+    $expert = @('ExpertFile', 'ExpertFile2' | Where-Object { $want -contains $_ } | ForEach-Object { $p = Get-Variable $_ -ValueOnly; [pscustomobject]@{ Key = $_; Path = $p; Was = (Test-Path -LiteralPath $p) } })
     foreach ($k in $want) {
         $it = $inv | Where-Object { $_.Key -eq $k } | Select-Object -First 1
         if (-not $it) { continue }
@@ -428,11 +431,15 @@ function Invoke-Reclaim {
             }
         }
     }
-    # an expert file given up here is not begun again by a later install.ps1: only -FastFiles asks for it
-    if (-not $WhatIfPreference -and @($want | Where-Object { $_ -like 'ExpertFile*' }).Count -and (Test-Path -LiteralPath $SettingsFile)) {
+    # an expert file given up here is not begun again by a later install.ps1 (only -FastFiles asks for it), and start.ps1 does not
+    # look for it any more. One that you kept (No to the question) stays asked for and remembered.
+    $gone = @($expert | Where-Object { -not (Test-Path -LiteralPath $_.Path) })
+    if (-not $WhatIfPreference -and $gone.Count -and (Test-Path -LiteralPath $SettingsFile)) {
         try {
             $now = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
-            if ($now.BuildFastFiles -eq $true) { $now.BuildFastFiles = $false; ($now | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 -Confirm:$false }
+            if ($now.BuildFastFiles -eq $true) { $now.BuildFastFiles = $false }
+            foreach ($x in $gone) { if ($x.Was -and $now.($x.Key) -and (Get-FullPath $now.($x.Key)) -ieq $x.Path) { $now.($x.Key) = '' } }
+            ($now | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 -Confirm:$false
         } catch { }
     }
     Write-Host ('Freed {0}.' -f (Format-Size $freed))

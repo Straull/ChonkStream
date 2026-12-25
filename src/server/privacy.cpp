@@ -150,6 +150,18 @@ Outcome forget(const Conv& c, const std::set<std::string>& skip, const std::set<
     return out;
 }
 
+// What another conversation needs too. A retention rule leaves it, because nobody has seen the list: that other one, which may be starred,
+// could not go on without it.
+std::set<std::string> needed_elsewhere(const Trace& t) {
+    std::set<std::string> keys;
+    for (const Keeper& k : list()) {
+        std::vector<Item> items;
+        if (k.find && k.erase) k.find(t, items);
+        for (const Item& i : items) if (i.optional && i.others > 0) keys.insert(key_of(i));
+    }
+    return keys;
+}
+
 // files of the data folder that still name the conversation: a store that nobody registered, a copy, a file in use
 std::vector<std::string> still_named(const std::string& id) {
     std::vector<std::string> left;
@@ -295,14 +307,25 @@ Keeper conversation_keeper() {
         Expired e;
         WorkspaceStore* st = hooks::workspace();
         if (!st) return e;
-        for (const ConvCopy& c : st->old_conversations(before, t_keep_pinned)) {
-            if (!dry) {
-                const Conv v = read_conv(c.id);
-                if (!v.ok || !forget(v, {}, {}).failed.empty()) { e.failed++; continue; }
+        // first what each one leaves for others, then the deletions: one that goes earlier in the same run counts too
+        const std::vector<ConvCopy> old = st->old_conversations(before, t_keep_pinned);
+        std::vector<std::set<std::string>> stays;
+        for (const ConvCopy& c : old) stays.push_back(needed_elsewhere(read_conv(c.id).t));
+        for (size_t n = 0; n < old.size(); n++) {
+            const Conv v = read_conv(old[n].id);
+            std::vector<Item> gone;
+            if (dry) {
+                for (const Keeper& x : list()) if (x.kind == "snapshot" && x.find) x.find(v.t, gone);
+            } else {
+                if (!v.ok) { e.failed++; continue; }
+                Outcome o = forget(v, stays[n], {});
+                gone = std::move(o.done);
+                if (!o.failed.empty()) { e.failed++; continue; }
             }
+            for (const Item& i : gone) if (i.kind == "snapshot" && i.selected && !stays[n].count(key_of(i))) e.with.push_back(i);
             e.count++;
-            e.bytes += c.bytes;
-            note(e, c.title);
+            e.bytes += old[n].bytes;
+            note(e, old[n].title);
         }
         return e;
     };
@@ -473,16 +496,22 @@ std::string apply_rules(const Rules& r, bool dry) {
     std::lock_guard<std::mutex> one(g_run_mu);
     t_keep_pinned = r.keep_pinned;
     std::string o;
-    for (const Keeper& k : list()) {
-        const auto it = r.days.find(k.kind);
-        if (!k.expire || it == r.days.end() || it->second <= 0) continue;
-        const Expired e = k.expire(now_ms() - (long long)it->second * 86400000ll, dry);
-        o += (o.empty() ? "" : ",") + std::string("{\"kind\":") + tj::quoted(k.kind) + ",\"count\":" + std::to_string(e.count) + ",\"bytes\":" + std::to_string(e.bytes) +
+    auto add = [&](const std::string& kind, const Expired& e) {
+        o += (o.empty() ? "" : ",") + std::string("{\"kind\":") + tj::quoted(kind) + ",\"count\":" + std::to_string(e.count) + ",\"bytes\":" + std::to_string(e.bytes) +
              ",\"failed\":" + std::to_string(e.failed) + ",\"names\":[";
         for (size_t i = 0; i < e.names.size(); i++) o += (i ? "," : "") + tj::quoted(e.names[i]);
         o += "]}";
         if (!dry && (e.count || e.failed))
-            fprintf(stderr, "retention: %s: %lld deleted (%.1f MB), %lld could not be\n", k.kind.c_str(), e.count, e.bytes / 1048576.0, e.failed);
+            fprintf(stderr, "retention: %s: %lld deleted (%.1f MB), %lld could not be\n", kind.c_str(), e.count, e.bytes / 1048576.0, e.failed);
+    };
+    for (const Keeper& k : list()) {
+        const auto it = r.days.find(k.kind);
+        if (!k.expire || it == r.days.end() || it->second <= 0) continue;
+        const Expired e = k.expire(now_ms() - (long long)it->second * 86400000ll, dry);
+        add(k.kind, e);
+        Expired with;                         // the library documents that go with their chats have a line of their own, whatever their own rule says
+        for (const Item& i : e.with) { with.count++; with.bytes += i.bytes; note(with, i.label); }
+        if (with.count) add("snapshot", with);
     }
     return "{\"dry_run\":" + std::string(dry ? "true" : "false") + ",\"kinds\":[" + o + "]}";
 }

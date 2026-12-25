@@ -1,0 +1,573 @@
+This is a part of the script of a single-page chat application, the renderer of Markdown. No library, no build step, no innerHTML anywhere, because the text can be hostile. `el(name, className, text)` creates an element.
+
+===== file: chat.html, lines 4060 to 4624 =====
+// ------------------------------------------------------------------ Rich Markdown renderer (DOM only, zero innerHTML)
+// Own small renderer: headings, paragraphs, emphasis, links (http, https and mailto only), tables, nested and task
+// lists, quotes, rules, fenced code with a light highlighter. Formulas are drawn by TexMath; one that is not understood, and
+// diagrams, are shown as labelled code blocks.
+function safeHref(url) {
+  url = String(url || "").trim();
+  if (/^www\./i.test(url)) url = "https://" + url;
+  if (!/^(https?:\/\/|mailto:)/i.test(url)) return null;
+  try {
+    const u = new URL(url);
+    return ["http:", "https:", "mailto:"].includes(u.protocol) ? u.href : null;
+  } catch (_) { return null; }
+}
+function mdLink(parent, href, textFn) {
+  const a = el("a");
+  // an answer written after outside text was read may hide data in an address: the full address is shown first, and until
+  // then the link has no href, so that the browser cannot look up or preload its host
+  if (untrustedSources(state.activeConv).length) {
+    a.dataset.href = a.title = href;
+    a.tabIndex = 0;
+    a.setAttribute("role", "link");
+    a.onclick = a.onauxclick = a.onkeydown = e => {
+      if ((e.type === "auxclick" && e.button !== 1) || (e.type === "keydown" && e.key !== "Enter")) return;
+      e.preventDefault();
+      if (confirmOpen(href)) window.open(href, "_blank", "noopener,noreferrer");
+    };
+    textFn(a);
+    parent.appendChild(a);
+    return;
+  }
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.onclick = a.onauxclick = e => {                   // outside text may have come after the link was made
+    if (e.type === "auxclick" && e.button !== 1) return;
+    if (untrustedSources(state.activeConv).length && !confirmOpen(a.href)) e.preventDefault();
+  };
+  textFn(a);
+  parent.appendChild(a);
+}
+// ---- untrusted:begin (tests/test_page_untrusted.py runs this block on hostile text)
+// Text from outside: a tool result, a fetched page, a retrieved passage, an attached document. It is only ever shown as
+// plain text (textContent), under a marker that names its source. Its addresses are not links: they are listed on
+// request, and one opens only after its full address was shown and confirmed. Nothing is loaded from it.
+const UNTRUSTED_KINDS = { web: "web page", search: "web search results", mcp: "MCP tool result", mcp_description: "description of MCP tools",
+  file: "file of a tool folder", retrieval: "passages of an index", program: "output of a program", document: "attached document",
+  image: "attached image", import: "imported chat", library: "library document", tool: "tool result", unknown: "unknown origin" };
+const UNTRUSTED_NOTE = "These are signals, not guarantees. A harmful passage can go unnoticed, and a flagged one can be harmless. Text inside images is not checked.";
+function untrustedKind(k) { return Object.prototype.hasOwnProperty.call(UNTRUSTED_KINDS, k) ? UNTRUSTED_KINDS[k] : UNTRUSTED_KINDS.unknown; }
+function untrustedClean(list) {
+  const out = [];
+  for (const u of Array.isArray(list) ? list : []) {
+    if (!u || typeof u !== "object") continue;
+    const kind = Object.prototype.hasOwnProperty.call(UNTRUSTED_KINDS, u.kind) ? u.kind : "unknown", source = String(u.source || "").slice(0, 400);
+    if (!out.some(x => x.kind === kind && x.source === source)) out.push({ kind, source });
+  }
+  return out;
+}
+// the outside text of one message
+function untrustedOf(msg) {
+  if (!msg) return [];
+  const l = untrustedClean(msg.untrusted);
+  if (msg.role === "tool" && !Array.isArray(msg.untrusted)) l.push({ kind: "tool", source: "tool " + (msg.name || "?") });
+  for (const a of msg.attachments || []) if (a && typeof a === "object") l.push({ kind: a.is_image ? "image" : "document", source: String(a.name || a.id || "?") });
+  if (msg.book) l.push({ kind: "document", source: "book: " + String(msg.book.title || "?") });
+  if (msg.retrieval && msg.retrieval.context) l.push({ kind: "retrieval", source: "index " + (msg.retrieval.index || "?") });
+  return untrustedClean(l);
+}
+// every source a conversation holds, in all its branches (the server adds those it knows to conv.untrusted)
+function untrustedSources(conv) {
+  if (!conv) return [];
+  let l = untrustedClean(conv.untrusted);
+  if (conv.session) l.push({ kind: "library", source: String(conv.session) });
+  for (const m of (conv.nodes && conv.nodes.length ? conv.nodes : conv.messages) || []) l = l.concat(untrustedOf(m));
+  return untrustedClean(l);
+}
+// A file that the person attached without "Mark as outside content": the model gets it like the person's own text. Only the
+// tools treat it as text from outside (they ask before every call), because somebody else may have written it.
+function untrustedOwnFile(u, atts) {
+  if ((u.kind !== "document" && u.kind !== "image") || u.source.startsWith("book: ")) return false;
+  const marked = (atts || []).filter(a => a && a.outside);
+  return !marked.length || (atts || []).some(a => a && !a.outside && String(a.name || a.id || "?") === u.source);
+}
+function untrustedMark(list, atts) {
+  const box = el("div", "no-i18n");
+  for (const u of untrustedClean(list)) {
+    const own = atts && atts.length && untrustedOwnFile(u, atts), m = el("span", "ut-mark" + (own ? " own" : ""), (own ? t("Attached file") : t("Text from outside") + " · " + t(untrustedKind(u.kind))) + " · " + u.source);
+    if (own) m.title = t("The model gets it like your own text. The tools still ask you before every call in this chat, because someone else may have written it.");
+    box.appendChild(m);
+  }
+  return box;
+}
+function untrustedUrls(text) {
+  const out = new Set();
+  for (const m of String(text || "").matchAll(/https?:\/\/[^\s<>"'`\\]+/gi)) {
+    const h = safeHref(m[0].replace(/[.,;:!?)\]}*]+$/, ""));
+    if (h && out.size < 100) out.add(h);
+  }
+  return Array.from(out);
+}
+function confirmOpen(url) {
+  return confirm(t("Open this address in the browser? It comes from a conversation that holds text from outside or attached files. Check that it carries nothing private.") + "\n\n" + String(url).slice(0, 2000));
+}
+function untrustedTextEl(text) {
+  const box = el("div", "no-i18n");
+  box.appendChild(el("pre", "tool-out", String(text === undefined || text === null ? "" : text)));
+  const urls = untrustedUrls(text);
+  if (urls.length) {
+    const d = el("details", "ut-links");
+    d.appendChild(el("summary", "", t("Addresses in this text") + " (" + urls.length + ")"));
+    const ul = el("ul");
+    for (const u of urls) {
+      const li = el("li");
+      li.appendChild(el("code", "", u));
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(btn(t("Open"), () => { if (confirmOpen(u)) window.open(u, "_blank", "noopener,noreferrer"); }, "", "btn"));
+      ul.appendChild(li);
+    }
+    d.appendChild(ul);
+    box.appendChild(d);
+  }
+  return box;
+}
+// the strict part of the approval card: the sources in the conversation and the passages that look like instructions
+function untrustedCardEl(u, keep) {
+  const box = el("div", "no-i18n");
+  u = u && typeof u === "object" ? u : {};
+  const from = Array.isArray(u.sources) ? u.sources : [], files = from.length > 0 && !u.more_sources && from.every(s => s && untrustedOwnFile({ kind: s.kind, source: String(s.source || "") }));
+  box.appendChild(el("b", "", t(files ? "Strict approval: this conversation holds attached files, which someone else may have written" : "Strict approval: this conversation holds text from outside")));
+  box.appendChild(el("div", "", t(keep ? "The model may be following that text and not you." : "The model may be following that text and not you. \"Always allow\" does not apply here.")));
+  const ul = el("ul", "ut-list");
+  for (const s of Array.isArray(u.sources) ? u.sources : [])
+    ul.appendChild(el("li", "", t(untrustedKind(s && s.kind)) + " · " + String((s && s.source) || "") + (s && s.passages ? " · " + s.passages + " " + t("flagged") : "")));
+  if (u.more_sources > 0) ul.appendChild(el("li", "", "+ " + Number(u.more_sources)));
+  box.appendChild(ul);
+  const ps = Array.isArray(u.passages) ? u.passages : [];
+  if (ps.length) {
+    box.appendChild(el("b", "", t("Passages that look like instructions to the model")));
+    for (const p of ps) {
+      const q = el("div", "ut-quote");
+      q.appendChild(el("span", "", t(String((p && p.why) || "")) + " · " + String((p && p.source) || "")));
+      q.appendChild(el("pre", "", String((p && p.text) || "")));
+      box.appendChild(q);
+    }
+    if (u.more_passages > 0) box.appendChild(el("div", "", "+ " + Number(u.more_passages)));
+  } else box.appendChild(el("div", "", t("No passage was flagged in it.")));
+  box.appendChild(el("div", "hint-txt", t(UNTRUSTED_NOTE)));
+  return box;
+}
+// ---- untrusted:end
+// Above a conversation that holds text from outside, when tools are in play.
+function untrustedCard(conv) {
+  const list = untrustedSources(conv);
+  if (!list.length || !(toolsWanted(conv) || (conv.nodes || []).some(m => m.role === "tool"))) return;
+  const box = el("details", "pin-card ut-card no-i18n");
+  const atts = (conv.nodes || []).flatMap(m => (m && m.attachments) || []), files = !atts.some(a => a && a.outside) && list.every(u => untrustedOwnFile(u));
+  box.appendChild(el("summary", "", t((files ? "This conversation holds attached files, which someone else may have written." : "This conversation holds text from outside.") +
+    (progIsFree(conv) ? " Every tool call asks you, except the programs of \"Calculate with Python\"." : " Every tool call asks you.")) + " (" + list.length + ")"));
+  const ul = el("ul", "ut-list");
+  for (const u of list.slice(0, 50)) ul.appendChild(el("li", "", t(untrustedKind(u.kind)) + " · " + u.source));
+  if (list.length > 50) ul.appendChild(el("li", "", "+ " + (list.length - 50)));
+  box.appendChild(ul);
+  box.appendChild(el("span", "hint-txt", t(UNTRUSTED_NOTE)));
+  $("log").insertBefore(box, $("log").firstChild);
+}
+const INLINE_RE = new RegExp([
+  "\\\\([\\\\`*_{}\\[\\]()#+\\-.!~|<>$])",                                     // 1 escape
+  "(`+)([\\s\\S]+?)\\2(?!`)",                                                    // 2,3 code span
+  "(!?)\\[((?:[^\\[\\]\\\\]|\\\\.|\\[[^\\]]*\\])*)\\]\\(\\s*<?([^\\s<>()]*(?:\\([^\\s<>()]*\\)[^\\s<>()]*)*)>?(?:\\s+\"[^\"]*\")?\\s*\\)", // 4,5,6 link / image
+  "<((?:https?:\\/\\/|mailto:)[^\\s<>]+)>",                                      // 7 autolink
+  "((?:https?:\\/\\/|www\\.)[^\\s<>]*[^\\s<>.,;:!?\"')\\]*_])",                  // 8 bare URL
+  "(\\*\\*|__)(?=\\S)([\\s\\S]*?\\S)\\9",                                        // 9,10 strong
+  "~~(?=\\S)([\\s\\S]*?\\S)~~",                                                  // 11 strike
+  "(\\*|_)(?=[^\\s*_])([\\s\\S]*?[^\\s\\\\])\\12(?![*\\w])"                       // 12,13 emphasis
+].join("|"), "g");
+function renderInline(parent, text, mx) {
+  if (!mx) { mx = TexMath.scan(text); text = mx.text; }        // mx: the formulas taken out of the text
+  const src = s => TexMath.raw(s, mx);
+  const re = new RegExp(INLINE_RE.source, "g");
+  let last = 0, m;
+  const plain = s => { if (s) TexMath.append(parent, s, mx); };
+  while ((m = re.exec(text)) !== null) {
+    if ((m[9] === "__" || m[12] === "_") && m.index > 0 && /\w/.test(text[m.index - 1])) {   // snake_case is not emphasis
+      re.lastIndex = m.index + 1;
+      continue;
+    }
+    plain(text.slice(last, m.index));
+    if (m[1] !== undefined) plain(m[1]);
+    else if (m[2] !== undefined) parent.appendChild(el("code", "", src(m[3].length > 2 && m[3][0] === " " && m[3].endsWith(" ") ? m[3].slice(1, -1) : m[3])));
+    else if (m[5] !== undefined) {
+      const href = safeHref(src(m[6]));
+      const label = m[4] ? (m[5] ? "image: " + m[5] : "image") : m[5];
+      if (href) mdLink(parent, href, a => (m[4] ? a.appendChild(document.createTextNode(src(label))) : renderInline(a, label, mx)));
+      else if (m[4]) plain("[" + label + "]");
+      else renderInline(parent, label, mx);         // a link with a refused scheme keeps only its text
+    } else if (m[7] !== undefined || m[8] !== undefined) {
+      const u = src(m[7] || m[8]), href = safeHref(u);
+      if (href) mdLink(parent, href, a => { a.textContent = u; }); else plain(m[0]);
+    } else if (m[10] !== undefined) { const s = el("strong"); renderInline(s, m[10], mx); parent.appendChild(s); }
+    else if (m[11] !== undefined) { const s = el("del"); renderInline(s, m[11], mx); parent.appendChild(s); }
+    else if (m[13] !== undefined) { const s = el("em"); renderInline(s, m[13], mx); parent.appendChild(s); }
+    last = re.lastIndex;
+  }
+  plain(text.slice(last));
+}
+
+// ---- light syntax highlighter: comments, strings, numbers, keywords, types; one pass, no backtracking
+const HL_C_KW = "if else for while do switch case default break continue return goto sizeof typedef struct union enum static const extern " +
+  "volatile inline register auto signed unsigned void";
+const HL_LANGS = (() => {
+  const L = {};
+  const def = (names, spec) => { for (const n of names.split(" ")) L[n] = spec; };
+  const cFam = { lc: ["//"], bc: [["/*", "*/"]], q: "\"'", pre: true };
+  def("c h", Object.assign({}, cFam, { kw: HL_C_KW, ty: "int char short long float double bool size_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t NULL true false" }));
+  def("cpp c++ cc cxx hpp hxx cuda cu", Object.assign({}, cFam, { kw: HL_C_KW + " class public private protected virtual override final template typename " +
+    "namespace using new delete this operator friend constexpr consteval noexcept nullptr static_cast dynamic_cast reinterpret_cast const_cast " +
+    "try catch throw decltype mutable explicit co_await co_return __global__ __device__ __host__ __shared__ __restrict__",
+    ty: "int char short long float double bool size_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t std string vector map " +
+    "unique_ptr shared_ptr true false half float2 float4 dim3" }));
+  def("java kotlin kt scala", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'", kw: "abstract class extends implements interface public private protected static final " +
+    "new return if else for while do switch case default break continue try catch finally throw throws import package this super void " +
+    "synchronized instanceof enum record var val fun when object override", ty: "int long short byte char boolean float double String true false null" });
+  def("cs csharp c#", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'", pre: true, kw: "abstract class struct interface public private protected internal static " +
+    "readonly const new return if else for foreach in while do switch case default break continue try catch finally throw using namespace this " +
+    "base void virtual override sealed async await var get set record ref out is as", ty: "int long short byte char bool float double decimal string object true false null" });
+  def("js javascript mjs jsx ts typescript tsx json5", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'`", kw: "var let const function return if else for while do switch " +
+    "case default break continue new delete typeof instanceof in of class extends super this import export from as async await yield try catch " +
+    "finally throw interface type enum implements public private protected readonly declare namespace keyof",
+    ty: "true false null undefined NaN Infinity number string boolean any unknown never void object" });
+  def("go golang", { lc: ["//"], bc: [["/*", "*/"]], q: "\"'`", kw: "break case chan const continue default defer else fallthrough for func go goto if " +
+    "import interface map package range return select struct switch type var", ty: "int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 float32 " +
+    "float64 string bool byte rune error true false nil iota" });
+  def("rust rs", { lc: ["//"], bc: [["/*", "*/"]], q: "\"", kw: "as async await break const continue crate dyn else enum extern fn for if impl in let loop " +
+    "match mod move mut pub ref return self Self static struct super trait type unsafe use where while", ty: "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 " +
+    "u128 usize f32 f64 bool char str String Vec Option Result Some None Ok Err Box true false" });
+  def("python py python3", { lc: ["#"], q: "\"'", tq: true, kw: "and as assert async await break class continue def del elif else except finally for " +
+    "from global if import in is lambda nonlocal not or pass raise return try while with yield match case", ty: "True False None self int float str " +
+    "bool list dict set tuple bytes print len range", deco: true });
+  def("bash sh shell zsh console", { lc: ["#"], q: "\"'", vars: true, kw: "if then else elif fi for while until do done case esac in function return " +
+    "export local readonly unset shift exit break continue source alias echo cd set", ty: "true false" });
+  def("powershell ps1 pwsh ps", { lc: ["#"], bc: [["<#", "#>"]], q: "\"'", vars: true, ci: true, kw: "if else elseif foreach for while do until switch " +
+    "function param return break continue try catch finally throw begin process end in exit", ty: "$true $false $null" });
+  def("sql mysql postgres postgresql sqlite", { lc: ["--"], bc: [["/*", "*/"]], q: "'\"", ci: true, kw: "select from where and or not insert into values " +
+    "update set delete create table drop alter add index primary key foreign references join left right inner outer full on group by order " +
+    "having limit offset as distinct union all case when then else end exists in is null like between with returning view", ty: "int integer " +
+    "bigint text varchar char boolean real float double date timestamp true false" });
+  def("json", { q: "\"", ty: "true false null" });
+  def("yaml yml", { lc: ["#"], q: "\"'", ty: "true false null yes no on off", keys: true });
+  def("toml ini cfg conf", { lc: ["#", ";"], q: "\"'", ty: "true false", keys: true });
+  def("css scss less", { bc: [["/*", "*/"]], lc: [], q: "\"'", kw: "important media import keyframes from to supports font-face", css: true });
+  def("diff patch", { diff: true });
+  def("html xml svg xhtml vue", { ml: true });
+  return L;
+})();
+function hlSpan(parent, cls, text) {
+  if (!text) return;
+  if (!cls) { parent.appendChild(document.createTextNode(text)); return; }
+  parent.appendChild(el("span", "hl-" + cls, text));
+}
+function highlightMarkup(code, out) {
+  const re = /(<!--[\s\S]*?(?:-->|$))|(<\/?)([\w:.-]+)((?:\s+[\w:.@-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?>)?|(&\w+;)/g;
+  let last = 0, m;
+  while ((m = re.exec(code)) !== null) {
+    hlSpan(out, "", code.slice(last, m.index));
+    if (m[1]) hlSpan(out, "c", m[1]);
+    else if (m[6]) hlSpan(out, "n", m[6]);
+    else {
+      hlSpan(out, "p", m[2]);
+      hlSpan(out, "k", m[3]);
+      const attrs = m[4] || "";
+      const ar = /([\w:.@-]+)(\s*=\s*)?("[^"]*"|'[^']*'|[^\s>]+)?/g;
+      let al = 0, a;
+      while ((a = ar.exec(attrs)) !== null) {
+        if (!a[0]) { ar.lastIndex++; continue; }
+        hlSpan(out, "", attrs.slice(al, a.index));
+        hlSpan(out, "t", a[1]);
+        hlSpan(out, "", a[2] || "");
+        hlSpan(out, "s", a[3] || "");
+        al = ar.lastIndex;
+      }
+      hlSpan(out, "", attrs.slice(al));
+      hlSpan(out, "p", m[5] || "");
+    }
+    last = re.lastIndex;
+    if (m[0] === "") re.lastIndex++;
+  }
+  hlSpan(out, "", code.slice(last));
+}
+function highlightInto(code, lang, out) {
+  const spec = HL_LANGS[String(lang || "").toLowerCase()];
+  if (!spec || code.length > 200000) { out.textContent = code; return; }
+  if (spec.ml) { highlightMarkup(code, out); return; }
+  if (spec.diff) {
+    for (const line of code.split("\n")) {
+      const c = /^(\+\+\+|---|@@)/.test(line) ? "p" : line[0] === "+" ? "add" : line[0] === "-" ? "del" : "";
+      hlSpan(out, c, line); out.appendChild(document.createTextNode("\n"));
+    }
+    if (out.lastChild) out.removeChild(out.lastChild);
+    return;
+  }
+  const kwSet = new Set((spec.kw || "").split(" ").filter(Boolean).map(w => spec.ci ? w.toLowerCase() : w));
+  const tySet = new Set((spec.ty || "").split(" ").filter(Boolean).map(w => spec.ci ? w.toLowerCase() : w));
+  const n = code.length;
+  let i = 0, buf = "", lineStart = true;
+  const flush = () => { if (buf) { out.appendChild(document.createTextNode(buf)); buf = ""; } };
+  const emit = (cls, s) => { flush(); hlSpan(out, cls, s); };
+  while (i < n) {
+    const ch = code[i];
+    if (ch === "\n") { buf += ch; i++; lineStart = true; continue; }
+    if (lineStart && (ch === " " || ch === "\t")) { buf += ch; i++; continue; }
+    const atStart = lineStart;
+    lineStart = false;
+    let hit = false;
+    for (const [a, b] of spec.bc || []) {
+      if (code.startsWith(a, i)) { let e = code.indexOf(b, i + a.length); e = e < 0 ? n : e + b.length; emit("c", code.slice(i, e)); i = e; hit = true; break; }
+    }
+    if (hit) continue;
+    if ((spec.lc || []).some(p => code.startsWith(p, i)) && !(ch === "#" && spec.vars && code[i - 1] === "$")) {
+      let e = code.indexOf("\n", i); if (e < 0) e = n;
+      emit("c", code.slice(i, e)); i = e; continue;
+    }
+    if (spec.pre && atStart && ch === "#") { let e = code.indexOf("\n", i); if (e < 0) e = n; emit("p", code.slice(i, e)); i = e; continue; }
+    if (spec.deco && ch === "@" && /[A-Za-z_]/.test(code[i + 1] || "")) {
+      const m = /^@[\w.]+/.exec(code.slice(i, i + 200)); emit("p", m[0]); i += m[0].length; continue;
+    }
+    if ((spec.q || "").includes(ch)) {
+      if (spec.tq && code.startsWith(ch.repeat(3), i)) {
+        let e = code.indexOf(ch.repeat(3), i + 3); e = e < 0 ? n : e + 3;
+        emit("s", code.slice(i, e)); i = e; continue;
+      }
+      let e = i + 1;
+      while (e < n && code[e] !== ch && !(code[e] === "\n" && ch !== "`")) e += code[e] === "\\" && !(spec.ci && ch === "'") ? 2 : 1;
+      e = Math.min(n, e + 1);
+      emit(spec.keys && code[e] === ":" ? "t" : "s", code.slice(i, e)); i = e; continue;
+    }
+    if (spec.vars && ch === "$" && /[\w{(?@!#*-]/.test(code[i + 1] || "")) {
+      const m = /^\$(\{[^}\n]*\}|\([^)\n]*\)|[\w:]+|[?@!#*-])/.exec(code.slice(i, i + 200));
+      if (m) { const w = m[0]; emit(tySet.has(spec.ci ? w.toLowerCase() : w) ? "t" : "v", w); i += w.length; continue; }
+    }
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(code[i + 1] || ""))) {
+      if (!/[\w$]/.test(code[i - 1] || "")) {
+        const m = /^(0[xX][0-9a-fA-F_]+|0[bB][01_]+|(\d[\d_]*\.?\d*|\.\d+)([eE][+-]?\d+)?)[a-zA-Z]*/.exec(code.slice(i, i + 80));
+        emit("n", m[0]); i += m[0].length; continue;
+      }
+    }
+    if (/[A-Za-z_$@\-]/.test(ch) || ch.charCodeAt(0) > 127) {
+      const m = (spec.css ? /^[\w$@-]+/ : /^[\w$]+/).exec(code.slice(i, i + 200));
+      if (m) {
+        const w = m[0], k = spec.ci ? w.toLowerCase() : w;
+        let cls = kwSet.has(k) ? "k" : tySet.has(k) ? "t" : "";
+        if (!cls && spec.keys && atStart && /^\s*[:=]/.test(code.slice(i + w.length, i + w.length + 40))) cls = "t";
+        if (!cls && spec.css && /^\s*:/.test(code.slice(i + w.length, i + w.length + 20))) cls = "t";
+        if (!cls && !spec.css && code[i + w.length] === "(") cls = "f";
+        if (cls) emit(cls, w); else buf += w;
+        i += w.length; continue;
+      }
+    }
+    buf += ch; i++;
+  }
+  flush();
+}
+const HL_ALIAS = { math: "math (TeX)", latex: "math (TeX)", tex: "math (TeX)", katex: "math (TeX)", mermaid: "diagram (Mermaid)",
+  dot: "diagram (Graphviz)", graphviz: "diagram (Graphviz)", plantuml: "diagram (PlantUML)" };
+function codeBlock(container, lang, codeText) {
+  const blk = el("div", "code-blk");
+  const hd = el("div", "code-head");
+  const cp = icB("copy", t("Copy"), () => copyText(codeText, cp), t("Copy this code"));
+  const label = HL_ALIAS[lang.toLowerCase()] || lang || "code";
+  hd.appendChild(el("span", "", label));
+  hd.appendChild(cp);
+  const pre = el("pre");
+  pre.tabIndex = 0;
+  const code = el("code");
+  highlightInto(codeText, lang, code);
+  pre.appendChild(code);
+  blk.appendChild(hd); blk.appendChild(pre);
+  blk._code = lang + "\n" + codeText;        // for patchInto(): its button may say "Copied"
+  container.appendChild(blk);
+}
+
+// ---- block parser
+const MD_FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+const MD_HEAD = /^ {0,3}(#{1,6})(?:\s+(.*?))?(?:\s+#+)?\s*$/;
+const MD_HR = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const MD_LIST = /^( *)([-*+]|\d{1,9}[.)])(\s+|$)(.*)$/;
+const MD_TDELIM = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+function mdIndent(s) { const m = /^ */.exec(s.replace(/\t/g, "    ")); return m[0].length; }
+function mdCells(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const out = [], seen = {};
+  let cur = "", code = false;
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k];
+    if (c === "\\" && s[k + 1] === "|") { cur += "|"; k++; continue; }
+    if (c === "`") code = !code;
+    const f = code ? 0 : TexMath.skip(s, k, seen);
+    if (f) { cur += s.slice(k, k + f).replace(/\\\|/g, "|"); k += f - 1; continue; }
+    if (c === "|" && !code) { out.push(cur.trim()); cur = ""; continue; }
+    cur += c;
+  }
+  out.push(cur.trim());
+  return out;
+}
+function mdBlockStart(lines, i) {
+  const l = lines[i];
+  return MD_FENCE.test(l) || MD_HEAD.test(l) || MD_HR.test(l) || /^ {0,3}>/.test(l) || !!TexMath.block(lines, i) ||
+    (MD_LIST.test(l) && MD_LIST.exec(l)[4].trim() !== "") ||
+    (l.includes("|") && i + 1 < lines.length && MD_TDELIM.test(lines[i + 1]) && lines[i + 1].includes("-"));
+}
+// streaming: the text is still being written, so a formula whose end is missing stays plain text
+function renderMarkdown(container, src, streaming) {
+  container.textContent = "";
+  TexMath.begin(streaming);
+  mdBlocks(container, (src || "").replace(/\r\n?/g, "\n").split("\n"), 0);
+  TexMath.end(container);
+}
+// The same for a text that is being written, many times per second: the parts that did not change keep their elements, so a button
+// can be pressed, a selection stays, and a wide block keeps its place.
+function renderStream(container, src) {
+  const now = el("div");
+  renderMarkdown(now, src, true);
+  patchInto(container, now);
+}
+const PATCH_IN = /^(P|UL|OL|LI|BLOCKQUOTE|H[1-6]|STRONG|EM|DEL|TABLE|THEAD|TBODY|TR|TH|TD)$/;
+function patchInto(old, now) {
+  let a = old.firstChild;
+  for (const b of Array.from(now.childNodes)) {
+    if (!a) { old.appendChild(b); continue; }
+    const next = a.nextSibling;
+    if (a._code !== undefined || b._code !== undefined ? a._code === b._code : a.isEqualNode(b)) { a = next; continue; }
+    if (a.nodeType === 3 && b.nodeType === 3 && b.data.startsWith(a.data)) a.appendData(b.data.slice(a.data.length));
+    else if (a.nodeName === b.nodeName && (PATCH_IN.test(a.nodeName) || a.className === "tbl-wrap") && a.cloneNode(false).isEqualNode(b.cloneNode(false))) patchInto(a, b);
+    else old.replaceChild(b, a);
+    a = next;
+  }
+  while (a) { const next = a.nextSibling; a.remove(); a = next; }
+}
+function mdBlocks(container, lines, depth) {
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    let m = MD_FENCE.exec(line);
+    if (m) {
+      const fence = m[1], ind = mdIndent(line), codeLines = [];
+      i++;
+      while (i < lines.length && !(lines[i].trim().startsWith(fence[0].repeat(fence.length)) && /^\s*[`~]+\s*$/.test(lines[i]))) {
+        codeLines.push(ind ? lines[i].replace(new RegExp("^ {0," + ind + "}"), "") : lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      codeBlock(container, m[2] || "", codeLines.join("\n"));
+      continue;
+    }
+    if ((m = TexMath.block(lines, i))) {                       // display maths; its source when it is not understood
+      if (m.node) container.appendChild(m.node); else codeBlock(container, "math", m.tex);
+      i = m.next;
+      if (m.rest) lines[i] = m.rest;
+      continue;
+    }
+    if ((m = MD_HEAD.exec(line))) {
+      const h = el("h" + m[1].length);
+      renderInline(h, m[2] || "");
+      container.appendChild(h);
+      i++; continue;
+    }
+    if (MD_HR.test(line)) { container.appendChild(el("hr")); i++; continue; }
+    if (/^ {0,3}>/.test(line)) {
+      const bq = el("blockquote"), inner = [];
+      while (i < lines.length && lines[i].trim() && (/^ {0,3}>/.test(lines[i]) || !mdBlockStart(lines, i))) {
+        inner.push(lines[i].replace(/^ {0,3}> ?/, ""));
+        i++;
+      }
+      if (depth < 12) mdBlocks(bq, inner, depth + 1); else bq.textContent = inner.join("\n");
+      container.appendChild(bq);
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && MD_TDELIM.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      const head = mdCells(line), aligns = mdCells(lines[i + 1]).map(c => /^:-+:$/.test(c) ? "center" : /-+:$/.test(c) ? "right" : /^:-+/.test(c) ? "left" : "");
+      const wrap = el("div", "tbl-wrap");
+      wrap.tabIndex = 0;
+      const tbl = el("table"), th = el("thead"), tr = el("tr");
+      head.forEach((c, k) => { const cell = el("th"); if (aligns[k]) cell.style.textAlign = aligns[k]; renderInline(cell, c); tr.appendChild(cell); });
+      th.appendChild(tr); tbl.appendChild(th);
+      const tb = el("tbody");
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        const cells = mdCells(lines[i]), row = el("tr");
+        for (let k = 0; k < head.length; k++) {
+          const cell = el("td");
+          if (aligns[k]) cell.style.textAlign = aligns[k];
+          renderInline(cell, cells[k] || "");
+          row.appendChild(cell);
+        }
+        tb.appendChild(row);
+        i++;
+      }
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      container.appendChild(wrap);
+      continue;
+    }
+    if ((m = MD_LIST.exec(line)) && m[4].trim() !== "") { i = mdList(container, lines, i, depth); continue; }
+    const pLines = [];
+    while (i < lines.length && lines[i].trim() && (!pLines.length || !mdBlockStart(lines, i))) pLines.push(lines[i++].trim());
+    const p = el("p"), mx = TexMath.scan(pLines.join("\n"));      // the whole paragraph: a formula may run over its lines
+    mx.text.split("\n").forEach((t, k) => { if (k) p.appendChild(el("br")); renderInline(p, t.replace(/\s{2,}$/, ""), mx); });
+    container.appendChild(p);
+  }
+}
+function mdList(container, lines, i, depth) {
+  const first = MD_LIST.exec(lines[i]);
+  const base = mdIndent(lines[i]);
+  const ordered = /\d/.test(first[2]);
+  const list = el(ordered ? "ol" : "ul");
+  if (ordered && parseInt(first[2], 10) !== 1) list.start = parseInt(first[2], 10);
+  let loose = false;
+  while (i < lines.length) {
+    const m = MD_LIST.exec(lines[i]);
+    if (!m || mdIndent(lines[i]) > base + 3 || mdIndent(lines[i]) < base || /\d/.test(m[2]) !== ordered) break;
+    const body = [m[4]];
+    i++;
+    let blankRun = 0;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (!l.trim()) { blankRun++; body.push(""); i++; continue; }
+      const ind = mdIndent(l);
+      if (ind > base) {
+        if (blankRun) loose = loose || !MD_LIST.test(l);
+        body.push(l.replace(/\t/g, "    ").slice(Math.min(ind, base + Math.max(2, m[2].length + 1))));
+        blankRun = 0; i++; continue;
+      }
+      if (!blankRun && !mdBlockStart(lines, i)) { body.push(l.trim()); i++; continue; }   // lazy continuation
+      break;
+    }
+    while (body.length && !body[body.length - 1].trim()) body.pop();
+    if (blankRun && i < lines.length && MD_LIST.test(lines[i]) && mdIndent(lines[i]) >= base && mdIndent(lines[i]) <= base + 3) loose = true;
+    const li = el("li");
+    const task = /^\[([ xX])\]\s+/.exec(body[0]);
+    if (task) {
+      const cb = el("input");
+      cb.type = "checkbox"; cb.disabled = true; cb.checked = task[1] !== " ";
+      li.className = "task";
+      li.appendChild(cb);
+      body[0] = body[0].slice(task[0].length);
+    }
+    if (depth < 12) mdBlocks(li, body, depth + 1); else li.appendChild(document.createTextNode(body.join("\n")));
+    list.appendChild(li);
+    while (i < lines.length && !lines[i].trim()) {           // blank lines between items
+      if (i + 1 < lines.length && MD_LIST.test(lines[i + 1]) && mdIndent(lines[i + 1]) >= base && mdIndent(lines[i + 1]) <= base + 3) { loose = true; i++; }
+      else break;
+    }
+  }
+  if (!loose) {                                              // a tight list: no paragraph margins
+    for (const li of list.children) for (const p of Array.from(li.children)) if (p.tagName === "P") {
+      while (p.firstChild) li.insertBefore(p.firstChild, p);
+      p.remove();
+    }
+  }
+  container.appendChild(list);
+  return i;
+}
+
+
+===== the work =====
+Add footnotes. `[^name]` in a text becomes a small number that jumps to the note, `[^name]: text` anywhere in the message is the note, and all notes stand in the order of their first use at the end of the message, each with a link back to every place that uses it. A note can hold bold text, code and links, but no other footnote. A reference without a note stays as it was typed. A note that nothing refers to is left out. While an answer is still streaming, a note may not have arrived yet: the page must not jump when it does. Two messages on one page must not share ids, and a message with ten thousand references must not freeze the page.
+
+Describe the design first and say which inputs could break it. Then give the complete text of every function that is new or that changes. Then write the tests as plain functions that build a message and check the resulting elements: at least twelve, half of them with hostile or broken input. Finally go through the code above and list what you would simplify, with the new code for the two best ideas.

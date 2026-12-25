@@ -1,0 +1,50 @@
+{
+ "comment": "SHA-256 of every text (of the unpacked text for .xz), written when the texts were made. real.py refuses a file that differs.",
+ "files": {
+  "coding_cpp.txt": {
+   "sha256": "0dcc17145f4462c3b417019e4faad524e33b877f05b90f133a4504e48a13420c",
+   "chars": 47789,
+   "tokens": 13017
+  },
+  "coding_python.txt": {
+   "sha256": "08df44771a3bcf85555eb3d8a23ee11a65336ae5a64193aa2a9851be2d5b1b8c",
+   "chars": 45099,
+   "tokens": 12275
+  },
+  "coding_js.txt": {
+   "sha256": "4f5eea979daf124d6edd975500a81710b6c9315af3c8d7322973e79760f1e120",
+   "chars": 33931,
+   "tokens": 10099
+  },
+  "agent_python.txt": {
+   "sha256": "f45d0bb24580f3ae789ca9a2ea49309f884f72066286137c447c5514aca24c4d",
+   "chars": 65286,
+   "tokens": 16573
+  },
+  "agent_cpp.txt": {
+   "sha256": "0e041b4a33f14bb333569c607145646f37bc620f267d19dbf1ce118d2c530073",
+   "chars": 68421,
+   "tokens": 19563
+  },
+  "source.txt.xz": {
+   "sha256": "3f430cad3f5c27044d9e3c743123a2f33760326fdba7f124bf8430a5be34acee",
+   "chars": 1629899
+  },
+  "manual.txt.xz": {
+   "sha256": "e54b0ab46241eb8cb2650d9387dceb52cc84c6721aa3bf0521e14e84934b48c0",
+   "chars": 215561
+  },
+  "quality_code.ids": {
+   "sha256": "24388e98b584814aa109b7678d6d50a71d685fb2ac2929176b0eea49f91ba7c8"
+  },
+  "quality_prose.ids": {
+   "sha256": "d9fd530e494d7df7048ab72e56c687fc5d0830eb72ccf4f94318394ada6ba449"
+  },
+  "synthetic.json": {
+   "sha256": "c4613db7ec4db67d95f57c88a781cf216525878e36c6f8d1f2cb922c1f5fccd6"
+  },
+  "talk.json": {
+   "sha256": "0ec890ca4c7c3a519d505a3ac9b6a4b9f659e47c4e0566e0313e6157feed1ba8"
+  }
+ }
+}

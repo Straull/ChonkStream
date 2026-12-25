@@ -58,6 +58,8 @@ struct SideInfo {
     long long created = 0, tokens = 0;
     u64 bytes = 0;                                             // the session file
     SavedConv conv;                                            // only read with with_conv
+    int next = -1;                                             // the conversation put aside, >= 0: its state ends before this last token of
+                                                               // the question conv.msgs ends with (not in the sidecar)
     std::string sources_json;                                  // fingerprints of the files read into it (the page's JSON), with_conv only
 };
 std::string side_json(const SideInfo& s, bool with_messages);
@@ -93,6 +95,8 @@ class AsideFile {
     void begin();                                              // about to be written: what waited no longer counts
     void written(SideInfo s);                                  // it waits from now on
     void drop();
+    // Any thread: deletes the file now when it only waits and f(what waits). false: it stays (none, another one, written or read just now).
+    bool drop_waiting(const Test& f);
   private:
     enum State { NONE, WRITING, WAITS, CLAIMED };
     void erase();                                              // mu_ held

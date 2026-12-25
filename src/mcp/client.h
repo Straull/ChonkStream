@@ -30,6 +30,7 @@
 // Handshake: initialize (protocolVersion 2025-06-18; the server may answer 2025-06-18, 2025-03-26 or 2024-11-05),
 // notifications/initialized, tools/list (all pages). Calls: tools/call, 60 s (per server "timeout_s").
 #pragma once
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -111,7 +112,8 @@ bool sandbox_command(const ServerConf& c, const std::wstring& exe, const std::st
 // The warnings of a configured server by name (empty when there is none).
 std::vector<std::string> server_warnings(const std::string& server);
 // Calls a tool of a ready server (for the registered tools and for web_search with provider "mcp").
-tools::ToolOut call_tool(const std::string& server, const std::string& tool, const tj::Value& args);
+// stop: asked while a local server works on it; true gives the call up (ToolOut::stopped). A server over HTTP is waited for, up to timeout_s.
+tools::ToolOut call_tool(const std::string& server, const std::string& tool, const tj::Value& args, const std::function<bool()>& stop = {});
 // Is <server>/<tool> a tool of a ready server? schema receives its inputSchema when it is.
 bool tool_ready(const std::string& server, const std::string& tool, tj::Value* schema = nullptr);
 

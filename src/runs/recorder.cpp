@@ -52,21 +52,24 @@ bool Recorder::valid_id(const std::string& id) {
 bool Recorder::append(Info& r, const std::string& lines) {
     HANDLE h;
     for (int k = 0;; k++) {                                  // another program (a backup, a scan) may hold the file for a moment
-        h = CreateFileW(widen_path(path(r.id)).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        h = CreateFileW(widen_path(path(r.id)).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) break;
         if (k >= 10 || GetLastError() != ERROR_SHARING_VIOLATION) return false;
         Sleep(20);
     }
-    bool ok = true;
+    LARGE_INTEGER end{};                                     // (this class alone writes the file)
+    bool ok = SetFilePointerEx(h, {}, &end, FILE_END);
     for (size_t at = 0; at < lines.size() && ok;) {
         DWORD n = 0;
         ok = WriteFile(h, lines.data() + at, (DWORD)std::min<size_t>(lines.size() - at, (size_t)64 << 20), &n, nullptr) && n > 0;
         at += n;
     }
+    if (!ok && SetFilePointerEx(h, end, nullptr, FILE_BEGIN)) SetEndOfFile(h);      // a full disk: no half line, or the next one would be lost too
     CloseHandle(h);
+    if (!ok) return false;
     r.bytes += lines.size();
     r.updated = now_s();
-    return ok;
+    return true;
 }
 
 void Recorder::save_index() {
@@ -330,7 +333,11 @@ void Recorder::step(const StepRecord& s) {
         tl.ids.insert(tl.ids.end(), t->output.begin(), t->output.end());
     } else o += ",\"exact\":false,\"why\":\"the answer was stopped before its end\"";
     o += "}\n";
-    if (!append(r, o)) { fprintf(stderr, "warning: flight recorder: a step could not be written (%s)\n", run.c_str()); return; }
+    if (!append(r, o)) {
+        fprintf(stderr, "warning: flight recorder: a step could not be written (%s)\n", run.c_str());
+        tails_.pop_back();                     // its messages and ids are not in the file: the next step writes all of its own
+        return;
+    }
     r.steps++;
     r.links.push_back(t ? after : 0);
     Value b;
@@ -352,7 +359,7 @@ void Recorder::tool(const tools::ToolEvent& e) {
     if (r.conversation.empty()) r.conversation = e.conversation_id;
     std::string o = "{\"t\":\"tool\",\"ts\":" + num(now_s()) + ",\"call_id\":" + tj::quoted(e.call_id) + ",\"name\":" + tj::quoted(e.name) + ",\"arguments\":" + tj::quoted(e.arguments);
     if (!e.decision.empty()) o += ",\"decision\":" + tj::quoted(e.decision);
-    append(r, o + ",\"body\":" + e.body + "}\n");
+    if (!append(r, o + ",\"body\":" + e.body + "}\n")) return;
     r.tools++;
     save_index();
 }
@@ -405,7 +412,7 @@ bool Recorder::load(const std::string& id, Run& out, bool with_ids) {      // no
             s.tools_json = tools_of[v.str_or("tools", "")];
             if (const Value* m = v.get("messages")) for (const Value& h : m->a) {
                 auto it = msgs.find(h.s);
-                if (it == msgs.end()) { s.exact = false; s.why = "a message is missing in the file"; continue; }
+                if (it == msgs.end()) { s.exact = false; s.holes = true; s.why = "a message is missing in the file"; continue; }
                 s.messages.push_back(it->second);
                 s.hashes.push_back(h.s);
             }
@@ -423,7 +430,7 @@ bool Recorder::load(const std::string& id, Run& out, bool with_ids) {      // no
             if (with_ids && v.get("ids")) {
                 auto tr = std::make_shared<RunTrace>();
                 const size_t keep = (size_t)std::max<int64_t>(0, v.int_or("keep", 0));
-                bool good = last_ok && keep <= last.size();
+                bool good = (last_ok || !keep) && keep <= last.size();
                 if (good) tr->prompt.assign(last.begin(), last.begin() + (long long)keep);
                 good = good && ids_parse(v.str_or("ids", ""), tr->prompt) && ids_parse(v.str_or("out", ""), tr->output) && feed_parse(v.str_or("feed", ""), tr->feed) &&
                        (int)tr->prompt.size() == s.prompt_tokens;
@@ -436,7 +443,7 @@ bool Recorder::load(const std::string& id, Run& out, bool with_ids) {      // no
                     last = tr->prompt;
                     last.insert(last.end(), tr->output.begin(), tr->output.end());
                     s.trace = tr;
-                } else { s.exact = false; s.why = "the token ids in the file are damaged"; }
+                } else { s.exact = false; if (!s.holes) s.why = "the token ids in the file are damaged"; }
             }
             out.steps.push_back(std::move(s));
         }

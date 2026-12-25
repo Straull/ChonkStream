@@ -12,6 +12,7 @@ struct ToolOut {
     std::string after;       // text of the engine itself, added after the untrusted block (never outside text)
     bool own_text = false;   // content was written by the engine alone: it is not marked as untrusted
     bool is_error = false;
+    bool stopped = false;    // ended by CallCtx::stop: there is no result
     std::string code;        // machine-readable reason when is_error ("path_not_allowed", ...), else ""
     // A network tool stopped because the egress module asked a question it cannot answer by itself (a redirect to a
     // host that is not allowed, or a request that may carry private data). toolbox turns this into a new approval

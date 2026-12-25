@@ -1,0 +1,1441 @@
+===== file: src/common/base.h =====
+// base.h — shared primitives for the ChonkStream engine. Header-only, no dependencies beyond libc/libc++.
+// Number formats here are normative for the whole engine (see docs/spec/01-checkpoint-and-quant-formats.md).
+#pragma once
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace nc {
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t i32;
+typedef int64_t i64;
+typedef float f32;
+
+// ------------------------------------------------------------------ errors / logging
+// die() ends the process. Not on a thread where a SoftErrors lives: there it throws a FatalError with the same text. nc serve has
+// one around everything that only reads a request (its JSON, its texts, its pictures): one bad request must never end the server
+// for everybody. Never around work of the engine on its state: after an error there nothing can go on.
+struct FatalError : std::runtime_error { using std::runtime_error::runtime_error; };
+inline thread_local int g_soft_errors = 0;
+struct SoftErrors {
+    SoftErrors() { g_soft_errors++; }
+    ~SoftErrors() { g_soft_errors--; }
+    SoftErrors(const SoftErrors&) = delete;
+    SoftErrors& operator=(const SoftErrors&) = delete;
+};
+[[noreturn]] inline void die(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (g_soft_errors > 0) {
+        char b[1024];
+        vsnprintf(b, sizeof b, fmt, ap);
+        va_end(ap);
+        fprintf(stderr, "error: %s\n", b);
+        throw FatalError(b);
+    }
+    fprintf(stderr, "fatal: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    fflush(stderr);
+    exit(1);
+}
+#define NC_CHECK(cond, ...) \
+    do { if (!(cond)) ::nc::die("%s:%d: check failed: %s — " __VA_ARGS__, __FILE__, __LINE__, #cond); } while (0)
+#define NC_ASSERT(cond) \
+    do { if (!(cond)) ::nc::die("%s:%d: assertion failed: %s", __FILE__, __LINE__, #cond); } while (0)
+
+inline std::string strf(const char* fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(nullptr, 0, fmt, ap);
+    va_end(ap);
+    std::string s(n > 0 ? n : 0, '\0');
+    if (n > 0) vsnprintf(s.data(), (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    return s;
+}
+
+// ------------------------------------------------------------------ time
+struct Timer {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    void reset() { t0 = std::chrono::steady_clock::now(); }
+    double sec() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+    double ms() const { return sec() * 1e3; }
+    double us() const { return sec() * 1e6; }
+};
+
+// ------------------------------------------------------------------ aligned memory
+inline void* aligned_malloc(size_t bytes, size_t align = 64) {
+    void* p = _aligned_malloc(bytes ? bytes : align, align);
+    if (!p) die("out of memory (%zu bytes)", bytes);
+    return p;
+}
+inline void aligned_free(void* p) { _aligned_free(p); }
+
+// ------------------------------------------------------------------ bit casts
+inline u32 f32_bits(f32 x) { u32 u; memcpy(&u, &x, 4); return u; }
+inline f32 bits_f32(u32 u) { f32 x; memcpy(&x, &u, 4); return x; }
+
+// ------------------------------------------------------------------ bfloat16
+// bf16 = the upper 16 bits of an IEEE float32.
+inline f32 bf16_to_f32(u16 h) { return bits_f32((u32)h << 16); }
+// round-to-nearest-even, NaN preserved as a quiet NaN
+inline u16 f32_to_bf16(f32 x) {
+    u32 u = f32_bits(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u16)((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (u16)(u >> 16);
+}
+inline f32 round_bf16(f32 x) { return bf16_to_f32(f32_to_bf16(x)); }
+
+// ------------------------------------------------------------------ FP8 E4M3 (OCP / torch float8_e4m3fn)
+// byte = s eeee mmm ; E==0: (-1)^s * (m/8) * 2^-6 ; else (-1)^s * (1 + m/8) * 2^(E-7) ; 0x7F / 0xFF = NaN.
+// Largest finite magnitude: 0x7E = 1.75 * 2^8 = 448.
+inline f32 e4m3_to_f32(u8 b) {
+    u32 s = b >> 7, e = (b >> 3) & 15, m = b & 7;
+    if ((b & 0x7F) == 0x7F) return bits_f32(0x7FC00000u);
+    f32 v = e == 0 ? (f32)m * (1.0f / 512.0f) : std::ldexp(1.0f + (f32)m * 0.125f, (int)e - 7);
+    return s ? -v : v;
+}
+// round-to-nearest-even, saturating at +-448 (never produces the NaN code); NaN input -> 0x7F
+inline u8 f32_to_e4m3(f32 x) {
+    if (x != x) return 0x7F;
+    u8 s = std::signbit(x) ? 0x80 : 0;
+    f32 a = std::fabs(x);
+    if (a >= 448.0f) return s | 0x7E;
+    // subnormal grid: multiples of 2^-9 up to 7 * 2^-9 ; normals start at 2^-6
+    if (a < 0.015625f) {
+        f32 q = std::nearbyint(a * 512.0f);          // RNE under the default rounding mode
+        if (q >= 8.0f) return s | 0x08;               // rounds up to 2^-6 (E=1, m=0)
+        return s | (u8)q;
+    }
+    int e;
+    f32 fr = std::frexp(a, &e);                       // a = fr * 2^e, fr in [0.5, 1)
+    f32 mant = fr * 2.0f;                             // [1, 2)
+    int ex = e - 1;                                   // a = mant * 2^ex
+    f32 q = std::nearbyint((mant - 1.0f) * 8.0f);     // 0..8
+    if (q >= 8.0f) { q = 0.0f; ex += 1; }
+    int E = ex + 7;
+    if (E > 15 || (E == 15 && q > 6.0f)) return s | 0x7E;
+    return s | (u8)(E << 3) | (u8)q;
+}
+
+// ------------------------------------------------------------------ E8M0 power-of-two scales
+// byte b encodes 2^(b - 127), i.e. the biased exponent field of the float32 scale.
+inline f32 e8m0_to_f32(u8 b) { return std::ldexp(1.0f, (int)b - 127); }
+// exact power-of-two float -> byte ; returns false if x is not a positive normal power of two
+inline bool f32_pow2_to_e8m0(f32 x, u8* out) {
+    u32 u = f32_bits(x);
+    if ((u & 0x807FFFFFu) != 0) return false;
+    u32 e = u >> 23;
+    if (e == 0 || e == 255) return false;
+    *out = (u8)e;
+    return true;
+}
+
+// ------------------------------------------------------------------ MXFP4 (E2M1 codes + E8M0 block scales)
+// code bit3 = sign, bits 2..0 index the magnitude table. Element c of a row lives in byte c>>1:
+// even c in the LOW nibble, odd c in the HIGH nibble. One scale byte per 32 consecutive input columns of a row.
+static const f32 MXFP4_MAG[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+inline f32 mxfp4_code_to_f32(u8 code) { f32 v = MXFP4_MAG[code & 7]; return (code & 8) ? -v : v; }
+inline u8 mxfp4_get_code(const u8* row_codes, size_t c) { u8 b = row_codes[c >> 1]; return (c & 1) ? (b >> 4) : (b & 0x0F); }
+inline f32 mxfp4_weight(const u8* row_codes, const u8* row_scales, size_t c) {
+    return mxfp4_code_to_f32(mxfp4_get_code(row_codes, c)) * e8m0_to_f32(row_scales[c >> 5]);
+}
+
+// ------------------------------------------------------------------ model activation
+// act(a) = relu(16 * tanh(a / 16))^2 : tanh soft-clamp, then ReLU, then square. Range [0, 256).
+inline f32 clamped_relu2(f32 a, f32 clamp = 16.0f) {
+    if (!(a > 0.0f)) return 0.0f;
+    f32 c = clamp * std::tanh(a / clamp);
+    return c * c;
+}
+inline f32 sigmoidf(f32 x) { return 1.0f / (1.0f + std::exp(-x)); }
+inline f32 siluf(f32 x) { return x / (1.0f + std::exp(-x)); }
+inline f32 softplusf(f32 x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
+
+} // namespace nc
+===== file: src/common/config.h =====
+// config.h - nc.toml: the configuration file of nc, with named profiles.
+//
+// A small TOML subset (no third-party parser): `key = "string" | 'literal' | integer | float | true | false |
+// ["array", "of", "strings"]`, `[table]` headers, `# comments`. Anything else is an error with its line number.
+// Keys are the long option names without "--". Tables: top level (every command), [serve] [run] [bench] (that command
+// only), [profile.NAME] and [profile.NAME.serve|run|bench]. `default-profile = "NAME"` is allowed at top level only.
+// Precedence: command line > profile command table > profile > command table > top level > built-in default.
+// parse_args (main.cpp) merges the file into Args::kv for the keys the command line did not give.
+#pragma once
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace nc {
+namespace config {
+
+struct Value {
+    enum Kind { STR, INT, FLOAT, BOOL, ARRAY } kind = STR;
+    std::string text;                 // STR: the string; INT / FLOAT: as written; BOOL: "true" / "false"
+    std::vector<std::string> items;   // ARRAY
+    int line = 0;
+};
+struct Doc {
+    std::map<std::string, std::map<std::string, Value>> tables;   // "" = top level, "serve", "profile.daily.run", ...
+    std::map<std::string, int> table_line;                        // the line of each [table] header
+};
+
+// Parses the text of a file. Returns "" or "line N: message".
+std::string parse(const std::string& text, Doc& out);
+
+// The option names the parser accepts (valued options take a value, flags none).
+struct Options { std::set<std::string> valued, flags; };
+
+// One effective option: its value as Args::kv holds it and where it came from: "cli", "profile:NAME", "file", "default".
+struct Entry { std::string value, source; };
+
+// Merges a parsed file under the command line options `cli` for command `cmd` with profile `profile` ("" = the file's
+// default-profile, if any). Fills `out` (option -> entry, the command line included) and `used_profile`. Returns "" or
+// an error message (unknown key, wrong type, unknown profile, ...).
+std::string resolve(const Doc& doc, const std::string& file_label, const std::string& cmd, const std::string& profile,
+                    const std::map<std::string, std::string>& cli, const Options& opts,
+                    std::map<std::string, Entry>& out, std::string& used_profile);
+
+// The folder nc.toml and data\ live in: the folder of nc.exe, or its parent when that folder is named "build".
+std::string root_dir();
+
+// parse_args' entry point: reads --config (default <root>\nc.toml when it exists; "off" = none) and --profile from `kv`
+// (the command line), merges the file into kv and remembers what it did for `nc config show` and /health. Returns ""
+// or an error message for the caller to report.
+std::string apply(const std::string& cmd, std::map<std::string, std::string>& kv, const Options& opts);
+
+// Was this option given on the command line (and not by the file)? After apply().
+bool on_command_line(const std::string& key);
+// What apply() found: the file in use ("" = none) and the profile ("" = none).
+const std::string& file_path();
+const std::string& profile_name();
+// {"file":"nc.toml","profile":"daily"} (file name only; null members when there is none): /health and the run report.
+std::string json_object();
+
+// `nc config [show] [run|serve|bench]` (registered as the hook command "config"). Returns the exit code.
+int command(const std::map<std::string, std::string>& kv);
+
+} // namespace config
+} // namespace nc
+===== file: src/common/config.cpp =====
+// config.cpp - nc.toml parser, profile resolution, `nc config show` (config.h).
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "config.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "../server/hooks.h"
+#include "program_dir.h"
+
+namespace nc {
+namespace config {
+
+// ------------------------------------------------------------------------------------------------ parser
+static bool key_char(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'; }
+static bool space(char c) { return c == ' ' || c == '\t'; }
+
+static void put_utf8(std::string& o, unsigned long cp) {
+    if (cp < 0x80) o += (char)cp;
+    else if (cp < 0x800) { o += (char)(0xC0 | (cp >> 6)); o += (char)(0x80 | (cp & 63)); }
+    else if (cp < 0x10000) { o += (char)(0xE0 | (cp >> 12)); o += (char)(0x80 | ((cp >> 6) & 63)); o += (char)(0x80 | (cp & 63)); }
+    else { o += (char)(0xF0 | (cp >> 18)); o += (char)(0x80 | ((cp >> 12) & 63)); o += (char)(0x80 | ((cp >> 6) & 63)); o += (char)(0x80 | (cp & 63)); }
+}
+
+// a "basic" or 'literal' string starting at s[i] (the quote); i ends after the closing quote
+static std::string parse_string(const std::string& s, size_t& i, std::string& out) {
+    const char q = s[i++];
+    out.clear();
+    while (i < s.size() && s[i] != q) {
+        char c = s[i++];
+        if (q == '"' && c == '\\') {
+            if (i >= s.size()) break;
+            const char e = s[i++];
+            switch (e) {
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'u': case 'U': {
+                    const size_t n = e == 'u' ? 4 : 8;
+                    if (i + n > s.size()) return "bad \\" + std::string(1, e) + " escape";
+                    unsigned long cp = 0;
+                    for (size_t k = 0; k < n; k++) {
+                        const char h = s[i + k];
+                        const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+                        if (d < 0) return "bad \\" + std::string(1, e) + " escape";
+                        cp = cp * 16 + (unsigned long)d;
+                    }
+                    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return "bad \\" + std::string(1, e) + " escape";
+                    put_utf8(out, cp);
+                    i += n;
+                    break;
+                }
+                default: return std::string("unknown escape \\") + e + " (use \\\\ for a backslash, or a 'literal string')";
+            }
+        } else out += c;
+    }
+    if (i >= s.size()) return "unterminated string";
+    i++;
+    return "";
+}
+
+static std::string parse_value(const std::string& s, size_t& i, Value& v) {
+    if (s[i] == '"' || s[i] == '\'') {
+        if (i + 2 < s.size() && s[i + 1] == s[i] && s[i + 2] == s[i]) return "multi-line strings are not supported";
+        v.kind = Value::STR;
+        return parse_string(s, i, v.text);
+    }
+    if (s[i] == '[') {
+        v.kind = Value::ARRAY;
+        i++;
+        for (;;) {
+            while (i < s.size() && space(s[i])) i++;
+            if (i >= s.size() || s[i] == '#') return "an array must close on the line it starts on";
+            if (s[i] == ']') { i++; return ""; }
+            if (s[i] != '"' && s[i] != '\'') return "arrays may hold strings only";
+            std::string item;
+            const std::string e = parse_string(s, i, item);
+            if (!e.empty()) return e;
+            v.items.push_back(item);
+            while (i < s.size() && space(s[i])) i++;
+            if (i < s.size() && s[i] == ',') { i++; continue; }
+            if (i < s.size() && s[i] == ']') { i++; return ""; }
+            return "expected , or ] in the array";
+        }
+    }
+    size_t j = i;
+    while (j < s.size() && !space(s[j]) && s[j] != '#') j++;
+    const std::string w = s.substr(i, j - i);
+    i = j;
+    if (w == "true" || w == "false") { v.kind = Value::BOOL; v.text = w; return ""; }
+    if (w.empty()) return "missing value";
+    bool digits = false, other = false;
+    for (size_t k = 0; k < w.size(); k++) {
+        const char c = w[k];
+        if (c >= '0' && c <= '9') digits = true;
+        else if ((c == '+' || c == '-') && (k == 0 || w[k - 1] == 'e' || w[k - 1] == 'E')) {}
+        else if (c == '.' || c == 'e' || c == 'E') other = true;
+        else return "unsupported value \"" + w + "\" (strings need quotes)";
+    }
+    if (!digits) return "unsupported value \"" + w + "\"";
+    char* end = nullptr;
+    (void)strtod(w.c_str(), &end);
+    if (!end || *end) return "bad number \"" + w + "\"";
+    v.kind = other ? Value::FLOAT : Value::INT;
+    v.text = w[0] == '+' ? w.substr(1) : w;
+    return "";
+}
+
+static bool valid_table_name(const std::string& n) {
+    if (n.empty()) return false;
+    size_t start = 0;
+    for (;;) {
+        const size_t dot = n.find('.', start);
+        const std::string seg = n.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        if (seg.empty()) return false;
+        for (char c : seg) if (!key_char(c)) return false;
+        if (dot == std::string::npos) return true;
+        start = dot + 1;
+    }
+}
+
+std::string parse(const std::string& text, Doc& out) {
+    out = Doc();
+    out.tables[""];
+    out.table_line[""] = 0;
+    std::string cur;
+    size_t pos = 0;
+    int line = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        std::string s = text.substr(pos, nl - pos);
+        pos = nl + 1;
+        line++;
+        if (!s.empty() && s.back() == '\r') s.pop_back();
+        if (line == 1 && s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) s.erase(0, 3);
+        auto fail = [&](const std::string& m) { return "line " + std::to_string(line) + ": " + m; };
+        size_t i = 0;
+        while (i < s.size() && space(s[i])) i++;
+        if (i >= s.size() || s[i] == '#') { if (nl == text.size()) break; continue; }
+        if (s[i] == '[') {
+            if (i + 1 < s.size() && s[i + 1] == '[') return fail("arrays of tables ([[...]]) are not supported");
+            const size_t close = s.find(']', i);
+            if (close == std::string::npos) return fail("missing ] in the table header");
+            std::string name = s.substr(i + 1, close - i - 1);
+            while (!name.empty() && space(name.front())) name.erase(0, 1);
+            while (!name.empty() && space(name.back())) name.pop_back();
+            size_t k = close + 1;
+            while (k < s.size() && space(s[k])) k++;
+            if (k < s.size() && s[k] != '#') return fail("unexpected text after the table header");
+            if (!valid_table_name(name)) return fail("bad table name [" + name + "] (letters, digits, - and _, parts joined by .)");
+            if (out.table_line.count(name) && name != "") return fail("table [" + name + "] is defined twice");
+            out.tables[name];
+            out.table_line[name] = line;
+            cur = name;
+            if (nl == text.size()) break;
+            continue;
+        }
+        const size_t k0 = i;
+        while (i < s.size() && key_char(s[i])) i++;
+        if (i == k0) return fail(s[i] == '"' || s[i] == '\'' ? "quoted keys are not supported" : "expected key = value");
+        const std::string key = s.substr(k0, i - k0);
+        while (i < s.size() && space(s[i])) i++;
+        if (i < s.size() && s[i] == '.') return fail("dotted keys are not supported: use a [table]");
+        if (i >= s.size() || s[i] != '=') return fail("expected = after \"" + key + "\"");
+        i++;
+        while (i < s.size() && space(s[i])) i++;
+        if (i >= s.size()) return fail("missing value for \"" + key + "\"");
+        Value v;
+        v.line = line;
+        const std::string e = parse_value(s, i, v);
+        if (!e.empty()) return fail(e);
+        while (i < s.size() && space(s[i])) i++;
+        if (i < s.size() && s[i] != '#') return fail("unexpected text after the value of \"" + key + "\"");
+        auto& t = out.tables[cur];
+        if (t.count(key)) return fail("\"" + key + "\" is set twice in " + (cur.empty() ? std::string("the top level") : "[" + cur + "]"));
+        t[key] = v;
+        if (nl == text.size()) break;
+    }
+    return "";
+}
+
+// ------------------------------------------------------------------------------------------------ resolution
+static const char* const kCommands[] = {"serve", "run", "bench"};
+static bool is_command_table(const std::string& s) {
+    for (const char* c : kCommands) if (s == c) return true;
+    return false;
+}
+
+static std::string as_option_value(const std::string& key, const Value& v) {
+    switch (v.kind) {
+        case Value::BOOL: return v.text == "true" ? "on" : "off";
+        case Value::ARRAY: {
+            const char* sep = key == "allow-dir" ? ";" : ",";
+            std::string o;
+            for (size_t k = 0; k < v.items.size(); k++) { if (k) o += sep; o += v.items[k]; }
+            return o;
+        }
+        default: return v.text;
+    }
+}
+
+std::string resolve(const Doc& doc, const std::string& file_label, const std::string& cmd, const std::string& profile,
+                    const std::map<std::string, std::string>& cli, const Options& opts,
+                    std::map<std::string, Entry>& out, std::string& used_profile) {
+    out.clear();
+    used_profile.clear();
+    const std::string where = file_label.empty() ? std::string("the configuration file") : file_label;
+    std::set<std::string> profiles;
+    // every table and key is checked, used or not: a typo is an error, never silently ignored
+    for (const auto& [name, keys] : doc.tables) {
+        const int tl = doc.table_line.count(name) ? doc.table_line.at(name) : 0;
+        bool ok = name.empty() || is_command_table(name);
+        if (!ok && name.rfind("profile.", 0) == 0) {
+            const std::string rest = name.substr(8);
+            const size_t dot = rest.find('.');
+            const std::string pn = rest.substr(0, dot);
+            if (dot == std::string::npos || is_command_table(rest.substr(dot + 1))) { ok = true; profiles.insert(pn); }
+        }
+        if (!ok)
+            return where + ": line " + std::to_string(tl) + ": unknown table [" + name +
+                   "] (tables: [serve] [run] [bench] [profile.NAME] [profile.NAME.serve|run|bench])";
+        for (const auto& [key, v] : keys) {
+            auto fail = [&](const std::string& m) { return where + ": line " + std::to_string(v.line) + ": " + m; };
+            if (key == "default-profile") {
+                if (!name.empty()) return fail("default-profile is allowed at the top level only");
+                if (v.kind != Value::STR || v.text.empty()) return fail("default-profile must be a profile name in quotes");
+                continue;
+            }
+            if (key == "config" || key == "profile" || key == "help" || key == "version")
+                return fail("\"" + key + "\" cannot be set in the configuration file (command line only)");
+            if (opts.flags.count(key)) {
+                if (v.kind != Value::BOOL) return fail("\"" + key + "\" is a switch: write " + key + " = true or false");
+                continue;
+            }
+            if (!opts.valued.count(key)) return fail("unknown option \"" + key + "\" (keys are the long option names without --)");
+        }
+    }
+    std::string pn = profile;
+    std::string from_default;
+    if (pn.empty()) {
+        auto it = doc.tables.at("").find("default-profile");
+        if (it != doc.tables.at("").end()) pn = it->second.text;
+    }
+    if (!pn.empty() && !profiles.count(pn)) {
+        std::string list;
+        for (const auto& p : profiles) list += (list.empty() ? "" : ", ") + p;
+        return "profile \"" + pn + "\" is not defined in " + where + " (profiles: " + (list.empty() ? std::string("none") : list) + ")";
+    }
+    used_profile = pn;
+    // lowest to highest: top level, command table, profile, profile command table
+    std::vector<std::pair<std::string, std::string>> layers;   // table, source
+    layers.push_back({"", "file"});
+    const bool ct = is_command_table(cmd);
+    if (ct) layers.push_back({cmd, "file"});
+    if (!pn.empty()) {
+        layers.push_back({"profile." + pn, "profile:" + pn});
+        if (ct) layers.push_back({"profile." + pn + "." + cmd, "profile:" + pn});
+    }
+    for (const auto& [table, src] : layers) {
+        auto t = doc.tables.find(table);
+        if (t == doc.tables.end()) continue;
+        for (const auto& [key, v] : t->second) {
+            if (key == "default-profile") continue;
+            if (opts.flags.count(key)) {
+                if (v.text == "true") out[key] = {"1", src};
+                else out.erase(key);              // false: switches off what a lower layer switched on
+                continue;
+            }
+            out[key] = {as_option_value(key, v), src};
+        }
+    }
+    for (const auto& [k, v] : cli) if (k != "_args") out[k] = {v, "cli"};
+    return "";
+}
+
+// ------------------------------------------------------------------------------------------------ files and state
+static std::wstring widen(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)(n > 0 ? n : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+static std::string narrow(const std::wstring& w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)(n > 0 ? n : 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::string root_dir() { return narrow(program_root()); }
+
+static bool read_file(const std::string& path, std::string& out) {
+    FILE* f = _wfopen(widen(path).c_str(), L"rb");
+    if (!f) return false;
+    char buf[65536];
+    size_t n;
+    out.clear();
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        out.append(buf, n);
+        if (out.size() > ((size_t)4 << 20)) { fclose(f); return false; }   // a configuration file is small
+    }
+    fclose(f);
+    return true;
+}
+
+namespace {
+struct State {
+    bool applied = false;
+    std::string file;              // in use, "" = none
+    std::string looked;            // the default path looked for (when no --config)
+    bool off = false;              // --config off
+    std::string profile_arg;       // --profile
+    std::string profile;           // in use
+    std::string cmd;
+    Doc doc;
+    Options opts;
+    std::map<std::string, std::string> cli;
+};
+State& state() { static State s; return s; }
+}
+
+std::string apply(const std::string& cmd, std::map<std::string, std::string>& kv, const Options& opts) {
+    State& st = state();
+    st = State();
+    st.applied = true;
+    st.cmd = cmd;
+    st.opts = opts;
+    st.cli = kv;
+    st.cli.erase("_args");
+    st.profile_arg = kv.count("profile") ? kv.at("profile") : std::string();
+    if (kv.count("profile") && st.profile_arg.empty()) return "--profile needs a name";
+    std::string path;
+    if (kv.count("config")) {
+        const std::string& v = kv.at("config");
+        if (v == "off" || v == "OFF" || v == "Off") st.off = true;
+        else {
+            path = v;
+            if (GetFileAttributesW(widen(path).c_str()) == INVALID_FILE_ATTRIBUTES) return "--config " + path + ": no such file";
+        }
+    } else {
+        st.looked = root_dir() + "\\nc.toml";
+        if (GetFileAttributesW(widen(st.looked).c_str()) != INVALID_FILE_ATTRIBUTES) path = st.looked;
+    }
+    if (path.empty()) {
+        if (!st.profile_arg.empty())
+            return "--profile " + st.profile_arg + " needs a configuration file (" +
+                   (st.off ? std::string("--config off was given") : "none at " + st.looked) + ")";
+        return "";
+    }
+    std::string text;
+    if (!read_file(path, text)) return "cannot read the configuration file " + path;
+    const std::string pe = parse(text, st.doc);
+    if (!pe.empty()) return path + ": " + pe;
+    st.file = path;
+    std::map<std::string, Entry> eff;
+    const std::string re = resolve(st.doc, path, cmd, st.profile_arg, st.cli, opts, eff, st.profile);
+    if (!re.empty()) return re;
+    for (const auto& [k, e] : eff)
+        if (e.source != "cli" && !kv.count(k)) kv[k] = e.value;
+    return "";
+}
+
+bool on_command_line(const std::string& key) { return state().cli.count(key) != 0; }
+const std::string& file_path() { return state().file; }
+const std::string& profile_name() { return state().profile; }
+
+std::string json_object() {
+    const State& st = state();
+    std::string o = "{\"file\":";
+    if (st.file.empty()) o += "null";
+    else {
+        const size_t cut = st.file.find_last_of("\\/");
+        hooks::json_str(o, cut == std::string::npos ? st.file : st.file.substr(cut + 1));
+    }
+    o += ",\"profile\":";
+    if (st.profile.empty()) o += "null"; else hooks::json_str(o, st.profile);
+    o += "}";
+    return o;
+}
+
+int command(const std::map<std::string, std::string>& kv) {
+    std::vector<std::string> words;
+    if (kv.count("_args")) {
+        const std::string& a = kv.at("_args");
+        size_t p = 0;
+        while (p <= a.size()) {
+            size_t q = a.find('\n', p);
+            if (q == std::string::npos) q = a.size();
+            if (q > p) words.push_back(a.substr(p, q - p));
+            p = q + 1;
+        }
+    }
+    const char* use = "usage: nc config [show] [serve|run|bench] [--config FILE|off] [--profile NAME] [other options]\n";
+    if (!words.empty() && words[0] != "show") { fprintf(stderr, "nc config: unknown word \"%s\"\n%s", words[0].c_str(), use); return 2; }
+    const std::string target = words.size() > 1 ? words[1] : "serve";
+    if (!is_command_table(target) || words.size() > 2) { fprintf(stderr, "nc config: show takes one command name (serve, run or bench)\n%s", use); return 2; }
+    State& st = state();
+    std::map<std::string, Entry> eff;
+    std::string used;
+    if (!st.file.empty()) {
+        const std::string re = resolve(st.doc, st.file, target, st.profile_arg, st.cli, st.opts, eff, used);
+        if (!re.empty()) { fprintf(stderr, "nc config: %s\n", re.c_str()); return 1; }
+    } else
+        for (const auto& [k, v] : st.cli) eff[k] = {v, "cli"};
+    if (!st.file.empty()) printf("config file: %s\n", st.file.c_str());
+    else if (st.off) printf("config file: none (--config off)\n");
+    else printf("config file: none (looked for %s)\n", st.looked.c_str());
+    if (used.empty()) printf("profile: none\n");
+    else printf("profile: %s (%s)\n", used.c_str(), st.profile_arg.empty() ? "default-profile of the file" : "--profile");
+    printf("options for: nc %s\n", target.c_str());
+    size_t w = 0;
+    for (const auto& [k, e] : eff) w = std::max(w, k.size());
+    for (const auto& [k, e] : eff) {
+        const std::string v = st.opts.flags.count(k) ? std::string("true") : k == "api-key" ? std::string("(set; not shown)") : e.value;
+        printf("  %-*s = %s   (%s)\n", (int)w, k.c_str(), v.c_str(), e.source.c_str());
+    }
+    if (eff.empty()) printf("  (none: every option has its built-in default)\n");
+    const std::string root = root_dir();
+    std::string data = root + "\\data", dsrc = "default";
+    if (eff.count("data-dir")) { data = eff["data-dir"].value; dsrc = eff["data-dir"].source; }
+    std::string ws = data + "\\workspace", wsrc = dsrc == "default" ? dsrc : "under data-dir";
+    if (eff.count("workspace-dir")) { ws = eff["workspace-dir"].value; wsrc = eff["workspace-dir"].source; }
+    printf("folders:\n");
+    printf("  root          = %s\n", root.c_str());
+    printf("  data-dir      = %s   (%s)\n", data.c_str(), dsrc.c_str());
+    printf("  workspace     = %s   (%s)\n", ws.c_str(), wsrc.c_str());
+    for (const char* sub : {"sessions", "prompt-cache", "tools", "retrieval", "logs"})
+        printf("  %-13s = %s\\%s\n", sub, data.c_str(), sub);
+    printf("  tools.json    = %s\\tools.json\n", data.c_str());
+    printf("  mcp.json      = %s\\mcp.json\n", data.c_str());
+    return 0;
+}
+
+[[maybe_unused]] static const bool kRegistered = hooks::add_command("config", command) &&
+                                hooks::add_health([] { return std::string("\"config\":") + json_object(); });
+
+} // namespace config
+} // namespace nc
+===== file: src/common/jsonl.h =====
+// jsonl.h - removing lines from the append-only logs of the data folder (one JSON object per line). The caller holds the
+// lock of the log: nothing of this process appends while the file is rewritten.
+#pragma once
+#include <functional>
+#include <string>
+#include <string_view>
+
+namespace nc {
+
+struct JsonlCount {
+    long long lines = 0;             // lines that match
+    unsigned long long bytes = 0;    // their size
+    bool ok = true;                  // false: a file could not be read or replaced; nothing of that file was removed
+    void add(const JsonlCount& o) { lines += o.lines; bytes += o.bytes; ok = ok && o.ok; }
+};
+using LineTest = std::function<bool(std::string_view)>;
+
+// Removes every line `drop` accepts; dry = count only. The rest is written to a new file that takes the place of the old
+// one; a file without lines left is deleted. A file that does not exist counts as empty.
+JsonlCount jsonl_remove(const std::string& path, const LineTest& drop, bool dry);
+
+// The time of a line in unix ms: its member "ts", either a number of seconds or an ISO time in UTC. 0 = not found.
+long long jsonl_time_ms(std::string_view line);
+// The line has the member "key":"value" (value without characters that need an escape).
+bool jsonl_has(std::string_view line, std::string_view key, std::string_view value);
+
+} // namespace nc
+===== file: src/common/jsonl.cpp =====
+// jsonl.cpp - see jsonl.h.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "jsonl.h"
+
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace nc {
+
+static std::wstring wide(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    for (wchar_t& c : w) if (c == L'/') c = L'\\';
+    return w;
+}
+
+JsonlCount jsonl_remove(const std::string& path, const LineTest& drop, bool dry) {
+    JsonlCount r;
+    const std::wstring w = wide(path);
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        r.ok = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+        return r;
+    }
+    std::string t, keep;
+    char b[65536];
+    DWORD n = 0;
+    while (ReadFile(h, b, sizeof b, &n, nullptr) && n) t.append(b, n);
+    CloseHandle(h);
+    for (size_t p = 0; p < t.size();) {
+        size_t e = t.find('\n', p);
+        e = e == std::string::npos ? t.size() : e + 1;
+        std::string_view l(t.data() + p, e - p);
+        while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.remove_suffix(1);
+        if (!l.empty() && drop(l)) { r.lines++; r.bytes += e - p; }
+        else if (!dry) keep.append(t, p, e - p);
+        p = e;
+    }
+    if (dry || r.lines == 0) return r;
+    bool ok = false;
+    if (keep.empty()) ok = DeleteFileW(w.c_str());
+    else {
+        const std::wstring tmp = w + L".tmp";
+        h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            ok = true;
+            for (size_t p = 0; ok && p < keep.size(); p += n) {
+                const DWORD c = (DWORD)(keep.size() - p > (1u << 24) ? (1u << 24) : keep.size() - p);
+                ok = WriteFile(h, keep.data() + p, c, &n, nullptr) && n;
+            }
+            CloseHandle(h);
+            ok = ok && MoveFileExW(tmp.c_str(), w.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            if (!ok) DeleteFileW(tmp.c_str());
+        }
+    }
+    if (!ok) { r = JsonlCount(); r.ok = false; }
+    return r;
+}
+
+long long jsonl_time_ms(std::string_view l) {
+    size_t p = l.find("\"ts\":");
+    if (p == std::string_view::npos) return 0;
+    p += 5;
+    const std::string v(l.substr(p, 40));
+    if (v.empty() || v[0] != '"') return (long long)(strtod(v.c_str(), nullptr) * 1000);
+    SYSTEMTIME st{};
+    int y, mo, d, hh, mi, s;
+    if (sscanf(v.c_str(), "\"%d-%d-%dT%d:%d:%d", &y, &mo, &d, &hh, &mi, &s) != 6) return 0;
+    st.wYear = (WORD)y; st.wMonth = (WORD)mo; st.wDay = (WORD)d; st.wHour = (WORD)hh; st.wMinute = (WORD)mi; st.wSecond = (WORD)s;
+    FILETIME ft;
+    if (!SystemTimeToFileTime(&st, &ft)) return 0;
+    return (long long)((((unsigned long long)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10000ull)) - 11644473600000ll;
+}
+
+bool jsonl_has(std::string_view l, std::string_view key, std::string_view value) {
+    std::string s = "\"";
+    s.append(key).append("\":\"").append(value).append("\"");
+    return l.find(s) != std::string_view::npos;
+}
+
+} // namespace nc
+===== file: src/common/program_dir.h =====
+// program_dir.h - the folder of the running program, and the folder that holds its nc.toml and data\ (header only).
+//
+// One rule for everybody who needs it: `nc config show`, the tools and nc serve must name the same data folder.
+#pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <cwchar>
+#include <string>
+
+namespace nc {
+
+inline std::wstring program_dir() {
+    std::wstring w(32768, L'\0');                    // the longest path Windows knows
+    w.resize(GetModuleFileNameW(nullptr, w.data(), (DWORD)w.size()));
+    const size_t cut = w.find_last_of(L"\\/");
+    if (cut != std::wstring::npos) w.resize(cut);
+    return w;
+}
+
+// The folder of the program, or its parent when that folder is named "build" (a build from the sources).
+inline std::wstring program_root() {
+    std::wstring w = program_dir();
+    const size_t cut = w.find_last_of(L"\\/");
+    if (cut != std::wstring::npos && _wcsicmp(w.c_str() + cut + 1, L"build") == 0) w.resize(cut);
+    return w;
+}
+
+} // namespace nc
+===== file: src/common/winpath.h =====
+// winpath.h - which file or folder a path really is: shared by the folder tools, the tool settings, the search indexes,
+// "nc mcp" and the sandbox broker (header only: the broker is a program of its own).
+//
+//   * a path names a folder by text; a folder has many names (a share of this computer, a second mount point, subst).
+//     file_id() / same_or_inside() compare the folders themselves (volume serial number and file index).
+//   * opening a path follows its links. A symbolic link may point to another computer, and the open alone connects to it
+//     and offers the account's credentials. links_stay_inside() reads the links first, without following them.
+#pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace nc::winpath {
+
+// for every open of a path that the model or another program chose: a server behind a pipe or share cannot act as the user
+constexpr DWORD kAnonymous = SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
+
+// The real path of an open handle in the form "\\?\C:\a\b" or "\\?\UNC\server\share\a" ("" on failure).
+inline std::wstring final_path(HANDLE h) {
+    std::wstring buf(1024, L'\0');
+    DWORD n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n >= buf.size()) {
+        buf.assign(n + 1, L'\0');
+        n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    if (n == 0 || n >= buf.size()) return {};
+    buf.resize(n);
+    return buf;
+}
+inline HANDLE open_folder(const std::wstring& p) {
+    return CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+}
+inline std::wstring final_folder(const std::wstring& p) {
+    HANDLE h = open_folder(p);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    std::wstring f = final_path(h);
+    CloseHandle(h);
+    return f;
+}
+// "\\?\C:\a" -> "C:\a", "\\?\UNC\s\x" -> "\\s\x"
+inline std::wstring plain(const std::wstring& p) {
+    if (p.compare(0, 8, L"\\\\?\\UNC\\") == 0) return L"\\\\" + p.substr(8);
+    return p.compare(0, 4, L"\\\\?\\") == 0 ? p.substr(4) : p;
+}
+// The text of child is that of root, or below it (both absolute and normalised; the case does not count).
+inline bool within(const std::wstring& child, const std::wstring& root) {
+    size_t n = root.size();
+    while (n && root[n - 1] == L'\\') n--;
+    if (!n || child.size() < n || (child.size() > n && child[n] != L'\\')) return false;
+    return CompareStringOrdinal(child.data(), (int)n, root.data(), (int)n, TRUE) == CSTR_EQUAL;
+}
+
+// ---- the folder itself, whatever its name
+struct FileId {
+    DWORD volume = 0;
+    unsigned long long index = 0;
+    bool ok = false;
+    bool same(const FileId& o) const { return ok && o.ok && volume == o.volume && index == o.index; }
+};
+inline FileId file_id(const std::wstring& p) {
+    FileId r;
+    HANDLE h = open_folder(p);
+    if (h == INVALID_HANDLE_VALUE) return r;
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (GetFileInformationByHandle(h, &fi)) {
+        r.volume = fi.dwVolumeSerialNumber;
+        r.index = ((unsigned long long)fi.nFileIndexHigh << 32) | fi.nFileIndexLow;
+        r.ok = r.index != 0;
+    }
+    CloseHandle(h);
+    return r;
+}
+// the folder and every folder above it, up to the root of its drive or share
+inline std::vector<FileId> chain(const std::wstring& path) {
+    std::vector<FileId> v;
+    std::wstring p = final_folder(path);
+    while (p.size() > 4) {
+        FileId id = file_id(p);
+        if (id.ok) v.push_back(id);
+        if (p.back() == L'\\') break;               // the root of a drive
+        size_t k = p.find_last_of(L'\\');
+        if (k == std::wstring::npos || k < 4) break;
+        p.resize(p[k - 1] == L':' ? k + 1 : k);
+    }
+    return v;
+}
+// the folder of the chain is parent, or below it, whatever their names (false when one of them does not exist)
+inline bool same_or_inside(const std::vector<FileId>& child_chain, const FileId& parent) {
+    for (auto& id : child_chain) if (id.same(parent)) return true;
+    return false;
+}
+
+// ---- links
+// 0: no link (or nothing there), 1: a link, target = the absolute path it names, -1: a link that is not followed here
+inline int read_link(const std::wstring& p, std::wstring& target) {
+    DWORD a = GetFileAttributesW(p.c_str());                    // of the link itself
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    std::vector<unsigned char> b(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    DWORD n = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0, b.data(), (DWORD)b.size(), &n, nullptr);
+    CloseHandle(h);
+    if (!ok || n < 8) return -1;
+    DWORD tag;
+    memcpy(&tag, b.data(), 4);
+    const bool sym = tag == IO_REPARSE_TAG_SYMLINK;
+    if (!sym && tag != IO_REPARSE_TAG_MOUNT_POINT) return 0;    // a cloud file, a compressed file, ...: it is the file
+    // REPARSE_DATA_BUFFER: tag, length, 0, name offset, name length, print offset, print length, [flags], names
+    const size_t names = sym ? 20 : 16;
+    if (n < names) return -1;
+    unsigned short off, len;
+    DWORD flags = 0;
+    memcpy(&off, &b[8], 2);
+    memcpy(&len, &b[10], 2);
+    if (sym) memcpy(&flags, &b[16], 4);
+    if (names + off + len > n || len < 2 || len % 2) return -1;
+    std::wstring t(len / 2, L'\0');
+    memcpy(t.data(), &b[names + off], len);
+    for (auto& c : t) if (c == L'/') c = L'\\';
+    if (flags & 1) {                                            // relative to the folder of the link
+        if (t[0] == L'\\') return -1;
+        std::wstring base = p.substr(0, p.find_last_of(L'\\'));
+        for (size_t k = 0; k <= t.size();) {
+            size_t e = t.find(L'\\', k);
+            if (e == std::wstring::npos) e = t.size();
+            std::wstring s = t.substr(k, e - k);
+            if (s == L"..") {
+                size_t c = base.find_last_of(L'\\');
+                if (c == std::wstring::npos || c < 6) return -1;
+                base.resize(c);
+            } else if (!s.empty() && s != L".") base += L"\\" + s;
+            k = e + 1;
+        }
+        target = base;
+        return 1;
+    }
+    if (t.compare(0, 4, L"\\??\\") != 0) return -1;
+    if (!sym && t.compare(4, 7, L"Volume{") == 0) return 0;     // a drive mounted in a folder: always local
+    t[1] = L'\\';                                               // now "\\?\C:\..." or "\\?\UNC\..."
+    while (t.size() > 7 && t.back() == L'\\') t.pop_back();
+    target = t;
+    return 1;
+}
+// path (root + "\" + validated segments, root = a final_path) stays below root through every link on the way. Reads the
+// links one by one and never opens a target that lies elsewhere. What does not exist is no link.
+inline bool links_stay_inside(const std::wstring& root, std::wstring path) {
+    size_t base = root.size();
+    while (base && root[base - 1] == L'\\') base--;
+    for (int hop = 0; hop < 32; hop++) {
+        if (!within(path, root)) return false;
+        bool moved = false;
+        for (size_t p = base; !moved && p < path.size();) {
+            size_t e = path.find(L'\\', p + 1);
+            if (e == std::wstring::npos) e = path.size();
+            std::wstring target;
+            int k = read_link(path.substr(0, e), target);
+            if (k < 0) return false;
+            if (k == 1) { path = target + path.substr(e); moved = true; }
+            p = e;
+        }
+        if (!moved) return true;
+    }
+    return false;
+}
+
+// CON, NUL, COM1, ... name a device in most programs, whatever follows the first dot: a file of that name can hardly be
+// opened or deleted afterwards.
+inline bool device_name(const std::wstring& segment) {
+    std::wstring b = segment.substr(0, segment.find(L'.'));
+    while (!b.empty() && b.back() == L' ') b.pop_back();
+    for (auto& c : b) if (c >= L'a' && c <= L'z') c = (wchar_t)(c - 32);
+    if (b == L"CON" || b == L"PRN" || b == L"AUX" || b == L"NUL" || b == L"CONIN$" || b == L"CONOUT$") return true;
+    if (b.size() != 4 || (b.compare(0, 3, L"COM") != 0 && b.compare(0, 3, L"LPT") != 0)) return false;
+    return (b[3] >= L'0' && b[3] <= L'9') || b[3] == 0xB9 || b[3] == 0xB2 || b[3] == 0xB3;      // also superscript 1, 2, 3
+}
+
+} // namespace nc::winpath
+===== file: src/common/opsrt.h =====
+// opsrt.h - the operations side of nc serve: GPU status, keep-awake, sleep / resume, device loss.
+//
+//  * GPU status: a sampler thread reads NVML (src/gpu/nvml.h) every 2 s; /health gets "gpu":{...} and /metrics the
+//    nc_gpu_* lines (through src/server/hooks.h). Without nvml.dll the members are absent.
+//  * Keep-awake: hooks::on_busy (called on the engine thread when a job starts and ends) asks Windows not to sleep while
+//    a job runs (SetThreadExecutionState ES_CONTINUOUS | ES_SYSTEM_REQUIRED) and lets it sleep again after. The display
+//    may still turn off. An explicit sleep (Start menu, lid, power button) is not prevented.
+//  * Sleep / resume: a suspend-resume notification (callback form, no window) records the times; /health gets
+//    "power":{"keep_awake":..,"last_suspend":..,"last_resume":..} (Unix seconds or null).
+//  * Device loss: a sticky CUDA error (gpu::is_device_lost_error) sets hooks::device_lost(), prints one line, and the
+//    process exits with code 3 after 2 s (start.ps1 restarts the engine). The thread that saw the error never returns.
+// None of this touches what the engine computes.
+#pragma once
+#include <string>
+
+namespace nc::opsrt {
+
+// nc serve only, before gpu::init (main.cpp, configure_kernel_cache): installs the device-loss handler and the
+// suspend-resume notification and starts the GPU sampler thread. Idempotent.
+void start_serve();
+
+// The pieces, callable on their own (tests).
+void keep_awake(bool busy);                    // the on_busy hook
+bool keep_awake_on();
+void power_event(unsigned long type);          // PBT_APMSUSPEND (4), PBT_APMRESUMESUSPEND (7), PBT_APMRESUMEAUTOMATIC (18)
+std::string power_json();                      // "power":{...}
+void sample_gpu();                             // one NVML reading into the cache (the sampler thread calls it)
+std::string gpu_health();                      // "gpu":{...} from the cache, or ""
+std::string gpu_metrics();                     // nc_gpu_* lines from the cache, or ""
+void mark_device_lost(int code, const char* what);   // sets hooks::device_lost() and prints the message; no exit
+
+} // namespace nc::opsrt
+===== file: src/common/opsrt.cpp =====
+#include "opsrt.h"
+#include <windows.h>
+#include <atomic>
+#include <ctime>
+#include <mutex>
+#include <stdio.h>
+#include <thread>
+#include "../gpu/cuda.h"
+#include "../gpu/nvml.h"
+#include "../server/hooks.h"
+
+namespace nc::opsrt {
+
+// ---------------------------------------------------------------------------------------------------------------- GPU
+static std::mutex g_gpu_mu;
+static gpu::nvml::Sample g_gpu;      // the last reading (g_gpu.ok false until the first one)
+
+void sample_gpu() {
+    gpu::nvml::Sample s = gpu::nvml::read();
+    std::lock_guard<std::mutex> g(g_gpu_mu);
+    g_gpu = s;
+}
+std::string gpu_health() { std::lock_guard<std::mutex> g(g_gpu_mu); return gpu::nvml::health_json(g_gpu); }
+std::string gpu_metrics() { std::lock_guard<std::mutex> g(g_gpu_mu); return gpu::nvml::metrics_text(g_gpu); }
+
+// ---------------------------------------------------------------------------------------------------------- keep-awake
+static std::atomic<bool> g_awake{false};
+static std::atomic<long long> g_last_suspend{0}, g_last_resume{0};
+
+void keep_awake(bool busy) {
+    // per thread (the engine thread both times); ES_CONTINUOUS alone clears this thread's request
+    SetThreadExecutionState(busy ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
+    g_awake.store(busy);
+}
+bool keep_awake_on() { return g_awake.load(); }
+
+// ------------------------------------------------------------------------------------------------------ sleep / resume
+void power_event(unsigned long type) {
+    const long long now = (long long)time(nullptr);
+    if (type == 4 /*PBT_APMSUSPEND*/) {
+        g_last_suspend.store(now);
+        fprintf(stderr, "power: the system is going to sleep%s\n", g_awake.load() ? " (a job is running; it continues after resume)" : "");
+    } else if (type == 7 /*PBT_APMRESUMESUSPEND*/ || type == 18 /*PBT_APMRESUMEAUTOMATIC*/) {
+        // both arrive after one wake-up (automatic first, then the user one): record the first only
+        const long long prev = g_last_resume.load();
+        const long long sus = g_last_suspend.load();
+        if (prev >= sus && prev != 0 && sus != 0) return;
+        g_last_resume.store(now);
+        if (sus) fprintf(stderr, "power: resumed after %lld s of sleep\n", now - sus);
+        else fprintf(stderr, "power: resumed\n");
+    } else return;
+    fflush(stderr);
+}
+
+std::string power_json() {
+    std::string o = "\"power\":{\"keep_awake\":";
+    o += g_awake.load() ? "true" : "false";
+    const long long s = g_last_suspend.load(), r = g_last_resume.load();
+    o += ",\"last_suspend\":" + (s ? std::to_string(s) : std::string("null"));
+    o += ",\"last_resume\":" + (r ? std::to_string(r) : std::string("null"));
+    o += '}';
+    return o;
+}
+
+// DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS and the callback (powerbase.h), declared here so that no extra library is linked
+typedef ULONG(CALLBACK* NcDeviceNotifyFn)(PVOID context, ULONG type, PVOID setting);
+struct NcNotifyParams { NcDeviceNotifyFn callback; PVOID context; };
+static ULONG CALLBACK on_power(PVOID, ULONG type, PVOID) { power_event(type); return 0; }
+static NcNotifyParams g_notify = {on_power, nullptr};
+
+static void register_power() {
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    if (!u) u = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!u) return;
+    typedef PVOID(WINAPI * RegFn)(HANDLE, DWORD);
+    RegFn reg = (RegFn)(void*)GetProcAddress(u, "RegisterSuspendResumeNotification");
+    if (!reg || !reg((HANDLE)&g_notify, 2 /*DEVICE_NOTIFY_CALLBACK*/))
+        fprintf(stderr, "warning: power: no sleep / resume notification on this system\n");
+}
+
+// --------------------------------------------------------------------------------------------------------- device loss
+void mark_device_lost(int code, const char* what) {
+    const bool first = !hooks::device_lost().exchange(true);
+    if (!first) return;
+    fprintf(stderr, "fatal: the GPU was lost (%s, code %d): requests now get 503 device_lost; the engine exits with code 3 "
+                    "in 2 s\n", what ? what : "?", code);
+    fflush(stderr);
+}
+
+static std::atomic<bool> g_exiting{false};
+static void on_device_lost(int code, const char* what) {
+    mark_device_lost(code, what);
+    if (g_exiting.exchange(true)) { for (;;) Sleep(1000); }      // another thread is ending the process
+    Sleep(2000);                                                 // the I/O threads answer 503 device_lost meanwhile
+    fflush(stdout);
+    fflush(stderr);
+    // no destructors or exit handlers: they would call into the lost context
+    TerminateProcess(GetCurrentProcess(), 3);
+    for (;;) Sleep(1000);
+}
+
+// ------------------------------------------------------------------------------------------------------------ start-up
+void start_serve() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        gpu::set_device_lost_handler(on_device_lost);
+        register_power();
+        std::thread([] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            if (!gpu::nvml::open()) return;                      // no NVML: nothing to sample, the members stay absent
+            for (;;) { sample_gpu(); Sleep(2000); }
+        }).detach();
+    });
+}
+
+// registrations (src/server/hooks.h); the hooks are only called by nc serve
+[[maybe_unused]] static const bool kRegistered =
+    hooks::add_on_busy(keep_awake) &&
+    hooks::add_health(power_json) &&
+    hooks::add_health(gpu_health) &&
+    hooks::add_metrics(gpu_metrics) &&
+    hooks::add_feature("gpu_status", [] { std::lock_guard<std::mutex> g(g_gpu_mu); return g_gpu.ok; }) &&
+    hooks::add_feature("keep_awake", [] { return true; });
+
+} // namespace nc::opsrt
+===== file: src/server/hooks.h =====
+// hooks.h - extension points shared by the nc serve lanes. Header only; every branch carries exactly this text.
+// Registration happens during static initialisation (add_* from a namespace-scope `static const bool`) or, for the
+// runtime slots, before ApiServer raises its ready flag; afterwards everything here is read-only, except the atomics
+// and LoadState (own lock). Functions registered here are called on I/O threads unless stated otherwise.
+#pragma once
+#include <atomic>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace nc {
+class WorkspaceStore;
+namespace hooks {
+
+// ---- HTTP routes of other lanes. prefix starts with "/api/"; it matches path == prefix or path starting with
+// prefix + "/". Called after the checks of guard.h (Host, origin, API key, token), for paths no built-in route matched,
+// also while the model loads. Return false when the path is not yours (the server then answers 404). Method checks (405)
+// are yours. Every route needs a line in the table of guard.cpp: t_server fails without it.
+struct HttpCall {
+    std::string method;          // "GET", "HEAD", "POST", "PUT", "DELETE"
+    std::string path;            // not percent-decoded
+    std::string query;           // after '?', without it
+    std::string body;            // POST / PUT: already checked to be valid JSON (application/json)
+    bool engine_ready = false;
+    unsigned closed = 0;         // families of guard.h that are closed to this visitor (0: a visitor on this computer)
+    bool page = false;           // the browser says that the chat page itself sent it, on this computer
+    std::function<bool()> gone;  // asked from the thread of the call: the client has left, or the server stops
+};
+struct HttpReply {
+    int status = 200;
+    std::string content_type = "application/json";
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;
+};
+using RouteFn = std::function<bool(const HttpCall&, HttpReply&)>;
+struct Route { std::string prefix; RouteFn fn; };
+inline std::vector<Route>& routes() { static std::vector<Route> r; return r; }
+inline bool add_route(std::string prefix, RouteFn fn) { routes().push_back({std::move(prefix), std::move(fn)}); return true; }
+
+// The error body of every route: {"error":{"message":..,"type":..,"param":null,"code":..}} (type as err_type in api.cpp).
+inline void json_str(std::string& o, std::string_view s) {
+    static const char* hx = "0123456789abcdef";
+    o += '"';
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20 || c == '<' || c == '>' || c == '&') { o += "\\u00"; o += hx[c >> 4]; o += hx[c & 15]; }
+        else o += (char)c;
+    }
+    o += '"';
+}
+inline HttpReply error_reply(int status, std::string_view message, std::string_view code = "") {
+    const char* type = status == 401 ? "authentication_error" : status == 403 ? "permission_error"
+                     : status == 404 ? "not_found_error" : status == 503 ? "overloaded_error"
+                     : status >= 500 ? "server_error" : "invalid_request_error";
+    HttpReply r;
+    r.status = status;
+    r.body = "{\"error\":{\"message\":";
+    json_str(r.body, message);
+    r.body += ",\"type\":\"";
+    r.body += type;
+    r.body += "\",\"param\":null,\"code\":";
+    if (code.empty()) r.body += "null"; else json_str(r.body, code);
+    r.body += "}}";
+    return r;
+}
+
+// ---- /health and /metrics extras. health: JSON members WITHOUT the braces ("\"gpu\":{...}") or "". metrics:
+// Prometheus lines, each ending with '\n'. Called at any time, also while loading: read atomics or your own locked data.
+using TextFn = std::function<std::string()>;
+inline std::vector<TextFn>& health() { static std::vector<TextFn> v; return v; }
+inline std::vector<TextFn>& metrics() { static std::vector<TextFn> v; return v; }
+inline bool add_health(TextFn f) { health().push_back(std::move(f)); return true; }
+inline bool add_metrics(TextFn f) { metrics().push_back(std::move(f)); return true; }
+// ---- feature flags merged into /health "features" (name -> enabled), read on I/O threads
+inline std::map<std::string, std::function<bool()>>& features() { static std::map<std::string, std::function<bool()>> m; return m; }
+inline bool add_feature(std::string name, std::function<bool()> on) { features()[std::move(name)] = std::move(on); return true; }
+
+// ---- "nc <name>" commands that need no model. kv: options (name without "--" -> value, flags "1"); kv["_args"]:
+// positional words after the command, joined with '\n'. Returns the exit code. main() looks here before "unknown command".
+using CommandFn = std::function<int(const std::map<std::string, std::string>& kv)>;
+inline std::map<std::string, CommandFn>& commands() { static std::map<std::string, CommandFn> m; return m; }
+inline bool add_command(std::string name, CommandFn f) { commands()[std::move(name)] = std::move(f); return true; }
+
+// ---- runtime slots (set before the ready flag)
+// tokenizer (api lane sets it in cmd_serve): plain BPE, no special tokens; thread-safe. Empty = not available.
+inline std::function<std::vector<int>(std::string_view)>& tokenize() { static std::function<std::vector<int>(std::string_view)> f; return f; }
+// the workspace store (api lane sets it in the ApiServer constructor; null when --workspace-dir off)
+inline WorkspaceStore*& workspace() { static WorkspaceStore* p = nullptr; return p; }
+// called on the ENGINE thread when a job starts (true) and ends (false) (ops lane: keep-awake)
+inline std::vector<std::function<void(bool)>>& on_busy() { static std::vector<std::function<void(bool)>> v; return v; }
+inline bool add_on_busy(std::function<void(bool)> f) { on_busy().push_back(std::move(f)); return true; }
+// game mode (ops lane sets it in open_session): called on the ENGINE thread between jobs. mode "normal" | "reduced" |
+// "freed"; vram_gb for "reduced". Returns "" or an error message.
+using VramCtlFn = std::function<std::string(const std::string& mode, double vram_gb)>;
+inline VramCtlFn& vram_ctl() { static VramCtlFn f; return f; }
+// queue a vram job from any thread (api lane sets it; ops lane's auto trigger calls it). Empty = no server.
+inline std::function<void(const std::string& mode, double vram_gb)>& request_vram() {
+    static std::function<void(const std::string&, double)> f; return f;
+}
+// set by the GPU layer (ops lane) when the device is lost; read by the api lane before every job and by /health
+inline std::atomic<bool>& device_lost() { static std::atomic<bool> b{false}; return b; }
+
+// ---- load progress (ops lane writes from open_session; api lane reads for /health)
+struct LoadState { std::mutex mu; std::string phase = "starting"; double progress = -1; std::string error; };
+inline LoadState& load_state() { static LoadState s; return s; }
+inline void set_load(const char* phase, double progress) {
+    LoadState& s = load_state(); std::lock_guard<std::mutex> g(s.mu); s.phase = phase; s.progress = progress;
+}
+inline void set_load_error(const std::string& e) { LoadState& s = load_state(); std::lock_guard<std::mutex> g(s.mu); s.error = e; }
+
+} // namespace hooks
+} // namespace nc
+
+// The capabilities lane's registrations (absent in the other branches; build.ps1 links register.cpp when it exists).
+#if __has_include("../tools/register.h")
+#include "../tools/register.h"
+#endif
+===== file: tests/t_ops_config.cpp =====
+// Unit test of nc.toml (src/common/config.h): the TOML subset, precedence of the layers, and the errors; and of the data
+// folder that `nc config show` and the tools name when none is given (src/common/program_dir.h).
+#include <cstdio>
+#include <filesystem>
+
+#include "../src/common/config.h"
+#include "../src/common/program_dir.h"
+#include "../src/tools/settings.h"
+using namespace nc;
+
+static int fails = 0;
+#define EXPECT(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+static config::Options opts() {
+    config::Options o;
+    o.valued = {"ram-gb", "page", "port", "allow-dir", "rlogs", "pack12", "temp", "data-dir", "config", "profile"};
+    o.flags = {"quiet", "show-thinking"};
+    return o;
+}
+
+static std::string err_of(const std::string& text, const std::string& cmd = "serve", const std::string& prof = "") {
+    config::Doc d;
+    std::string e = config::parse(text, d);
+    if (!e.empty()) return e;
+    std::map<std::string, config::Entry> out;
+    std::string used;
+    return config::resolve(d, "nc.toml", cmd, prof, {}, opts(), out, used);
+}
+
+// A copy of this program in a folder named "build" whose path is longer than 1,024 characters: started as "--folders", it answers
+// 0 when both rules name the folder above "build".
+static int folders_of_this_program() {
+    const std::wstring w = program_root();
+    return w.size() > 1024 && w.size() < 32000 && w.back() == L'x' && config::root_dir() == tools::narrow(w) &&
+           tools::default_data_dir() == config::root_dir() + "\\data" ? 0 : 1;
+}
+static void test_long_path() {
+    namespace fs = std::filesystem;
+    wchar_t self[32768];
+    self[GetModuleFileNameW(nullptr, self, 32767)] = 0;
+    std::error_code ec;
+    const fs::path top = L"\\\\?\\" + (fs::temp_directory_path() / (L"nc_long_" + std::to_wstring(GetCurrentProcessId()))).make_preferred().wstring();
+    fs::path dir = top;
+    for (int i = 0; i < 6; i++) dir /= std::wstring(200, L'x');
+    dir /= L"build";
+    fs::create_directories(dir, ec);
+    const fs::path exe = dir / "t.exe";
+    EXPECT(CopyFileW(self, exe.c_str(), FALSE));
+    std::wstring line = L"t.exe --folders";
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    DWORD code = 99;
+    if (CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 60000);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    EXPECT(code == 0);
+    fs::remove_all(top, ec);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "--folders")) return folders_of_this_program();
+    test_long_path();
+    {   // what the command line gave, for options that only the file may give to every command
+        std::map<std::string, std::string> kv = {{"config", "off"}, {"temp", "1"}};
+        EXPECT(config::apply("serve", kv, opts()) == "" && config::on_command_line("temp") && !config::on_command_line("port"));
+    }
+    const std::string text =
+        "\xEF\xBB\xBF# comment\n"
+        "default-profile = \"daily\"\r\n"
+        "ram-gb = 12          # top level\n"
+        "page = 'web\\chat.html'\n"
+        "quiet = true\n"
+        "allow-dir = [\"D:/a\", 'D:/b',]\n"
+        "rlogs = [\"x\", \"y\"]\n"
+        "[serve]\n"
+        "port = 8090\n"
+        "pack12 = false\n"
+        "[profile.daily]\n"
+        "ram-gb = 17\n"
+        "temp = 0.7\n"
+        "[profile.daily.serve]\n"
+        "port = +8095\n"
+        "quiet = false\n"
+        "[profile.small]\n"
+        "ram-gb = 8\n";
+    config::Doc d;
+    EXPECT(config::parse(text, d) == "");
+    std::map<std::string, config::Entry> out;
+    std::string used;
+    // serve with the default profile; the command line wins
+    EXPECT(config::resolve(d, "nc.toml", "serve", "", {{"temp", "1.0"}}, opts(), out, used) == "");
+    EXPECT(used == "daily");
+    EXPECT(out["ram-gb"].value == "17" && out["ram-gb"].source == "profile:daily");
+    EXPECT(out["port"].value == "8095" && out["port"].source == "profile:daily");
+    EXPECT(out["pack12"].value == "off" && out["pack12"].source == "file");
+    EXPECT(out["page"].value == "web\\chat.html");
+    EXPECT(out["allow-dir"].value == "D:/a;D:/b");
+    EXPECT(out["rlogs"].value == "x,y");
+    EXPECT(out["temp"].value == "1.0" && out["temp"].source == "cli");
+    EXPECT(!out.count("quiet"));                        // switched off by the profile's serve table
+    EXPECT(!out.count("default-profile"));
+    // run: no command table; another profile chosen
+    EXPECT(config::resolve(d, "nc.toml", "run", "small", {}, opts(), out, used) == "");
+    EXPECT(used == "small" && out["ram-gb"].value == "8" && !out.count("port") && out["quiet"].value == "1" && out["quiet"].source == "file");
+    // errors
+    EXPECT(config::resolve(d, "nc.toml", "run", "nope", {}, opts(), out, used).find("profile \"nope\" is not defined") != std::string::npos);
+    EXPECT(err_of("ram-gb = 1\nramgb = 2\n").find("line 2: unknown option \"ramgb\"") != std::string::npos);
+    EXPECT(err_of("[serve]\nport = 1\n[serve]\n").find("line 3") != std::string::npos);
+    EXPECT(err_of("[server]\nport = 1\n").find("unknown table [server]") != std::string::npos);
+    EXPECT(err_of("[profile.a.chat]\n").find("unknown table") != std::string::npos);
+    EXPECT(err_of("quiet = 1\n").find("is a switch") != std::string::npos);
+    EXPECT(err_of("page = web\n").find("line 1: unsupported value") != std::string::npos);
+    EXPECT(err_of("page = \"abc\n").find("unterminated") != std::string::npos);
+    EXPECT(err_of("allow-dir = [\"a\",\n").find("close on the line") != std::string::npos);
+    EXPECT(err_of("port = 1 2\n").find("unexpected text") != std::string::npos);
+    EXPECT(err_of("port = 1\nport = 2\n").find("set twice") != std::string::npos);
+    EXPECT(err_of("profile = \"a\"\n").find("command line only") != std::string::npos);
+    EXPECT(err_of("[serve]\ndefault-profile = \"a\"\n").find("top level only") != std::string::npos);
+    EXPECT(err_of("page = \"C:\\x\"\n").find("unknown escape") != std::string::npos);
+    EXPECT(err_of("[[serve]]\n").find("not supported") != std::string::npos);
+    EXPECT(err_of("a.b = 1\n").find("dotted keys") != std::string::npos);
+    EXPECT(err_of("page = \"\\u00e9\"\n") == "");
+    EXPECT(err_of("") == "");
+    if (fails) { printf("t_ops_config: %d FAILED\n", fails); return 1; }
+    printf("t_ops_config: all passed\n");
+    return 0;
+}

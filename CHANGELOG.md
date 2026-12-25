@@ -1,5 +1,101 @@
 # Changes
 
+## 1.6.0 (25 December 2026)
+
+Programs for calculation in the chat page, answers without a length limit, and the repairs found by a review of 1.5.0. The same request
+gives the same tokens as 1.5.0, and the GPU kernels are the same. The benchmarks are new and measure real use.
+
+### Before you update to 1.6.0
+
+- **Search indexes are built again by themselves** at the first use, because words are now found that were missed before.
+- Read library documents and snapshots again, as after every update: they fit only the build that wrote them.
+- `nc serve` refuses `--lookup` and `--mtp-spec probe` on the command line: they did nothing there. From `nc.toml` they are left out with a
+  warning.
+- A preset that says 2,048 as its longest answer counts as "no limit set", also when you chose that number yourself in 1.5.0: set it again.
+- **An answer in the chat page now ends only by itself or when the context is almost full**, not after 32,768 tokens. A model that repeats
+  itself runs until you stop it. Other programs keep the limit of the server.
+
+### New: Calculate with Python
+
+- **"Calculate with Python"**, in the tools menu of the message box, off at first: the model may write small programs for calculation, counting,
+  optimisation and simulation. They run in the sandbox without a network, at most 5 for one question, and can read your last message and the
+  attached texts. Every program and its output stand under the answer. [How it works](docs/USAGE.md#calculate-with-python).
+- **"Allow, and do not ask again in this chat"**: every program asks first; this answer lets the next ones of this one chat run without a
+  question. A line shows it, with *Ask again*. It covers only these programs, only on this PC, and ends with the engine or when text from the
+  web or from an MCP server enters the chat. With approved MCP tools it is not offered. [What it covers](docs/SECURITY-MODEL.md#programs-without-a-question-calculate-with-python).
+- These programs normally start from a small copy of the installed Python (about 30 MB; the uninstaller removes it), so the sandbox does not
+  open the whole installation for each run. Whether they make the answers of the model better was not measured.
+- Stop, a reload or a closed tab ends a running program, also one of `run_powershell`. Python programs in tool calls are shown as code.
+- API: `program` in `POST /api/tools/call`, the decision `allow_chat`, and `/api/tools/programs` ([API](docs/API.md#programs-of-the-chat-page)).
+
+### New: the length of an answer
+
+- Answers in the chat page have no length limit unless you choose one. After five minutes of thinking a line says how long it has been.
+- With a chosen limit, a part of it is kept for the answer, so a long thought no longer uses up all of it. When the context is almost full,
+  the page ends the thinking and has the answer written.
+
+### Repaired: the server ended, or something was lost
+
+- **With `--mtp-spec on`, the server could end with CUDA error 700** after graphics memory was given back (game mode, a long prompt).
+- **With no experts in graphics memory (`--vram-gb 0`), the first longer prompt ended the server.**
+- **A time limit on chats deleted library documents that other chats, even starred ones, still needed.** They stay now, and the preview
+  names the documents that go.
+- **A task of the agent was closed, and its work deleted at the next start, when another program held its files** while the server started.
+- What you write to an agent task stays when old results are left out to save room.
+- Changing a setting of the chat during a replay no longer cuts the saved chat.
+- `update.ps1 -Rollback` keeps the remembered folders, so files that you moved after the update are found.
+- A failed or interrupted rebuild of a search index keeps the index of before.
+- Recorded runs: a write that failed no longer spoils the steps after it.
+
+### Repaired: chat page
+
+- Instructions and project can be set before the first message (`+`, *Project and instructions*), and a chat made from a summary shows it.
+- After *New project* the next message goes into a new chat of that project; it went to the old chat.
+- A question for a document waits for its turn, and stays when the reading fails. A tool call without a result is explained, with *Ask again*.
+- The end of an answer no longer takes the keyboard from a button or from the library.
+- The library and the first screen follow changes. Unsaved tool settings are not lost without a question. A file dropped where no chat is
+  seen is refused with a sentence.
+- Presets of 1.4.0 no longer bring the limit of 2,048 tokens back. Large WebP pictures with a transparent ground no longer turn black.
+
+### Repaired: tools, jobs and search
+
+- **Search indexes find words beside typographic marks, with accented capitals, in Chinese and Japanese, and in UTF-16 or Windows-1252
+  files.**
+- `web_fetch` dropped text with `background-color: transparent`, as pasted from an office program. Ordinary long addresses no longer ask
+  again as if they held private data.
+- Jobs failed for good on a broken character in a tool result.
+- Cancelling a job, or stopping the server, ends a running script or a call to a local MCP server. A cancelled job stays cancelled. A call
+  to an MCP server over HTTP still runs to its answer or its time limit, and `start.ps1` waits for it.
+- `nc mcp`: *ask* and *summarize_file* give an answer with their default limits, and an error when there is none.
+
+### Repaired: server and engine
+
+- A long chat is read back from its file after Stop, in chats on a library document, and after a document was read.
+- *Forget this* deletes the waiting file of the chat at once, also while another answer runs.
+- Starting `nc serve` a second time on the same port no longer deletes the waiting conversation of the first one.
+- Message numbers in errors and in `/v1/tokenize` fit the request when user messages follow each other.
+- `--seed` keeps all 64 bits. `nc bench --replay` works with its default settings.
+
+### Repaired: installation and scripts
+
+- **`-RamGB 12,5` was read as 125.** With `start.bat` both spellings work now; anything else is refused with a sentence.
+- Bug reports also replace folder names with an accent.
+- `install.ps1`: a build of the faster files that could not begin stays asked for; a folder given as an expert file is refused before any
+  download; naming a file that is complete no longer asks for the second one.
+- Deleted expert files are no longer missed at each start, and `start.bat` does not offer the second one on a processor that cannot use it.
+- The tray takes only `nc serve` for the server, not `nc mcp` or `nc run`.
+
+### New: benchmarks of real use
+
+- **The published figures now come from real tasks**: coding with its files, chats, a long manual, an agent with tools, contexts up to 512K
+  tokens and answers of thousands of tokens, with default settings and without learnt statistics. Coding, with prompts of 10,099 to 13,017
+  tokens of this project's source: 120.4 tokens/s over nine runs, all of it thinking, the first token after 6.7 s, 110.5 with this waiting.
+  Behind 256K tokens 107.1. The first 225 to 253 tokens of a coding answer are slower: 75.6.
+  [Everything measured](docs/PERFORMANCE.md#real-use-version-160).
+- The four short prompts of the earlier versions give 122.18 tokens/s (1.5.0: 122.40).
+- Anybody can repeat it: `bench\run_bench.ps1 -Profile real` ([how](bench/README.md#real-use)).
+- `docs/PERFORMANCE.md` is shorter. The tables of 1.0 to 1.5 are in [docs/history](docs/history/PERFORMANCE-1.0-to-1.5.md).
+
 ## 1.5.0 (25 December 2026)
 
 A new chat page, a smaller installation, fewer refusals for other chat programs, a little more speed, and a stop of the engine on long

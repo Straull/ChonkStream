@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "../server/hooks.h"
+#include "program_dir.h"
 
 namespace nc {
 namespace config {
@@ -296,17 +297,7 @@ static std::string narrow(const std::wstring& w) {
     return s;
 }
 
-std::string root_dir() {
-    wchar_t buf[1024];
-    const DWORD n = GetModuleFileNameW(nullptr, buf, 1024);
-    std::wstring w(buf, n);
-    size_t cut = w.find_last_of(L"\\/");
-    if (cut != std::wstring::npos) w.resize(cut);
-    cut = w.find_last_of(L"\\/");
-    const std::wstring leaf = cut == std::wstring::npos ? w : w.substr(cut + 1);
-    if (cut != std::wstring::npos && _wcsicmp(leaf.c_str(), L"build") == 0) w.resize(cut);
-    return narrow(w);
-}
+std::string root_dir() { return narrow(program_root()); }
 
 static bool read_file(const std::string& path, std::string& out) {
     FILE* f = _wfopen(widen(path).c_str(), L"rb");
@@ -379,6 +370,7 @@ std::string apply(const std::string& cmd, std::map<std::string, std::string>& kv
     return "";
 }
 
+bool on_command_line(const std::string& key) { return state().cli.count(key) != 0; }
 const std::string& file_path() { return state().file; }
 const std::string& profile_name() { return state().profile; }
 

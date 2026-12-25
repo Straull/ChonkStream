@@ -96,6 +96,9 @@ try:
     was = js("[state.activeConv.nodes.length, state.activeConv.active_leaf]")
     js("$('rc-replay').click()")
     wait("isBusy()")
+    js("$('effort').value = 'low'; $('effort').dispatchEvent(new Event('change')); 1")          # a setting changed meanwhile saves the chat
+    wait("!state.saving.size")
+    ok("saved during a replay: the stored chat keeps its end", js("storeGetConversation(state.activeConv.id).then(c => [c.nodes.length, c.active_leaf, c.messages.length])"), was + [4])
     js("stopAnswer()")
     idle()
     ok("a replay that is stopped leaves everything as it was", js("[state.activeConv.nodes.length, state.activeConv.active_leaf]"), was)
@@ -141,6 +144,12 @@ try:
     wait("state.activeConv.session === 'Harbour-books' && %s.length === 2" % MSG, 20)
     idle()
     ok("a question to a document that is read goes at once", js("[view(), %s[0].content]" % MSG), ["", "And who repaired it?"])
+    # one answer is written and one message waits already
+    js("startNewChat()")
+    js("$('input').value = '!think about it'; send(); $('input').value = 'next in line'; send(); openRead(); $('rd-in').value = 'Who waits longest?'; readAsk($('rd-in')); 1")
+    ok("no free place: the question stays, and the page says when it goes", js("[view(), document.querySelector('.rd-q h3').textContent, $('read-note').hidden, state.queued.text]"), ["read", "Who waits longest?", False, "next in line"])
+    js("closeRead()")
+    ok("then it goes by itself", wait("!isBusy() && !state.queued && !state.read.q && $('read-note').hidden", 40) and wait("(async () => { for (const c of state.conversations.slice(0, 3)) { const m = (await storeGetConversation(c.id)).messages; if (m.length === 2 && m[0].content === 'Who waits longest?') return true; } })()", 20))
     # stopped
     files([4000, 4000], "Long books")
     js("$('fl-libsave').click()")
@@ -160,7 +169,12 @@ try:
     files([50], "Small")
     js("$('fl-libsave').click()")
     ok("refused: said, as text", wait("state.read.st === 'failed'", 10) and js("[$('read-view').textContent.includes('Not read: <img src=x> no room'), document.querySelectorAll('#read-view img').length]"), [True, 0])
-    js("window.fetch = f0; 1")
+    js("window.fetch = f0; state.read.q = 'Is it kept?'; readDraw(); 1")
+    ok("a question that was not sent can be changed", js("[...document.querySelectorAll('.rd-acts button')].map(b => b.textContent)"), ["Choose the files again", "Edit", "Take away"])
+    files([900], "Small again")
+    js("$('fl-libsave').click()")
+    ok("and goes with the next reading", wait("view() === '' && state.activeConv.session === 'Small-again' && %s.length === 2 && %s[0].content === 'Is it kept?'" % (MSG, MSG), 30))
+    idle()
     # a long text in a chat
     js("startNewChat()")
     js("$('input').value = 'Read: ' + 'a boat comes back. '.repeat(3000); send(); 1")

@@ -230,6 +230,34 @@ static void test_forget(const std::string& data) {
     for (const char* b : {"\"delete\":\"no\"", "\"delete\":1", "\"delete\":true,\"skip\":\"snapshot\"", "\"delete\":true,\"skip\":[1]", "\"also\":{}"})
         CHECK(call("POST", "/api/privacy/forget", "{\"conversation\":\"" + id + "\"," + b + "}").status == 400, "%s", b);
 
+    {   // a rule for conversations: the library document that a starred chat started from stays, the one that nobody else needs is named and goes
+        const std::string old = "\"updated_at\":1000,\"messages\":[{\"id\":\"n_reader01\",\"role\":\"user\",\"content\":\"a long document to read and to keep in the library\"}]";
+        auto make = [&](const std::string& body) {
+            const std::string c = field(st->create_conversation(parse("{" + body + "," + old + "}")).body, "id"), p = data + "\\workspace\\conversations\\" + c + ".json";
+            std::vector<char> b;                 // the store writes the time of now
+            if (!read_file(p, b)) return std::string();
+            std::string t(b.begin(), b.end());
+            const size_t k = t.find("\"updated_at\":");
+            if (k != std::string::npos) t.replace(k + 13, t.find_first_not_of(" 0123456789", k + 13) - k - 13, "1000");
+            put_file(p, t);
+            return c;
+        };
+        const std::string reader = make("\"title\":\"Reader\"");
+        const std::string starred = make("\"title\":\"Starred\",\"pinned\":true,\"session\":\"shared-book\"");
+        side(snaps.path("shared-book"), reader, "x");
+        side(snaps.path("own-book"), reader, "y");
+        const char* rule = "\"days\":{\"conversation\":30}";
+        r = call("POST", "/api/privacy/retention/run", std::string("{\"dry_run\":true,") + rule + "}");
+        CHECK(has(r.body, "{\"kind\":\"conversation\",\"count\":1,") && has(r.body, "[\"Reader\"]") && has(r.body, "{\"kind\":\"snapshot\",\"count\":1,"), "the preview names the snapshot: %s", r.body.c_str());
+        call("PUT", "/api/privacy/retention", std::string("{") + rule + "}");
+        r = call("POST", "/api/privacy/retention/run");
+        CHECK(st->get_conversation(reader).status == 404 && st->get_conversation(starred).status == 200 && snaps.exists("shared-book") && !snaps.exists("own-book"), "applied: %s", r.body.c_str());
+        call("PUT", "/api/privacy/retention", "{\"days\":{}}");
+        bool was = false;
+        snaps.remove("shared-book", was);
+        st->delete_conversation(starred);
+    }
+
     // ---- the list, then the deletion
     r = call("POST", "/api/privacy/forget", "{\"conversation\":\"" + id + "\"}");
     for (const char* k : {"\"key\":\"snapshot:with-id\"", "\"key\":\"snapshot:old-one\"", "\"key\":\"prompt_cache:0123456789abcdef\"", "\"key\":\"tool_log:lines\"", "\"key\":\"request_log:lines\"",

@@ -401,6 +401,8 @@ class Generator {
     using StateMatch = std::function<bool(const SavedConv&, bool incognito)>;
     virtual bool state_matches(const StateMatch& match) const { (void)match; return false; }
     virtual bool drop_state_if(const StateMatch& match) { (void)match; return false; }
+    // any thread: the part of it that needs no engine, a conversation that only waits in a file. It does not wait for a running answer.
+    virtual void drop_waiting(const StateMatch& match) { (void)match; }
     // engine thread: a job has ended and no other one waits (A14 autosave)
     virtual void idle() {}
 };

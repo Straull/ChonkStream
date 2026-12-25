@@ -106,9 +106,9 @@ TEST = r"""
     const p = askApproval({ approval_id: "a", risk: "read", summary: EVIL, can_always: false, tier: "strict", expires_in: 300, warnings: [EVIL],
                             untrusted: { sources: src, passages: [{ text: EVIL, why: "w", source: "s" }] } }, { function: { name: "fs_read", arguments: EVIL } }, ctl.signal, "");
     inert("approval card", $("apr-body"));
-    check("around it only what the page itself says", $("apr-h").textContent === "Read this file?" && Array.from($("u-ask").querySelectorAll("button"), b => b.id).join() === "apr-fold,apr-rest,apr-deny,apr-once,apr-always" && !$("u-ask").querySelector(".ask-foot").textContent.includes("PWNED"), $("u-ask").querySelector(".ask-foot").textContent);
+    check("around it only what the page itself says", $("apr-h").textContent === "Read this file?" && Array.from($("u-ask").querySelectorAll("button"), b => b.id).join() === "apr-fold,apr-rest,apr-deny,apr-once,apr-chatok,apr-always" && !$("u-ask").querySelector(".ask-foot").textContent.includes("PWNED"), $("u-ask").querySelector(".ask-foot").textContent);
     check("the full arguments are closed when the summary is whole", !$("apr-full").open && $("apr-cut").hidden);
-    check("strict part shown, no always, the yes is not the main button", !$("apr-ut").hidden && getComputedStyle($("apr-always")).display === "none" && getComputedStyle($("apr-ut")).display !== "none" && $("apr-once").className !== "primary" && document.activeElement !== $("apr-once"));
+    check("strict part shown, no always, the yes is not the main button", !$("apr-ut").hidden && getComputedStyle($("apr-always")).display === "none" && getComputedStyle($("apr-chatok")).display === "none" && getComputedStyle($("apr-ut")).display !== "none" && $("apr-once").className !== "primary" && document.activeElement !== $("apr-once"));
     ctl.abort();
     await p;
     const p2 = askApproval({ approval_id: "a", risk: "network", summary: "s", can_always: true, tier: "normal", untrusted: null }, { function: { name: "web_fetch", arguments: "{}" } }, new AbortController().signal, "");

@@ -6,7 +6,7 @@
 #   powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1 -Table           cards of 12, 16, 24 GB x RAM of 16 to 128 GB
 #   powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1 -VramGB 24 -RamGB 64 [-Avx512 yes|no]   another machine
 #
-# Where the numbers come from. Every speed and memory figure below is a measurement of docs/PERFORMANCE.md, all made
+# Where the numbers come from. Every speed and memory figure below is a measurement of docs/PERFORMANCE.md or its history, all made
 # on ONE machine: a 16 GB card (15.9 GiB reported), 32 GB of RAM (31.1 GiB usable), an 8-core processor with AVX-512,
 # one NVMe SSD, both expert files. That machine with 32 GB is the only "measured" configuration. Everything else is an
 # ESTIMATE derived from those figures, and fit.ps1 says so on every line:
@@ -26,8 +26,8 @@
 [CmdletBinding()]
 param(
     [switch]$Table,
-    [double]$VramGB = 0,
-    [double]$RamGB = 0,
+    [string]$VramGB = '',
+    [string]$RamGB = '',
     [ValidateSet('', 'yes', 'no')][string]$Avx512 = '',
     [string]$Root = ''
 )
@@ -172,11 +172,19 @@ if ($Table) {
 }
 
 # ---------------------------------------------------------------------------------------------- a given or this machine
-if ($VramGB -gt 0 -or $RamGB -gt 0) {
-    if ($VramGB -le 0) { $VramGB = 16 }; if ($RamGB -le 0) { $RamGB = 32 }
+function Read-Amount([string]$Text, [string]$Name) {
+    # "12,5" and "12.5" are the same amount: PowerShell alone reads the first one as 125
+    $t = $Text.Trim()
+    if (-not $t) { return 0.0 }
+    if ($t -notmatch '^\d{1,5}([.,]\d+)?$') { Write-Host "$Name $Text is not an amount in GB: write $Name 12 or $Name 12.5" -ForegroundColor Red; exit 1 }
+    return [double]::Parse($t.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
+}
+$vramAsked = Read-Amount $VramGB '-VramGB'; $ramAsked = Read-Amount $RamGB '-RamGB'
+if ($vramAsked -gt 0 -or $ramAsked -gt 0) {
+    if ($vramAsked -le 0) { $vramAsked = 16 }; if ($ramAsked -le 0) { $ramAsked = 32 }
     $a5 = if ($Avx512 -eq 'yes') { $true } elseif ($Avx512 -eq 'no') { $false } else { $null }
-    $r = Get-Fit $VramGB $RamGB $a5 $false
-    Write-Host ''; Write-Host ("ChonkStream fit for {0} GB of VRAM and {1} GB of RAM: {2}" -f $VramGB, $RamGB, $r.Verdict) -ForegroundColor Cyan
+    $r = Get-Fit $vramAsked $ramAsked $a5 $false
+    Write-Host ''; Write-Host ("ChonkStream fit for {0} GB of VRAM and {1} GB of RAM: {2}" -f $vramAsked, $ramAsked, $r.Verdict) -ForegroundColor Cyan
     foreach ($l in $r.Lines) { Write-Host "  $l" }
     $sl = Get-StartLine $r; if ($sl) { Write-Host ''; Write-Host "  Suggested: $sl" -ForegroundColor Cyan }
     if (-not $r.Measured) { Write-Host '  Everything above is an estimate from the reference machine (16 GB card, 32 GB RAM): no other configuration was measured.' -ForegroundColor Yellow }

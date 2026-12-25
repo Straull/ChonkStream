@@ -108,8 +108,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
 
 ### The faster files, whenever you want
 
-Two more files make generation faster: 118.24 instead of 106.81 tokens/s on the test PC with 1.4.0 and 20 GiB of RAM for the
-experts ([conditions](PERFORMANCE.md#generation)). The answers stay the same. The installer never builds them by itself; it tells you this
+Two more files make generation faster: 118.24 instead of 106.81 tokens/s on the test PC with four short prompts, 1.4.0 and 20 GiB of RAM
+for the experts ([conditions](PERFORMANCE.md#generation)). The answers stay the same. The installer never builds them by itself; it tells you this
 command at the end, and `start.bat` repeats it in one line while they are missing:
 
 ```powershell
@@ -148,7 +148,7 @@ folders, names and the token replaced. Nothing is sent.
 | `-DryRun` | Show the complete plan (URLs, sizes, SHA-256 hashes, resume status) without downloading or changing anything |
 | `-ModelDir D:\models\nano` | Choose where the 63.3 GB model files live (or point to an existing download to verify & reuse it) |
 | `-FastFiles` | Build the two [faster files](#the-faster-files-whenever-you-want) too, now or later (in development measurements of 1.0 the first one alone made generation 6 % faster at 17 GiB of RAM for experts and 16 % at 6 GiB) |
-| `-ExpertFile E:\nc-data\experts.ncx` | Place the 49.6 GB expert file on another NVMe drive. Naming a place asks for the files, like `-FastFiles` |
+| `-ExpertFile E:\nc-data\experts.ncx` | Place the 49.6 GB expert file on another NVMe drive. Naming a place where the file is not there yet asks for the files, like `-FastFiles`; naming a complete file only says where it is |
 | `-ExpertFile2 E:\nc-data\experts2.ncx` | Place the 46.5 GB second expert file on another NVMe drive (saved for `start.bat`, which passes it to the engine); also cancels a remembered `-SkipExpertFile2` |
 | `-SkipExpertFile2` | With `-FastFiles`: leave out `data\experts2.ncx`; remembered in `start.settings.json` until a run with `-FastFiles` or `-ExpertFile2` (left out anyway on a processor without AVX-512) |
 | `-SkipExpertFile` | Give up an unfinished build. Not needed for the small start; accepted as before |
@@ -204,7 +204,7 @@ Then your browser opens the chat page. Type a message and press Enter.
 | Delete a conversation | the cross in the chat list, or the menu of the chat: it shows everything made from the chat, then deletes it |
 | Stop an answer | **Stop** button, or **Esc** |
 | Chat without the browser | `.\start.bat -Console` (`/reset` = new conversation, `/exit` or an empty line = quit) |
-| Give the experts less RAM (to keep RAM for other programs) | `.\start.bat -RamGB 12` (default: free RAM minus 3 GB; less is slower) |
+| Give the experts less RAM (to keep RAM for other programs) | `.\start.bat -RamGB 12` (default: free RAM minus 3 GB; less is slower; `12.5` and `12,5` are the same) |
 | Use all the memory (nothing else running) | `.\start.bat -RamGB 20 -EngineArgs '--vram-reserve-mb 256'`: read [USAGE.md, Using all the memory](USAGE.md#using-all-the-memory) first |
 | Use another port | `.\start.bat -Port 8090` |
 | Keep your options in a file | [`nc.toml`](USAGE.md#a-configuration-file), and `.\start.bat -Profile NAME` |
@@ -230,8 +230,8 @@ it starts and uses what it finds.
 **With a release ZIP**, `update.ps1` does the work and can undo it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip -DryRun   # shows the plan
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.6.0-win-x64.zip -DryRun   # shows the plan
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.6.0-win-x64.zip
 powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 ```
 
@@ -246,7 +246,8 @@ powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 - The engine must be stopped. `-Yes` answers every question.
 - If the update is cut (power, closed window), the folder holds files of both versions. The next start and the next run of
   `update.ps1` say so: run the same command again to finish, or `-Rollback`. A `-Rollback` that was cut or could not
-  replace a file is announced too, and has to be finished before the next update. An update made by `update.ps1` of 1.3.0 or
+  replace a file is announced too, and has to be finished before the next update. `-Rollback` leaves the remembered folders and the port as they are now, so files
+  that you moved after the update are still found. An update made by `update.ps1` of 1.3.0 or
   earlier leaves no such notice; there, run `-Rollback` first, then the update again.
 
 An installation of 1.1.0 has no `update.ps1`: take it from the new ZIP, or unpack the new ZIP over the folder once.
@@ -275,7 +276,7 @@ Then:
 
 The chat page of 1.5.0 looks different: [where things are now](USAGE.md#new-page-where-things-are-now).
 
-What changes in behaviour: [with 1.5.0](../CHANGELOG.md#before-you-update-to-150),
+What changes in behaviour: [with 1.6.0](../CHANGELOG.md#before-you-update-to-160), [with 1.5.0](../CHANGELOG.md#before-you-update-to-150),
 [with 1.4.0](../CHANGELOG.md#before-you-update-to-140), [with 1.3.1](../CHANGELOG.md#131-2026-12-23),
 [with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and [with 1.2.0](../CHANGELOG.md#know-this-before-you-update) if you come
 from an older version.
@@ -288,7 +289,7 @@ changes nothing without a question.
 | Option | What it does |
 |---|---|
 | `-Verify` | computes the SHA-256 of the model and of the expert files, in the background; can be stopped and continued |
-| `-Reclaim Safe` | deletes the kernel cache, the logs and the benchmark results, and nothing else that lies in these folders. Other names: `Build`, `ExpertFile`, `ExpertFile2`, `Toolchain` (needed again only to build the engine: `tools\setup_toolchain.ps1 -NoPython`) |
+| `-Reclaim Safe` | deletes the kernel cache, the logs and the benchmark results, and nothing else that lies in these folders. Other names: `SmallPython` (the copy for [Calculate with Python](USAGE.md#calculate-with-python), made again when needed), `Build`, `ExpertFile`, `ExpertFile2`, `Toolchain` (needed again only to build the engine: `tools\setup_toolchain.ps1 -NoPython`) |
 | `-MoveData -Destination DIR` | moves the expert files to another folder or drive, with `-IncludeModel` also the model (its own files only; what else is in that folder stays and is named); copies are checked before the original is deleted. If it is stopped, run the same command again. The copy was tested within one drive only |
 | `-WhatIf` | shows what would happen |
 
@@ -306,7 +307,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1              # one ques
 
 | Group | What | By default |
 |---|---|---|
-| `Engine` | the files of the release, logs, settings and update backups (with the sources in the folder: only the build outputs and local files) | asked |
+| `Engine` | the files of the release, logs, settings and update backups (with the sources in the folder: only the build outputs and local files), and the small copy of Python in `%LOCALAPPDATA%\Programs\ChonkStream Python` | asked |
 | `Toolchain` | the build tools, about 1 GB, if you built from source: `llvm-mingw`, `nvrtc` and the `venv` of `setup_toolchain.ps1`, not the rest of that folder | asked |
 | `KernelCache` | the compiled GPU kernels | asked |
 | `ExpertFiles` | both expert files, 96 GB, and a [guess map](USAGE.md#switches-of-the-token-path) of your own in `data\` | asked |
@@ -350,7 +351,7 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | The page says that the server is not reachable | the engine window was closed or the engine stopped | start it again; the conversations are saved |
 | The page shows the loading of the model | the engine is still loading | wait |
 | The conversation is longer than the context window | it exceeds `--ctx`, 262,144 tokens by default | **Compact** (in the menu under the name of the chat), a new chat, or a [larger window](USAGE.md#long-contexts) |
-| The answer reached the length limit | the limit in Settings is too low | **Continue**, or raise it (Settings > Answers > Longest answer) |
+| The answer reached the length limit | you set a limit, and it is too low | **Continue**, or raise it or leave it empty (Settings > Answers > Longest answer) |
 | **The engine is busy with other requests** | another program is using the same engine | wait a moment; the engine answers one request at a time |
 | `host_not_allowed` | the page was opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/`, or start with `--allow-host NAME` |
 | `dist\nc.exe is missing from this release folder` | it was not unpacked, or the antivirus took it (the program is not signed) | look into the quarantine of the antivirus, unpack the ZIP again |

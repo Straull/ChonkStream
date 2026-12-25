@@ -71,7 +71,8 @@ if ($List) { Show-Results; return }
 
 $counter = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Available MBytes')
 function Wait-Ram([double]$need) { $a = $counter.NextValue() / 1024; for ($i = 0; $i -lt 20 -and $a -lt $need; $i++) { Start-Sleep -Seconds 1; $a = $counter.NextValue() / 1024 }; $a }
-function Quote($a) { ($a | ForEach-Object { if ("$_" -match '\s') { "`"$_`"" } else { "$_" } }) -join ' ' }
+# a folder that ends in "\" would take the closing quotation mark with it: backslashes before a mark are doubled
+function Quote($a) { ($a | ForEach-Object { if ("$_" -match '[\s"]' -or "$_" -eq '') { '"' + (("$_" -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' } else { "$_" } }) -join ' ' }
 function Start-Holder([int]$mb, [string]$log, [string]$stop) {
     Remove-Item -LiteralPath $stop -Force -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath $Hold -ArgumentList (Quote @('--mb', $mb, '--seconds', 540, '--parent', $PID, '--stop', $stop)) -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"

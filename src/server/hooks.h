@@ -27,6 +27,8 @@ struct HttpCall {
     std::string body;            // POST / PUT: already checked to be valid JSON (application/json)
     bool engine_ready = false;
     unsigned closed = 0;         // families of guard.h that are closed to this visitor (0: a visitor on this computer)
+    bool page = false;           // the browser says that the chat page itself sent it, on this computer
+    std::function<bool()> gone;  // asked from the thread of the call: the client has left, or the server stops
 };
 struct HttpReply {
     int status = 200;

@@ -13,6 +13,10 @@
   The script checks free RAM, free VRAM, free disk space and the input files first, and refuses with a message
   instead of starting runs that would push the machine into swapping. It writes only inside -OutDir.
 
+  -Profile real is another suite: coding, chats, documents, an agent, long contexts and long answers, through the local server
+  (bench/real, bench/README.md "Real use"). Its scenarios: coding, depth, chat, agent, document, settings, everyday, synthetic,
+  quality, history, beyond. It can be interrupted: the same command goes on where it stopped.
+
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Engine dist\nc.exe -Checkpoint D:\models\nano
 
@@ -21,6 +25,9 @@
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Profile quick -Engine dist\nc.exe -Checkpoint D:\models\nano -DryRun
+
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Profile real -Scenarios coding,depth -Engine dist\nc.exe -Checkpoint D:\models\nano
 #>
 [CmdletBinding()]
 param(
@@ -36,10 +43,11 @@ param(
     # it off), off (raw records in RAM, the engine before compact records), or the path of an experts2.ncx file.
     # Ignored by an engine without the --expfile2 option.
     [string]$ExpertFile2 = 'auto',
-    # Output folder. Default: bench\results\<date-time>. Must be new or empty.
+    # Output folder. Default: bench\results\<date-time>. Must be new or empty. Profile real: default bench\results\real, and a
+    # folder that it began is continued.
     [string]$OutDir = '',
-    # quick (about 6 to 7 min), standard (30 to 40 min), full (about 2 hours): see bench\README.md.
-    [Alias('Profile')][ValidateSet('quick', 'standard', 'full')][string]$BenchProfile = 'quick',
+    # quick (about 6 to 7 min), standard (30 to 40 min), full (about 2 hours), real (about 4 hours, real use): see bench\README.md.
+    [Alias('Profile')][ValidateSet('quick', 'standard', 'full', 'real')][string]$BenchProfile = 'quick',
     # Repeats of every configuration (0 = the profile's default).
     [int]$Repeats = 0,
     # Scenarios to run: gen, memory, context, shapes, heldout, domain, coldwarm, determinism, session (default: the
@@ -58,7 +66,7 @@ param(
     # Every run starts from its own fresh copy, so that runs are comparable; the original is never modified.
     [string]$UsageFile = 'auto',
     # Long-context sizes in tokens (default: the profile's list).
-    [int[]]$ContextSizes = @(),
+    [string[]]$ContextSizes = @(),
     # Fixed request shapes "INxOUT" (prompt tokens x generated tokens), e.g. 4096x128,16384x512,65536x256.
     [string[]]$Shapes = @(),
     # Held-out prompt ids for the heldout scenario (default: the profile's list; 'all' = every held-out prompt).
@@ -91,12 +99,27 @@ param(
     # Extra engine options added to every run, in one string, e.g. -EngineArgs '--vram-reserve-mb 512'. Recorded in
     # env.json. For measuring a tuned configuration; the published figures say which options they used.
     [string]$EngineArgs = '',
+    # Profile real only: stop after the last step that fits into this many minutes (0 = no limit), and a PowerShell script that
+    # defines Invoke-FreeRam, called when a step with a fixed arena finds too little RAM (never before a step at default settings).
+    [double]$MaxMinutes = 0,
+    [string]$FreeRamScript = '',
     # Print the plan and the estimated duration, run nothing, write nothing.
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
 $BenchDir = $PSScriptRoot
+if ($BenchProfile -eq 'real') {
+    # real use: a suite of its own. An option that it does not have is refused, not ignored.
+    $known = 'Engine', 'Checkpoint', 'ExpertFile', 'ExpertFile2', 'OutDir', 'Scenarios', 'UsageFile', 'Python', 'BusyCores', 'GpuLockScript', 'FreeRamScript', 'MaxMinutes', 'DryRun'
+    $pass = @{}
+    foreach ($k in @($PSBoundParameters.Keys | Where-Object { $_ -ne 'BenchProfile' })) {
+        if ($known -notcontains $k) { Write-Host "run_bench: -$k has no effect with -Profile real (its settings are fixed; see bench\README.md)" -ForegroundColor Red; exit 2 }
+        $pass[$k] = $PSBoundParameters[$k]
+    }
+    & (Join-Path $BenchDir 'real\real.ps1') @pass
+    exit $LASTEXITCODE
+}
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 $EngineArgList = @($EngineArgs -split '\s+' | Where-Object { $_ })
 if ($RamMarginGb -lt 1.5) { throw 'run_bench: -RamMarginGb must be at least 1.5' }
@@ -161,7 +184,8 @@ $Prompts = @($Prompts | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.T
 if ($Tokens -le 0) { $Tokens = $Prof.Tokens }
 if ($RamSweep.Count -eq 0) { $RamSweep = $Prof.Sweep }
 $RamSweep = @($RamSweep | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
-if ($ContextSizes.Count -eq 0) { $ContextSizes = $Prof.Ctx }
+[int[]]$CtxSizes = @($ContextSizes | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() } | ForEach-Object { [int]$_ })
+if ($CtxSizes.Count -eq 0) { $CtxSizes = $Prof.Ctx }
 $SweepPrompt = 'code'
 $SessionPrompt = 'story'
 
@@ -470,9 +494,9 @@ $halfOf = $(if ($RamDefault) { [math]::Min(17.0, $FreeRam - $RamMarginGb) } else
 if (-not $OtherRam) { $OtherRam = [string]::Format($Inv, '{0:0.##}', [math]::Max(2, [math]::Floor($halfOf / 2))) }
 
 $CtxReps = @{}
-foreach ($sz in $ContextSizes) { if ($sz -le 4096) { $CtxReps[$sz] = $Repeats } else { $CtxReps[$sz] = [math]::Max(1, [math]::Min(2, $Repeats)) } }
+foreach ($sz in $CtxSizes) { if ($sz -le 4096) { $CtxReps[$sz] = $Repeats } else { $CtxReps[$sz] = [math]::Max(1, [math]::Min(2, $Repeats)) } }
 if ($Scenarios -contains 'context') {
-    foreach ($sz in $ContextSizes) {
+    foreach ($sz in $CtxSizes) {
         if ((Get-IngestModes $sz).Count -eq 0) {
             $Skipped.Add([ordered]@{ scenario = 'context'; ctx_target = $sz; reason = 'this binary has no --ingest option: token steps would take too long at this size' })
         }
@@ -512,7 +536,7 @@ for ($r = 0; $r -lt $Repeats; $r++) {
     }
     if ($Scenarios -contains 'context') {
         $q = New-Object System.Collections.Generic.List[object]
-        foreach ($sz in $ContextSizes) {
+        foreach ($sz in $CtxSizes) {
             if ($r -ge $CtxReps[$sz]) { continue }
             foreach ($m in (Get-IngestModes $sz)) {
                 $x = New-Run 'context' 'ctx' $SweepPrompt $MainRam $r
@@ -779,7 +803,7 @@ $EnvRec = [ordered]@{
     ram_sweep   = $RamSweep
     sweep_prompt = $SweepPrompt
     session_prompt = $SessionPrompt
-    context_sizes = $ContextSizes
+    context_sizes = $CtxSizes
     context_gen_tokens = $Prof.CtxGen
     busy_cores  = $BusyCores
     ram_margin_gb = $RamMarginGb
@@ -972,7 +996,7 @@ function Invoke-Run($x) {
                        sample_s = $SampleSec; counters_after_exit = $false }
     $lastMem = $null; $lastIo = $null
     $deadline = $t0.AddSeconds($timeout)
-    $waitMs = $(if ($SampleSec -gt 0) { [int]($SampleSec * 1000) } else { [int]($timeout * 1000) })
+    $waitMs = $(if ($SampleSec -gt 0) { [int]($SampleSec * 1000) } else { 5000 })
     while (-not $proc.WaitForExit($waitMs)) {
         try { $mm = [NcBenchProc]::Mem($h); if ($mm) { $lastMem = $mm }; $ii = [NcBenchProc]::Io($h); if ($ii) { $lastIo = $ii } } catch {}
         if ($SampleSec -gt 0) {
@@ -983,12 +1007,11 @@ function Invoke-Run($x) {
                 if ($null -eq $res.vram_free_min_gb -or $gs.vram_free_gb -lt $res.vram_free_min_gb) { $res.vram_free_min_gb = $gs.vram_free_gb }
             }
         }
-        if ((Get-Date) -gt $deadline) {
-            try { $proc.Kill() } catch {}
-            $proc.WaitForExit()
+        if (-not $meta.timed_out -and (Get-Date) -gt $deadline) {
+            # never ended by force: a program that is killed in the middle of work on the card can take the display driver with it
             $meta.timed_out = $true
-            $meta.flags += ('timed out after {0} s (killed)' -f $timeout)
-            break
+            $meta.flags += ('took longer than {0} s' -f $timeout)
+            Write-Host ("$head has taken more than {0} s; waiting for it to end (Ctrl+C stops the suite)" -f $timeout)
         }
     }
     $meta.wall_s = [math]::Round(((Get-Date) - $t0).TotalSeconds, 2)

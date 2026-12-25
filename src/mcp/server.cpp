@@ -24,7 +24,7 @@
 #include "../common/version.h"
 #endif
 #ifndef NC_VERSION
-#define NC_VERSION "1.5.0"
+#define NC_VERSION "1.6.0"
 #endif
 
 namespace nc::mcp {
@@ -157,7 +157,7 @@ bool serve_post(const NcMcpOptions& o, const std::string& route, const tj::Value
 
 struct Result { std::string text; bool error = false; };
 
-Result chat(const NcMcpOptions& o, const std::string& system, const std::string& user, const std::string& effort, int64_t max_tokens) {
+Result chat(const NcMcpOptions& o, const std::string& system, const std::string& user, const std::string& effort, const tj::Value& args) {
     tj::Value b = tj::Value::object();
     tj::Value msgs = tj::Value::array();
     if (!system.empty()) {
@@ -173,7 +173,9 @@ Result chat(const NcMcpOptions& o, const std::string& system, const std::string&
     b.set("messages", msgs);
     b.set("stream", tj::Value::boolean(false));
     b.set("reasoning_effort", tj::Value::string(effort));
-    b.set("max_tokens", tj::Value::integer(max_tokens));
+    // without a limit from the caller the default of nc serve counts: the thinking is part of it, so a small one ends inside the thought
+    const tj::Value* limit = args.get("max_tokens");
+    if (limit && limit->is_num()) b.set("max_tokens", tj::Value::integer(std::max<int64_t>(1, args.int_or("max_tokens", 1))));
     tj::Value r;
     std::string err;
     if (!serve_post(o, "/v1/chat/completions", b, 3600 * 1000, r, err)) return {err, true};
@@ -182,11 +184,14 @@ Result chat(const NcMcpOptions& o, const std::string& system, const std::string&
     const tj::Value& c0 = ch->a[0];
     const tj::Value* msg = c0.get("message");
     std::string text = msg && msg->is_obj() ? msg->str_or("content", "") : "";
-    if (c0.str_or("finish_reason", "") == "length") text += "\n[the answer was cut at max_tokens]";
+    if (c0.str_or("finish_reason", "") == "length") {
+        if (text.empty()) return {"no answer: the model reached the limit of tokens while it was still thinking. Give a larger max_tokens, or a lower reasoning_effort.", true};
+        text += "\n[the answer was cut at max_tokens]";
+    }
     return {text, false};
 }
 
-const char* kTools = R"JSON([{"name":"ask","description":"Ask the local model (served by nc serve on this machine) and return its answer.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"the question or task"},"system":{"type":"string","description":"optional system prompt"},"reasoning_effort":{"type":"string","enum":["low","high","max"],"default":"high"},"max_tokens":{"type":"integer","minimum":1,"default":2048}},"required":["prompt"]}},{"name":"summarize_file","description":"Summarise a local UTF-8 text file (at most 32 MB, inside the allowed folders) with the local model.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"file path (absolute, or relative to the folder nc mcp was started in)"},"instructions":{"type":"string","description":"what the summary should focus on"},"max_tokens":{"type":"integer","minimum":1,"default":1024}},"required":["path"]}},{"name":"count_tokens","description":"Count the tokens of a text or of a local file (inside the allowed folders) with the local model's tokenizer.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string"}}}}])JSON";
+const char* kTools = R"JSON([{"name":"ask","description":"Ask the local model (served by nc serve on this machine) and return its answer.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"the question or task"},"system":{"type":"string","description":"optional system prompt"},"reasoning_effort":{"type":"string","enum":["low","high","max"],"default":"high"},"max_tokens":{"type":"integer","minimum":1,"description":"the most tokens, thinking included; without it the default of nc serve, which leaves room for both"}},"required":["prompt"]}},{"name":"summarize_file","description":"Summarise a local UTF-8 text file (at most 32 MB, inside the allowed folders) with the local model.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"file path (absolute, or relative to the folder nc mcp was started in)"},"instructions":{"type":"string","description":"what the summary should focus on"},"max_tokens":{"type":"integer","minimum":1,"description":"the most tokens, thinking included; without it the default of nc serve, which leaves room for both"}},"required":["path"]}},{"name":"count_tokens","description":"Count the tokens of a text or of a local file (inside the allowed folders) with the local model's tokenizer.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"path":{"type":"string"}}}}])JSON";
 
 std::string attr_escape(const std::string& s) {
     std::string o;
@@ -206,7 +211,7 @@ Result run_tool(const NcMcpOptions& o, const std::string& name, const tj::Value&
         if (p.empty()) return {"missing \"prompt\"", true};
         std::string eff = a.str_or("reasoning_effort", "high");
         if (eff != "low" && eff != "high" && eff != "max") return {"reasoning_effort must be low, high or max", true};
-        return chat(o, a.str_or("system", ""), p, eff, std::max<int64_t>(1, a.int_or("max_tokens", 2048)));
+        return chat(o, a.str_or("system", ""), p, eff, a);
     }
     if (name == "summarize_file") {
         std::string text, shown, err;
@@ -214,7 +219,7 @@ Result run_tool(const NcMcpOptions& o, const std::string& name, const tj::Value&
         std::string ins = a.str_or("instructions", "");
         if (ins.empty()) ins = "Summarise this file: its purpose, its main points and anything notable.";
         std::string user = "<file path=\"" + attr_escape(shown) + "\">\n" + text + (text.empty() || text.back() == '\n' ? "" : "\n") + "</file>\n\n" + ins;
-        return chat(o, "", user, "high", std::max<int64_t>(1, a.int_or("max_tokens", 1024)));
+        return chat(o, "", user, "high", a);
     }
     if (name == "count_tokens") {
         std::string text;

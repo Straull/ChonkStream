@@ -218,6 +218,10 @@ static void mock_serve(http::Request& rq, http::Exchange& ex) {
         std::string content = "echo[" + b.str_or("reasoning_effort", "?") + "," + std::to_string((long long)b.int_or("max_tokens", -1)) +
                               (sys.empty() ? "" : ",sys=" + sys) + (b.bool_or("stream", true) ? ",stream" : "") + "]:" + last_user(b);
         tj::Value r = J(R"({"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"stop"}]})");
+        if (last_user(b) == "think long") {          // the limit was reached before the answer began
+            r.get("choices")->a[0].set("finish_reason", tj::Value::string("length"));
+            content = "";
+        }
         r.get("choices")->a[0].get("message")->set("content", tj::Value::string(content));
         ex.respond(200, "application/json", r.dump());
         return;
@@ -269,6 +273,13 @@ int main(int argc, char** argv) {
         CHECK(mcp::exposed_name("my server", "a.b/c") == "mcp__my_server__a_b_c", "%s", mcp::exposed_name("my server", "a.b/c").c_str());
         CHECK(mcp::exposed_name("s", std::string(100, 'x')).size() == 64, "cut to 64");
         CHECK(J(route("GET", "/api/mcp/servers").body).get("data")->a.empty(), "nothing before start");
+        // held by another program at the start: said, not taken for "no servers"
+        write_file(scratch + "\\data\\mcp.json", "{\"mcpServers\":{}}");
+        const HANDLE h = CreateFileW(tools::widen(scratch + "\\data\\mcp.json").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        mcp::start(true);
+        CloseHandle(h);
+        CHECK(J(route("GET", "/api/mcp/servers").body).str_or("config_error", "").find("another program holds it") != std::string::npos, "%s", route("GET", "/api/mcp/servers").body.c_str());
+        mcp::stop();
     }
 
     tj::Value cfg = tj::Value::object();
@@ -496,6 +507,10 @@ int main(int argc, char** argv) {
         CHECK(is_err(r) && text(r).find("path_not_allowed") != std::string::npos, "%s", r.dump().c_str());
         r = tcall(o, "ask", "{\"prompt\":\"hello\",\"system\":\"be brief\",\"max_tokens\":50}");
         CHECK(!is_err(r) && text(r) == "echo[high,50,sys=be brief]:hello", "%s", r.dump().c_str());
+        r = tcall(o, "ask", "{\"prompt\":\"hello\"}");
+        CHECK(!is_err(r) && text(r) == "echo[high,-1]:hello", "no limit of its own: the default of nc serve counts: %s", r.dump().c_str());
+        r = tcall(o, "ask", "{\"prompt\":\"think long\"}");
+        CHECK(is_err(r) && text(r).find("still thinking") != std::string::npos, "no answer is an error: %s", r.dump().c_str());
         {   // progress while a tool runs, only when the client asks for it; the reply is the same
             mcp::NcMcpOptions fast = o;
             fast.progress_ms = 100;
@@ -513,7 +528,7 @@ int main(int argc, char** argv) {
             }
         }
         r = tcall(o, "summarize_file", "{\"path\":" + tj::quoted(allowed + "\\a.txt") + ",\"instructions\":\"One line.\"}");
-        CHECK(text(r) == "echo[high,1024]:<file path=\"allowed/a.txt\">\nhello file\n</file>\n\nOne line.", "%s", r.dump().c_str());
+        CHECK(text(r) == "echo[high,-1]:<file path=\"allowed/a.txt\">\nhello file\n</file>\n\nOne line.", "%s", r.dump().c_str());
         r = tcall(o, "summarize_file", "{\"path\":" + tj::quoted(allowed + "\\link\\secret.txt") + "}");
         CHECK(is_err(r) && text(r).find("path_not_allowed") != std::string::npos, "junction: %s", r.dump().c_str());
         {   // a path outside is refused before it is opened: nothing connects, and the answer does not tell what exists

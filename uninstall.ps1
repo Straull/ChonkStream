@@ -10,7 +10,8 @@
 # Groups:
 #   Engine       in the project folder: the files of the release (data\installed-files.json of update.ps1, and a fixed list),
 #                logs, remembered settings, installer state, update backups. With the sources in the folder (a git
-#                checkout or the repository ZIP) only the build outputs, benchmark results and local files.
+#                checkout or the repository ZIP) only the build outputs, benchmark results and local files. Also the small copy of
+#                Python for the option "Calculate with Python" (Programs\ChonkStream Python in the local application data).
 #   Toolchain    the build tools (only present when built from source): llvm-mingw, nvrtc and the venv made by
 #                tools\setup_toolchain.ps1, not the rest of the toolchain folder
 #   KernelCache  the compiled GPU kernels (compiled again at the next start)
@@ -238,11 +239,17 @@ if ($ToolchainDir -and (Test-Path -LiteralPath $ToolchainDir -PathType Container
         $tcLeft = @($tp.Left | Where-Object { -not (Test-Under $_ $Root) -and -not (Test-Under $Root $_) })
     } else { $groups.Toolchain.Note = "$ToolchainDir holds none of the build tools of ChonkStream: not touched" }
 }
+$SmallPython = ''
 if ($env:LOCALAPPDATA) {
     $kc = Join-Path $env:LOCALAPPDATA 'ChonkStream\kernel-cache'
     if (Test-Path -LiteralPath $kc -PathType Container) {
         foreach ($f in @(Get-TreeFiles $kc $ownDirs)) { if ($RxCacheAlone.IsMatch($f.Substring($kc.Length + 1))) { Add-Own $groups.KernelCache $f } else { $others.Add($f) } }
         $groups.KernelCache.Where = $kc
+    }
+    $sp = Join-Path $env:LOCALAPPDATA 'Programs\ChonkStream Python'                       # src\tools\python_small.h
+    if (Test-Path -LiteralPath $sp -PathType Container) {
+        foreach ($f in @(Get-TreeFiles $sp $ownDirs)) { if ($f.Substring($sp.Length + 1) -match '^[0-9a-f]{16}(\.part-[0-9a-f]{8}(-old)?)?\\(python\.exe|[^\\]+\.(dll|pyd)|python3\d+\.(zip|_pth))$') { Add-Own $groups.Engine $f } else { $others.Add($f) } }
+        $SmallPython = $sp
     }
 }
 # the files of the installed release: the list update.ps1 wrote, and the known list
@@ -311,7 +318,7 @@ function Read-Folder([string]$Dir, [string]$Rel) {
 if (Test-Path -LiteralPath $Root -PathType Container) { [void](Read-Folder $Root '') }
 foreach ($x in $tcLeft) { $others.Add($x) }
 
-$groups.Engine.Where = $Root
+$groups.Engine.Where = (@($Root, $SmallPython) | Where-Object { $_ }) -join '; '
 $groups.KernelCache.Where = (@($groups.KernelCache.Where) + @('dist', 'build' | ForEach-Object { Join-Path $Root "$_\kernel-cache" }) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) -join '; '
 $groups.ExpertFiles.Where = @($groups.ExpertFiles.Files | Where-Object { $_ -notmatch '\.json(\.tmp)?$' }) -join '; '
 $groups.Sessions.Where = "$Root ($(if ($HasSources) { 'data\, ' })dist\data\, *.ses, *.nses, sessions\, usage.bin)"
@@ -393,11 +400,14 @@ foreach ($f in @($del | Where-Object { $_ -notin $last }) + @($del | Where-Objec
     if ($failed -and $f -in $last) { continue }
     try { $len = (New-Object IO.FileInfo $f).Length; Remove-Item -LiteralPath $f -Force -ErrorAction Stop; $freed += $len } catch { $failed++; Write-Host "  could not delete $f ($($_.Exception.Message))" -ForegroundColor Red }
 }
-# expert files given up here are not begun again by a later install.ps1: only -FastFiles asks for them
+# expert files given up here are not begun again by a later install.ps1 (only -FastFiles asks for them), and start.ps1 does not
+# look for them any more
 if ($want.Contains('ExpertFiles') -and (Test-Path -LiteralPath $SettingsFile)) {
     try {
         $now = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
-        if ($now.BuildFastFiles -eq $true) { $now.BuildFastFiles = $false; ($now | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 }
+        if ($now.BuildFastFiles -eq $true) { $now.BuildFastFiles = $false }
+        foreach ($k in 'ExpertFile', 'ExpertFile2') { if ($now.$k -and (Get-Full $now.$k) -in $del -and -not (Test-Path -LiteralPath $now.$k)) { $now.$k = '' } }
+        ($now | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
     } catch { }
 }
 # then the folders this left empty, deepest first: those above a deleted file, and those that are ours as a whole
@@ -408,7 +418,7 @@ foreach ($f in $del) {
     if ($top.Count) { $d = Split-Path $f; while ($d -and (Test-Under $d $top[0]) -and -not $dirs.ContainsKey($d)) { $dirs[$d] = $true; $d = Split-Path $d } }
 }
 foreach ($d in $ownDirs) {
-    $k = if (Test-Under $d $ToolchainDir) { 'Toolchain' } elseif ($d -match '\\kernel-cache(\\|$)') { 'KernelCache' } elseif ($d -match '\\data\\(previous-version|update-staging)(\\|$)') { 'Engine' } else { 'Sessions' }
+    $k = if (Test-Under $d $ToolchainDir) { 'Toolchain' } elseif ($d -match '\\kernel-cache(\\|$)') { 'KernelCache' } elseif ($d -match '\\data\\(previous-version|update-staging)(\\|$)' -or ($SmallPython -and (Test-Under $d $SmallPython))) { 'Engine' } else { 'Sessions' }
     if ($want.Contains($k)) { $dirs[$d] = $true }
 }
 foreach ($d in @($dirs.Keys | Sort-Object -Property Length -Descending)) {

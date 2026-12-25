@@ -24,8 +24,9 @@
 assets/experts-guess.bin binary
 assets/experts-topics.bin binary
 
-# texts and token ids that the fidelity benchmark checks by SHA-256: stored and checked out byte for byte
+# texts and token ids that the benchmarks check by SHA-256: stored and checked out byte for byte
 bench/fidelity/texts/** -text
+bench/real/texts/**     -text
 
 tests/t_tok_gold.h       linguist-generated
 src/tok/unicode_tables.h linguist-generated

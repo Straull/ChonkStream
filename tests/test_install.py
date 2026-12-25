@@ -67,7 +67,8 @@ function global:Start-Sleep([int]$Seconds, [int]$Milliseconds) {
 """
 
 
-# In place of xf_expfile and xf_expfile2: writes a header as the real ones do; NC_T_STOP "1:build" ends in the middle of that call
+# In place of xf_expfile and xf_expfile2: writes a header as the real ones do; NC_T_STOP "1:build" ends in the middle of that call,
+# "1:none" ends it before there is a file
 BUILDER = r"""
 import os, struct, sys
 n, what = int(sys.argv[1]), sys.argv[2]
@@ -75,6 +76,8 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls.txt"),
     f.write("%d:%s\n" % (n, what))
 stop = os.environ.get("NC_T_STOP") == "%d:%s" % (n, what)
 if what == "build":
+    if os.environ.get("NC_T_STOP") == "%d:none" % n:
+        sys.exit(9)
     h = bytearray(4096)
     h[0:8] = b"NCEXPREC" if n == 1 else b"NCEXPRC2"
     struct.pack_into("<I", h, 8, n)
@@ -327,6 +330,11 @@ def main():
         check("a second run builds nothing by surprise", "Installation complete" in o and not asked and not os.path.exists(e1), (asked, o))
         o, asked, st = go("-FastFiles", free=80e9)
         check("-FastFiles without the space: said, nothing begun, nothing left pending", "not enough free space for expert file" in o and not asked and st["BuildFastFiles"] is False, (asked, st, o))
+        o, asked, st = go("-FastFiles", stop="1:none")
+        o2, _, _ = go(yes="-DryRun")
+        check("a builder that ended before its file was there: a plain run goes on", "ERROR" in o and not os.path.exists(e1) and st["BuildFastFiles"] is True and "- Build " + e1 in o2, (asked, st, o, o2))
+        o, _, _ = go("-ExpertFile '%s'" % os.path.dirname(e1), yes="-DryRun")
+        check("a folder given as -ExpertFile ends the plan", "is a folder" in o and "CODE 1" in o, o)
         o, asked, st = go("-FastFiles", stop="1:build")
         check("an interrupted build stays asked for", "ERROR" in o and asked[-1:] == ["1:build"] and st["BuildFastFiles"] is True and os.path.exists(e1), (asked, st, o))
         os.rename(e1, e1 + ".away")
@@ -342,6 +350,12 @@ def main():
         check("then nothing is offered any more", "-FastFiles" not in o, o)
         o, asked, st = go()
         check("a finished installation keeps its files and builds nothing", not asked and o.count("already complete") >= (2 if avx512 else 1) and st["ExpertFile"] == e1 and (not avx512 or st["ExpertFile2"] == e2), (asked, st, o))
+        check("what the processor lacks is remembered for start.ps1", st["ExpertFile2NoUse"] is (not avx512), st)
+        if avx512:
+            os.rename(e2, e2 + ".away")
+            o, _, _ = go("-ExpertFile '%s'" % e1, yes="-DryRun")
+            os.rename(e2 + ".away", e2)
+            check("naming a complete file does not ask for the other one", "Small start:" in o and "- Build " not in o, o)
         # an installation of 1.4.0 with its files: no BuildFastFiles in the settings
         del st["BuildFastFiles"]
         json.dump(st, open(settings, "w"))

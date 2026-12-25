@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "../net/egress_text.h"
+#include "../tools/chat_permit.h"
 #include "../tools/taint.h"
 #include "../tools/web.h"
 #include "../vision/img_decode.h"
@@ -957,6 +958,7 @@ StoreResult WorkspaceStore::delete_conversation(std::string_view id) {
     }
     if (!delete_file_path(conv_path(id))) return err_res(500, "failed to delete conversation");
     taint::forget(std::string(id));
+    permit::chat_deleted(std::string(id));
     tools::private_context_forget(std::string(id));
     // the conversation's attachments go with it, unless another conversation or a project still uses them
     const int nf = delete_orphan_files(cand);
@@ -1241,6 +1243,12 @@ std::string build_item(const std::string& kind, const Json& body, const Json* cu
             if (!ef->is_string() || (ef->as_string() != "low" && ef->as_string() != "high" && ef->as_string() != "max"))
                 return "'reasoning_effort' must be low, high or max";
             out += ",\"reasoning_effort\":" + jq(ef->as_string());
+        }
+        // max_tokens is a choice of the user: the page of 1.4.0 wrote 2048 into every preset, without this mark
+        const Json* own = body.find("max_tokens") ? body.find("own_limit") : pick("own_limit");
+        if (own && !own->is_null()) {
+            if (!own->is_bool()) return "'own_limit' must be a boolean";
+            if (own->as_bool()) out += ",\"own_limit\":true";
         }
     }
     out += strf(",\"created\":%lld,\"updated\":%lld}", (long long)created, (long long)updated);

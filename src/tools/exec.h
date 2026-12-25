@@ -11,11 +11,14 @@
 //   * the fallback token is never used: if the AppContainer cannot be set up, the run is refused (fail closed);
 //   * a Python script is given on standard input; a PowerShell script is put by the broker in the run's own scratch
 //     folder (read-only at level 0) and deleted with it.
-// Each run is approved by the user first ("always allow" is not offered).
+// Each run is approved by the user first ("always allow" is not offered). For run_python of the option "Calculate with Python" the user can
+// say "do not ask again in this chat" (chat_permit.h).
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 
+#include "program_input.h"
 #include "settings.h"
 #include "tjson.h"
 #include "types.h"
@@ -26,8 +29,11 @@ namespace nc::tools {
 std::string find_python();
 std::string powershell_path();
 
-ToolOut run_powershell(const Settings& s, const tj::Value& args, const std::string& call_id);
-ToolOut run_python(const Settings& s, const tj::Value& args, const std::string& call_id);
+// stop: asked while the program runs; true ends it (ToolOut::stopped)
+ToolOut run_powershell(const Settings& s, const tj::Value& args, const std::string& call_id, const std::function<bool()>& stop = {});
+// in: the texts of the chat for the option "Calculate with Python" (program_input.h). They lie in the run's own folder, the start uses the small
+// copy of Python (python_small.h) and the output is cut for the model. Without it: as always.
+ToolOut run_python(const Settings& s, const tj::Value& args, const std::string& call_id, const std::function<bool()>& stop = {}, const ProgramInput* in = nullptr);
 
 // What the sandbox of the program runners allows, in one line for the approval card and the tool description.
 std::string exec_sandbox_text(const Settings& s);

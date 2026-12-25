@@ -50,6 +50,8 @@ std::string root_dir();
 // or an error message for the caller to report.
 std::string apply(const std::string& cmd, std::map<std::string, std::string>& kv, const Options& opts);
 
+// Was this option given on the command line (and not by the file)? After apply().
+bool on_command_line(const std::string& key);
 // What apply() found: the file in use ("" = none) and the profile ("" = none).
 const std::string& file_path();
 const std::string& profile_name();

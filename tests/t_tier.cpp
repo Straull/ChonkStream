@@ -732,6 +732,9 @@ static void test_min_arena(Harness& H) {
         prev = ids;
     }
     ok &= T.rebalance(4) == 0;
+    Tiers::RefillPlan none = T.refill_plan(-1);                    // the refill after an ingestion pass runs without a slab too
+    ok &= T.refill_step(none) == 0;
+    T.refill_done();
     Tiers::Stats st = T.stats();
     report("C: arena of exactly top_k records, no VRAM tier, pageable, streaming conversion", ok && worst <= 1e-4 && st.misses >= (u64)K,
            strf("(max rel err %.2e; %llu misses, %llu evictions)", worst, (unsigned long long)st.misses, (unsigned long long)st.evictions));

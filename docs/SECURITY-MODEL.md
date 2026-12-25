@@ -11,6 +11,7 @@ features: [USAGE.md](USAGE.md#tools). How to report a problem: [SECURITY.md](../
 - [Protections](#protections): [the local server](#the-local-server),
   [a server open to other computers](#a-server-open-to-other-computers),
   [programs run by the model](#programs-run-by-the-model-run_powershell-run_python),
+  [programs without a question](#programs-without-a-question-calculate-with-python),
   [local MCP servers](#local-mcp-servers), [approval of MCP servers](#mcp-servers-approved-once-then-pinned),
   [servers over HTTP](#servers-reached-over-http), [web pages](#web-pages-web_fetch),
   [text from outside](#text-from-outside-untrusted-text), [private text going out](#private-text-going-out),
@@ -34,7 +35,8 @@ features: [USAGE.md](USAGE.md#tools). How to report a problem: [SECURITY.md](../
   token.
 - Once a conversation holds text from outside (a page, a file, a tool result, an attachment), **every tool call in it
   asks you** (except the calculator, which touches nothing), and the card shows where that text came from and what in
-  it looks like an order to the model.
+  it looks like an order to the model. One permission is yours to give: [Python programs without a
+  question](#programs-without-a-question-calculate-with-python) in one chat.
 - **The server is for this computer only** unless you open it. It then needs a key, and other computers get the model and
   nothing else until you open more, part by part. This is a first lock over plain HTTP: not for the public internet.
 - **Programs in the sandbox can read much of the Windows registry**, your user variables included. Keep no key in a variable
@@ -175,7 +177,8 @@ What this does not cover, besides the missing encryption:
 
 ### Programs run by the model (`run_powershell`, `run_python`)
 
-Each run asks you first and shows the whole script. It then runs through `nc-sandbox.exe`:
+Each run asks you first and shows the whole script ([one exception](#programs-without-a-question-calculate-with-python), which you
+choose). It then runs through `nc-sandbox.exe`:
 
 | | default | with the setting |
 |---|---|---|
@@ -193,6 +196,43 @@ Each run asks you first and shows the whole script. It then runs through `nc-san
 - In PowerShell the current location is the drive `scratch:`, the run's own folder. Use relative paths.
 - A program that lies directly in a personal folder (Desktop, Downloads, Documents...) is refused, because the sandbox
   would have to open the whole folder. Give it a folder of its own.
+
+### Programs without a question ("Calculate with Python")
+
+With this option of the message box the page sends the last message and the texts attached in the chat along with a Python program.
+
+- **The texts are files in the run's own folder** (`question.txt`, `file1.txt`...). The program can read them and cannot change them.
+  The question names them with their sizes. They are deleted with the folder after the run, also when the sandbox refuses or you stop
+  the program; what a crash leaves is deleted at the next start.
+- **A small copy of your Python** makes the start quick: `Programs\ChonkStream Python` in the local application data of your Windows
+  account, about 30 MB, made from the installed Python at the first run. The sandbox opens this copy instead of the whole
+  installation. It has the standard library only. No copy is made when the sandbox can read your Python anyway (in Program Files), or
+  when it cannot be made; then the installed one is used.
+- **Leaving ends the program**: Stop, a reload or a closed tab.
+
+The question is asked for every program, unless you click **"Allow, and do not ask again in this chat"**. What this permission covers:
+
+| | |
+|---|---|
+| programs | `run_python` of this option, at most 5 for one question; then the question comes back. Never `run_powershell`, the web, MCP, writing a file, jobs or the agent mode |
+| where | this chat, in the chat page on the computer of the engine. Never another computer, and never a program that uses the API without the page |
+| sandbox | only at its strictest setting: no network, nothing writable, none of your folders |
+| given by | your answer to a question. No field of a request gives it |
+| kept | in the memory of the engine, never on the disk |
+
+It ends with the engine, with the chat, when you click "Ask again", when you switch the option or Python off or make the sandbox softer, and
+**when text from the web or from an MCP server, an imported text or text of unknown origin comes into the chat**. From then on every
+program asks, and the card says why. The descriptions of approved MCP tools are such a text, so with them the permission is never offered.
+What you attached yourself and what these programs print do not end it: a program without network brings nothing in from outside. For all other tools such a chat is as strict as any other. A program with characters that cannot be seen
+always asks. Every run is in the audit log, with the number and size of its texts: as `user_allow_chat` when you gave the permission, as
+`chat_allow` when nobody was asked (`stopped` with the mode `chat_allow` when it was ended), and `chat_allow_end` when the permission
+ended.
+
+**What is left.** Such a program runs before you have read it, and a sentence in a file that you attached may have led the model to it.
+It can use up to the set time and memory of your computer, and read what every sandboxed program can read: Windows, Program Files and
+much of the registry, your user variables included. It cannot send that anywhere, but what it prints is in the chat and the model has it.
+A later request to the web asks you first: read its address. A local program that holds the token of the server can pretend to be
+the page; it could also answer the questions, so this changes nothing.
 
 ### Local MCP servers
 
@@ -341,7 +381,8 @@ description of an MCP tool, a passage of an index, an attached document or image
   close them. An ordinary chat without tools is sent to the model exactly as before.
 - **Approvals become strict.** From the first piece of outside text on, every tool call in that conversation asks you,
   even reading a file. The only exception is the calculator: it computes from its arguments, and reads, writes and
-  sends nothing. "Always allow" is not offered, and what you had always allowed does not count, also when an allowed
+  sends nothing. (The other one is a permission that you give: [Python programs without a
+  question](#programs-without-a-question-calculate-with-python).) "Always allow" is not offered, and what you had always allowed does not count, also when an allowed
   site redirects to another allowed site. A question that was waiting when the text came in is asked again. If the
   record of a conversation cannot be read, the conversation is treated as strict. If it cannot be written, it is kept
   in memory until the server stops, and the server log says so.
@@ -458,7 +499,8 @@ for it could keep the server busy for ever. The registry (above) remains.
   `--allow-dir`. It checks this before it opens anything, and gives the same answer for a file outside and for one
   that does not exist.
 - Approvals have random numbers, work once and expire after 5 minutes. Writing a file and running a program can never be
-  "always allowed".
+  "always allowed"; for Python programs of one chat there is [a permission that ends with the
+  engine](#programs-without-a-question-calculate-with-python).
 - `tools\audit.jsonl` lists every call, and `tools\egress.jsonl` every web request (host, path, sizes; never the
   query or the content). The audit log keeps arguments, which can be private: set `audit_content` to false to leave
   them out.
@@ -483,6 +525,7 @@ user folder is closed to them, administrators excepted.
 | conversation states | `prompt-cache\` | off |
 | request log: counts, times, hashes, no text | `logs\requests.jsonl` | on (`--request-log off`); text only with `--log-content` |
 | tool calls with their arguments; web requests without query or content | `tools\audit.jsonl`, `tools\egress.jsonl` | on, cannot be turned off; `audit_content` false leaves the arguments out |
+| the texts of the chat for a program of "Calculate with Python" | `tools\run\` | only while the program runs |
 | recordings of the internals API | `internals\` | only when a request asks |
 
 **A backup file** (made in the page, or with `GET /api/backup`) holds all chats, projects and attachments in clear text. Keep it
@@ -603,6 +646,10 @@ one, with and without the key, with nothing, one part and everything opened, and
 proxies and the pauses after wrong keys. It uses addresses of the loopback network only; no test was made between two real computers.
 `python tests/test_page_lock.py` opens the page as another computer would. `t_caps_tools` and `t_caps_mcp` try other names of the
 data folder, links, hard links, device names, and paths of a pipe and of a share, and require that nothing connects.
+
+`t_programs` tries the permission of "Calculate with Python": a request that tries to give it to itself, another chat, another
+client, the sixth program of a question, web and MCP text, a softer sandbox, a job and the other tools must all ask. It also runs a program
+that tries to change its input, make a file, read the data folder and reach this computer.
 
 `t_sec` tries each of these and requires it to fail: a program reading outside its folders, the data folder or the
 user profile; writing outside its temporary folder; reaching the network; a fetch of a private address, directly,

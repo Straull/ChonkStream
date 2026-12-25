@@ -74,6 +74,20 @@ int main(int argc, char** argv) {
         std::string all;
         for (auto& s : t) all += s + " ";
         CHECK(all == "parsehttprequest_v2 parse http request v 2 httpserver http server x86 x 86 snake_case_name snake case name ", "%s", all.c_str());
+        auto words = [](const char* text) {
+            std::vector<std::string> w;
+            retrieval::split_terms(text, w);
+            std::string o;
+            for (auto& s : w) o += s + " ";
+            return o;
+        };
+        // typographic marks separate words, capitals with accents become small, a soft hyphen is no letter
+        CHECK(words("l\xE2\x80\x99""entreprise \xC2\xAB""facture\xC2\xBB d\xC3\xA9lai\xC2\xA0? \xC3\x89T\xC3\x89 so\xC2\xADle\xC2\xADil a\xE2\x80\x94z") ==
+              "l entreprise facture d\xC3\xA9lai \xC3\xA9t\xC3\xA9 soleil a z ", "%s", words("\xC3\x89T\xC3\x89").c_str());
+        CHECK(words("\xD0\x9C\xD0\x98\xD0\xA0") == "\xD0\xBC\xD0\xB8\xD1\x80 " && words("\xFF\xC3").empty(), "Cyrillic, broken bytes");
+        // Chinese: pairs of neighbours, cut at its own punctuation
+        CHECK(words("\xE9\xA2\x84\xE7\xAE\x97\xE6\x98\xAF\xEF\xBC\x8C\xE9\xAB\x98\xE3\x80\x82") == "\xE9\xA2\x84\xE7\xAE\x97 \xE7\xAE\x97\xE6\x98\xAF \xE9\xAB\x98 ", "%s",
+              words("\xE9\xA2\x84\xE7\xAE\x97\xE6\x98\xAF").c_str());
         std::string small = "a\nb\nc\n";
         auto v = retrieval::chunk_text(small);
         CHECK(v.size() == 1 && v[0].len == small.size() && v[0].start_line == 1 && v[0].end_line == 3, "small file: one chunk");
@@ -185,6 +199,55 @@ int main(int argc, char** argv) {
         CHECK(g.status == 404, "gone: %d", g.status);
         DWORD a = GetFileAttributesW(tools::widen(scratch + "\\data\\retrieval\\thesis").c_str());
         CHECK(a == INVALID_FILE_ATTRIBUTES, "files removed");
+    }
+
+    printf("--- other encodings; a rebuild that fails or is cut; an index of an older version; a file in use\n");
+    {
+        const std::string mix = notes + "\\mix", dir = scratch + "\\data\\retrieval\\m", body = R"({"name":"m","folder":"notes","sub":"mix"})";
+        tools::make_dirs(mix);
+        write_file(mix + "\\old.txt", "Le caf\xE9 est ferm\xE9.\n");
+        std::string w16 = "\xFF\xFE";
+        for (char c : std::string("the budget of the workshop\n")) { w16 += c; w16 += '\0'; }
+        write_file(mix + "\\wide.txt", w16);
+        auto hits = [&](const char* w) {
+            const tj::Value v = J(route("POST", "/api/retrieval/indexes/m/query", "{\"query\":" + tj::quoted(w) + "}").body);
+            return v.get("results") ? (int)v.get("results")->a.size() : -1;
+        };
+        auto entry = [&] { return J(route("GET", "/api/retrieval/indexes/m").body); };
+        route("POST", "/api/retrieval/indexes", body);
+        CHECK(retrieval::wait_idle(30000) && hits("caf\xC3\xA9") == 1 && hits("workshop") == 1 && entry().int_or("skipped", -1) == 0, "Windows-1252 and UTF-16: %s", entry().dump().c_str());
+        CHECK(has(route("POST", "/api/retrieval/indexes/m/query", "{\"query\":\"est\"}").body, "caf\xC3\xA9 est ferm\xC3\xA9"), "the passage is readable");
+        // the server ends during a rebuild: the index of before is there at the next start
+        std::string big(3 << 20, 'x');
+        for (size_t k = 7; k < big.size(); k += 8) big[k] = k % 64 == 7 ? '\n' : ' ';
+        for (int k = 0; k < 6; k++) write_file(mix + "\\big" + std::to_string(k) + ".txt", big);
+        route("POST", "/api/retrieval/indexes", body);
+        CHECK(tools::is_directory(dir) && GetFileAttributesA((dir + "\\index.bin").c_str()) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA((dir + "\\meta.json").c_str()) != INVALID_FILE_ATTRIBUTES,
+              "the old files stay until the new ones are complete");
+        CHECK(retrieval::wait_idle(60000) && entry().int_or("files", 0) == 8, "%s", entry().dump().c_str());
+        // a rebuild that cannot work: the index of before goes on, and says why
+        MoveFileA(mix.c_str(), (mix + "2").c_str());
+        write_file(mix, "a file, not a folder");
+        route("POST", "/api/retrieval/indexes", body);
+        retrieval::wait_idle(30000);
+        CHECK(has(route("GET", "/api/retrieval/indexes").body, "\"m\""), "still listed: %s", entry().dump().c_str());
+        DeleteFileA(mix.c_str());
+        MoveFileA((mix + "2").c_str(), mix.c_str());
+        CHECK(hits("workshop") == 1, "and it still finds: %s", entry().dump().c_str());
+        // made by an older version: its settings are kept and it is built again
+        std::string meta = entry().dump();
+        write_file(dir + "\\meta.json", "{\"version\":1,\"name\":\"m\",\"folder\":\"notes\",\"sub\":\"mix\",\"globs\":[],\"files\":1}");
+        write_file(dir + "\\index.bin", "NCRX0001");
+        retrieval::reset_for_tests();
+        route("GET", "/api/retrieval/indexes");
+        CHECK(retrieval::wait_idle(60000) && hits("workshop") == 1, "an index of 1.5: %s", entry().dump().c_str());
+        // the words of the documents are in index.bin: "deleted" is only said when it is gone
+        const HANDLE h = CreateFileA((dir + "\\index.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        auto d = route("DELETE", "/api/retrieval/indexes/m");
+        CHECK(h != INVALID_HANDLE_VALUE && d.status == 409 && has(d.body, "index_busy") && entry().str_or("state", "") == "failed", "in use: %d %s", d.status, d.body.c_str());
+        CloseHandle(h);
+        d = route("DELETE", "/api/retrieval/indexes/m");
+        CHECK(d.status == 200 && !tools::is_directory(dir), "deleted: %d %s", d.status, d.body.c_str());
     }
 
     printf("--- pdf (B7)\n");

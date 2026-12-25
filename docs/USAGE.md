@@ -274,18 +274,17 @@ size: [PERFORMANCE.md](PERFORMANCE.md#ram-given-to-the-experts).
 
 ## Using all the memory
 
-On a 32 GB machine with nothing else running, the maximum configuration, the one of the headline figure, is:
+On a 32 GB machine with nothing else running, the maximum configuration is:
 
 ```powershell
 dist\nc.exe run --ram-gb 20 --vram-reserve-mb 256                 # or serve, with the same options
 .\start.bat -RamGB 20 -EngineArgs '--vram-reserve-mb 256'           # the same through start.bat
 ```
 
-It gives 122.40 tokens/s with 1.5.0 (1.4.0: 118.24; four prompts, learnt statistics, the [library of
-routings](PERFORMANCE.md#the-library-of-routings) in use: [PERFORMANCE.md](PERFORMANCE.md#generation)). Default settings
-gave 121.39 tokens/s (4 runs). That is nearly the same, because 23.6 GiB or more of RAM were free: the default arena was then
-20.5 to 20.6 GiB, larger than these 20. **The default speed
-depends on the RAM that is free at the start; with less it is lower.** At the same arena the VRAM makes the difference:
+In real coding tasks it gave 123.8 tokens/s with 1.6.0, against 120.4 with default settings (+2.3 % on the same answers;
+[PERFORMANCE.md](PERFORMANCE.md#settings)). That is little, because 23.3 GiB or more of RAM were free: the default arena was then 19.9 GiB,
+as large as this one. With the four short prompts of the earlier versions it gives 122.18 tokens/s (1.5.0: 122.40;
+[conditions](PERFORMANCE.md#generation)). **The default speed depends on the RAM that is free at the start; with less it is lower.** At the same arena the VRAM makes the difference:
 with a reserve below 1024 the experts also fill what is physically free on the card
 ([`--vram-floor-mb`](#the-options-that-matter); prompt `code` at 17 GiB with 1.3.0: 87.59 tokens/s against 84.12).
 `-EngineArgs` passes any engine options to `start.ps1`'s engine command, split at spaces (no quoted paths).
@@ -419,9 +418,9 @@ a guess that looks sure enough runs through the model together with the next tok
 it draws the guessed token, two tokens came out of one step, otherwise the second one is taken back. **The generated
 text is exactly the same as without the option**, for every sampling setting.
 
-- **What it gives.** With 20 GiB for the experts (`--vram-reserve-mb 256`), 128.21 against 122.40 tokens/s with 1.5.0, the median
-  of four prompts (+5 %): code +7 %, mathematics +8 %, the story +7 %, French
-  +1 %. At default settings with 1.4.0: 124.38 against 117.41.
+- **What it gives.** In real coding tasks with 1.6.0: 133.7 against 120.4 tokens/s with default settings (+10.5 % on the same answers), and
+  139.1 with `--ram-gb 20 --vram-reserve-mb 256`. With the four short prompts and 20 GiB: 128.21 against 122.40
+  tokens/s with 1.5.0, the median (+5 %): code +7 %, mathematics +8 %, the story +7 %, French +1 %. At default settings with 1.4.0: 124.38 against 117.41.
 - **With less RAM it is not worth it.** At 17 GiB, with 1.4.0, the median is 108.46 against 108.16, and French is slower (104.22 against
   106.10); at 12 GiB, measured with 1.3.0, it was 77.00 against 76.17, and French and the story were slower.
 - **Turn it on from about 20 GiB for the experts.** Below, try it on your own texts.
@@ -577,7 +576,7 @@ The picture shows version 1.5.0 with default settings (20.0 GiB of RAM for the e
 | Settings, Tools and MCP servers | one page, **Settings**. Which kinds of tools the model may use now: the tools menu in the message box |
 | Question of a tool | in the message box, no longer in a window |
 | Statistics strip, Engine, game mode | **Ready** in the message box |
-| Export, print, Compact, rename, chat instructions, freeze the scrolling, forget | the menu under the name of the chat |
+| Export, print, Compact, rename, chat instructions, freeze the scrolling, forget | the menu under the name of the chat; the instructions also under `+`, before the first message too |
 | Library, books, projects, import | **Library and projects** |
 | Fork, Check, Raw, Uncertainty, Delete | `...` under the message |
 | Recipe, "Regenerate identically", nc.exe command | the length and time under an answer |
@@ -634,9 +633,12 @@ Chats, projects, settings and files of older versions are all still there. The c
 - The reasoning stands in a fold above the answer, or in a side pane if you turn it on. **Stop thinking** ends it early.
   **Continue** goes on with an answer cut by the length limit. After a stop, the engine reads only what comes after the last
   question again, not the whole conversation.
-- When a conversation fills the context, the answer ends there and the page says so. **Compact** makes room.
-- **Longest answer** (Settings > Answers) counts the reasoning too, so a long thought can use up the answer: use **Continue**, or
-  raise it. Empty, as at first, means the limit of the server: 32,768 tokens, at most half of the context.
+- An answer of the chat page has no length limit: it ends by itself, or when the context is almost full. When that happens while the
+  model still thinks, the page ends the thinking and has the answer written. **Compact** makes room. After five minutes of thinking
+  a line says how long it has been; a model that repeats itself runs on until you stop it, and jobs wait meanwhile.
+- **Longest answer** (Settings > Answers) sets a limit, in tokens, the reasoning included. A part of it is kept for the answer: 2,000
+  tokens from a limit of 8,000 on, a quarter from 256 on. The thinking ends in time for it, and the page says so. An answer that is cut
+  goes on with **Continue**. Other programs that send no limit still get the one of the server.
 - Settings hold the sampler values, presets, a thinking budget, a locked seed, light and dark, the text size, the reading width,
   high contrast and screen-reader announcements.
 - **Compare two answers** (in `+`) shows them side by side, with two seeds or two settings, and says whether their tokens are the
@@ -736,11 +738,11 @@ field never allows anything; a message sent meanwhile refuses the tool.
 | `retrieval_search` | no | searches [an index](#questions-about-a-large-folder) |
 | `web_fetch` | for a site you have not allowed | reads a web page as text |
 | `web_search` | unless the provider is allowed | searches through a SearXNG server or a tool of an MCP server |
-| `run_powershell`, `run_python` | always | runs a script in [a sandbox](SECURITY-MODEL.md#programs-run-by-the-model-run_powershell-run_python): no network, your files not readable, nothing writable |
+| `run_powershell`, `run_python` | always ([one exception](#calculate-with-python)) | runs a script in [a sandbox](SECURITY-MODEL.md#programs-run-by-the-model-run_powershell-run_python): no network, your files not readable, nothing writable |
 
 **The column "asks you" holds only until text from outside enters the conversation**: a tool result, a file, a web
-page, an attachment. From then on every call asks, except the calculator, and "always allow" does not count. The
-question shows the full address, path or script, where the outside text came from, and sentences in it that look like
+page, an attachment. From then on every call asks, except the calculator and [programs you allowed for one chat](#calculate-with-python),
+and "always allow" does not count. The question shows the full address, path or script, where the outside text came from, and sentences in it that look like
 orders to the model. Read it before you click ([why](SECURITY-MODEL.md#text-from-outside-untrusted-text)).
 
 **Programs in the sandbox can read much of the Windows registry**, your user variables and the settings of your programs
@@ -749,6 +751,29 @@ included. They have no network, but what they read can reach the model. Keep no 
 
 After 8 rounds of tools in a row the page stops and asks. Every call is written to `<data>\tools\audit.jsonl`, and
 every web request to `<data>\tools\egress.jsonl`. `nc serve --tools off` turns all tools off.
+
+### Calculate with Python
+
+A switch in the tools menu of the message box, off at first. It needs "Python code" (Settings > Tools and web > Running programs) and
+Python on the PATH of this PC. The model then decides by itself when a program helps: for calculation, counting, optimisation
+and simulation. A program is fast, and exact when it computes what you asked. It does not repair a misread question.
+
+- The page asks before each run, and allows at most 5 for one question. A refused program counts too. After the fifth the model has to
+  answer.
+- A program can count on the standard library of Python only (no NumPy). It has no network and nothing it can write. It can open your
+  last message and the texts attached in the chat; the question names them. The settings give it 30 seconds and 1,024 MB. **Stop** ends it.
+- When the sandbox cannot read the folder of your Python, the first run makes a small copy of it, about 30 MB, so that the next ones
+  start at once ([where](SECURITY-MODEL.md#programs-without-a-question-calculate-with-python)). Like every program in the sandbox it can
+  still read much of the Windows registry (above).
+- Under the answer, "With 2 program runs" unfolds every program and what it printed. That is a record, not a check of the answer.
+- **Allow, and do not ask again in this chat**, in the question, lets the next programs of this one chat run at once. It covers nothing
+  else: no other tool, no other chat, no other computer, never more than 5 for one question. A line above the message shows it;
+  **Ask again** takes it back. It also ends when the engine stops, when the option or Python is switched off, when the settings let
+  programs write or read your folders, and when text from the web or from an MCP server, or an imported text, enters
+  the chat. The question then says why. With approved MCP tools it is never offered, because their descriptions are such a text.
+  Such runs are marked in the chat and in the audit log.
+
+Incognito chats, books and library documents have no tools, so no programs either.
 
 ### Tool settings
 

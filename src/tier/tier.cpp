@@ -3036,7 +3036,7 @@ int Tiers::refill_step(RefillPlan& p) {
             started += r > 0;
             ++*k;
         }
-    I.turn_filled(64);                                          // (a slab with W2 by columns: the GPU has nothing else to do now)
+    if (I.slab) I.turn_filled(64);                              // (a slab with W2 by columns: the GPU has nothing else to do now)
     return started;
 }
 void Tiers::refill_done() { if (im->slab) im->turn_filled(1); }

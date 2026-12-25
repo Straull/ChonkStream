@@ -214,15 +214,22 @@ bool Work::save() {
     return write_whole(dir(L"task.json"), o.dump());
 }
 
-std::shared_ptr<Work> Work::open(const std::string& id, std::string& err) {
+// The state of a task, which nobody may take for lost because a backup or a scanner has it open: read_whole_file tries for a while.
+static bool read_state(const std::wstring& p, std::string& out, bool* busy) {
+    bool missing = false;
+    if (tools::read_whole_file(narrow(p), out, missing)) return true;
+    if (busy && !missing) *busy = true;
+    return false;
+}
+std::shared_ptr<Work> Work::open(const std::string& id, std::string& err, bool* busy) {
     err = "the copy of this task is gone, or its files are damaged";
     if (!valid_id(id)) return nullptr;
     std::shared_ptr<Work> w(new Work);
     w->id_ = id;
     std::string a, b, e;
     Value o, m;
-    if (!read_whole(w->dir(L"task.json"), a) || !tj::parse(a, o, e) || o.int_or("version", 0) != 1 || o.str_or("id", "") != id) return nullptr;
-    if (!read_whole(w->dir(L"manifest.json"), b) || !tj::parse(b, m, e) || !m.get("files")) return nullptr;
+    if (!read_state(w->dir(L"task.json"), a, busy) || !tj::parse(a, o, e) || o.int_or("version", 0) != 1 || o.str_or("id", "") != id) return nullptr;
+    if (!read_state(w->dir(L"manifest.json"), b, busy) || !tj::parse(b, m, e) || !m.get("files")) return nullptr;
     w->folder_ = o.str_or("folder", "");
     w->root_ = widen(o.str_or("root", ""));
     w->root_id_.volume = (DWORD)o.int_or("root_volume", 0);

@@ -81,7 +81,8 @@ class Work {
     // Makes the copy. nullptr with err (code: "folder_refused", "too_big", "copy_failed").
     static std::shared_ptr<Work> create(const std::string& id, const std::string& folder, const std::vector<std::string>& include, const Limits& l,
                                         const std::string& test, const std::string& programs, std::string& err, std::string& code);
-    static std::shared_ptr<Work> open(const std::string& id, std::string& err);        // after a restart
+    // After a restart. nullptr with err; busy: its files are there, but another program holds one of them.
+    static std::shared_ptr<Work> open(const std::string& id, std::string& err, bool* busy = nullptr);
 
     // ---- the permission. plan: what the person approved (its hash); programs: all | test | none
     void approve(const std::string& plan, const Limits& l, const std::string& test, const std::string& programs);

@@ -91,6 +91,7 @@ Invoke-RestMethod "$($s.url)/api/tools" -Headers @{ $s.header = $s.token }
 | `/api/prompts`, `/api/presets`, `GET /api/search?q=&limit=` | prompt library, sampler presets, text search (every word, in any order, without letter case and accents) |
 | `GET /api/tools`, `GET`, `PUT /api/tools/settings`, `POST /api/tools/call` | [the server's tools](#the-tools-of-the-server) |
 | `GET /api/tools/approvals`, `POST /api/tools/approvals/<id>` | questions that wait for the user |
+| `GET`, `DELETE /api/tools/programs/<conversation>`, `DELETE /api/tools/programs` | [programs without a question](#programs-of-the-chat-page): show it, end it |
 | `GET /api/tools/untrusted/<conversation>`, `GET /api/tools/audit?limit=N` | outside text of a conversation; the audit log |
 | `GET /api/mcp/servers`, `POST /api/mcp/approvals/<id>` | [MCP servers](#mcp-routes) |
 | `/api/retrieval/indexes`, `/api/retrieval/indexes/<name>`, `.../query` | [search indexes](#search-indexes) |
@@ -344,6 +345,9 @@ continues it reads this file instead of the whole conversation again, and gets t
 - The file takes about 32 MB plus 5.2 KB per token (0.37 GB at 65,536 tokens). It is not written when less than 2 GB would stay free, or
   when the [prompt cache](#the-prompt-cache-on-the-disk) has just saved the same state.
 - Another try of the last answer, after an interruption, reads the conversation again: the file holds the state after the answer.
+- An answer that was stopped or cut by its limit is not in the file: it holds the conversation up to its last question, and only what
+  comes after that is read again.
+- Reading a document into a [snapshot](#snapshots), or loading one, puts the conversation aside too.
 - **It holds the conversation in clear text, for 15 minutes at most.** The server deletes it 15 minutes after writing it, also while a long
   answer or a job runs; earlier when the conversation goes on, when the server stops, and when a chat of the page is deleted with "forget
   this". After that the conversation is read again.
@@ -398,6 +402,7 @@ cached. `done` is an estimate during the ingestion pass.
  "breakdown":{"header":13,"tools":0,"system":1290,"messages":[{"index":1,"role":"user","tokens":542,"reasoning_tokens":0,"image_tokens":0}]}}
 ```
 
+`index` is the place of the message in your request; user messages that follow each other are joined, and counted under the first one.
 `reusable_tokens` is what the engine would not compute again; `cache_hit_tokens` is the longest fitting state in the
 prompt cache.
 
@@ -446,7 +451,7 @@ expert counters of this generation and the sizes of the tiers. Depending on the 
 (those that gave both) and `tokens_in_pauses`.
 
 The share of experts served from memory is `(vram_hits + ram_hits) / expert_lookups`. Reading the counters costs nothing
-measurable ([PERFORMANCE.md](PERFORMANCE.md#thread-placement-and-live-statistics)).
+measurable ([PERFORMANCE.md](history/PERFORMANCE-1.0-to-1.5.md#thread-placement-and-live-statistics)).
 
 ## Metrics and the request log
 
@@ -463,7 +468,8 @@ text.** `--log-content` adds the messages and answers in clear text, and the ser
 ## Administration
 
 - `POST /api/admin/vram` `{"mode":"reduced","vram_gb":4}`, `{"mode":"freed"}` or `{"mode":"normal"}`: [game
-  mode](USAGE.md#game-mode). The change waits for the running answer.
+  mode](USAGE.md#game-mode). The change waits for the running answer. 409 `vram_mode_failed` when the server holds no experts in
+  graphics memory (`--vram-gb 0`): there is nothing to give back.
 - `POST /api/admin/shutdown` `{}`: cancels the running answer, saves the usage statistics and ends the server. Only
   from this machine, also with `--allow-remote`. With `--host` set to the address of a network card, a script of this machine
   needs the token of the file for that, like for everything else.
@@ -482,7 +488,7 @@ The server has [tools of its own](USAGE.md#tools). They are reached through thes
 3. The answer is `{"status":"done","content","is_error","untrusted","duration_ms"}`, or a question:
    `{"status":"needs_approval","approval_id","tool","summary","risk","host","can_always","warnings","tier","untrusted","expires_in":300}`.
    Show the summary, the warnings and the outside passages as plain text.
-4. Answer the question: `POST /api/tools/approvals/<id>` `{"decision":"allow_once"|"allow_always"|"deny"}`. The reply
+4. Answer the question: `POST /api/tools/approvals/<id>` `{"decision":"allow_once"|"allow_always"|"deny"}` ([one more](#programs-of-the-chat-page)). The reply
    is the result, `denied`, or a second question for the same call (a redirect to another site), so ask in a loop. An
    approval works once and expires after 5 minutes (404 `approval_not_found`, 410 `approval_expired`).
 5. Send the `content` back as a `tool` message.
@@ -490,6 +496,32 @@ The server has [tools of its own](USAGE.md#tools). They are reached through thes
 `untrusted` in a request names outside text that the client knows of; it can only make the call stricter. Wrong
 arguments or an unknown tool give `done` with `is_error`, so that the model can react. `GET` and `PUT
 /api/tools/settings` always carry the whole [settings object](USAGE.md#tool-settings).
+
+When the client closes the connection while a program of `run_python` or `run_powershell` runs, the program is ended.
+
+### Programs of the chat page
+
+The option "Calculate with Python" of the page adds a member to a call of `run_python`. `meta.run_python` has `"program_input":true` when
+the server knows it, the `limits` of a run as text, and `can_keep`, which is true when the page may offer `allow_chat`.
+
+`"program":{"question":"<id>","files":[{"name":"question.txt","label":"","text":"..."}],"left":4,"max_chars":4000}`
+
+| Member | Meaning |
+|---|---|
+| `files` | at most 50, 4 MB together: `question.txt` and `file1.txt` to `file50.txt`, which the program finds in its current folder, read only. `label` (at most 200 characters) is shown in the question |
+| `left` | 0 to 4: the runs left after this one. The server adds a line about it after the output |
+| `max_chars` | 100 to 100,000: a longer output keeps its first two thirds and its last third |
+| `question` | id of the message that is answered (`[A-Za-z0-9_-]`, at most 64) |
+
+Anything else gives 400. A question about such a call has `"keep":{"offered","why","ended","source"}`. When `offered` is true, the
+decision `allow_chat` runs the program and lets the next ones of this chat run without a question ([what this
+covers](SECURITY-MODEL.md#programs-without-a-question-calculate-with-python)). Only the chat page on the computer of the engine can
+give it and use it: for other clients `why` is `not_page`, and the decision gets 403 `page_only`. The other reasons are
+`outside_text`, `settings`, `runs` (5 programs were run for this question) and `hidden_characters`. A run without a question has
+`"by":"chat_allow"`. `ended` is true when the chat had the permission and lost it for this reason, and `source` names the outside text.
+
+`GET /api/tools/programs/<conversation>` gives `{"without_asking","runs"}`, `DELETE` ends the permission; `DELETE /api/tools/programs` ends
+it in every chat. These routes are closed to other computers.
 
 ## MCP routes
 
@@ -509,11 +541,12 @@ answers it.
 |---|---|
 | `POST /api/retrieval/indexes` `{"name","folder","sub"?,"globs"?}` | builds or rebuilds an index of a folder of the tool settings: 202 |
 | `GET /api/retrieval/indexes`, `GET .../<name>` | state (`building`, `ready`, `failed`), files, chunks, bytes, `snapshot` |
-| `DELETE .../<name>` | stops a build and removes the files |
+| `DELETE .../<name>` | stops a build and removes the files; 409 `index_busy` while another program has one of them open |
 | `POST .../<name>/query` `{"query","k"?:8,"max_tokens"?:24000}` | the best passages: `results` with path and lines, and `context`, the text to put into the message |
 
 `k` is 1 to 50, `max_tokens` 200 to 1,000,000. Passages that do not fit are counted in `omitted`; passages whose file
-changed since the build are left out and counted in `stale`.
+changed since the build are left out and counted in `stale`. Files in UTF-16 and Windows-1252 are read like those of the folder tools. A
+rebuild replaces the index when it is complete: when it fails, or the server ends before, the index of before goes on.
 
 ## Recorded runs and jobs
 
@@ -524,7 +557,7 @@ changed since the build are left out and counted in `stale`.
 | `POST /api/runs/<id>/fork` | `{"step":2,"edits":[{"index":2,"content":"..."}],"seed"?,"title"?,"allow"?,"window"?,"limits"?}`: a job that goes on from there; 409 for a run of the agent mode |
 | `POST /api/replay` `{"run","from"?,"to"?}` | generates the steps again and compares; `GET` shows the progress and the result, `DELETE` stops it |
 | `GET`, `POST /api/jobs`; `GET`, `DELETE /api/jobs/<id>` | the jobs; a new job or a batch; one job with its open question |
-| `POST /api/jobs/<id>/pause`, `/cancel`, `/resume` | `resume` takes new limits `{"steps"?,"minutes"?}` |
+| `POST /api/jobs/<id>/pause`, `/cancel`, `/resume` | `resume` takes new limits `{"steps"?,"minutes"?}`. `cancel` ends a script or a call to a local MCP server that is running; `pause` waits for its result. A server that is stopped ends them too, and asks you again before it repeats the call |
 | `POST /api/jobs/<id>/decide` | `{"call_id","card","decision":"allow_once"\|"allow_job"\|"deny"}` |
 
 ```json
@@ -574,7 +607,7 @@ Only `goal` and `folder` are needed; the sampling fields and `window` of a job a
 |---|---|
 | `POST /api/privacy/forget` `{"conversation":ID}` | lists everything made from the conversation; with `"delete":true` deletes it. `skip` and `also` are lists of item keys. A `delete`, `skip`, `also` or `dry_run` of another type is refused with 400 |
 | `POST /api/privacy/release` `{}` | the engine drops an incognito conversation now |
-| `GET`, `PUT /api/privacy/retention`, `POST /api/privacy/retention/run` | the retention rules; `{"dry_run":true}` deletes nothing. `job` leaves tasks of the agent mode alone until their review has ended, and 30 days longer while an accepted change can be undone |
+| `GET`, `PUT /api/privacy/retention`, `POST /api/privacy/retention/run` | the retention rules; `{"dry_run":true}` deletes nothing. A rule for conversations also deletes the snapshots saved from them (`snapshot` in the answer), but not one that another conversation names. `job` leaves tasks of the agent mode alone until their review has ended, and 30 days longer while an accepted change can be undone |
 | `/api/books`, `/api/books/<id>`, `/api/books/<id>/text?from=&to=` | books, the reader's position, the text up to it (403 `after_position` beyond). `unreadable` in the list counts the books whose file is damaged or held by another program |
 | `POST /api/context/locate`, `check`, `read` | loaded files compared with the folders of the tool settings |
 

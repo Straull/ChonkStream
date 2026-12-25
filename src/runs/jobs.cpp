@@ -114,10 +114,11 @@ struct Job {
     std::vector<Call> calls;
     std::vector<Served> serve;
     std::vector<std::string> notes;
+    std::string want;                                   // "pause" | "cancel" | "stop" (agent mode), from a route, until the thread has done it
     Value agent;                                        // agent mode (../agent/flow.inc): its own state; null for other jobs
     // not stored
     std::shared_ptr<nc::agent::Work> work;              // agent mode: the copy
-    std::string want, blocked;                          // want: "pause" | "cancel" | "stop" (agent mode), from a route
+    std::string blocked;
     bool busy = false;                                  // the thread works on it
     long long not_before = 0, wait_ms = 0;              // other programs hold the VRAM: when the step is tried again (ticks), and the last pause
     int p_prompt = 0, p_fed = 0, p_generated = 0;
@@ -125,7 +126,8 @@ struct Job {
 
 // agent mode, in ../agent/flow.inc
 Value agent_brief(const Job& j);
-void agent_before_step(Job& j), agent_tool(Job& j), agent_open(Job& j), agent_orphans(), agent_sweep();
+void agent_before_step(Job& j), agent_tool(Job& j), agent_orphans(), agent_sweep();
+bool agent_open(Job& j);                                // false: another program holds a file of the task, nothing was changed
 void agent_answer(Job& j, const LocalAnswer& a);
 bool agent_error(Job& j, const LocalAnswer& a);
 
@@ -133,6 +135,8 @@ std::mutex g_mu;                                        // jobs, replay state
 std::condition_variable g_cv;
 std::map<std::string, std::shared_ptr<Job>> g_jobs;
 std::string g_dir;                                      // <data>\runs
+std::vector<std::string> g_held;                        // job files that could not be opened yet, or whose task could not: read again
+long long g_held_next = 0;                              // ... at this time (ticks)
 Host g_host;                                            // set before the thread starts
 std::thread g_thread;
 std::atomic<bool> g_stop{false}, g_started{false}, g_open{false};
@@ -229,6 +233,7 @@ Value job_value(const Job& j, bool full, bool file) {
     o.set("seeds", std::move(sd));
     o.set("tools_json", str(j.tools_json));
     o.set("attempts", Value::integer(j.attempts));
+    if (!j.want.empty()) o.set("want", str(j.want));
     o.set("snapshot", str(j.snapshot));
     Value cs = Value::array();
     for (auto& c : j.calls) {
@@ -291,6 +296,7 @@ bool job_read(const Value& v, Job& j) {
     if (const Value* s = v.get("seeds")) for (auto& x : s->a) j.seeds.push_back(x.i);
     j.tools_json = v.str_or("tools_json", "");
     j.attempts = (int)v.int_or("attempts", 0);
+    j.want = v.str_or("want", "");
     j.snapshot = v.str_or("snapshot", "");
     if (const Value* cs = v.get("calls")) for (auto& x : cs->a) {
         Call c;
@@ -335,6 +341,17 @@ void set_state(Job& j, const char* st, const std::string& reason = "") {
         recorder().pin(j.run, false);
     }
     save(j);
+}
+// g_mu held. The person asked for it while the thread works on the job; written at once, because the server may end before the step does.
+void ask_for(Job& j, const std::string& want) { j.want = want; save(j); }
+void do_as_asked(Job& j) {
+    if (j.want.empty()) return;
+    const std::string want = std::move(j.want);
+    j.want.clear();
+    if (want == "cancel" && !finished(j)) set_state(j, "cancelled");
+    else if (want == "stop" && !finished(j)) set_state(j, "stopped", "by you");
+    else if (want == "pause" && (j.state == "queued" || j.state == "running")) set_state(j, "paused", "by you");
+    else save(j);
 }
 void note(Job& j, const std::string& s) { if (j.notes.size() < 50 && (j.notes.empty() || j.notes.back() != s)) j.notes.push_back(s); }
 
@@ -392,6 +409,8 @@ void step_tool(Job& j) {
         }
     }
     const long long t0 = ticks();
+    // a cancel and the end of the server end a program that runs; a pause lets it come to its result
+    jc.stop = [&] { std::lock_guard<std::mutex> g(g_mu); return g_stop || j.want == "cancel"; };
     if (!body.empty()) recorder().tool({id, j.id, name, args, "", body});
     else body = tools::tool_call(id, name, args, j.id, "", nullptr, &jc);
     Value v;
@@ -401,6 +420,10 @@ void step_tool(Job& j) {
     j.active_ms += ticks() - t0;
     Call& c = j.calls[0];
     c.started = false;
+    if (v.str_or("status", "") == "stopped") {      // asked again, with the warning, if the job goes on
+        c.interrupted = true;
+        return save(j);
+    }
     if (v.str_or("status", "") == "needs_approval") {
         c.question = v;
         return set_state(j, "waiting", "your answer is needed for the tool " + name);
@@ -439,7 +462,8 @@ bool step_model(Job& j) {
         }
         if (j.agent.is_obj()) agent_before_step(j);
         const long long seed = j.steps < (int)j.seeds.size() ? j.seeds[(size_t)j.steps] : j.seed + j.steps;
-        q.body = body_of(j.messages, j.params, j.tools_json, ",\"seed\":" + std::to_string(seed));
+        // (clean: a tool result of 1.5.0 and before may hold a broken character, which the server refuses again and again)
+        q.body = tj::utf8_sanitize(body_of(j.messages, j.params, j.tools_json, ",\"seed\":" + std::to_string(seed)));
         q.run = j.run;
         q.conversation = j.id;
         q.record = !j.run.empty();
@@ -613,6 +637,33 @@ void do_replay() {
     end("done", "");
 }
 
+// ------------------------------------------------------------------------------------------------ the files of the jobs
+// g_mu held. Reads <data>\runs\jobs\<name>. false: another program holds it, or a file of its task.
+bool load_job(const std::string& name) {
+    std::string text, err;
+    bool missing = false;
+    if (!tools::read_whole_file(g_dir + "\\jobs\\" + name, text, missing)) return missing;
+    Value v;
+    auto j = std::make_shared<Job>();
+    if (!tj::parse(text, v, err) || !job_read(v, *j) || name != j->id + ".json") {
+        fprintf(stderr, "warning: the job file %s cannot be read and is left alone\n", name.c_str());
+        return true;
+    }
+    if (j->agent.is_obj() && !agent_open(*j)) return false;
+    if (!finished(*j)) { remember_texts(*j); recorder().pin(j->run, true); }
+    do_as_asked(*j);
+    g_jobs[j->id] = std::move(j);
+    return true;
+}
+// g_mu held. A job is not in the list until its files could be read: nobody can decide anything about what is not known.
+void load_held() {
+    if (g_held.empty() || ticks() < g_held_next) return;
+    g_held_next = ticks() + 2000;
+    std::vector<std::string> still;
+    for (const std::string& n : g_held) if (!load_job(n)) still.push_back(n);
+    g_held.swap(still);
+}
+
 // ------------------------------------------------------------------------------------------------ the thread
 void work() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -621,6 +672,7 @@ void work() {
         bool replay, any = false;
         {
             std::lock_guard<std::mutex> g(g_mu);
+            load_held();
             replay = g_replay.wanted;
             for (auto& [id, x] : g_jobs) any = any || x->state == "queued" || x->state == "running" || !x->want.empty();
         }
@@ -632,11 +684,7 @@ void work() {
             std::lock_guard<std::mutex> g(g_mu);
             std::vector<std::shared_ptr<Job>> v;
             for (auto& [id, x] : g_jobs) {
-                const std::string want = std::move(x->want);
-                x->want.clear();
-                if (want == "cancel" && !finished(*x)) set_state(*x, "cancelled");
-                if (want == "stop" && !finished(*x)) set_state(*x, "stopped", "by you");
-                if (want == "pause" && (x->state == "queued" || x->state == "running")) set_state(*x, "paused", "by you");
+                do_as_asked(*x);
                 if (x->state == "queued" || x->state == "running") v.push_back(x);
             }
             // one that has begun first, then in the order they were made
@@ -709,24 +757,19 @@ void open(const std::string& data_dir, bool record, double record_gb) {
     make_dirs(g_dir + "\\jobs");
     make_dirs(g_dir + "\\state");
     g_jobs.clear();
-    std::set<std::string> keep;
+    g_held.clear();
+    g_held_next = 0;
     for (const std::string& n : list_files(g_dir + "\\jobs", L"\\job_*.json")) {
-        std::vector<char> b;
-        Value v;
-        std::string err;
-        auto j = std::make_shared<Job>();
-        if (!read_file(g_dir + "\\jobs\\" + n, b) || !tj::parse(std::string_view(b.data(), b.size()), v, err) || !job_read(v, *j) || n != j->id + ".json") {
-            fprintf(stderr, "warning: the job file %s cannot be read and is left alone\n", n.c_str());
-            continue;
-        }
-        if (!finished(*j)) { remember_texts(*j); recorder().pin(j->run, true); }
-        if (j->agent.is_obj()) agent_open(*j);
-        if (!j->snapshot.empty()) keep.insert(j->snapshot);
-        g_jobs[j->id] = std::move(j);
+        if (load_job(n)) continue;
+        fprintf(stderr, "warning: the job %s is held by another program: it is listed as soon as it can be read\n", n.c_str());
+        g_held.push_back(n);
     }
+    std::set<std::string> keep;
+    for (auto& [id, j] : g_jobs) keep.insert(j->snapshot);
     for (const std::string& n : list_files(g_dir + "\\state", L"\\job_*")) {        // states that no job needs (a crash between two writes)
         const size_t e = n.find(".ncsess");
-        if (e != std::string::npos && !keep.count(n.substr(0, e + 7))) DeleteFileW(widen_path(g_dir + "\\state\\" + n).c_str());
+        const bool held = std::find(g_held.begin(), g_held.end(), n.substr(0, n.find('-')) + ".json") != g_held.end();
+        if (e != std::string::npos && !held && !keep.count(n.substr(0, e + 7))) DeleteFileW(widen_path(g_dir + "\\state\\" + n).c_str());
     }
     agent_orphans();
     add_keepers();

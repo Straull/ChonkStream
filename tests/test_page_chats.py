@@ -264,6 +264,7 @@ TEST = r"""
       await earlyStopThinking();
       await idle();
       check("stop thinking: the answer follows", last(state.activeConv).content.includes("**42**") && last(state.activeConv).early_stop, JSON.stringify(last(state.activeConv)).slice(0, 300));
+      $("s-maxt").value = 4000;                // a limit of the user's own: without one the page ends the thinking by itself
       say("!length " + "word ".repeat(12));
       await idle();
       const cut = last(state.activeConv), n1 = cut.content.length;
@@ -275,6 +276,7 @@ TEST = r"""
       check("one bubble for the answer that goes on", $("log").querySelectorAll('.msg-wrap').length === state.activeConv.messages.length + 1, $("log").querySelectorAll('.msg-wrap').length);   // + the second column
       await going;
       check("continued in place", cut.continued === 1 && cut.content.length > n1 && last(await get(K.id)).content === cut.content);
+      $("s-maxt").value = "";
     }
     await checkAnswer(last(state.activeConv));
     check("the self-check is saved", !!last(await get(K.id)).review.content);

@@ -394,7 +394,9 @@ $exp2State = Get-ExpertFile2State $ExpertFile2
 $FastSaved = if ($saved -and $null -ne $saved.BuildFastFiles) { [bool]$saved.BuildFastFiles } else { $exp1State -eq 'BUILDING' -or $exp2State -eq 'BUILDING' }
 # (a build that began and whose file is gone: you deleted it, so it is given up)
 if (($exp1State -eq 'NONE' -and $script:Unchecked -contains $ExpertFile) -or ($exp2State -eq 'NONE' -and $script:Unchecked -contains $ExpertFile2)) { $FastSaved = $false }
-$FastWanted = (-not $SkipExpertFile) -and ($FastFiles -or $PSBoundParameters.ContainsKey('ExpertFile') -or $Exp2Explicit -or $FastSaved)
+# (naming a file that is complete only says where it is)
+$placeNamed = ($PSBoundParameters.ContainsKey('ExpertFile') -and $exp1State -ne 'COMPLETE') -or ($Exp2Explicit -and $exp2State -ne 'COMPLETE')
+$FastWanted = (-not $SkipExpertFile) -and ($FastFiles -or $placeNamed -or $FastSaved)
 $Skip1Why = '-SkipExpertFile'
 $Skip2Why = if ($SkipExpertFile) { '-SkipExpertFile: it is built from the first expert file' } elseif ($SkipFromSaved) { 'remembered from an earlier -SkipExpertFile2; give -ExpertFile2 PATH to build it' } else { '-SkipExpertFile2' }
 $SkipAll = [bool]$SkipExpertFile
@@ -483,6 +485,10 @@ if (Test-Path -LiteralPath $ModelDir -PathType Container) { $extraWeights = @(Ge
 if ($modelDownloadBytes -gt 0 -and -not (Test-DriveThere $ModelDir)) { $stops += "the drive of -ModelDir $ModelDir is not there" }
 if (-not $SkipExpertFile -and -not $expDone -and ($haveXf -or $needBuildXf) -and -not (Test-DriveThere $ExpertFile)) { $stops += "the drive of -ExpertFile $ExpertFile is not there (give another place, or -SkipExpertFile)" }
 if (-not $SkipExpertFile2 -and -not $Skip2Cpu -and -not $exp2Done -and ($haveXf2 -or $needBuildXf2) -and -not (Test-DriveThere $ExpertFile2)) { $stops += "the drive of -ExpertFile2 $ExpertFile2 is not there (give another place, or -SkipExpertFile2)" }
+
+foreach ($x in @(@('-ExpertFile', $ExpertFile, $SkipExpertFile, 'experts.ncx'), @('-ExpertFile2', $ExpertFile2, $SkipExpertFile2, 'experts2.ncx'))) {
+    if (-not $x[2] -and (Test-Path -LiteralPath $x[1] -PathType Container)) { $stops += ('{0} {1} is a folder: give the name of the file too, for example {0} "{2}"' -f $x[0], $x[1], (Join-Path $x[1] $x[3])) }
+}
 
 $totalDownloadBytes = $modelDownloadBytes + $(if ($needNvrtcDownload) { [double]$NvrtcSize } else { 0 }) + $(if ($needCompiler) { [double]$LlvmSize } else { 0 })
 
@@ -932,8 +938,10 @@ if ($SkipExpertFile) {
         Write-Host ("  {0} {1} (49.6 GB, resumable; ~8.5 min on NVMe with the check) ..." -f $(if ($exp1State -eq 'NONE') { 'building' } else { 'going on with' }), $ExpertFile)
         Set-Unchecked $ExpertFile $true
         & $xfExe build --out $ExpertFile
-        if ($LASTEXITCODE -ne 0) {
-            throw "xf_expfile build exited with code $LASTEXITCODE (run install.ps1 again to resume)"
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            if (-not (Test-Path -LiteralPath $ExpertFile)) { Set-Unchecked $ExpertFile $false }      # it did not get as far as its file: still asked for, not given up by you
+            throw "xf_expfile build exited with code $code (run install.ps1 again to resume)"
         }
         Write-Host '  verifying expert file checksums ...'
         & $xfExe verify --checksums --file $ExpertFile
@@ -997,17 +1005,18 @@ if ($SkipExpertFile2) {
                 & $xf2Exe build --out $ExpertFile2 --src $srcFull
                 $code = $LASTEXITCODE
                 if ($code -eq 0) { break }
+                if (-not (Test-Path -LiteralPath $ExpertFile2)) { Set-Unchecked $ExpertFile2 $false }      # as for the first file
                 if ($code -eq 3 -and $pass -lt 50) { continue }
                 if ($code -eq 3) { throw "xf_expfile2 build is still not complete after $pass passes: run install.ps1 again to resume" }
-                if ($code -eq 4) { throw "xf_expfile2 build refused $ExpertFile2 or found a difference (exit 4, see the lines above): delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
+                if ($code -eq 4) { throw "xf_expfile2 build refused $ExpertFile2 or found a difference (exit 4, see the lines above): delete $ExpertFile2 and run install.ps1 -FastFiles, or run with -SkipExpertFile2" }
                 throw "xf_expfile2 build failed (exit $code, see the lines above); run install.ps1 again to resume, or run with -SkipExpertFile2"
             }
             Write-Host '  verifying every record of the second expert file against the first one ...'
             & $xf2Exe verify --file $ExpertFile2 --src $srcFull
             $code = $LASTEXITCODE
             if ($code -eq 3) { throw "xf_expfile2 verify: $ExpertFile2 is not complete (exit 3): run install.ps1 again to finish the build" }
-            if ($code -eq 4) { throw "xf_expfile2 verify FAILED: $ExpertFile2 differs from the first expert file or was refused (exit 4, see the lines above). Do not use it: delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
-            if ($code -ne 0) { throw "xf_expfile2 verify failed (exit $code, see the lines above): delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
+            if ($code -eq 4) { throw "xf_expfile2 verify FAILED: $ExpertFile2 differs from the first expert file or was refused (exit 4, see the lines above). Do not use it: delete $ExpertFile2 and run install.ps1 -FastFiles, or run with -SkipExpertFile2" }
+            if ($code -ne 0) { throw "xf_expfile2 verify failed (exit $code, see the lines above): delete $ExpertFile2 and run install.ps1 -FastFiles, or run with -SkipExpertFile2" }
             Set-Unchecked $ExpertFile2 $false
             $exp2Used = $ExpertFile2
             Write-Host ("  [OK] {0} built and verified" -f $ExpertFile2) -ForegroundColor Green
@@ -1024,6 +1033,7 @@ $settingsObj = [ordered]@{
     ExpertFile   = $(if ($expUsed) { (Resolve-Path -LiteralPath $expUsed).Path } elseif ($keep1) { $ExpertFile } else { '' })
     ExpertFile2  = $(if ($exp2Used) { (Resolve-Path -LiteralPath $exp2Used).Path } elseif ($keep2) { $ExpertFile2 } else { '' })
     SkipExpertFile2 = [bool]($SkipFromSaved -or $SkipAsked2)
+    ExpertFile2NoUse = $cxSupport.State -eq 'no'      # start.ps1 then does not offer the second file
     BuildFastFiles = $false      # built, or skipped for a reason that was said: a later run without -FastFiles begins nothing
     ToolchainDir = $(if (Test-Path -LiteralPath $clangExe -PathType Leaf) { (Resolve-Path -LiteralPath $ToolchainDir).Path } else { '' })
 }

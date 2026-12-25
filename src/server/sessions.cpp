@@ -305,6 +305,15 @@ void AsideFile::drop() {
     { std::lock_guard<std::mutex> g(mu_); erase(); }
     cv_.notify_all();
 }
+bool AsideFile::drop_waiting(const Test& f) {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (state_ != WAITS || !f(s_)) return false;
+        erase();
+    }
+    cv_.notify_all();
+    return true;
+}
 void AsideFile::erase() {
     state_ = NONE;
     s_ = SideInfo();

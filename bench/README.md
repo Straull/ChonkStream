@@ -1,7 +1,9 @@
 # Benchmarks
 
-This folder holds the benchmark suite of ChonkStream (`nc.exe`): the script that produced the speed tables of the main README, and
+This folder holds the benchmark suites of ChonkStream (`nc.exe`): the scripts that produced the speed tables of the main README, and
 everything you need to measure the engine on your own machine and compare your numbers with ours.
+
+**To repeat the published figures**, use the suite of [real use](#real-use). For a first look at a PC:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Engine dist\nc.exe -Checkpoint D:\models\nano
@@ -13,14 +15,118 @@ of every scenario. It ends with `summary.md`, a set of tables in the new folder 
 | File | What it is |
 |---|---|
 | `run_bench.ps1` | runs the scenarios below, one engine process at a time, and keeps every run's report and resources |
+| `real/` | the suite of [real use](#real-use) (`run_bench.ps1 -Profile real`): coding, chats, documents, an agent, long contexts and long answers |
 | `summarize.py` | turns a results folder into `summary.md` / `summary.json`, and can update the README's table block |
 | `longctx.py` | assembles the long prompts (and their token ids) from the repository's own source files |
 | `chatids.py` | turns a multi-turn conversation prompt into token ids in the engine's own chat format |
-| `plot.py`, `make_architecture.py`, `figures.json`, `published.json` | draw the charts and the architecture figure of the documents; `figures.json` holds the measured values of this version, `published.json` the points of earlier ones |
+| `plot.py`, `make_architecture.py`, `figures.json`, `published.json` | draw the charts and the architecture figure of the documents; `figures.json` holds the newest measured values (`real_use`: 1.6.0), `published.json` the points of earlier ones |
 | `sim12gb.ps1` | a trial, not a benchmark: the engine on a 16 GB card as if it had 12 GB, tokens compared with known hashes |
 | `prompts/` | the short prompts (original texts, MIT, see `prompts/README.md`), their seeds, sets and domains |
 
-## 1. What is measured, and why
+## Real use
+
+A short prompt and 256 tokens say little about a working day. This suite measures what a person waits for: a coding task with its
+files, a chat, a long manual, an agent that calls tools, answers of thousands of tokens, contexts up to 256K and beyond.
+
+```powershell
+# everything, 2 h 37 min on the reference machine; stop it when you like, and start the same command again to go on
+powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Profile real -Engine dist\nc.exe -Checkpoint D:\models\nano
+
+# one part
+powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Profile real -Scenarios coding -Engine dist\nc.exe -Checkpoint D:\models\nano
+```
+
+The tables are written to `bench\results\real\real.md` after every call, with what is missing named at the end. The results of version 1.6.0
+are in [docs/PERFORMANCE.md](../docs/PERFORMANCE.md#real-use-version-160).
+
+**Before you start**, step by step:
+
+1. The engine with both faster files ([how](../docs/INSTALL.md#the-faster-files-whenever-you-want)); without them it also works, and is slower.
+   Python 3.8 or later; numpy only for the quality table.
+2. A quiet PC with at least 20 GiB of RAM available; the scenarios with `--ram-gb 20` need 23.5. About 400 MB of disk for the results.
+3. To measure the settings with learnt statistics too, make them once and give the file with `-UsageFile`:
+   `bench\run_bench.ps1 -Profile standard -Scenarios coldwarm -OutDir bench\results\teach ...`, then
+   `-UsageFile bench\results\teach\work\usage_warm.bin`.
+4. Compare with the published tables: same scenario, same settings, and look at the RAM available before a run.
+
+| Scenario | What it runs | Runs |
+|---|---|---|
+| `coding` | three tasks with their source files: C++ (13,000 tokens), Python (12,300), JavaScript (10,100). The model answers to its own end, at most 8,192 tokens | 3 each, every run with its own seed |
+| `depth` | one question behind 4K, 16K, 64K, 128K and 256K tokens of source code, at most 4,096 tokens of answer | 2 each, two seeds |
+| `chat` | two conversations of six questions, English and French | 2 each |
+| `agent` | two sessions with six tools on a project of about ten files, three requests each, up to 45 answers or 7 minutes | 2 each, two seeds |
+| `document` | four questions about a manual of 56,000 tokens | 2 |
+| `settings` | the coding tasks with the speculative head, with learnt statistics, and with `--ram-gb 20 --vram-reserve-mb 256`; the contexts with the speculative head; the chats with learnt statistics | 2, the last two 1 |
+| `everyday` | the ten held-out prompts of `prompts/`, answered to the end | 1 each |
+| `synthetic` | the fixed form of other engines: pp512, pp2048, tg128, and both behind 4K to 128K tokens | 5; at depth 1 |
+| `beyond` | the question of `depth` behind 512K tokens, with `--ctx 524288` | 1 |
+| `quality` | the default FP8 attention cache against fp32 on two texts of 8,192 tokens: perplexity, KL divergence, first choice | 1 |
+| `history` | the four short prompts of the earlier versions, to compare versions | 2 each |
+
+**The rules, written before the first run.**
+
+- **The headline** is the speed of `coding`: all generated tokens of its nine runs, thinking included, divided by the time they
+  took. Default settings, a fresh installation without learnt statistics, speculative head off. It is never given alone: beside it stand
+  the length of the prompts, the time to the first token, the speed with the waiting included, and the speed of the other work, also
+  when that is lower.
+- **Every run is a new engine process** and goes through the local server, like the chat page. There is no warm-up inside a run.
+  One start before the series is not recorded, because the GPU programs are compiled in it.
+- **Default settings mean the PC as it is.** RAM is freed (`-FreeRamScript`) only for a fixed `--ram-gb`, and those runs come last. A
+  run at default settings needs 20 GiB of available RAM on a PC with 32, one with `--ram-gb N` needs N + 3.5.
+- **A run is left out** when the engine failed, when other programs used more than one processor core on average, when GPU programs were
+  compiled in it, or when other programs held the graphics memory that the context needed. Then it is made again, at most twice.
+  The report names it with its figure. Nothing is left out for its speed, with one limit: an answer that is not complete after at least
+  15 minutes counts as a failure of the engine, and is named as one.
+- **Seeds are fixed** and sampling is at its defaults. The nine runs of `coding` are nine different answers, not three answers timed three
+  times. The same prompt and seed give the same tokens in every setting; the report counts it, and compares settings on the same answers only.
+- **A folder that was begun is kept.** When the suite itself has to be repaired and a new folder is needed, the results say so.
+- **The engine is never ended by force.**
+
+**What the first series (1.6.0) taught about the suite itself.** The scenarios stay as they are, so that later versions can be compared:
+
+- 8,192 tokens were too few for the coding tasks: all nine answers were cut while the model was still thinking. The headline is a speed
+  of thinking, and the suite does not give the time to a finished answer.
+- 4,096 tokens were too few for the agent: an answer that is cut in its thinking ends the request, and 11 of 12 ended so. The sessions
+  give the speed of such requests, not the success of an agent.
+- One unrecorded start does not compile every GPU program: four runs were left out for this and made again.
+- `--ram-gb 20` gave the experts as much RAM as the default did on that day. The suite does not measure the effect of more or less RAM; the
+  memory sweep of the [standard suite](#1-what-the-standard-suite-measures-and-why) does.
+- After the series three sentences and three column names of the report were corrected (it had called cut answers "answered"), and one
+  rounding: a coding request took 73 s in the median, not 74.
+
+**The texts** are in `real/texts`, under the licence of the repository, each checked by its SHA-256 before it is used:
+
+- The tasks, the chats and the questions were written for this suite on 25 December 2026, after the engine's
+  [library of routings](../docs/PERFORMANCE.md#the-library-of-routings), its guess map and the learnt statistics were made.
+- Source and manual are those of this project as they were on that day. They are frozen in the folder, so that later versions
+  read the same words.
+- `python bench\real\real.py texts` looks for the longest run of words that a text shares with the texts behind the statistics. It is at
+  most 5 words in the tasks and chats, and 11 and 10 in the source and the manual: the name of a tool that also stands in a comment there.
+- What this does not show: a subject can be similar without sharing words. And the reading of long prompts was developed with
+  source code of this project; the statistics never saw it, the developers did.
+
+**Reading the tables.** *First token* is counted by the client, from sending the request to the first piece of text; with this
+model that is the thinking. *First word after the thinking* is where the answer itself begins. *Generation tokens/s* is the engine's own
+figure: tokens after the first, divided by their time; `by_client` in `real.json` is the same by the client's clock. *With the waiting* is
+all tokens by the whole time of the requests, reading the prompt included. Several answers count as one: all tokens by all the time. *Pauses* are the
+times between two pieces of text, which hold up to four tokens each. *Speed along an answer* uses the engine's token counter,
+read four times a second.
+
+The agent works in memory: nothing that the model writes is run or saved, except in the answers file. It cannot run tests, only
+check the syntax of a Python file. The answers are kept beside the figures (`raw/*.answers.json`), so that anybody can see what was generated.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-Scenarios` | all | the parts to run, separated by commas |
+| `-OutDir` | `bench\results\real` | the folder, continued when it exists. It belongs to one engine and one machine |
+| `-UsageFile` | none | learnt statistics for `settings` and `history`; without it these runs are left open. `-Scenarios coldwarm` of the standard suite makes such a file (`work\usage_warm.bin`). Your own `usage.bin` is never touched |
+| `-MaxMinutes` | no limit | ends the call after the last step that fits; exit code 3 means "start it again" |
+| `-FreeRamScript` | none | a script that defines `Invoke-FreeRam` |
+| `-ExpertFile`, `-ExpertFile2`, `-Python`, `-BusyCores`, `-GpuLockScript`, `-DryRun` | | as below. Every other option is refused |
+
+`python bench\real\test_real.py` tests the suite with a stand-in for the engine, without a graphics card.
+
+## 1. What the standard suite measures, and why
 
 `nc` keeps the model's dense weights and the most used experts on the GPU, more experts in a pinned RAM "arena",
 and reads the rest from the SSD when the router asks for them. Which expert goes where is decided from usage
@@ -95,8 +201,8 @@ summary.
 # quick profile, everything automatic
 powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Engine dist\nc.exe -Checkpoint D:\models\nano
 
-# the numbers of the main README, maximum memory configuration (a 32 GB machine with nothing else running):
-# 21 GiB arena, 256 MB VRAM reserve, and a 1.9 GB free-RAM margin instead of 4.5 (see -RamMarginGb below)
+# the short prompts at the largest memory setting of 1.0.1 and 1.1.0 (a 32 GB machine with nothing else running): 21 GiB arena,
+# 256 MB VRAM reserve, and a 1.9 GB free-RAM margin instead of 4.5 (see -RamMarginGb below). 1.2.0 to 1.5.0: -RamGb 20 -RamMarginGb 3.5
 powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Profile standard -Engine dist\nc.exe `
     -Checkpoint D:\models\nano -RamGb 21 -EngineArgs '--vram-reserve-mb 256' -RamMarginGb 1.9 -RamSweep 22.5 `
     -Scenarios gen,memory,shapes,heldout,domain,coldwarm,determinism
@@ -131,7 +237,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File bench\run_bench.ps1 -Engine 
 | `-Checkpoint` | `%NC_CKPT%` | model folder |
 | `-ExpertFile` | `auto` | `auto` = the engine's own rule (`NC_EXPFILE`, else `data\experts.ncx`); `off` = read the shards; or a path |
 | `-ExpertFile2` | `auto` | `auto\|off\|PATH`, the second expert file (engines from 1.1.0): `auto` = the engine's own rule (`NC_EXPFILE2`, else `data\experts2.ncx`; when `-ExpertFile` is a path the script passes `--expfile2 auto`, because the engine turns the second file off when `--expfile` is not `auto`); `off` = full records in the RAM arena; or a path, refused with `-ExpertFile off`, with a file that does not exist or with an engine without `--expfile2`. `auto` and `off` are ignored by an engine without `--expfile2`. Recorded in `env.json` as `expert_file2_option` |
-| `-Profile` | `quick` | `quick`, `standard` or `full` |
+| `-Profile` | `quick` | `quick`, `standard`, `full`, or `real` ([real use](#real-use)) |
 | `-Repeats` | from the profile | runs per configuration |
 | `-Scenarios` | from the profile | any of `gen,memory,context,shapes,heldout,domain,coldwarm,determinism,session` |
 | `-Prompts` | from the profile | standard prompt ids of `prompts/prompts.json` for the generation scenario |
@@ -298,7 +404,7 @@ is listed under "Flagged runs" with the reason.
 | `stopped early: N of M tokens` | a fixed request shape generated fewer tokens than requested (the context was full, or the engine stopped) | look at `logs/<run>.stdout.txt` |
 | `skipped: N GB of RAM free, M GB needed` | not enough free RAM before the run (waited one minute) | free RAM or lower `-RamGb` / the sweep points |
 | `skipped: the teaching runs left no usage file` | every teaching run failed, so there is no warm file | look at the teaching runs' logs |
-| `timed out`, `engine exit code N`, `no run report` | the engine failed or hung (it is stopped after 4 times the expected duration) | look at `logs/<run>.stderr.txt` |
+| `took longer than N s`, `engine exit code N`, `no run report` | the engine failed or hung. The suite waits and never ends it by force: a program that is killed in the middle of its work on the card can take the display driver with it. Ctrl+C stops the suite | look at `logs/<run>.stderr.txt` |
 | `low free RAM at the end` | less than 1 GB of RAM was free when the run ended: Windows may have paged | free RAM |
 
 Other things that change the numbers without being visible in a report:
@@ -312,7 +418,7 @@ Other things that change the numbers without being visible in a report:
   compiler's cache depended on the folder the engine was started from, and the script starts every engine from the
   results folder's `work/`, so the first run of every new results folder compiled the kernels again: about 1 s more in
   its model load (the warm-up token) and 6 to 7 s more in its first long prompt (4,113 tokens: about 13.5 s instead
-  of 6.9 s to the first token). The 1.0.1 ingestion figures at 21 and 17 GiB in `docs/PERFORMANCE.md` are later runs
+  of 6.9 s to the first token). The 1.0.1 ingestion figures at 21 and 17 GiB in `docs/history/PERFORMANCE-1.0-to-1.5.md` are later runs
   of their suites, or runs made after an unrecorded run from the same folder. Do not compare the time to first token
   of a compiling run with that of a later run.
 - **The usage file.** Runs that start without usage statistics are slower at first. Compare numbers only between
@@ -385,7 +491,8 @@ python -I bench\summarize.py bench\results\<folder> --readme README.md
 
 The block starts with the machine (GPU, CPU, RAM, disk bus, Windows build, engine SHA-256, date) and the conditions
 (repeats, RAM arena, generated tokens per run, starting statistics, how many runs were used or flagged, units), so it
-can be read without this folder. The markers must already be in the README; nothing else in the file is touched. `summarize.py` can be re-run on
+can be read without this folder. **The README of the project now holds the series of real use, written by hand between these markers: the
+command would replace it.** The markers must already be in the README; nothing else in the file is touched. `summarize.py` can be re-run on
 any results folder at any time (for instance with another `--busy-cores` threshold); it only reads the run files.
 
 ## 12. Licence

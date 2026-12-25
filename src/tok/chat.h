@@ -45,6 +45,8 @@ struct ChatMessage {
     std::string reasoning;      // assistant only: replayed as [THINK]..[/THINK] before the content
     std::vector<ToolCall> tool_calls;   // assistant only
     std::vector<ContentPart> parts;     // optional multimodal parts (user only; empty => plain `content`)
+    int index = -1;                     // its place in the request, for messages and counts that name it (the server joins user messages
+                                        // that follow each other); -1: its place in the list
 };
 
 struct ImageLayout {
@@ -97,7 +99,7 @@ void chat_assistant_open(const Tekken& tok, const ChatMessage& m, std::vector<in
 
 // How many tokens each part of a rendered prompt takes (POST /v1/tokenize). header = BOS + the settings block;
 // system and tools = their blocks with their control tokens (0 when absent); one entry per message after the leading
-// system message (index = its index in `messages`), control tokens included; reasoning_tokens = the [THINK] block of
+// system message (index = ChatMessage::index, else its place in `messages`), control tokens included; reasoning_tokens = the [THINK] block of
 // an assistant message, image_tokens = the [IMG] / [IMG_BREAK] / [IMG_END] ids of a user message.
 struct PromptCounts {
     struct Msg { int index = 0; std::string role; int tokens = 0, reasoning_tokens = 0, image_tokens = 0; };

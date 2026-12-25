@@ -17,9 +17,10 @@ a results folder of the benchmark suite (`bench\results\<date-time>\summary.json
 | `chart-memory-*.svg` | Generation speed against the RAM given to the experts (`--ram-gb`), one series per VRAM reserve, with default settings as their own point (the published chart: one series per version, all with the default 1024 MB reserve, the run at default settings as the last point of each line) | `python -I bench/plot.py SUMMARY_JSON --out docs/img` on a summary of the `standard` profile (the memory sweep needs at least two points) |
 | `chart-domain-*.svg` | Generation speed by kind of prompt (code, French, story, mathematics) | same command; the published one: `python -I bench/plot.py --figures bench/figures.json --out docs/img` |
 | `chart-ingestion-*.svg` | Prompt ingestion speed inside the engine against prompt length (logarithmic axis), layer-major pass and token steps (the published chart: three series of the pass, by version, at 20 GiB with a 256 MB reserve; the million tokens of 1.4.0 at 17 GiB) | same command for the profile's sizes (1K to 16K in `standard`). The published chart: `python -I bench/plot.py --figures bench/figures.json --out docs/img`; its points are the request shapes and the million-token prompt, which was measured beside the suite |
+| `chart-depth-*.svg`, `chart-first-token-*.svg`, `chart-answer-*.svg` | The series of real use, version 1.6.0: generation speed against the length of the context, waiting time for the first token against the length of the prompt, speed over the length of an answer | `python -I bench/plot.py --figures bench/figures.json --out docs/img`; the values are under `real_use` in that file, taken by hand from the report of `bench/run_bench.ps1 -Profile real` |
 
 **The published charts.** `bench/figures.json` holds the measured values of 1.5.0 (prompt reading: of 1.4.0, `ingestion_version`),
-and `bench/published.json` the points of the versions before; one command draws the domain and the ingestion chart from them,
+and `bench/published.json` the points of the versions before; one command draws the domain and the ingestion chart from them (both now in `docs/history`) and the three of real use,
 another the architecture figure. The memory chart is still the one of 1.3.0: its input was put together by hand from the
 `summary.json` of several results folders of 21 to 23 December 2026, with the optional `plot` keys and per-point keys that
 `bench/plot.py` documents at its top. The README's benchmark block is written by hand from the generated blocks. A chart whose
@@ -28,7 +29,7 @@ untouched: delete them if they no longer apply.
 
 **Which version the images show.** The memory chart shows 1.3.0, 1.2.0 and 1.1.0 (1.4.0 was not measured with these settings;
 `code`, speculative head off, 1024 MB VRAM reserve everywhere); the points with a 256 MB reserve, the headline setting included,
-are only in the tables, so that no line mixes two settings. The domain chart shows 1.5.0 only, with the library of routings; the
+are only in the tables, so that no line mixes two settings. The three charts of real use show 1.6.0 with default settings. The domain chart shows 1.5.0 only, with the library of routings; the
 ingestion chart 1.4.0, 1.3.0 and 1.2.0 at 20 GiB with a 256 MB reserve, except the million tokens of 1.4.0, read with 17 GiB
 (dashed). Points that were not measured for a version are left out. The architecture figure shows the 1.5.0 tiers at 20 GiB,
 speculative head off. The recordings (`demo-*.gif`, `chat.png`, `document.png`, `agent.png`) show the chat page of 1.5.0 and were

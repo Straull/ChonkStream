@@ -143,7 +143,7 @@ void add_keepers() {
             std::lock_guard<std::mutex> g(g_mu);
             if (auto it = g_jobs.find(i.id); it != g_jobs.end()) {
                 const std::shared_ptr<Job> hold = it->second;
-                if (hold->busy) { hold->want = "cancel"; return "the job is working: it is being cancelled"; }
+                if (hold->busy) { ask_for(*hold, "cancel"); return "the job is working: it is being cancelled"; }
                 if (!remove_job(*hold)) return "the file of the job is in use";
             }
         }
@@ -292,6 +292,7 @@ bool fork_run(const std::string& id, const HttpCall& c, HttpReply& r) {
     const Step& s = run.steps[(size_t)n - 1];
     if (!s.tools_json.empty() && (c.closed & (guard::F_Tools | guard::F_Mcp | guard::F_Folders)))
         return refuse(r, 403, "closed to other computers: this step offers tools, and a fork of it needs tools, mcp and folders to be open", "closed_to_remote");
+    if (s.holes) return refuse(r, 409, "the file of this run lacks some messages of this step: take an earlier step");
     if (s.params.get("continue")) return refuse(r, 409, "a continued answer cannot be forked; take the step before");
     auto j = std::make_shared<Job>();
     j->messages = s.messages;
@@ -496,6 +497,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
         if (c.method == "POST") return create_jobs(c, r);
         if (!is_get(c)) return wrong_method(r, "GET, POST");
         std::lock_guard<std::mutex> g(g_mu);
+        load_held();
         std::vector<Job*> v;
         for (auto& [id, j] : g_jobs) v.push_back(j.get());
         std::sort(v.begin(), v.end(), [](Job* a, Job* b) { return a->created < b->created; });
@@ -514,7 +516,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
     if (p.size() == 1) {
         if (is_get(c)) { reply(r, 200, job_value(j, true, false).dump()); return true; }
         if (c.method != "DELETE") return wrong_method(r, "GET, DELETE");
-        if (j.busy) { j.want = "cancel"; return refuse(r, 409, "the job is working: it is being cancelled, remove it in a moment", "busy"); }
+        if (j.busy) { ask_for(j, "cancel"); return refuse(r, 409, "the job is working: it is being cancelled, remove it in a moment", "busy"); }
         if (!remove_job(j)) return refuse(r, 409, "the file of the job is in use, remove it in a moment", "busy");
         reply(r, 200, "{\"deleted\":true}");
         return true;
@@ -525,7 +527,7 @@ bool jobs_route(const HttpCall& c, HttpReply& r) {
     if (act == "pause" || act == "cancel") {
         if (finished(j)) return refuse(r, 409, "the job has ended");
         if (act == "pause" && j.state == "waiting") return refuse(r, 409, "the job waits for your answer already");
-        if (j.busy) j.want = act;                         // the thread stops the step
+        if (j.busy) ask_for(j, act);                      // the thread stops the step
         else if (act == "cancel") set_state(j, "cancelled");
         else if (j.state == "queued" || j.state == "running") set_state(j, "paused", "by you");
     } else if (act == "resume") {

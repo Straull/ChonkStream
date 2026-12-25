@@ -708,6 +708,11 @@ int main() {
         CHECK(p2.status == 200 && pjson(p2.body, jp) && jp.find("seed") && jp.find("seed")->is_null() && jp.string_or("name", "") == "Det",
               "preset update: %s", p2.body.c_str());
         CHECK(st.create_item("presets", J("{\"name\":\"x\",\"temperature\":5}")).status == 400, "preset range check");
+        // the mark of a limit that the user chose stays with it, and goes with a limit from somebody who does not know the mark
+        const std::string pid = jp.string_or("id", "");
+        CHECK(st.update_item("presets", pid, J("{\"max_tokens\":2048,\"own_limit\":true}")).body.find("\"own_limit\":true") != std::string::npos &&
+              st.update_item("presets", pid, J("{\"seed\":1}")).body.find("\"own_limit\":true") != std::string::npos &&
+              st.update_item("presets", pid, J("{\"max_tokens\":2048}")).body.find("own_limit") == std::string::npos, "own_limit");
         CHECK(st.create_item("prompts", J("{\"name\":\"Explain\",\"command\":\"explain-code\",\"text\":\"Explain {{code}}\"}")).status == 201, "prompt create");
         StoreResult pl = st.list_items("presets");
         CHECK(pl.status == 200 && pjson(pl.body, js) && js.find("data")->size() == 1, "preset list: %s", pl.body.c_str());

@@ -109,6 +109,8 @@ def test_uninstall(tmp):
     st = read("tools/storage.ps1")
     check("uninstall.ps1 and storage.ps1 share their rules", all(body(n, text) == body(n, st) for n in ("Test-Link", "Get-TreeFiles", "Get-ToolchainParts"))
           and re.search(r"\$CacheFile = .*", text).group(0) == re.search(r"\$CacheFile = .*", st).group(0))
+    named = re.search(r"\$DataFolders = '\((.*)\)'", text).group(1).split("|")
+    check("both know the same folders of a data folder", re.findall(r"'([\w-]+)'", re.search(r"foreach \(\$n in @\(('workspace'.*?)\)\)", st).group(1)) == named, named)
 
     def tree(name):
         """A release unpacked into a folder in use, with a model, chats, a toolchain in a folder of projects, and links."""
@@ -145,12 +147,15 @@ def test_uninstall(tmp):
         return base, root, tc, out, set(theirs), set(dev), set(engine), set(cache), set(chats)
 
     env = {"LOCALAPPDATA": os.path.join(tmp, "appdata")}
+    small = "Programs\\ChonkStream Python\\"
+    put(env["LOCALAPPDATA"], *(small + "0123456789abcdef\\" + n for n in ("python.exe", "python314.dll", "_decimal.pyd", "python314.zip", "python314._pth")), small + "0123456789abcdef\\mine.txt", small + "mine\\python.exe", "Programs\\Other\\a.exe")
     base, root, tc, out, theirs, dev, engine, cache, chats = tree("yes")
     before = files(base)
     code, o = ps(os.path.join(root, "uninstall.ps1"), "-DryRun", "-List", "-Remove", "'Program,Sessions,Model'", env=env)
     check("a dry run deletes nothing", code == 0 and files(base) == before, o)
     code, o = ps(os.path.join(root, "uninstall.ps1"), env=env)
     check("yes to every question: exactly the files of others are left", code == 0 and files(root) == theirs, (code, files(root) ^ theirs, o))
+    check("the small copy of Python goes, and nothing else beside it", files(env["LOCALAPPDATA"]) == {small + "0123456789abcdef\\mine.txt", small + "mine\\python.exe", "Programs\\Other\\a.exe"}, files(env["LOCALAPPDATA"]))
     check("the files behind links are left, and the links", files(out) == {"keep.txt", "llvm\\keep.c"} and all(os.path.isjunction(os.path.join(root, x)) for x in ("linked", "dist\\data\\workspace\\linked", "docs\\linked")), o)
     check("the projects beside the toolchain are left", files(tc) == dev, (files(tc) ^ dev, o))
     check("uninstall.ps1 says where the chats are", "group Sessions" in o and "Delete the saved conversation" not in o, o)
@@ -200,8 +205,10 @@ def test_storage(tmp):
     put(tc, "llvm-mingw\\bin\\clang++.exe", "nvrtc\\nvrtc64_120_0.dll", "my-project\\main.c")
     before = files(root)
     env = {"LOCALAPPDATA": os.path.join(tmp, "appdata2")}
-    code, o = ps(os.path.join(root, "tools\\storage.ps1"), "-Reclaim", "'Safe,Build,Toolchain'", "-Yes", "-ToolchainDir", "'%s'" % tc, env=env)
-    check("storage.ps1 -Reclaim deletes only what is ours", code == 0 and files(root) == before - set(ours) and files(tc) == {"my-project\\main.c"}, (code, files(root) ^ before, files(tc), o))
+    small = "Programs\\ChonkStream Python\\0123456789abcdef\\"
+    put(env["LOCALAPPDATA"], small + "python.exe", small + "python314.zip", small + "mine.txt")
+    code, o = ps(os.path.join(root, "tools\\storage.ps1"), "-Reclaim", "'Safe,SmallPython,Build,Toolchain'", "-Yes", "-ToolchainDir", "'%s'" % tc, env=env)
+    check("storage.ps1 -Reclaim deletes only what is ours", code == 0 and files(root) == before - set(ours) and files(tc) == {"my-project\\main.c"} and files(env["LOCALAPPDATA"]) == {small + "mine.txt"}, (code, files(root) ^ before, files(tc), o))
 
     # -MoveData stopped between the two files, then the same command again
     dst = os.path.join(tmp, "moved")
@@ -291,6 +298,20 @@ def test_update(tmp):
     shutil.rmtree(root)
     for f, data in old.items():
         put(root, f, data=data)
+
+    # the model was moved after the update: -Rollback leaves the places as they are now
+    settings = os.path.join(root, "start.settings.json")
+    put(root, "start.settings.json", data=b'{"ModelDir": "C:\\\\old", "ExpertFile": ""}')
+    ps(script, "'%s'" % zp, "-Yes")
+    with open(settings, encoding="utf-8-sig") as f:
+        now = json.load(f)
+    with open(settings, "w") as f:
+        json.dump(dict(now, ModelDir="E:\\new", ExpertFile="E:\\new\\experts.ncx", Added=1), f)
+    code, o = ps(script, "-Rollback", "-Yes")
+    with open(settings, encoding="utf-8-sig") as f:
+        now = json.load(f)
+    check("-Rollback keeps the places of files that were moved since, and undoes the rest", code == 0 and now == {"ModelDir": "E:\\new", "ExpertFile": "E:\\new\\experts.ncx"}, (code, now, o))
+    os.remove(settings)
 
     # a file in use during -Rollback: the same rule
     ps(script, "'%s'" % zp, "-Yes")
@@ -400,6 +421,13 @@ foreach ($n in $args) { 'new' | Set-Content "$PSScriptRoot\\build\\$n.exe" }; ex
     check("a model folder is remembered without its final backslash", seen[0]["ModelDir"] == m2, seen)
     check("other weights in the model folder are named", "model-00001-of-00014.safetensors" in o, o)
 
+    # amounts with a decimal comma, as doctor.ps1 prints them on a French or German Windows
+    amount = [ps(os.path.join(root, "start.ps1"), "-PrintOnly", "-ModelDir", "'%s'" % m2, "-RamGB", "'%s'" % x)[1] for x in ("2,5", "2.5", "99999", "2,5 GB")]
+    check("-RamGB 2,5 and 2.5 are the same amount", all("--ram-gb 2.5 " in x for x in amount[:2]), amount)
+    check("an amount that cannot be is refused", "is more than this PC has" in amount[2] and "is not an amount" in amount[3] and not any("--ram-gb" in x for x in amount[2:]), amount)
+    code, o = ps(os.path.join(ROOT, "tools\\fit.ps1"), "-VramGB", "'11,9'", "-RamGB", "32")
+    check("and in fit.ps1", code == 0 and re.search(r"fit for 11[.,]9 GB of VRAM", o), (code, o))
+
     # an engine is running already
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
     srv.daemon_threads = True
@@ -436,6 +464,27 @@ foreach ($n in $args) { 'new' | Set-Content "$PSScriptRoot\\build\\$n.exe" }; ex
     code3, o3 = ps(part)
     srv.shutdown()
     check("start.ps1 -SelfTest passes with a key set", code == 0 and code2 == 0 and code3 == 1 and "everything works" in o, (code, code2, code3, o, o2))
+
+    # a folder with an accent: the engine writes UTF-8, the window has another code page
+    say = os.path.join(tmp, "say.py")
+    with open(say, "w", encoding="utf-8") as f:
+        f.write("import sys\nsys.stderr.buffer.write('kernel cache: D:\\\\Zo\u00e9\\\\nc\\n'.encode('utf-8'))\n")
+    with open(part, "w", encoding="utf-8-sig") as f:
+        f.write("try { [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(850) } catch { }\n$ast = [Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$null)\n" % os.path.join(ROOT, "start.ps1") +
+                "foreach ($f in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'Join-Args', 'Move-OldLog', 'Start-Child', 'Read-Child' }, $false)) { Invoke-Expression $f.Extent.Text }\n"
+                "$Root = '%s'; $c = Start-Child '%s' @('%s') '%s'; [void]$c.P.WaitForExit(60000); for ($i = 0; $i -lt 100 -and $c.Err; $i++) { [void](Read-Child $c); Start-Sleep -Milliseconds 50 }; exit 0" % (tmp, sys.executable, say, os.path.join(tmp, "say.log")))
+    code, o = ps(part)
+    with open(os.path.join(tmp, "say.log"), encoding="utf-8-sig") as f:
+        t = f.read()
+    check("start.ps1 reads what the engine writes as UTF-8", "D:\\Zo\u00e9\\nc" in t, (t, o))
+    root = os.path.join(tmp, "Zo\u00e9 nc")
+    put(root, "tools\\bugreport.ps1", data=read("tools/bugreport.ps1").encode())
+    ln = "kernel cache: %s\\dist\\kernel-cache\n" % root
+    put(root, "logs\\engine.log", data=(ln + "".join(ln.encode("utf-8").decode(cp) for cp in ("cp850", "cp437", "cp1252"))).encode("utf-8"))
+    code, o = ps(os.path.join(root, "tools\\bugreport.ps1"), "-Yes", "-NoPreview", "-NoDoctor", "-OutDir", "'%s'" % os.path.join(tmp, "report"))
+    with open(os.path.join(tmp, "report", "logs.txt"), encoding="utf-8-sig") as f:
+        t = f.read()
+    check("bugreport.ps1 replaces a folder with an accent, also as older logs hold it", t.count("<root>\\dist\\kernel-cache") == 4 and "Zo" not in t, (code, t, o))
 
     # a graphics card of before the RTX 30 series, told by a stand-in for nvidia-smi: said before anything is downloaded
     smi = os.path.join(tmp, "smi")
@@ -482,15 +531,28 @@ def test_small(tmp):
     put(root, "data\\experts.ncx", data=expert(b"NCEXPREC"))
     code, o = ps(*start)
     check("with the first file: the second one alone", o.count("Faster files are available (47 GB") == 1, o)
+    before = saved()
+    json.dump(dict(before, ExpertFile2NoUse=True), open(settings, "w"))
+    code, o = ps(*start)
+    check("not on a processor of which install.ps1 knows that it cannot use it", code == 0 and "aster files" not in o and saved().get("ExpertFile2NoUse") is True, (saved(), o))
+    json.dump(before, open(settings, "w"))
     put(root, "data\\experts2.ncx", data=expert(b"NCEXPRC2"))
     code, o = ps(*start)
-    srv.shutdown()
     check("with both files: not a word", code == 0 and "aster files" not in o, o)
+    json.dump(dict(saved(), ExpertFile=e1, ExpertFile2=e2), open(settings, "w"))
+    hold = open(e2, "rb")
+    code, o = ps(os.path.join(root, "tools\\storage.ps1"), "-Reclaim", "ExpertFile2", "-Confirm:$false")
+    hold.close()
+    check("storage.ps1 -Reclaim ExpertFile2 that deleted nothing changes no setting", os.path.exists(e2) and saved()["BuildFastFiles"] is True and saved()["ExpertFile2"] == e2, (code, saved(), o))
     code, o = ps(os.path.join(root, "tools\\storage.ps1"), "-Reclaim", "ExpertFile2", "-Confirm:$false")
     check("storage.ps1 -Reclaim ExpertFile2: a later install.ps1 does not begin it again", code == 0 and not os.path.exists(e2) and saved()["BuildFastFiles"] is False, (code, saved(), o))
+    check("and its place is forgotten, the other one kept", saved()["ExpertFile2"] == "" and saved()["ExpertFile"] == e1, saved())
+    code, o = ps(*start)
+    srv.shutdown()
+    check("so that the next start does not miss it", code == 0 and "there is no second expert file" not in o, o)
     pending()
     code, o = ps(os.path.join(root, "uninstall.ps1"), "-Remove", "ExpertFiles", "-Yes", "-ToolchainDir", "'%s'" % os.path.join(tmp, "none"), env={"LOCALAPPDATA": os.path.join(tmp, "appdata")})
-    check("uninstall.ps1 -Remove ExpertFiles: the same", code == 0 and not os.path.exists(e1) and saved()["BuildFastFiles"] is False and saved()["ModelDir"] == m, (code, saved(), o))
+    check("uninstall.ps1 -Remove ExpertFiles: the same", code == 0 and not os.path.exists(e1) and saved()["BuildFastFiles"] is False and saved()["ModelDir"] == m and saved()["ExpertFile"] == "", (code, saved(), o))
 
     new, zp = os.path.join(tmp, "small-new"), os.path.join(tmp, "ChonkStream-v99.0.0-win-x64.zip")
     release_tree(new)
@@ -503,6 +565,20 @@ def test_small(tmp):
     put(root, "data\\experts.ncx", data=expert(b"NCEXPREC").replace(b"COMP", b"BUIL"))
     code, o = ps(os.path.join(root, "update.ps1"), "'%s'" % zp, "-DryRun", "-Force")
     check("update.ps1 names an unfinished expert file and the command for it", code == 0 and "its build did not finish" in o and "-FastFiles goes on" in o, (code, o))
+
+
+def test_quoting():
+    """The scripts that start a program with a line of their own: every argument arrives as it was given."""
+    want = ["run", "", "C:\\my models\\", "C:\\models\\", 'say "hi"', 'a\\"b \\\\', "D:\\two words"]
+    for name, start, call in (("start.ps1", "function Join-Args(", "Join-Args $a"), ("bench/sim12gb.ps1", "function Quote(", "Quote $a"),
+                              ("bench/fidelity/fidelity.ps1", "function Format-Arg(", "($a | ForEach-Object { Format-Arg $_ }) -join ' '")):
+        s = read(name)
+        i = s.index(start)
+        f = s[i:s.index("\n}\n", i) + 2] if "\n" in s[i:s.index("}", i)] else s[i:s.index("\n", i)]
+        code = "%s\n\n$a = @(%s)\n$l = %s\nStart-Process -FilePath '%s' -ArgumentList ('-I -c \"import sys,json;print(json.dumps(sys.argv[1:]))\" ' + $l) -NoNewWindow -Wait" % (
+            f, ",".join("'%s'" % w for w in want), call, sys.executable)
+        o = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "-"], input=code + "\n", capture_output=True, text=True, timeout=60).stdout
+        check("%s passes a folder that ends in a backslash, and quotation marks" % name, json.dumps(want) in o, o)
 
 
 def test_library():
@@ -568,6 +644,7 @@ def main():
         for t in (test_uninstall, test_storage, test_update, test_start, test_small, test_toolchain):
             t(tmp)
         test_library()
+        test_quoting()
     finally:
         # rmtree does not enter junctions
         shutil.rmtree(tmp, ignore_errors=True)

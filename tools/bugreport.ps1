@@ -16,7 +16,7 @@
 #   logs.txt      the last lines of logs\engine.log, relay.log and install.log and their .prev.log copies, keeping ONLY the
 #                 engine's own status lines (engine:, tiers:, serve:, fatal:, warning:, ...); every other line is
 #                 dropped and counted, so prompts, answers and conversation text never reach the report
-#   settings.txt  the five keys of start.settings.json, and the revision of install.state.json
+#   settings.txt  the known keys of start.settings.json, and the revision of install.state.json
 #   files.txt     sizes of the model files, header fields of the two expert files, the state of their hash lists
 # Never copied: prompts, answers, session files (*.ses), usage.bin, API keys, tokens, the environment.
 # In every copied line, folders are replaced by <root>, <model>, <data>, <toolchain>, <home>; the account name, the PC
@@ -76,13 +76,20 @@ Add-PathMap $env:LOCALAPPDATA '<localappdata>'
 Add-PathMap $env:APPDATA '<appdata>'
 Add-PathMap $env:TEMP '<temp>'
 Add-PathMap $env:USERPROFILE '<home>'
-$pathRules = @($pathMap | Sort-Object { $_.Path.Length } -Descending | ForEach-Object {
+# A name with an accent also in the form that logs written by start.ps1 up to 1.5.0 have: the UTF-8 of the engine, read in the code page
+# of the console or of Windows
+$codePages = @(foreach ($cp in @([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage, [Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage, 437, 850, 852, 1250, 1252) | Select-Object -Unique) { try { [Text.Encoding]::GetEncoding($cp) } catch { } })
+function Get-Spellings([string]$s) {
+    if ($s -notmatch '[^\x00-\x7F]') { return $s }
+    return @($s) + @($codePages | ForEach-Object { $_.GetString([Text.Encoding]::UTF8.GetBytes($s)) }) | Select-Object -Unique
+}
+$pathRules = @($pathMap | ForEach-Object { foreach ($s in @(Get-Spellings $_.Path)) { [pscustomobject]@{ Path = $s; Tag = $_.Tag } } } | Sort-Object { $_.Path.Length } -Descending | ForEach-Object {
     $e = [regex]::Escape($_.Path).Replace('\\', '[\\/]+')          # either separator, as paths are often written both ways
     [pscustomobject]@{ Rx = "(?i)$e(?![A-Za-z0-9_.-])"; Tag = $_.Tag }
 })
 $nameRules = @()
 foreach ($n in @($env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN)) {
-    if ($n -and $n.Length -ge 3) { $nameRules += [pscustomobject]@{ Rx = '(?i)(?<![A-Za-z0-9])' + [regex]::Escape($n) + '(?![A-Za-z0-9])'; Tag = '<name>' } }
+    if ($n -and $n.Length -ge 3) { foreach ($s in @(Get-Spellings $n)) { $nameRules += [pscustomobject]@{ Rx = '(?i)(?<![A-Za-z0-9])' + [regex]::Escape($s) + '(?![A-Za-z0-9])'; Tag = '<name>' } } }
 }
 function Protect-Text([string]$s) {
     if (-not $s) { return $s }
@@ -108,6 +115,7 @@ function Invoke-Capture([string]$Exe, [string]$ArgLine, [hashtable]$Env = @{}, [
         $psi.FileName = $Exe; $psi.Arguments = $ArgLine; $psi.WorkingDirectory = $Root
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = $psi.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)      # nc.exe and git write UTF-8
         foreach ($k in $Env.Keys) { $psi.EnvironmentVariables[$k] = $Env[$k] }
         $proc = [Diagnostics.Process]::Start($psi)
         $o = $proc.StandardOutput.ReadToEndAsync(); $e = $proc.StandardError.ReadToEndAsync()
@@ -244,8 +252,8 @@ $files['logs.txt'] = $lg
 $st = New-Object System.Collections.Generic.List[string]
 $st.Add('[start.settings.json]')
 if ($saved) {
-    foreach ($k in @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2', 'BuildFastFiles')) { $st.Add(('{0} = {1}' -f $k, (Protect-Text ([string]$saved.$k)))) }
-    $other = @($saved.PSObject.Properties | Where-Object { @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2', 'BuildFastFiles') -notcontains $_.Name } | ForEach-Object { $_.Name })
+    foreach ($k in @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2', 'BuildFastFiles', 'ExpertFile2NoUse')) { $st.Add(('{0} = {1}' -f $k, (Protect-Text ([string]$saved.$k)))) }
+    $other = @($saved.PSObject.Properties | Where-Object { @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2', 'BuildFastFiles', 'ExpertFile2NoUse') -notcontains $_.Name } | ForEach-Object { $_.Name })
     if ($other.Count) { $st.Add("other keys present (values not copied): $($other -join ', ')") }
 } elseif (Test-Path -LiteralPath $SettingsFile) { $st.Add('present but not valid JSON') } else { $st.Add('not present (start.ps1 has not run yet)') }
 $st.Add(''); $st.Add('[install.state.json]')

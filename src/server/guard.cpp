@@ -76,6 +76,8 @@ const std::vector<RouteRule>& route_table() {
         {"/api/tools/settings", "GET, PUT", A::Private, P::Hook, F_Settings},
         {"/api/tools/call", "POST", A::Private, P::Hook, F_Tools},
         {"/api/tools/untrusted/{conversation}", "GET", A::Private, P::Hook, F_Tools},
+        {"/api/tools/programs", "DELETE", A::Private, P::Hook, F_Never},
+        {"/api/tools/programs/{conversation}", "GET, DELETE", A::Private, P::Hook, F_Never},
         {"/api/tools/approvals", "GET", A::Private, P::Hook, F_Tools},
         {"/api/tools/approvals/{id}", "POST", A::Private, P::Hook, F_Tools},
         {"/api/tools/audit", "GET", A::Private, P::Hook, F_Tools},

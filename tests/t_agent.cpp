@@ -110,6 +110,7 @@ static LocalAnswer fake_chat(const LocalChat& c) {
     CHECK(last == "user" || last == "tool", "the last message is of role %s", last.c_str());
     const Say s = g_script[std::min(g_asked.size(), g_script.size() - 1)];
     g_asked.push_back(b);
+    if (s.finish == "full") { a.outcome = "error"; a.status = 400; a.code = "context_length_exceeded"; a.message = "test"; return a; }
     a.outcome = "completed";
     a.id = "chatcmpl-" + std::to_string(++g_ids);
     a.content = s.content;
@@ -664,6 +665,68 @@ static void on_the_way() {
     v = wait_stage(id, "review");
     CHECK(has(v.get("messages")->dump(), "left out to save room") && !has(v.get("messages")->dump(), "yyyy"), "a full context: old results go");
     route("DELETE", "/api/agent/tasks/" + id);
+    // what the person wrote stands behind such a result, and stays
+    script({plan, {"", "read_file", "{\"path\":\"long.txt\"}"}, {"", "list_files", "{}"}, {"", "list_files", "{\"path\":\"src\"}"}, {"", "list_files", "{\"path\":\"data\"}"}, {"", "", "", "full"}, end});
+    id = new_task(",\"limits\":{\"steps\":2}");
+    approve(id);
+    wait_stage(id, "stopped");
+    act(id, "message", "{\"text\":\"do not touch prices.csv\"}");
+    for (int k = 0; k < 400 && task(id).str_or("stage", "") == "stopped"; k++) Sleep(25);
+    v = wait_stage(id, "review");
+    {
+        const std::string m = v.get("messages")->dump();
+        CHECK(has(m, "left out to save room") && !has(m, "yyyy") && has(m, "do not touch prices.csv") && has(m, "Message from the person"), "the words of the person stay: %s", m.c_str());
+    }
+    // another program holds a file of the task when the server starts: nothing is closed, and the work is there when it is free again
+    script({plan, wr("a.txt", "1"), end});
+    const std::string held = new_task();
+    approve(held);
+    wait_stage(held, "review");
+    for (const char* f : {"task.json", "manifest.json"}) {
+        runs::stop();
+        const HANDLE h = CreateFileW(W(S + "/data/agent/" + held + "/" + f).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        runs::open(S + "/data", true, 1);
+        const bool hidden = !has(route("GET", "/api/agent/tasks").dump(), held);
+        CloseHandle(h);
+        for (int k = 0; k < 200 && !has(route("GET", "/api/agent/tasks").dump(), held); k++) Sleep(25);
+        v = task(held);
+        CHECK(h != INVALID_HANDLE_VALUE && hidden && v.str_or("stage", "") == "review" && v.get("changes")->int_or("open", 0) == 1 && there(S + "/data/agent/" + held + "/copy/a.txt"), "%s held: %s", f, v.dump().c_str());
+        start();
+    }
+    route("DELETE", "/api/agent/tasks/" + held);
+    route("DELETE", "/api/agent/tasks/" + id);
+    {   // an ordinary job with a script that runs: a cancel, and the end of the server, end the script
+        put(S + "/data/tools.json", "{\"version\":1,\"enabled\":true,\"folders\":[],\"exec\":{\"powershell\":true,\"timeout_s\":60}}");
+        tools::set_data_dir(S + "/data");
+        for (const bool end_server : {false, true}) {
+            script({{"", "run_powershell", "{\"script\":\"Start-Sleep -Seconds 50\"}"}, end});
+            const std::string job = route("POST", "/api/jobs", "{\"prompt\":\"wait\",\"tools\":[\"run_powershell\"]}").get("data")->a[0].str_or("id", "");
+            auto state = [&](const char* want) {
+                tj::Value x;
+                for (int k = 0; k < 600; k++) { x = route("GET", "/api/jobs/" + job); if (x.str_or("state", "") == want) break; Sleep(25); }
+                return x;
+            };
+            tj::Value x = state("waiting");
+            if (!x.get("question") || !x.get("question")->is_obj()) { CHECK(false, "no question: %s", x.dump().c_str()); break; }
+            route("POST", "/api/jobs/" + job + "/decide", "{\"call_id\":" + q(x.get("question")->str_or("call_id", "")) + ",\"card\":" + q(x.get("question")->str_or("card", "")) + ",\"decision\":\"allow_once\"}");
+            for (int k = 0; k < 400 && !route("GET", "/api/jobs/" + job).bool_or("busy", false); k++) Sleep(25);
+            Sleep(1000);
+            const ULONGLONG t1 = GetTickCount64();
+            if (end_server) {
+                runs::stop();
+                runs::open(S + "/data", true, 1);
+                start();
+                x = state("waiting");                            // asked again, because part of it may have been done
+                CHECK(x.get("question")->is_obj() && has(x.get("question")->dump(), "stopped while this call was running"), "%s", x.dump().c_str());
+            } else {
+                route("POST", "/api/jobs/" + job + "/cancel");
+                x = state("cancelled");
+                CHECK(x.str_or("state", "") == "cancelled", "%s", x.dump().c_str());
+            }
+            CHECK(GetTickCount64() - t1 < 40000, "it ended with the script: %llu ms", GetTickCount64() - t1);
+            route("POST", "/api/jobs/" + job + "/cancel");
+        }
+    }
     script({plan, wr("a.txt", "1"), end});
     id = new_task();
     wait_stage(id, "approve");

@@ -5,8 +5,8 @@
 // It never loads the model. An MCP client (an editor, a desktop assistant, another agent) starts it as a stdio server;
 // each tool call becomes one HTTP request to nc serve. stdout carries only JSON-RPC messages (one per line); logs go
 // to stderr. Tools:
-//   ask            {prompt, system?, reasoning_effort? = "high", max_tokens? = 2048}  -> /v1/chat/completions
-//   summarize_file {path, instructions?, max_tokens? = 1024}  a UTF-8 file of at most 32 MB inside an allowed folder,
+//   ask            {prompt, system?, reasoning_effort? = "high", max_tokens?}  -> /v1/chat/completions
+//   summarize_file {path, instructions?, max_tokens?}  a UTF-8 file of at most 32 MB inside an allowed folder,
 //                  sent as a <file path="..."> block followed by the instructions
 //   count_tokens   {text? | path?}                            -> /v1/tokenize
 // Allowed folders (--allow-dir, ';'-separated; default the current folder) are compared after every junction and

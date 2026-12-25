@@ -1,7 +1,7 @@
 # ChonkStream
 
-**Run Mistral 5 Nano, a model of 95 billion parameters, on one 16 GB NVIDIA card and 32 GB of RAM: 122 tokens/s on an
-RTX 5070 Ti, on Windows 11** ([what that speed needs](#what-122-tokenss-needs)).
+**Run Mistral 5 Nano, a model of 95 billion parameters, on one 16 GB NVIDIA card and 32 GB of RAM: 120 tokens/s on an
+RTX 5070 Ti, on Windows 11** ([what that speed needs](#what-120-tokenss-needs)).
 
 **[Download the newest ZIP](https://github.com/Straull/ChonkStream/releases/latest)**
 (`ChonkStream-v...-win-x64.zip` under *Assets*, about 21 MB: no Python, compiler or CUDA toolkit needed)
@@ -46,28 +46,26 @@ the sources: [docs/INSTALL.md](docs/INSTALL.md).
 | Download | 63.4 GB | nothing more: they are made from the model on your PC |
 | Free space to begin | about **75 GB** (65 GB is the least, the rest is room for Windows) | about **160 GB more**, or 225 GB for everything at once |
 | Stays used | 64 GB | 160 GB |
-| Speed on the test PC | 106.81 tokens/s (1.4.0) | 122.40 tokens/s |
+| Speed on the test PC, four short prompts (1.4.0) | 106.81 tokens/s | 118.24 tokens/s |
 | How | the command above | `install.ps1 -FastFiles`, on any later day; about 17 minutes there |
 
 The answers are the same with and without these files. They only change how fast the engine finds what it needs.
-Each speed is the median of 8 runs with the setting described next. With 1.4.0 the faster files gave 118.24; the small start was not
-measured with 1.5.0.
+Each speed is the median of 8 runs with 20 GiB of RAM for the experts. The small start was not measured with later versions.
 
-### What 122 tokens/s needs
+### What 120 tokens/s needs
 
-122.40 tokens/s is the median of 8 runs (four prompts, 256 tokens each) with version 1.5.0 on the PC below. The figures
-for other settings in this list are of 1.4.0, which gave 118.24, unless they say otherwise. It needs:
+120.4 tokens/s is the speed of version 1.6.0 in three coding tasks with 10,099 to 13,017 tokens of this project's own source, over the first
+8,192 tokens of the answer, all of them thinking. The first token came after 6.7 s; with this waiting it is 110.5 tokens/s. Behind 128K tokens
+it was 113.1, behind 256K 107.1 ([Benchmarks](#benchmarks)). It needs:
 
-- **a processor with AVX-512.** Without it the same PC gives 109.99 tokens/s (the AVX2 kernel, forced on the same processor;
-  no processor without AVX-512 has been tried);
-- **20 GiB of RAM for the experts**, so about 23.5 GiB of the 32 GB free at the start. With 17 GiB it is 108.16;
-- **both faster files**, and an NVMe SSD;
-- **a graphics card that nothing else uses**: `--ram-gb 20 --vram-reserve-mb 256`. With no option, and as much free RAM, it
-  is 121.39 (1.5.0).
+- **about 23 GiB of the 32 GB of RAM free at the start.** No option is needed: the engine then takes 19.9 GiB for the experts. With less it is
+  slower;
+- **a processor with AVX-512, both faster files and an NVMe SSD**;
+- **a graphics card that little else uses.**
 
-It includes the [routing statistics that come with the engine](#routing-statistics-come-with-the-engine) (1.4.0 without them: 117.55) and
-uses no draft model. An experimental [speculative head](docs/USAGE.md#the-speculative-head), off by default, gives 128.21
-(1.5.0).
+How much each is worth was measured with 1.4.0 and four short prompts, where it gave 118.24 tokens/s with 20 GiB: 108.16 with 17 GiB, 109.99
+with the kernel for processors without AVX-512 (forced on the same processor; no other has been tried), 106.81 without the faster files.
+
 What your PC can do: `powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1` reads the hardware, starts nothing and gives a
 verdict.
 
@@ -84,6 +82,11 @@ verdict.
 
 Written from scratch in C++20 and CUDA, without PyTorch, cuBLAS or llama.cpp.
 
+**New in 1.6.0:** *Calculate with Python*, off by default: the model may write small programs for a question and run them in the
+sandbox. You allow each one, or all of one chat. Answers in the chat page have no length limit unless you set one. The repairs since 1.5.0
+are in it too. The same request gives the same tokens as with 1.5.0. The benchmarks are new: real tasks, long prompts and long
+answers. Read [before you update](CHANGELOG.md#before-you-update-to-160).
+
 **New in 1.5.0:** a new chat page ([where things are now](docs/USAGE.md#new-page-where-things-are-now)); about 75 GB of free disk
 space is enough to begin; other chat programs are refused less often, and a short request of theirs no longer makes the engine read
 your long chat again. A stop of the engine on long prompts is repaired. The same request with the same limit gives the same tokens as
@@ -96,49 +99,49 @@ with 1.4.0. Read [before you update](CHANGELOG.md#before-you-update-to-150); the
 
 <!-- BENCH:START -->
 
-**Measured on:** RTX 5070 Ti 16 GB (also driving the display; driver 621.47), Ryzen 7 9800X3D (8 cores, AVX-512), 32 GB
-DDR5-6000, Sandisk PC SN5100S 1 TB NVMe SSD, Windows 11; `nc.exe` 1.5.0 on 25 December 2026, 1.4.0 the day before.
+**What a user gets** with version 1.6.0, default settings and [both faster files](#how-much-disk), without statistics learnt before:
 
-**Conditions:** median of 8 or 12 runs, of 4 for 1.5.0 without options, one at a time; fixed prompts and seeds, 256 generated
-tokens; loading excluded; both faster files in use. 23.0 to 24.4 GiB of RAM were free at the start, after Windows had been asked to
-take back the idle memory of other programs. The setting is `--ram-gb 20 --vram-reserve-mb 256`; the row of 17 GiB has
-`--ram-gb 17`, the last row neither option. [All conditions](docs/PERFORMANCE.md#the-reference).
-
-| Generation, four prompts, tokens/s | 1.5.0 | 1.5.0, `--mtp-spec on` | 1.4.0 | 1.4.0, `--mtp-spec on` | 1.3.0 | 1.3.0, `--mtp-spec on` |
-|---|---|---|---|---|---|---|
-| **20 GiB for the experts** | **122.40** | 128.21 | 118.24 | 127.40 | 105.36 | 110.50 |
-| the same without the library of routings (`--topics off`) | not measured | not measured | 117.55 | not measured | it had none | it had none |
-| 99th percentile of the time between two tokens, ms | 43 | 48 | 44 | 48 | 51 | 55 |
-| 17 GiB for the experts | not measured | not measured | 108.16 | 108.46 | 96.38 | 99.12 |
-| no option at all (1.5.0: 20.5 to 20.6 GiB here; 1.4.0: 20.3 to 21.0; 1.3.0: 21.2 to 21.3) | 121.39 | not measured | 117.41 | 124.38 | 105.11 | 109.34 |
-
-| Prompt of (speculative head off) | 4,113 tokens | 16,394 | 66,066 | 1,045,097 |
+| Work | Prompt, tokens | First token | Generation | With the waiting |
 |---|---|---|---|---|
-| First token, 1.4.0 | 3.60 s | 8.21 s | 31.84 s | 521.4 s |
-| First token, 1.3.0 | 3.60 s | 8.57 s | 33.01 s | 538.6 s |
-| Prompt read at, 1.4.0, tokens/s | 1,171 | 2,020 | 2,081 | 2,004 |
+| **Coding**: three tasks with their files, 9 runs of 8,192 tokens, all thinking | 10,099 to 13,017 | 6.7 s | **120.4 tokens/s** (115.1 to 122.8) | 110.5 |
+| Chats, English and French, 6 questions each | 62 to 18,854 | 0.4 to 1.1 s | 129.8 and 120.6 | 127.0 and 118.2 |
+| An agent with tools, two projects | 772 to 55,554 | 2.8 and 2.7 s, then 0.1 to 7.5 s | 114.6 and 119.1 | 100.2 and 102.3 |
+| Questions about a manual | 56,190 to 66,715 | 27.2 s, then 0.6 to 3.6 s | 114.0 | 91.7 |
 
-With 20 GiB for the experts, two runs each. The million tokens are one run each: 1.4.0 with 17 GiB, 1.3.0 with 20 (an earlier
-build of 1.3.0 took 539.4 s with 17). With 1.5.0 only the shortest one was measured: 3.60 s.
+| Tokens in front of the answer | 4K | 16K | 64K | 128K | 256K | 512K (one run) |
+|---|---|---|---|---|---|---|
+| First token | 4.0 s | 8.5 s | 32.1 s | 63.1 s | 122.6 s | 252.1 s |
+| Tokens/s over an answer of 4,096 tokens (512K: 2,048) | 118.1 | 117.8 | 114.9 | 113.1 | 107.1 | 89.7 |
 
-**Where it is modest.** The speed depends on the text (1.5.0): code 115.88 / French 122.16 / story 132.55 / mathematics 122.71
-tokens/s; all runs 115.60 to 132.55. In short runs in a new process, as here, 1.5.0 gains a little more than in a server that has
-been answering for a while ([why](docs/PERFORMANCE.md#the-table-of-embedding-rows)). Right after a long prompt it is lower: 86.77
-tokens/s after 4K (1.5.0), 83.16 after 16K and 79.51 after 64K (1.4.0). With 17 GiB the speculative head gains nothing (1.4.0).
+**Read these with it:**
 
-**With 12 GiB for the experts** 1.3.0 gave 76.17 tokens/s. The speculative head is worth turning on from about 20 GiB ([when it
-helps](docs/USAGE.md#the-speculative-head)).
+- **It is mostly the speed of thinking.** All nine coding answers were cut at 8,192 tokens, after 73 s, still thinking; so were all answers
+  of the second table and 11 of the 12 agent requests, at their limits. The time to a finished coding answer was not measured.
+- **An answer begins slower:** 75.6 tokens/s over the first 225 to 253 tokens in coding, 80 to 91 over 256 tokens behind 4K to 128K tokens.
+- **The three coding tasks are this project's own source files.** Other work can be faster or slower.
+- **After an installation** the first long prompt also compiles GPU programs: 16.3 s to the first token instead of 7.0 s, once.
 
-A text request gives the same tokens as with 1.1.0 to 1.4.0 for the same prompt, options and seed
-([details](docs/CORRECTNESS.md#what-exact-means-here)).
+**Measured on** 25 December 2026, once, by rules written before: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D (8 cores,
+AVX-512), 32 GB DDR5-6000, Sandisk PC SN5100S 1 TB NVMe SSD, Windows 11; 23.2 to 23.5 GiB of RAM available, little else running. [All conditions, charts and runs](docs/PERFORMANCE.md#real-use-version-160).
+
+**Settings, same coding tasks:** the experimental [speculative head](docs/USAGE.md#the-speculative-head) gives +10.5 % (133.7 tokens/s),
+learnt statistics +0.6 %.
+
+**Four short prompts**, the figure of the earlier versions: **122.18 tokens/s** (1.5.0: 122.40, 1.4.0: 118.24). Prompts of 77 to 132 tokens,
+256 generated tokens, 20 GiB for the experts, statistics taught with these same prompts, median of 8 runs. It compares versions; a new user
+does not get it. [By version](docs/PERFORMANCE.md#generation).
+
+**Quality.** The default FP8 attention cache against fp32, over 8,191 positions each of prose and code: the same first choice at 98.36 % and
+98.29 %, mean KL divergence 0.0019 for both, perplexity 5.2263 to 5.2253 and 5.2219 to 5.2263. This compares the engine with itself, not with
+the vendor's program ([what is exact and what is not](docs/CORRECTNESS.md)).
 
 <!-- BENCH:END -->
 
 ### Routing statistics come with the engine
 
 A file of 2 MB, made from recordings of the model at work, tells which experts texts of many kinds use. The speeds above include
-it. It changes no token. Most of the benchmark prompts were known when the texts for the recordings were written; none of them is
-among these texts. `--topics off` turns it off ([what it is and what it was made from](docs/PERFORMANCE.md#the-library-of-routings)).
+it. It changes no token. The texts of the new benchmarks were written after it was made. Most of the four short prompts were known
+before; none of them is among its texts. `--topics off` turns it off ([what it is and what it was made from](docs/PERFORMANCE.md#the-library-of-routings)).
 
 **RAM matters most.** Speed depends mainly on the RAM given to the experts: [chart and table, from 6 GiB
 up](docs/PERFORMANCE.md#ram-given-to-the-experts). Above 21 GiB a 32 GB machine may not have enough free RAM for the fast reading of
@@ -231,12 +234,13 @@ figures: [docs/CORRECTNESS.md](docs/CORRECTNESS.md).
   run on such a CPU). Measured on one machine; a research code base.
 - 32 GB of RAM is the binding constraint: time per token is uneven, and a new topic or the first tokens after a long prompt are
   slower.
-- **Not measured with 1.5.0:** 17 GiB, the small start, the AVX2 kernel, and prompts beyond 4K; nor with 1.4.0: 21.5, 12 and 6
-  GiB, a fresh installation, the 128K and 256K prompts. Never measured: how well the model uses tools, works in the agent mode on
-  real projects, reads large tables or answers about images.
-- **Much of 1.2.0 to 1.5.0 was tested only lightly**: once, on one PC. No published MCP server and no third-party chat
+- **Not measured since 1.4.0:** 17 GiB, the small start, the AVX2 kernel, a million tokens; not since 1.3.0 or earlier: 21.5, 12 and 6
+  GiB. Never measured: the time to a finished coding answer, how well the model uses tools, works in the agent mode on
+  real projects, reads large tables or answers about images, and whether its own programs make its answers
+  better.
+- **Much of 1.2.0 to 1.6.0 was tested only lightly**: once, on one PC. No published MCP server and no third-party chat
   client was tried, the lock for other computers was never tried between two real ones, and nobody outside the project
-  reviewed the security ([the list](docs/CORRECTNESS.md#what-150-tested-only-lightly)).
+  reviewed the security ([the list](docs/CORRECTNESS.md#what-160-tested-only-lightly)).
 - **`--allow-remote` is a first lock over plain HTTP.** It does not make the engine fit for the public internet.
 - With the speculative head on, about 18 MB of VRAM stay in use after a long chat turn. Answers are not affected.
 - PDF files cannot be read. `tool_choice: "required"` and JSON-schema output are not supported.

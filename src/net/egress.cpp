@@ -559,6 +559,24 @@ size_t PrivateContext::shared_chars(std::string_view outgoing) const {
 
 static bool b64ch(unsigned char c) { return std::isalnum(c) || c == '+' || c == '/' || c == '-' || c == '_'; }
 
+// Is a run of the path of an address made of words and numbers only ("wiki/Championnat_de_France_de_football_2023-2024")? A piece between
+// two separators is one when it changes at most once from small to capital letters ("YouTube") and, if it is short, once between letters
+// and digits ("covid19"). A piece of base64 changes all the time, and one such piece is enough: the whole run counts then.
+static bool readable_path(std::string_view run) {
+    for (size_t i = 0; i < run.size();) {
+        const size_t e = std::min(run.find_first_of("/-_+", i), run.size());
+        const std::string_view p = run.substr(i, e - i);
+        int caps = 0, mixed = 0;
+        for (size_t k = 1; k < p.size(); k++) {
+            caps += std::islower((unsigned char)p[k - 1]) && std::isupper((unsigned char)p[k]);
+            mixed += is_digit(p[k - 1]) != is_digit(p[k]);
+        }
+        if (caps > 1 || mixed > 1 || p.size() > 30 || (mixed && p.size() > 12) || (!mixed && !p.empty() && is_digit(p[0]) && p.size() > 14)) return false;
+        i = e + 1;
+    }
+    return true;
+}
+
 std::vector<std::string> exfil_signals(std::string_view outgoing, const PrivateContext* ctx) {
     std::vector<std::string> w;
     size_t best_b64 = 0, best_hex = 0;
@@ -574,7 +592,9 @@ std::vector<std::string> exfil_signals(std::string_view outgoing, const PrivateC
             j++;
         }
         size_t len = j - i;
-        if (len >= 40 && up && lo && dg) best_b64 = std::max(best_b64, len);
+        // the path of a URL, up to its query: the target of a URL begins with '/', the arguments of a tool with a name
+        const bool path = outgoing[0] == '/' && i < outgoing.find_first_of("?\n");
+        if (len >= 40 && up && lo && dg && !(path && readable_path(outgoing.substr(i, len)))) best_b64 = std::max(best_b64, len);
         // hexadecimal runs inside the run
         size_t k = i;
         while (k < j) {

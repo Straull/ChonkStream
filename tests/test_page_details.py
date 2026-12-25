@@ -182,14 +182,23 @@ def settings(p):
     check(r[3] == r[1] == "0,1,0.005,40,42,,300,low" and "own settings" in r[4], "back, and the page says so", r)
     check(r[2] == "1.2,1,0.005,0,,,,max" and r[5] == "1.2,1,0.005,0,,512,,max", "a new chat has the settings chosen last, not those of the old chat", r)
     check(r[6] == "0,1,0.005,40,42,512,300,low", "a change in an old chat is kept with it", r)
-    r = p.js("""(async () => { const last = () => fetch("/mock/last").then(r => r.json()), say = () => $("maxt-now").textContent, out = [requestBody([], samplerFromFields()).max_tokens];
-      const own = localStorage.getItem("cs_maxt"), set = v => { $("s-maxt").value = v; $("s-maxt").dispatchEvent(new Event("change")); }, room = Math.min(32768, Math.floor(state.ctx / 2));
-      set(""); await startNewChat(); state.autoMax = 0; maxSay(); out.push(say().includes("normally " + fmtInt(room))); $("input").value = "no limit"; await send(); out.push("max_tokens" in await last(), say().endsWith("server, " + fmtInt(room)), state.activeConv.settings.max_tokens);
+    r = p.js("""(async () => { const last = () => fetch("/mock/last").then(r => r.json()), out = [requestBody([], samplerFromFields()).max_tokens];
+      const own = localStorage.getItem("cs_maxt"), set = v => { $("s-maxt").value = v; $("s-maxt").dispatchEvent(new Event("change")); };
+      set(""); await startNewChat(); out.push($("s-maxt").placeholder); $("input").value = "no limit"; await send(); const n = (await last()).max_tokens; out.push(n < state.ctx - 4096 && n > state.ctx - 8192, state.activeConv.settings.max_tokens);
       const c = await storeCreateConversation({ title: "v140", messages: [{ id: "n1", role: "user", content: "x" }], file_ids: [], settings: { max_tokens: 2048 } }); await openConversation(c.id); out.push($("s-maxt").value);
       set("2048"); await until(() => !state.saving.size); await openConversation(C); await openConversation(c.id); out.push($("s-maxt").value);
       localStorage.removeItem("nc.maxt.own"); localStorage.setItem("cs_maxt", "2048"); loadSamplerPrefs(); out.push($("s-maxt").value); localStorage.setItem("cs_maxt", "2048"); loadSamplerPrefs(); out.push($("s-maxt").value);
       localStorage.setItem("cs_maxt", own); await startNewChat(); return out; })()""".replace("(async () => {", "(async () => { const until = async f => { while (!f()) await new Promise(r => setTimeout(r, 30)); };", 1))
-    check(r == [512, True, False, True, None, "", "2048", "", "2048"], "no limit of one's own: none is sent, the settings show the server's; the 2048 of older versions was no choice", r)
+    check(r == [512, "no limit", True, None, "", "2048", "", "2048"], "no limit of one's own: the answer gets the room there is, but for 4,096 tokens; the 2048 of older versions was no choice", r)
+    r = p.js("""(async () => { const was = [state.api12, state.presets], old = { id: "p1", name: "v140", temperature: 0.7, top_p: 1, min_p: 0.005, top_k: 0, seed: null, reasoning_effort: "high", max_tokens: 2048 };
+      const own = localStorage.getItem("cs_maxt"), keep = localStorage.getItem("nc.presets"); await startNewChat(); state.api12 = false; localStorage.setItem("nc.presets", JSON.stringify([old, Object.assign({}, old, { id: "p2", own_limit: true })])); await loadPresets();
+      const out = []; for (const q of state.presets) { applyPreset(q); out.push(samplerFromFields().max_tokens, cmpSamplerFor(q.id).s.max_tokens); }
+      if (keep === null) localStorage.removeItem("nc.presets"); else localStorage.setItem("nc.presets", keep); [state.api12, state.presets] = was; $("s-maxt").value = own; $("s-temp").value = 1.2; $("effort").value = "max"; saveSamplerPrefs(); await startNewChat(); return out; })()""")
+    check(r == [None, None, 2048, 2048], "a preset of 1.4.0 brings no limit back, one with a chosen limit does", r)
+    r = p.js("""(async () => { const c = document.createElement("canvas"); c.width = 2000; c.height = 40; const x = c.getContext("2d", { willReadFrequently: true }); x.fillStyle = "#000"; x.fillRect(900, 10, 200, 20);
+      const b = await new Promise(r => c.toBlob(r, "image/webp")), s = await shrinkImage(new File([b], "logo", { type: b.type })), bm = await createImageBitmap(s.blob);
+      c.width = bm.width; c.height = bm.height; x.drawImage(bm, 0, 0); const at = q => x.getImageData(Math.round(bm.width * q), 15, 1, 1).data[0]; return [b.type, s.mime, at(0.1) > 240, at(0.5) < 20]; })()""")
+    check(r == ["image/webp", "image/jpeg", True, True], "a large transparent WebP picture gets a white ground", r)
     r = p.js("""(async () => { const key = $("s-key").value, on = state.toolsOn, ls = JSON.stringify(Object.entries(localStorage).filter(x => !/^nc.rates/.test(x[0])).sort());
       const c = await storeCreateConversation({ title: "from a file", messages: [{ id: "n1", role: "user", content: "x" }], file_ids: [], settings: { temperature: 99, top_p: "0.2", seed: -1, effort: "root", toolsOn: true, tools: true, key: "k",
         cs_key: "k", api_key: "k", approvals: { fs_write: "always" }, access: { opened: ["tools"] } } });
@@ -235,7 +244,7 @@ def broken(p):
       await startNewChat(); $("input").value = "!deep read my todo"; send(); await until(() => state.gen && state.gen.thinking && state.gen.nTok > 3); await sleep(700); await earlyStopThinking(); await idle(); out.push(roles(), last().content.slice(0, 17), state.activeConv.messages[1].finish, last().recipe.max_reasoning_tokens);
       state.toolsOn = false; return out; })()""")
     check(r[0] == 2 and r[1] == "", "compare: the calls are not run, and the page says so", r)
-    check(r[2] == "u ac t a" and r[3] == "The tool returned" and r[4] == "tool_calls" and r[5] is None, "a call made after Stop thinking is run, and the next answer may think again", r)
+    check(r[2] == "u ac t a" and r[3] == "The tool returned" and r[4] == "tool_calls" and r[5] == 512 - 128, "a call made after Stop thinking is run, and the next answer may think again (up to the room its limit keeps for the answer)", r)
 
 
 def mouse(p, what, x, y, n=1):
@@ -302,6 +311,45 @@ def by_hand(p):
       $("input").value = ""; await attachFiles([new File(["x"], "x.txt")]); out.push(leaves()); discardPending(); return out; })()""")
     check(r[0] is False and r[1] is True and r[4] is True, "closing the page asks when the message field or its attachments are not empty", r)
     check(r[2] == "long message" and "when the page is reloaded" in r[3], "another language does not cost the message", r)
+
+
+def views(p):
+    print("[views] the keyboard, the library, a new project, the first screen and the settings while something else goes on")
+    r = p.js("""(async () => { const out = [], begin = async () => { $("input").value = "!coded"; send(); await until(() => state.gen && state.gen.nTok > 1); }; await startNewChat(); await begin();
+      insertComposer("a saved text"); out.push($("btn-send").style.display); $("btn-settings").focus(); await idle(); out.push(document.activeElement.id); $("input").value = "";
+      await begin(); await openLib(); $("btn-new-proj").focus(); await idle(); out.push(document.activeElement.id); libShow(false); document.activeElement.blur(); await begin(); await idle(); out.push(document.activeElement.id); return out; })()""")
+    check(r[0] == "", "a saved text put in while an answer is written has its Send button", r)
+    check(r[1:] == ["btn-settings", "btn-new-proj", "input"], "the end of an answer takes the keyboard from no button, only from nowhere", r)
+    r = p.js("""(async () => { const out = [], start = () => $("log").textContent; await openLib(); await openProjectModal(null); $("pm-name").value = "Garden"; $("pm-sys").value = "Speak of plants."; await saveProjectModal();
+      const c = state.activeConv, id = state.activeProjectId; out.push(view(), c.nodes.length, c.project_id === id, $("pb-title").textContent); await openProjectModal(findProject(id)); $("pm-name").value = "Kitchen"; await saveProjectModal(); out.push(start().includes("Kitchen"));
+      await openProjectModal(findProject(id)); await $("pm-delete").onclick(); out.push(start().includes("Kitchen"), state.activeProjectId); return out; })()""")
+    check(r[:4] == ["", 0, True, "Garden"], "a new project opens a new chat in it", r)
+    check(r[4:] == [True, False, ""], "the first screen follows a changed and a deleted project", r)
+    r = p.js("""(async () => { const out = []; await ask("Holiday plans"); const id = state.activeConv.id; await startNewChat(); out.push($("log").textContent.includes("Holiday plans")); await deleteConversation(id); out.push($("log").textContent.includes("Holiday plans"));
+      $("b-add").click(); $("add-sys").click(); $("s-sys").value = "Answer in verse."; $("s-sys").onchange(); closeModal("cv-modal"); out.push($("log").textContent.includes("Answer in verse.")); await ask("first"); out.push((await sent())[0].content);
+      openCompact(); $("cp-text").value = "what was said"; state.cp.conv = state.activeConv; await compactStartSummary(); out.push($("log").textContent.includes("what was said"), $("h-title").hidden); return out; })()""")
+    check(r[:2] == [True, False], "the first screen forgets a deleted chat", r)
+    check(r[2] is True and "Answer in verse." in str(r[3]), "instructions before the first message", r)
+    check(r[4:] == [True, False], "a chat made from a summary shows it, and has its menu", r)
+    r = p.js("""(async () => { const out = [], shut = () => Array.from($("log").querySelectorAll(".msg-foot button")).some(b => b.disabled); await startNewChat(); await ask("one"); state.ready = false; renderChat(); out.push(shut()); await pollHealth(); out.push(shut());
+      const m = [{ id: "n_1", role: "user", content: "look", parent: null }, { id: "n_2", role: "assistant", content: "", parent: "n_1", tool_calls: [{ id: "c1", type: "function", function: { name: "web_fetch", arguments: "{}" } }] }];
+      const c = await storeCreateConversation(Object.assign(blankConv(), { title: "Look", messages: m, nodes: m, active_leaf: "n_2" })); await openConversation(c.id); out.push(note(), $("log").querySelector(".step") === null); $("log").querySelector(".turn-note button").click(); await sleep(50); await idle();
+      out.push(note(), last().content.length > 0); return out; })()""")
+    check(r[:2] == [True, False], "the buttons of the answers work when the model is ready", r)
+    check("has no result" in r[2] and r[3] is True and r[4] == "" and r[5] is True, "a page closed at the question of a tool: said, with a button", r)
+    r = p.js("""(async () => { const out = [], real = window.fetch, was = $("btn-books").hidden, b = { id: "b1", title: "Tide", position: 0, bytes: 100, chapters: [], chapters_read: 0, chapter_count: 1 };
+      window.fetch = async (u, o) => String(u).startsWith("/api/books") ? (o && o.method === "PUT" && (b.position = 50), new Response(JSON.stringify(u === "/api/books" ? { data: [b] } : b))) : real(u, o);
+      $("btn-books").hidden = false; const row = () => $("lv-books-list").textContent; await openLib(); await until(() => row().includes("Tide")); const before = row(); await openPosition("b1"); await savePosition(); await until(() => row() !== before); out.push(row() !== before);
+      window.fetch = real; $("btn-books").hidden = was; libShow(false); return out; })()""")
+    check(r == [True], "the library shows a new reading position at once", r)
+    n = len(p.dialogs)
+    r = p.js("""(async () => { const out = [], drop = () => { const d = new DataTransfer(); d.items.add(new File(["x"], "x.txt")); $("main").dispatchEvent(new DragEvent("drop", { dataTransfer: d, bubbles: true, cancelable: true })); };
+      for (const v of ["set", "runs"]) { viewShow(v); drop(); await sleep(100); out.push(state.pendingAtts.length); } viewShow(""); toolsDirty(true); out.push(holdsWork()); toolsDirty(false); out.push(holdsWork());
+      await startIncognito(); const c = state.activeConv; await newChatOnSession({ name: "gone" }); out.push(state.activeConv === c); dropped.add(c); await startNewChat(); return out; })()""")
+    check(r[:2] == [0, 0] and all("Nothing was attached" in x for x in p.dialogs[n:n + 2]), "a file dropped where no chat is seen is refused, with a sentence", (r, p.dialogs[n:]))
+    check(r[2:4] == [True, False], "changed tool settings are work that a closed page would lose", r)
+    check(r[4] is True and "could not be read" in p.dialogs[-1], "a document that cannot be read leaves the open chat alone", (r, p.dialogs[n:]))
+    p.log[:] = [x for x in p.log if "/api/sessions/gone" not in x]
 
 
 def rounds(p):
@@ -504,6 +552,7 @@ def main():
         crossed(p)
         shared(p)
         by_hand(p)
+        views(p)
         rounds(p)
         held(p)
         early(p)

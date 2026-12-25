@@ -12,6 +12,7 @@ test programs exist, and what has been verified and what has not. The mechanisms
 - [Test programs](#test-programs)
 - [The fidelity benchmark](#the-fidelity-benchmark)
 - [What has been verified, and what has not](#what-has-been-verified-and-what-has-not)
+- [What 1.6.0 tested only lightly](#what-160-tested-only-lightly)
 - [What 1.5.0 tested only lightly](#what-150-tested-only-lightly)
 - [What 1.4.0 tested only lightly](#what-140-tested-only-lightly)
 - [What 1.3.0 tested only lightly](#what-130-tested-only-lightly)
@@ -35,6 +36,14 @@ vendor's implementation.
   zero and stores the scale bytes as palettes; it is verified record by record against the first file, by bytes where
   no unit is dropped and by the outputs of the canonical arithmetic otherwise
   ([why that is exact](HOW-IT-WORKS.md#compact-expert-records)).
+- **What 1.6.0 changes.** Nothing in the tokens of a request with the same prompt, options and limit: no kernel, no sum and no draw
+  changed. Two repairs touch the engine: work for two tokens that is called off empties its whole list of experts, and a start without
+  experts in graphics memory no longer ends at the first long prompt. The chat page sends other requests than before: without a limit of
+  yours it asks for all the room that the context has, and with one it ends the thinking in time for an answer. The tokens are the same up
+  to the point where 1.5.0 stopped, or where the thinking is ended. *Calculate with Python* gives the model another description of
+  `run_python`, so its answers differ from those without the option.
+- **How 1.6.0 was checked**, on its final engine sources, head off: the four 500-token conversations below and the answer after 4K tokens
+  have the token ids of the earlier versions. In four pairs of runs of one conversation its speed was that of 1.5.0.
 - **What 1.5.0 changes.** Nothing in the tokens of a request with the same prompt, options and limit: no kernel, no sum and no draw
   changed. Rows of the embedding table come from RAM instead of the SSD, and experts are moved at another moment of the step and in
   another order. A request without a limit may now go on for 32,768 tokens instead of 2,048. User messages in a row, refused before,
@@ -101,7 +110,9 @@ vendor's implementation.
   vendor's code rounds values to BF16 before quantising them, this engine does not, so about 1 cached code in 30
   differs by one step. Against fp32 caches, FP8 caches agreed on 98.53 % of top-1 predictions over the 11 texts of
   the [fidelity benchmark](#the-fidelity-benchmark) (5,222 of 5,300 positions; where they disagree, the fp32 margin
-  between the two best tokens was at most 0.54), for a perplexity of 4.558 against 4.555.
+  between the two best tokens was at most 0.54), for a perplexity of 4.558 against 4.555. Measured again with 1.6.0 on two longer texts
+  of 8,192 tokens: 98.36 % (prose) and 98.29 % (code), mean KL divergence 0.0019 for both, perplexity 5.2253 against 5.2263 and 5.2263
+  against 5.2219 ([table](PERFORMANCE.md#quality-what-the-fp8-cache-changes)).
 - **Prompt ingestion.** A prompt of 150 tokens or more is ingested by the layer-major pass, which adds numbers in
   another order than token-by-token feeding. With fp32 caches the difference stays in the last bits (during
   development, on a 3,000-token prompt: logits within 6.3e-5, the same top-1 at all 32 positions compared). With the
@@ -177,7 +188,8 @@ Limits:
   it, and the reverse;
 - verified on conversations of a few hundred tokens, on a chain of sessions up to 2,109 tokens, and by the benchmark
   suite on prompts up to 16,394 tokens (22 groups of repeated runs, identical;
-  [PERFORMANCE.md](PERFORMANCE.md#determinism-and-sessions)); not on the longest contexts;
+  [figures](history/PERFORMANCE-1.0-to-1.5.md#determinism-and-sessions)), and in the series of 1.6.0 on 14 texts of up to 255,733 tokens
+  that ran more than once, identical ([PERFORMANCE.md](PERFORMANCE.md#determinism-and-sessions)); not on the longest contexts;
 - options that change the arithmetic (`--kv`, `--pack12`, `--rank-sum`, `--ingest`) can change the last bits and, at
   a near-tie, the text;
 - a prompt ingested by the layer-major pass can lead to a different (equally valid) text than the same prompt
@@ -212,11 +224,16 @@ table.
 | New in 1.3.0, not in `check` | `t_ckptio` (unbuffered reads of the model files against cached ones; `--real DIR`), `t_cxcanon` with `--real FILE`, `--encode FILE` (the conversion between compact and full records, for every record), `python tests\test_install.py` (the installer against a server that cuts the connection), and the page tests `test_page_office.py`, `test_page_maths.py`, `test_page_lock.py`, `test_page_details.py`, `test_page_agent.py` |
 | New in 1.4.0 | `t_guess` (the guess map: its file, damaged files, the names it gives), `t_topics` now also checks the shipped library, `t_graph` and `t_belladv` with several layers per graph and gates that give up, `t_pexp` with two streams, `t_gemm` with inputs down to 2^-150; `python tests\test_scripts.py` has more cases for updates and for old cards |
 | New in 1.5.0 | `python tests\test_page_ask.py` (the question of a tool in the message box, the keyboard inside dialogs, the settings page), `python tests\test_page_read.py` (the record of an answer with its replay, the reading of a long document); `t_server` also checks joined messages, effort names, the default length and the conversation put aside, `t_tier` the VRAM that is taken back while an expert moves in, the faster search of the experts to move (`--scan-only`) and the promotions by layer, and `test_install.py` and `test_scripts.py` the small start |
+| New in 1.6.0 | `t_programs` ("Calculate with Python": the texts for a program, the small copy of Python, the sandbox, and every way a program must not run without a question; also in `check`; with `--no-sandbox`, as in CI, without starting one), `python tests\test_page_programs.py` (the same option in the chat page, and the length of an answer) |
 | Need nothing either (not in `check`) | `t_placement` (thread placement under 11 process affinity masks; CPU only), `t_cpucheck` (the start-up processor check runs before any other code: run it plain, with `$env:NC_CPUCHECK_TEST = 'report'`, and with `'lack:avx2'`, which must print one `fatal:` line and exit 1; `'lack:avx512vbmi'` does the same in a build made with `NC_MARCH = 'znver5'` and changes nothing in the default build), and on the GPU `t_session`, `t_belladv` (the doorbell: the gate kernel alone, other block layouts, late and never-released gates, against the doorbell off bit for bit; tiny checkpoints it writes itself, needs `NC_PY`), `t_earlyadv` (the early start of the CPU experts and the start / join protocol, same kind of references), `t_ffn1adv` and `t_h2adv` without arguments (synthetic parts); `t_sandbox <scratch folder> [--no-public]` (the sandbox; it creates and removes sandbox identities on the machine, and needs `nc-sandbox.exe` and `sb-probe.exe`), `python tests\test_page_untrusted.py` (the chat page in a headless browser against hostile text), `python tests\test_page_chats.py` (the chat page against the stand-in server: answers in the background, the waiting message, two tabs, an engine that stops, backup), `python -m unittest discover -s tests` in `python\`; `t_attn --lc huge` and `t_attnb --refhuge` (contexts of 524,288 and 1,048,576 positions against the token path and a CPU reference); `t_canon`, `t_cpuexp`, `t_gexpert`, `t_pexp` with `--no-real` |
 | Use the real model (`NC_CKPT`) | `t_load` (all parts), `t_canon` (canonical expert arithmetic: CPU = GPU = scalar reference), `t_cpuexp`, `t_gexpert --no-bench`, `t_pexp`, `t_linear --no-bench`, `t_tier --no-perf` (tier manager), `t_ffn1 --real <model folder>` and `t_ffn1adv --real <model folder>` (every dense feed-forward layer and shared expert of the checkpoint), `t_head2 --real <model folder> <dump.npz>` and `t_h2adv --real <model folder>` (the checkpoint's output head); `t_fp8val` is a tool for the FP8 attention cache, checked with `tools\fp8val.py` |
 | Need the real model and the expert files | `t_expfile [FILE]`, `t_xfadv <scratch folder> [--xf FILE]`, `t_compact` (also real records of the first file), `t_cxadv` (compact records as the RAM arena uses them, each record between inaccessible pages; CPU only), `t_cxtier <scratch folder>` (the tier manager with a compact arena: every read path and the fallbacks after injected failures), `t_tsnap` and `t_abadv` (the tier state snapshot behind `nc abbench`, for the compact arena, the full arena and the checkpoint); `t_s2read <model folder> <FILE>` is a read-speed measurement, not a pass/fail test |
 | Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_ingadv` (the heat weighting after the pass against a closed form, and the graded reader), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
 | Draft head and GPU chain (1.2.0) | `t_head2` part S5 (the bound for four states on every row, candidates against the one-state pass, checkpoint copy); `nc run --draft-fault MODE[:N]` disturbs every N-th proposal on the real model and the ids must not change; `t_chain <model folder>` (all read-ahead variants bit for bit on real weights); `t_gemm --mv-wide` (the dense products of the ingestion pass) |
+
+**On the joined sources of 1.6.0** these passed once: the steps that CI runs on Windows (with Python 3.14), `t_programs` with the sandbox,
+`t_sec`, `t_caps_tools`, `t_caps_mcp`, `t_agent` and all ten page tests. Not repeated: the tests that need the GPU, and the other tests
+that CI does not run.
 
 **On the joined sources of 1.5.0** these passed once: `t_tier --no-perf` (with the expert file), `t_graph`, `t_engine`, `t_server`,
 `t_pair`, the relay test and all nine page tests, `test_install.py` and `test_scripts.py` (its stand-in server had to be
@@ -269,6 +286,23 @@ two independent programs). The start-up processor check was exercised by simulat
   ([PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens)); reproducibility at those lengths was checked on
   one case only.
 - One machine: no other processor, GPU or driver was tested, and no processor without the required instruction sets.
+
+## What 1.6.0 tested only lightly
+
+- **"Calculate with Python"**: whether the answers of the model become better with it was not measured. The questions, the permission of a
+  chat and every way it ends were tried in the real page with the real sandbox, but with replies written in advance instead of the model.
+  With the real model there were 14 questions of seven kinds: at low effort eight, at high effort six of them again. All 14 answers were
+  right, in 1 to 25 seconds, with one program each, or none for the two questions of knowledge. So few prove no gain. After a text planted
+  as a web page the question came back with the reason; no real web page and no real MCP server was used for this.
+  It was tried with one installation of Python; with Python from conda or a virtual environment the small copy may not be possible, and
+  each run then starts as slowly as before.
+- **Answers without a length limit** and the end of the thinking near the end of the context were tested against a server that imitates the
+  engine. The real model was tried with one limit, of 1,200 tokens: the thinking ended in time and an answer was written, but a wrong one.
+- **If the engine is killed while a program runs**, that run is in the log of the sandbox (`sandbox.jsonl`), not in the audit log.
+- **The repairs since 1.5.0** were mostly tried once each, on one PC.
+- **Agent mode in a folder with a short name** (like `NAME~1`): two checks of `t_agent` fail there, because an error can show the model the
+  path of its working copy. In a folder with its usual name they pass.
+- What was tested only lightly in 1.5.0 (below) was not tested again.
 
 ## What 1.5.0 tested only lightly
 
