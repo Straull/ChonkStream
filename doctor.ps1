@@ -111,8 +111,9 @@ if (-not $gpu) {
     if ($gpu.Count -gt 1) { $line += " (first of $($gpu.Count) GPUs: the engine uses GPU 0)" }
     if ($gpu.Cap -gt 0 -and $gpu.Cap -lt 8) { Add-Check 'MISSING' 'NVIDIA GPU' ("$line; too old: compute capability {0}" -f $gpu.Cap.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) 'ChonkStream needs compute capability 8.0 or higher: GeForce RTX 30 series, RTX A series, or newer. A newer driver does not help.' 0 }
     elseif ($tot -ge 15) { Add-Check 'OK' 'NVIDIA GPU' $line }
-    elseif ($tot -ge 12) { Add-Check 'WARNING' 'NVIDIA GPU' "$line; only 16 GB cards were tried" 'It will probably fail with "GPU out of memory"; 16 GB is the tested size.' }
-    else { Add-Check 'MISSING' 'NVIDIA GPU' "$line; less than 12 GB" 'ChonkStream needs a GPU with 16 GB of VRAM.' 0 }
+    # (the driver reports a little less than the size on the box: 16,303 of 16,384 MB on the tested card)
+    elseif ($tot -ge 11.5) { Add-Check 'WARNING' 'NVIDIA GPU' "$line; simulated on a 16 GB card, not yet confirmed on a real one" 'You can go on. Expect it to be slower than with 16 GB, and close other programs that use the graphics card. docs\TROUBLESHOOTING.md, "Other hardware", says what was tried.' }
+    else { Add-Check 'MISSING' 'NVIDIA GPU' "$line; less than 12 GB" 'ChonkStream needs a GPU with 16 GB of VRAM (12 GB was only simulated).' 0 }
     $usedGB = $gpu.UsedMiB / 1024
     if ($usedGB -gt 2.5) {
         Add-Check 'WARNING' 'VRAM in use now' ('{0:N1} GB used by other programs, {1:N1} GB free' -f $usedGB, ($gpu.FreeMiB / 1024)) 'Close games, video editors, other AI tools and browser tabs with heavy graphics before starting: the engine sizes its expert cache from the VRAM free at start-up.'
@@ -264,8 +265,10 @@ if (-not $ModelDir) {
 # ---------------------------------------------------------------------------------------------- derived expert file
 $expOk = $false
 $expPresentBytes = [double]0
+$exp1Unfinished = $false; $exp2Unfinished = $false
+$FastFix = 'Faster, whenever you want: powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles'
 if (-not (Test-Path -LiteralPath $ExpertFile -PathType Leaf)) {
-    Add-Check 'WARNING' 'Expert file' "not built yet ($ExpertFile)" 'Optional but recommended: about 6 % faster with plenty of RAM, 16 % with little. Build it once (49.6 GB, a few minutes).' 5
+    if (-not $Quick) { Add-Check 'OK' 'Expert file' "not built: the small start, the engine reads the model files ($ExpertFile)" "$FastFix (this file: 49.6 GB of disk, 110 GB free while it builds)" 5 }
 } else {
     $len = (Get-Item -LiteralPath $ExpertFile).Length
     $expPresentBytes = $len
@@ -278,11 +281,13 @@ if (-not (Test-Path -LiteralPath $ExpertFile -PathType Leaf)) {
             if ($n -lt 4096) { $why = 'shorter than its header' }
             elseif ([Text.Encoding]::ASCII.GetString($h, 0, 8) -ne 'NCEXPREC') { $why = 'not a ChonkStream expert file (wrong magic)' }
             elseif ([BitConverter]::ToUInt32($h, 8) -ne 1) { $why = "format version $([BitConverter]::ToUInt32($h, 8)), this engine reads version 1" }
-            elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -ne 'COMP') { $why = 'the build did not finish (run the build command again: it resumes)' }
+            elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -eq 'BUIL') { $exp1Unfinished = $true; $why = 'the build did not finish' }
+            elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -ne 'COMP') { $why = 'unknown build state' }
             elseif ([BitConverter]::ToUInt64($h, 128) -ne [uint64]$len) { $why = ('the file has {0} bytes, its header says {1} (truncated copy?)' -f $len, [BitConverter]::ToUInt64($h, 128)) }
         } finally { $fs.Dispose() }
     } catch { $why = "cannot be read ($($_.Exception.Message))" }
-    if ($why) { Add-Check 'MISSING' 'Expert file' "$ExpertFile : $why" 'Build it again (the build resumes an unfinished file; delete a foreign or damaged one first).' 5 }
+    if ($exp1Unfinished) { Add-Check 'WARNING' 'Expert file' "$ExpertFile : $why; the engine runs without it, slower" 'powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles goes on where it stopped. To give it up, delete the file: its space is free again.' 5 }
+    elseif ($why) { Add-Check 'MISSING' 'Expert file' "$ExpertFile : $why" 'Delete the file, then build it again with .\install.ps1 -FastFiles. The engine runs without it, slower.' 5 }
     else {
         if (-not $Quick) { Add-Check 'OK' 'Expert file' "$ExpertFile (complete, $(Format-GB $len); the engine checks its identity and a few records at start-up)" }
         $expOk = $true
@@ -300,7 +305,7 @@ if (-not (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf)) {
     } elseif ($exp2Skipped) {
         if (-not $Quick) { Add-Check 'OK' 'Second expert file' "not built (skipped at installation: $ExpertFile2)" }
     } elseif (-not $Quick) {
-        Add-Check 'WARNING' 'Second expert file' "not built yet ($ExpertFile2)" 'Optional: compact records, so more experts fit in RAM and generation is faster; 46.5 GB more, built from the first expert file.' 5
+        Add-Check 'OK' 'Second expert file' "not built ($ExpertFile2)" "$FastFix (this file: 46.5 GB more; more experts fit in RAM)" 5
     }
 } else {
     $len = (Get-Item -LiteralPath $ExpertFile2).Length
@@ -315,7 +320,7 @@ if (-not (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf)) {
             elseif ([Text.Encoding]::ASCII.GetString($h, 0, 8) -ne 'NCEXPRC2') { $why = 'not a ChonkStream second expert file (wrong magic)' }
             elseif ([BitConverter]::ToUInt32($h, 8) -ne 2) { $why = "format version $([BitConverter]::ToUInt32($h, 8)), this engine reads version 2" }
             elseif ([BitConverter]::ToUInt32($h, 20) -ne 1) { $why = 'a partial test file, not a full one' }
-            elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -eq 'BUIL') { $why = 'the build did not finish (run the build command again: it resumes)' }
+            elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -eq 'BUIL') { $exp2Unfinished = $true; $why = 'the build did not finish' }
             elseif ([Text.Encoding]::ASCII.GetString($h, 24, 4) -ne 'COMP') { $why = 'unknown build state' }
             elseif ([BitConverter]::ToUInt64($h, 88) -ne [uint64]$Exp2Records) { $why = ('{0} records, this engine expects {1}' -f [BitConverter]::ToUInt64($h, 88), $Exp2Records) }
             elseif ([BitConverter]::ToUInt64($h, 120) -ne [uint64]$len) { $why = ('the file has {0} bytes, its header says {1} (truncated copy?)' -f $len, [BitConverter]::ToUInt64($h, 120)) }
@@ -324,7 +329,8 @@ if (-not (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf)) {
     if ($why -and $compactKernel -eq $false) {
         if (-not $Quick) { Add-Check 'WARNING' 'Second expert file' "$ExpertFile2 : $why" 'The engine never uses this file on this processor (no AVX-512 CPU kernel): you may delete it to free its space.' }
     }
-    elseif ($why) { Add-Check 'MISSING' 'Second expert file' "$ExpertFile2 : $why" 'The engine runs without it (slower). Build it again: the build resumes an unfinished file; delete a foreign or damaged one first.' 5 }
+    elseif ($exp2Unfinished) { Add-Check 'WARNING' 'Second expert file' "$ExpertFile2 : $why; the engine runs without it, slower" 'powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles goes on where it stopped. To give it up, delete the file: its space is free again.' 5 }
+    elseif ($why) { Add-Check 'MISSING' 'Second expert file' "$ExpertFile2 : $why" 'The engine runs without it (slower). Delete the file, then build it again with .\install.ps1 -FastFiles.' 5 }
     else {
         $note = if ([math]::Abs($len - $Exp2Bytes) -gt 0.01 * $Exp2Bytes) { (', {0} expected' -f (Format-GB $Exp2Bytes)) } else { '' }
         if ($compactKernel -eq $false) { $note += '; not used on this processor: the engine uses compact records only with the AVX-512 CPU kernel' }
@@ -373,7 +379,9 @@ if ($engine) {
 }
 
 # ---------------------------------------------------------------------------------------------- free space
-if (-not $Quick) {
+# (install.ps1 counts the space of its own plan). The expert files count only when they were asked for and are not there yet.
+if (-not $Quick -and -not $Installing) {
+    $fastAsked = [bool]($saved -and $saved.BuildFastFiles -eq $true)
     $need = @{}
     function Add-Need([string]$Path, [double]$Bytes, [string]$What) {
         if ($Bytes -le 0) { return }
@@ -385,8 +393,8 @@ if (-not $Quick) {
     }
     $mdPath = if ($ModelDir) { $ModelDir } else { $Root }
     if (-not $ckptOk) { Add-Need $mdPath $ckptMissingBytes 'model files' }
-    if (-not $expOk) { Add-Need $ExpertFile ($ExpBuildFree - $expPresentBytes) 'expert file (49.6 GB + the builder''s 60 GB margin)' }
-    if (-not $exp2Ok -and -not $exp2Skipped -and $exp2PresentBytes -eq 0 -and $compactKernel -ne $false) {
+    if ($fastAsked -and -not $expOk -and $expPresentBytes -eq 0) { Add-Need $ExpertFile $ExpBuildFree 'expert file (49.6 GB + the builder''s 60 GB margin)' }
+    if ($fastAsked -and -not $exp2Ok -and -not $exp2Skipped -and $exp2PresentBytes -eq 0 -and $compactKernel -ne $false) {
         # an unfinished build already holds its reservation; the 60 GB margin is counted once per drive
         $sameDrive = $false
         try { $sameDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile2)) -ieq [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile)) } catch {}
@@ -437,13 +445,13 @@ if ($Installing) {
 }
 $firstStep = 99
 foreach ($r in $results) { if ($r.Status -eq 'MISSING' -and $r.Step -gt 0 -and $r.Step -lt $firstStep) { $firstStep = $r.Step } }
-if ($firstStep -eq 99 -and -not $expOk -and $ckptOk) { $firstStep = 5 }
+if ($firstStep -eq 99 -and $ckptOk -and ($exp1Unfinished -or ($exp2Unfinished -and $compactKernel -ne $false))) { $firstStep = 5 }
 switch ($firstStep) {
     1 { $next = $(if ($zipBroken) { 'unpack the release ZIP again: dist\nc.exe is missing' } else { "see the MISSING line above ($Install)" }) }
     2 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun      (single-command setup; $Install)" }
     3 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or tools\setup_toolchain.ps1 -Dir $tcArg -NoPython)" }
     4 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (or .\start.ps1)" }
-    5 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1              (builds data\experts.ncx and data\experts2.ncx; or run .\start.ps1 to skip them)" }
+    5 { $next = "powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles   (finishes or rebuilds the expert files; .\start.ps1 works without them)" }
     default { $next = '.\start.ps1      (or double-click start.bat)' }
 }
 Write-Host "Next step: $next" -ForegroundColor Cyan

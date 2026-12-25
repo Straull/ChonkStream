@@ -5,14 +5,14 @@
 // and 0. The kernel-source hash and the checkpoint identity are only known once the model is loaded: until then they
 // read "pending".
 //
-//   build_json(b)          {"version":"1.4.0","commit":"a1b2c3d","dirty":false,"kernel_hash":"5e6f7a8b9c0d1e2f",
-//                           "checkpoint_id":"0123456789abcdef","kv":"fp8","system_fingerprint":"nc-1.4.0-a1b2c3d-5e6f7a8b-fp8"}
+//   build_json(b)          {"version":"1.5.0","commit":"a1b2c3d","dirty":false,"kernel_hash":"5e6f7a8b9c0d1e2f",
+//                           "checkpoint_id":"0123456789abcdef","kv":"fp8","system_fingerprint":"nc-1.5.0-a1b2c3d-5e6f7a8b-fp8"}
 //   system_fingerprint(b)  "nc-" + version + "-" + commit + "-" + kernel_hash[0..8) + "-" + kv (the OpenAI field)
-//   version_line()         "nc 1.4.0 (commit a1b2c3d, clean)" (nc --version, nc version)
+//   version_line()         "nc 1.5.0 (commit a1b2c3d, clean)" (nc --version, nc version)
 #pragma once
 #include <string>
 
-#define NC_VERSION "1.4.0"
+#define NC_VERSION "1.5.0"
 #ifndef NC_COMMIT
 #define NC_COMMIT "unknown"
 #endif

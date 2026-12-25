@@ -24,7 +24,7 @@
 #include "../common/version.h"
 #endif
 #ifndef NC_VERSION
-#define NC_VERSION "1.4.0"
+#define NC_VERSION "1.5.0"
 #endif
 
 namespace nc::mcp {

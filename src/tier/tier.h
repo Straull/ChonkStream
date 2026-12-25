@@ -132,6 +132,9 @@
 //                   (TierProviderOptions::rebalance_moves_starved).
 //                   Host time of promote_async in the engine: 0.06-0.18 ms per token (was 0.95-1.0 ms synchronous).
 //                   rebalance() and the destructor first complete / cancel everything outstanding (promote_drain()).
+//                   With reports of gate_wait() the heat is multiplied by the benefit of the block (TierOptions::promote_benefit).
+//                   Measured 25 December 2026, eight prompts outside the published ones, 256 tokens, 19 GiB, 16 pairs: 35 us less
+//                   waiting for the CPU at the gates per token (s.e. 9), 0.06 ms less per token, as many misses.
 //
 // ---------------------------------------------------------------------------------------------------- prefetch
 // prefetch(moe_ord, ids, n) is a HINT from the engine's routing lookahead: "ordinal moe_ord will probably route these
@@ -338,6 +341,9 @@ struct TierOptions {
     double half_life_tokens = 2000;  // half-life of the decayed usage counter, in tokens
     f32 promote_ratio = 1.5f;        // rebalance hysteresis: heat(RAM) > ratio * heat(VRAM) + margin
     f32 promote_margin = 3.0f;
+    // promote_async: rank promotions by heat x benefit of the block (gate_wait). Without reports of gate_wait: by heat alone, as
+    // with false. Placement only.
+    bool promote_benefit = true;
     // which RAM resident leaves for a new one. false: the one with the lowest heat (usage file and this conversation, decayed).
     // true: the one this conversation used least (the same decayed counter without the usage file); among experts it has not
     // used, the last in the order of the initial placement. Promotions always follow the heat. Placement only.
@@ -536,6 +542,14 @@ class Tiers {
     // prepared by an earlier call whose preparation is complete, and starts preparing up to `prepare` new ones.
     // Returns the number of promotions whose VRAM writes this call queued. prepare = 0: no new preparation.
     int promote_async(int prepare);
+    // What the card waited at the gate of MoE ordinal `block` in the step begin() opened last, in microseconds (0: the CPU was
+    // first), and how many of its experts were not in the VRAM. Between that step's finish and the next begin(). An expert more in the
+    // VRAM shortens a step only in a block whose CPU experts are late, by its own share at most: the manager keeps a moving average of
+    // that per block, and promote_async() multiplies the heat of the block's experts by it (0.4 .. 2.5 of the mean block's), those that
+    // want in and those that may have to leave. Steps with a read from the SSD say nothing about the CPU and are left out; an ordinal
+    // that never reports (the last one has no gate) counts as the mean. Never changes a result.
+    void gate_wait(int block, int ram_experts, float us);
+    f32  block_benefit(int block) const;      // that factor (1: no reports, or TierOptions::promote_benefit off)
     // Between tokens, once the last MoE block is done: reads up to `max_reads` experts that promotions threw out of the VRAM back
     // from the SSD into the RAM, the most used first (the measure of the RAM eviction): into a free slot, or over the least used
     // resident when that one was used less. At most max_reads are in flight at a time, never more reads than leave the
@@ -734,6 +748,7 @@ class Tiers {
         u64 ring_reads = 0;          // misses read through the I/O ring (TierOptions::miss_ring)
         u64 back_reads = 0;          // read_back: reads completed or taken over by a step
         u64 back_inflight = 0;       // ... of those, routed while the read was in flight (also in pf_used_inflight)
+        double us_gate_cpu = 0, us_gate_ssd = 0;       // gate_wait: steps without / with a read from the SSD
         double ms_promo = 0;         // engine thread inside promote_async / promote_drain
         double ms_promo_settle = 0;  // engine thread waiting in begin() for demoting victims
         u64 bytes_read = 0;          // bytes requested from the SSD by misses (sector-aligned supersets)

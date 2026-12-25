@@ -64,9 +64,16 @@ struct ExpertProvider {
     // the SSD, than after a short one. Changes only what is predicted (EngineOptions::late_lookahead).
     virtual bool long_prompt() const { return false; }
     virtual void end_token() {}                       // called once per token (statistics, rebalancing)
+    // Called again and again while the card computes the output head of a step, until it returns true: work of end_token for which
+    // nothing on the card waits. end_token does what is left, and all of it after a step without such a wait.
+    virtual bool beside_head() { return true; }
     // Called once per token in schedule D, right after the last MoE block's experts are complete: the CPU experts are idle
-    // until the next token (the dense tail of the step and the output head follow). Work of end_token may start here.
+    // until the next token (the dense tail of the step and the output head follow). Work of end_token may start here. The kernels behind
+    // the experts are submitted already.
     virtual void moe_done() {}
+    // What the card waited for the CPU rows of MoE ordinal moe_ord (the gate's own clock, us) in the step begin opened last, and how many
+    // of its rows were not computed on the GPU. Called once the gate has opened, before the next begin. Placement only.
+    virtual void gate_wait(int moe_ord, int cpu_rows, f32 us) { (void)moe_ord; (void)cpu_rows; (void)us; }
     virtual void sequence_reset() {}                  // Engine::reset(): a new conversation starts (placement statistics)
     virtual std::string stats_line() const { return ""; }
 

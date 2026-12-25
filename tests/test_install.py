@@ -8,11 +8,14 @@ engine, and the pauses between two attempts are only counted. Checked: a downloa
 as long as it advances, a dead or refusing server ends it, the log has what a problem report needs and nothing private, and
 the request to keep the PC awake is there during the work and gone after it, also after a failure. Then an installation from
 the sources with a build.ps1 that builds nothing: folders, the compiler (a stand-in ZIP), and which programs end up in dist\\.
-Files that the installer did not write are never deleted: a file of another model, an llvm-mingw folder of somebody else."""
+Files that the installer did not write are never deleted: a file of another model, an llvm-mingw folder of somebody else.
+Last, the small start and -FastFiles with stand-ins for the two builders: what is built, when, and what a second run does."""
 import hashlib
+import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -62,6 +65,37 @@ function global:Start-Sleep([int]$Seconds, [int]$Milliseconds) {
     if ($env:NC_T_AWAKE) { $global:Awake[('{0:x8}' -f [T.P]::SetThreadExecutionState([uint32]2147483649))] = 1 }
 }
 """
+
+
+# In place of xf_expfile and xf_expfile2: writes a header as the real ones do; NC_T_STOP "1:build" ends in the middle of that call
+BUILDER = r"""
+import os, struct, sys
+n, what = int(sys.argv[1]), sys.argv[2]
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls.txt"), "a") as f:
+    f.write("%d:%s\n" % (n, what))
+stop = os.environ.get("NC_T_STOP") == "%d:%s" % (n, what)
+if what == "build":
+    h = bytearray(4096)
+    h[0:8] = b"NCEXPREC" if n == 1 else b"NCEXPRC2"
+    struct.pack_into("<I", h, 8, n)
+    struct.pack_into("<I", h, 20, 1)
+    h[24:28] = b"BUIL" if stop else b"COMP"
+    struct.pack_into("<Q", h, 128 if n == 1 else 120, 4096)
+    with open(sys.argv[sys.argv.index("--out") + 1], "wb") as f:
+        f.write(h)
+sys.exit(9 if stop else 0)
+"""
+PF512 = "Add-Type -Namespace T -Name C -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool IsProcessorFeaturePresent(uint f);'; 'AVX512 ' + [T.C]::IsProcessorFeaturePresent(41)"
+
+
+def header(n, state):
+    h = bytearray(4096)
+    h[0:8] = b"NCEXPREC" if n == 1 else b"NCEXPRC2"
+    struct.pack_into("<I", h, 8, n)
+    struct.pack_into("<I", h, 20, 1)
+    h[24:28] = state
+    struct.pack_into("<Q", h, 128 if n == 1 else 120, 4096)
+    return bytes(h)
 
 
 def powershell(script, **env):
@@ -176,7 +210,7 @@ def main():
         for gb in (130, 215, 400):
             with open(os.path.join(root, "plan.ps1"), "w", encoding="utf-8-sig") as f:
                 f.write(real.replace(full, "return [double]%de9" % gb))
-            out = powershell("& '%s' -DryRun -ModelDir '%s' -ExpertFile '%s' -ExpertFile2 '%s'" % tuple(os.path.join(root, x) for x in ("plan.ps1", "none", "e\\experts.ncx", "e\\experts2.ncx")))
+            out = powershell("& '%s' -DryRun -FastFiles -ModelDir '%s' -ExpertFile '%s' -ExpertFile2 '%s'" % tuple(os.path.join(root, x) for x in ("plan.ps1", "none", "e\\experts.ncx", "e\\experts2.ncx")))
             plan[gb] = [w in out for w in ("- Build %s (res" % os.path.join(root, "e\\experts.ncx"), "- Build %s from" % os.path.join(root, "e\\experts2.ncx"))]
         check("the plan counts the model that is still to come", plan == {130: [False, False], 215: [True, False], 400: [True, True]}, (plan, out))
         with open(os.path.join(root, "plan.ps1"), "w", encoding="utf-8-sig") as f:
@@ -252,6 +286,86 @@ def main():
             shutil.copyfile(zp, os.path.join(tc, name + ext))
             out = install(tc)
             check("an archive that is there (%s) is not downloaded again" % ext, "Installation complete" in out and "llvm.zip" not in srv.hits and sorted(os.listdir(tc)) == sorted(left + ["llvm-mingw", "nvrtc"]), (srv.hits, os.listdir(tc), out))
+
+        # the small start and the faster files: stand-ins for the two builders write a file of 4 KB with the real header
+        fast = os.path.join(tmp, "fast")
+        os.makedirs(os.path.join(fast, "dist"))
+        os.makedirs(os.path.join(fast, "data"))
+        for f in ("nc.exe", "nvrtc64_120_0.dll", "nvrtc-builtins64_129.dll"):
+            open(os.path.join(fast, "dist", f), "wb").close()
+        s = src
+        for a, b in (("xf_expfile.exe'", "xf_expfile.cmd'"), ("xf_expfile2.exe'", "xf_expfile2.cmd'"), (full, "return [double]$env:NC_T_FREE")):
+            assert a in s, "install.ps1 changed: adapt this test"
+            s = s.replace(a, b)
+        inst = os.path.join(fast, "install.ps1")
+        with open(inst, "w", encoding="utf-8-sig") as f:
+            f.write(s)
+        with open(os.path.join(fast, "builder.py"), "w") as f:
+            f.write(BUILDER)
+        for f, n in (("xf_expfile.cmd", 1), ("xf_expfile2.cmd", 2)):
+            with open(os.path.join(fast, "dist", f), "w") as g:
+                g.write('@"%s" "%%~dp0..\\builder.py" %d %%*\n' % (sys.executable, n))
+        settings, calls = os.path.join(fast, "start.settings.json"), os.path.join(fast, "calls.txt")
+        e1, e2 = (os.path.join(fast, "data", x) for x in ("experts.ncx", "experts2.ncx"))
+
+        def go(options="", free=400e9, stop="", yes="-Yes -NoStart"):
+            """One run; (output, what the builders were asked, the settings)."""
+            if os.path.exists(calls):
+                os.remove(calls)
+            o = powershell("function global:Get-Process { }; try { & '%s' %s %s; \"CODE $LASTEXITCODE\" } catch { \"ERROR $_\" }" % (inst, options, yes), NC_T_FREE="%d" % free, NC_T_STOP=stop, NC_CPUCHECK_TEST="")
+            asked = open(calls).read().split() if os.path.exists(calls) else []
+            return o, asked, json.load(open(settings, encoding="utf-8-sig")) if os.path.exists(settings) else {}
+
+        avx512 = "True" in powershell(PF512)
+        both = ["1:selftest", "1:build", "1:verify"] + (["2:selftest", "2:build", "2:verify"] if avx512 else [])
+        o, asked, _ = go("-ModelDir '%s'" % model, yes="-DryRun")
+        check("the plan of the small start says the download, the disk and the faster files", all(w in o for w in ("Total remaining download:", "Small start:", "-FastFiles", "GB free on")) and not asked, o)
+        o, asked, st = go("-ModelDir '%s'" % model)
+        check("a plain installation builds no expert file, says so and offers them", "Installation complete" in o and not asked and st["BuildFastFiles"] is False and "Whenever you want: " in o and "install.ps1 -FastFiles" in o, (asked, st, o))
+        o, asked, st = go()
+        check("a second run builds nothing by surprise", "Installation complete" in o and not asked and not os.path.exists(e1), (asked, o))
+        o, asked, st = go("-FastFiles", free=80e9)
+        check("-FastFiles without the space: said, nothing begun, nothing left pending", "not enough free space for expert file" in o and not asked and st["BuildFastFiles"] is False, (asked, st, o))
+        o, asked, st = go("-FastFiles", stop="1:build")
+        check("an interrupted build stays asked for", "ERROR" in o and asked[-1:] == ["1:build"] and st["BuildFastFiles"] is True and os.path.exists(e1), (asked, st, o))
+        os.rename(e1, e1 + ".away")
+        o, asked, _ = go(yes="-DryRun")
+        os.rename(e1 + ".away", e1)
+        check("an unfinished file that you deleted is given up, not begun again", "Small start:" in o and "- Build " not in o, o)
+        o, asked, _ = go(yes="-DryRun", free=20e9)
+        check("the plan says that it goes on, whatever space is left", "Resume the unfinished build of " + e1 in o, o)
+        o, asked, st = go(stop="1:verify", free=20e9)
+        check("the next plain run goes on with it", "going on with " + e1 in o and asked == ["1:selftest", "1:build", "1:verify"] and st["BuildFastFiles"] is True, (asked, st, o))
+        o, asked, st = go()
+        check("a file whose check was cut is checked again, then the rest follows", asked == both and st["BuildFastFiles"] is False and "Installation complete" in o, (asked, st, o))
+        check("then nothing is offered any more", "-FastFiles" not in o, o)
+        o, asked, st = go()
+        check("a finished installation keeps its files and builds nothing", not asked and o.count("already complete") >= (2 if avx512 else 1) and st["ExpertFile"] == e1 and (not avx512 or st["ExpertFile2"] == e2), (asked, st, o))
+        # an installation of 1.4.0 with its files: no BuildFastFiles in the settings
+        del st["BuildFastFiles"]
+        json.dump(st, open(settings, "w"))
+        o, asked, st = go()
+        check("an installation of 1.4.0 with the files goes on unchanged", not asked and st["ExpertFile"] == e1 and "Installation complete" in o, (asked, st, o))
+        os.remove(e1)
+        o, asked, st = go()
+        check("a deleted expert file is not built again by itself", not asked and not os.path.exists(e1) and "Whenever you want: " in o, (asked, o))
+        # an unfinished file of 1.4.0, whose text said: run install.ps1 again
+        with open(e1, "wb") as f:
+            f.write(header(1, b"BUIL"))
+        del st["BuildFastFiles"]
+        json.dump(st, open(settings, "w"))
+        o, asked, _ = go(yes="-DryRun")
+        check("an unfinished build of 1.4.0 goes on", "Resume the unfinished build" in o, o)
+        o, asked, st = go("-SkipExpertFile")
+        check("-SkipExpertFile gives it up, keeps the file and says how to go on or clean up", not asked and st["BuildFastFiles"] is False and "keeps its" in o and "delete the file" in o and os.path.exists(e1), (asked, st, o))
+        o, asked, _ = go()
+        check("and the next plain run leaves it alone", not asked and "keeps its" in o, (asked, o))
+        o, asked, _ = go("-FastFiles -SkipExpertFile")
+        check("-FastFiles with -SkipExpertFile is refused", not asked and "give one of the two" in o and "CODE 1" in o, o)
+        with open(e1, "wb") as f:
+            f.write(b"something else")
+        o, asked, _ = go("-FastFiles")
+        check("a file that is no expert file is left as it is", "1:build" not in asked and open(e1, "rb").read() == b"something else" and "Delete it and run" in o, (asked, o))
 
         # the same loop in tools/get_nvrtc.ps1, taken out of the script
         srv.hits = {}

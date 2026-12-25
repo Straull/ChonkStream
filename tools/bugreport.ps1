@@ -244,8 +244,8 @@ $files['logs.txt'] = $lg
 $st = New-Object System.Collections.Generic.List[string]
 $st.Add('[start.settings.json]')
 if ($saved) {
-    foreach ($k in @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2')) { $st.Add(('{0} = {1}' -f $k, (Protect-Text ([string]$saved.$k)))) }
-    $other = @($saved.PSObject.Properties | Where-Object { @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2') -notcontains $_.Name } | ForEach-Object { $_.Name })
+    foreach ($k in @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2', 'BuildFastFiles')) { $st.Add(('{0} = {1}' -f $k, (Protect-Text ([string]$saved.$k)))) }
+    $other = @($saved.PSObject.Properties | Where-Object { @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir', 'SkipExpertFile2', 'BuildFastFiles') -notcontains $_.Name } | ForEach-Object { $_.Name })
     if ($other.Count) { $st.Add("other keys present (values not copied): $($other -join ', ')") }
 } elseif (Test-Path -LiteralPath $SettingsFile) { $st.Add('present but not valid JSON') } else { $st.Add('not present (start.ps1 has not run yet)') }
 $st.Add(''); $st.Add('[install.state.json]')

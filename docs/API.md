@@ -5,7 +5,7 @@ conversation. How to start the server and what it is for: [USAGE.md](USAGE.md#th
 [SECURITY-MODEL.md](SECURITY-MODEL.md#the-local-server).
 
 The API was tested with the project's own test programs, chat page and Python package. No OpenAI client library and no
-third-party chat client was tried.
+third-party chat client was tried. Settings for two chat programs, from their documentation: [CLIENTS.md](CLIENTS.md).
 
 ## Contents
 
@@ -23,6 +23,7 @@ third-party chat client was tried.
 - [Continue a cut answer](#continue-a-cut-answer)
 - [The recipe](#the-recipe)
 - [Snapshots](#snapshots)
+- [A conversation put aside](#a-conversation-put-aside)
 - [The prompt cache on the disk](#the-prompt-cache-on-the-disk)
 - [Progress of a long prompt](#progress-of-a-long-prompt)
 - [Tokens](#tokens)
@@ -113,11 +114,11 @@ model is ready.
 | Field | Accepted |
 |---|---|
 | `messages` | required; roles `system` (or `developer`), `user`, `assistant`, `tool`. `content` is a string, null, or an array of text and [image](#images) parts. An assistant message may carry `reasoning_content` and `tool_calls`. An empty one is accepted, except as the last message: an answer that reached `max_tokens` while thinking has no text. The order is fixed, see below |
-| `max_tokens`, `max_completion_tokens` | integer >= 1; capped by the context. **Default 2,048** (`--max-tokens`), reasoning included: an answer cut while the model still thinks has an empty `content` and `finish_reason` `length` |
+| `max_tokens`, `max_completion_tokens` | integer >= 1; capped by the context. Reasoning included: an answer cut while the model still thinks has an empty `content` and `finish_reason` `length`. **Without a limit: 32,768 tokens, at most half of the context** (`--max-tokens` sets another default; up to 1.4.0 it was 2,048) |
 | `temperature`, `top_p`, `min_p`, `top_k` | 0 to 2 (default 1.0); above 0 up to 1 (1.0); `min_p` (0.005) and `top_k` (0 = off) are extensions |
 | `seed` | integer (64 bits). Without it the server draws one and reports it in the [recipe](#the-recipe) |
 | `stream`, `stream_options.include_usage` | booleans |
-| `reasoning_effort` | `low`, `high` (default), `max` |
+| `reasoning_effort` | `low`, `high` (default), `max`, or [a name of another vendor](#effort-names) |
 | `n`, `response_format` | only their neutral value; otherwise 400 |
 
 | Field, new in 1.2.0 | Meaning | Changes the tokens |
@@ -128,7 +129,7 @@ model is ready.
 | `presence_penalty`, `frequency_penalty`, `logit_bias` | [penalties and biases](#penalties-and-logit_bias) | yes |
 | `max_reasoning_tokens` | [thinking budget](#thinking-budget-and-hidden-reasoning) | yes, once the budget is reached |
 | `include_reasoning` | `false`: the reasoning is not sent | no |
-| `continue` | [goes on with a cut answer](#continue-a-cut-answer) | not when the engine still holds the state |
+| `continue`, or `continue_final_message` | [goes on with a cut answer](#continue-a-cut-answer) | not when the engine still holds the state |
 | `session` | starts from a [snapshot](#snapshots) | no |
 | `save_prompt_state` | keeps the state after the prompt in the [prompt cache](#the-prompt-cache-on-the-disk) | no |
 | `stream_options.include_progress` | [progress](#progress-of-a-long-prompt) while the prompt is read | no |
@@ -138,11 +139,28 @@ model is ready.
 
 **The order of the messages** is that of the model's chat template; anything else gives 400, most often `invalid_conversation`:
 
-- at most one `system` (or `developer`) message, the first one;
-- then `user` and `assistant` in turn. Two user messages in a row are refused: put the texts into one message;
+- at most one `system` (or `developer`) message, the first one. A later one is refused: put its text into the first system message, or
+  send it as a user message;
+- then `user` and `assistant` in turn. **User messages that follow each other are joined into one**, as Mistral's own library does it
+  ([`normalize.py`](https://github.com/mistralai/mistral-common/blob/main/src/mistral_common/protocol/instruct/normalize.py)): an empty
+  line between two texts, nothing next to a picture, pictures in their order. Two answers in a row are refused;
 - `assistant` messages with `tool_calls` and the `tool` messages after them do not count for the turn. A user message may follow tool
   results, or calls without results, directly: the server then writes an empty answer in between, as the template needs it;
 - the last message is from `user` or `tool`. A conversation that ends with an answer needs [`"continue": true`](#continue-a-cut-answer).
+
+### Effort names
+
+The model knows three efforts. The names that other vendors use are taken as the nearest one:
+
+| In the request | Used |
+|---|---|
+| `none`, `minimal`, `low` | `low` |
+| `medium`, `high`, or no effort | `high` |
+| `xhigh`, `max` | `max` |
+
+The answer says what was used: `recipe.reasoning_effort`, and `recipe.reasoning_effort_sent` when the request had another name. `none`
+does not switch thinking off: the model thinks briefly. [`max_reasoning_tokens`](#thinking-budget-and-hidden-reasoning) limits it.
+Any other name gives 400.
 
 ## The answer
 
@@ -178,9 +196,10 @@ stopped, or ended at a stop string, the next request goes back to that state and
 the same question reads one token.
 
 For the second case the client must send back `reasoning_content` and `tool_calls` unchanged, with the same `tools` and
-`reasoning_effort`. Call ids are not compared. A client that drops the reasoning, or edits an earlier message, gets a
-correct answer but pays for the whole prompt again, unless the [prompt cache](#the-prompt-cache-on-the-disk) holds a
-state that fits. `/v1/tokenize` tells beforehand how many tokens can be reused.
+`reasoning_effort`. Call ids are not compared, nor is white space at the ends of the answer. A client that drops the reasoning, or
+edits an earlier message, gets a correct answer but pays for the whole prompt again, unless the [prompt
+cache](#the-prompt-cache-on-the-disk) holds a state that fits. An unrelated request in between, such as a title, does not cost a
+long conversation: it is [put aside](#a-conversation-put-aside). `/v1/tokenize` tells beforehand how many tokens can be reused.
 
 ## Tool calls
 
@@ -260,8 +279,9 @@ These change the tokens. With their neutral values (absent, 0, `{}`) the normal 
 
 ## Continue a cut answer
 
-After `finish_reason` `length`, send the same conversation with the partial answer as the last message, exactly as
-received, and `"continue": true`. The response holds only the new text. `usage.engine.continue` says how it was done:
+After `finish_reason` `length`, send the same conversation with the partial answer as the last message, exactly as received, and
+`"continue": true` (or `"continue_final_message": true`, the name other servers use). The response holds only the new text.
+`usage.engine.continue` says how it was done:
 
 - `"state"`: the engine still held the cut answer. The tokens are those of one uncut answer with the same sampling
   options, and `seed` is ignored. Checked once: 200 + 300 tokens gave the same text as 500, greedy and seeded.
@@ -311,6 +331,30 @@ total size (default 64, 0 = off).
   update, read the document again.
 - Errors: 404 `not_found`; 409 `no_state`, `name_taken`, `session_incompatible`, `session_busy`; 507 `storage_quota`
   (the quota, or less than 1 GB would stay free); 501 when snapshots are off.
+
+## A conversation put aside
+
+The engine holds one conversation. When a request that has nothing to do with it arrives (a title, tags, another chat) or a
+[job](#recorded-runs-and-jobs) starts, the server first writes the conversation to `<data>\runs\parked.ncsess`. The next request that
+continues it reads this file instead of the whole conversation again, and gets the tokens it would have had without the interruption.
+
+- **One conversation**, of at least 4,096 tokens (256 before a job). A shorter one is read again.
+- A state of less than 4,096 tokens never replaces the one in the file. Nor does a longer one that answered a single question, unless it is
+  longer than the file's, or the same conversation tried again.
+- The file takes about 32 MB plus 5.2 KB per token (0.37 GB at 65,536 tokens). It is not written when less than 2 GB would stay free, or
+  when the [prompt cache](#the-prompt-cache-on-the-disk) has just saved the same state.
+- Another try of the last answer, after an interruption, reads the conversation again: the file holds the state after the answer.
+- **It holds the conversation in clear text, for 15 minutes at most.** The server deletes it 15 minutes after writing it, also while a long
+  answer or a job runs; earlier when the conversation goes on, when the server stops, and when a chat of the page is deleted with "forget
+  this". After that the conversation is read again.
+- **`--put-aside-minutes N`** sets another time. **0 means no limit**: the file can then stay for hours, as long as the server runs.
+- Exceptions to the time: a file that is just being read back is deleted right after; one that another program has open, as soon as the
+  server can (it tries every 15 seconds). While the PC sleeps nothing is deleted, but soon after it wakes. After a crash or a power cut
+  the file stays until the server starts again.
+- Who can read it: [the same as your chats](SECURITY-MODEL.md#what-is-stored-on-your-disk). An `incognito` conversation is never written.
+- `usage.engine.put_aside` is `saved` in the answer of the request that interrupted, `restored` in the one that read the file, with
+  `put_aside_ms`.
+- **`--put-aside off`** never writes it, for jobs too. Every interruption then costs a full read.
 
 ## The prompt cache on the disk
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="944" viewBox="0 0 1200 944" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, &apos;Segoe UI&apos;, Helvetica, Arial, sans-serif">
 <title id="title">ChonkStream: how a 63 GB model runs in 16 GB of VRAM and 32 GB of RAM</title>
-<desc id="desc">Diagram. Top: where the weights live. The graphics card (16 GB) holds the dense weights (6.1 GB), an expert slab of 2,900 experts (9.7 GB) evaluated on the GPU, and room for the driver and the desktop, of which at least 0.5 GB stays free; attention caches grow into the slab. The RAM (32 GB) holds a pinned arena of 6,843 experts at 20 GiB, stored as compact records and evaluated by an AVX-512 kernel on the processor, and the 1.6 GB embedding table. The NVMe SSD holds the two expert files with every expert: 46.5 GB of compact records and 49.6 GB of full records. A miss reads one expert of 3.3 MB or less in about 1 ms into a free RAM slot or the slot of the least used RAM expert; between tokens the hottest RAM experts are promoted to VRAM, 2 per token or 4 when misses are many, and the coldest VRAM expert is evicted and read back from the SSD into RAM when no step waits for it. Bottom: in each of the 28 mixture-of-experts blocks, the GPU computes router scores, the processor picks 10 of 512 experts and splits them by tier, VRAM experts run on the GPU, RAM experts and misses on the processor while the GPU runs the mixer and shared expert, and one kernel adds the 10 outputs in router order. 280 experts per token, 1.73 misses on average at a 20 GiB arena with a 256 MB VRAM reserve (version 1.4.0): 99.38 % of the expert lookups are served without a demand read from the SSD.</desc>
+<desc id="desc">Diagram. Top: where the weights live. The graphics card (16 GB) holds the dense weights (6.1 GB), an expert slab of 2,900 experts (9.7 GB) evaluated on the GPU, and room for the driver and the desktop, of which at least 0.5 GB stays free; attention caches grow into the slab. The RAM (32 GB) holds a pinned arena of 6,790 experts at 20 GiB, stored as compact records and evaluated by an AVX-512 kernel on the processor, and 0.2 GB of the 1.6 GB embedding table. The NVMe SSD holds the two expert files with every expert: 46.5 GB of compact records and 49.6 GB of full records. A miss reads one expert of 3.3 MB or less in about 1 ms into a free RAM slot or the slot of the least used RAM expert; between tokens the hottest RAM experts are promoted to VRAM, 2 per token or 4 when misses are many, and the coldest VRAM expert is evicted and read back from the SSD into RAM when no step waits for it. Bottom: in each of the 28 mixture-of-experts blocks, the GPU computes router scores, the processor picks 10 of 512 experts and splits them by tier, VRAM experts run on the GPU, RAM experts and misses on the processor while the GPU runs the mixer and shared expert, and one kernel adds the 10 outputs in router order. 280 experts per token, 1.77 misses on average at a 20 GiB arena with a 256 MB VRAM reserve (version 1.5.0): 99.37 % of the expert lookups are served without a demand read from the SSD.</desc>
 <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9198a1"/></marker></defs>
 <rect width="1200" height="944" fill="#0d1117"/>
 <text x="40" y="44" font-size="24" fill="#e6edf3" font-weight="600">ChonkStream: how a 63 GB model runs in 16 GB of VRAM and 32 GB of RAM</text>
@@ -22,12 +22,12 @@
 <text x="40" y="365" font-size="16" fill="#9198a1">experts run on the</text>
 <text x="40" y="386" font-size="16" fill="#9198a1">CPU (AVX-512)</text>
 <rect x="250" y="296" width="375.81" height="48" rx="4" fill="#0b3a31" stroke="#22b393" stroke-width="1.5"/>
-<text x="260" y="326" font-size="16" fill="#e6edf3" font-weight="600">arena 20 GiB: 6,843 experts</text>
-<rect x="627.81" y="296" width="26" height="48" rx="4" fill="#21262d" stroke="#6e7681" stroke-width="1.5"/>
-<rect x="655.81" y="296" width="154.19" height="48" rx="4" fill="#0d1117" stroke="#6e7681" stroke-width="1.5" stroke-dasharray="3 3"/>
-<text x="667.81" y="326" font-size="16" fill="#9198a1">Windows</text>
+<text x="260" y="326" font-size="16" fill="#e6edf3" font-weight="600">arena 20 GiB: 6,790 experts</text>
+<rect x="627.81" y="296" width="3.5" height="48" rx="4" fill="#21262d" stroke="#6e7681" stroke-width="1.5"/>
+<rect x="633.31" y="296" width="176.69" height="48" rx="4" fill="#0d1117" stroke="#6e7681" stroke-width="1.5" stroke-dasharray="3 3"/>
+<text x="645.31" y="326" font-size="16" fill="#9198a1">Windows</text>
 <text x="250" y="370" font-size="16" fill="#9198a1">20 GiB: the headline setting; the default is the available</text>
-<text x="250" y="390" font-size="16" fill="#9198a1">RAM minus 3 GiB. Grey: the embedding table, 1.6 GB. Compact</text>
+<text x="250" y="390" font-size="16" fill="#9198a1">RAM minus 3 GiB. Grey: 0.2 GB of the embedding table. Compact</text>
 <text x="250" y="410" font-size="16" fill="#9198a1">records (all-zero hidden units dropped) fit more experts.</text>
 <text x="40" y="490" font-size="19" fill="#e6edf3" font-weight="600">SSD</text>
 <text x="40" y="514" font-size="16" fill="#9198a1">NVMe, read on</text>
@@ -50,7 +50,7 @@
 <text x="1148" y="98" font-size="16" fill="#e6edf3" text-anchor="end">evict: the coldest VRAM expert,</text>
 <text x="1148" y="119" font-size="16" fill="#e6edf3" text-anchor="end">read back into RAM when the SSD is idle</text>
 <text x="40" y="604" font-size="16" fill="#9198a1">Bars are to scale within each device; the SSD bar shows the expert files only. At 20 GiB, VRAM and RAM</text>
-<text x="40" y="624" font-size="16" fill="#9198a1">hold 67.96 % of the experts and serve 99.38 % of the expert lookups without a demand read.</text>
+<text x="40" y="624" font-size="16" fill="#9198a1">hold 67.59 % of the experts and serve 99.37 % of the expert lookups without a demand read.</text>
 <line x1="40" y1="642" x2="1160" y2="642" stroke="#30363d" stroke-width="1"/>
 <text x="40" y="682" font-size="20" fill="#e6edf3" font-weight="600">One token: in each of the 28 mixture-of-experts blocks</text>
 <rect x="40" y="716" width="180" height="112" rx="6" fill="#21262d" stroke="#6e7681" stroke-width="1.5"/>
@@ -89,6 +89,6 @@
 <text x="1050" y="744" font-size="16" fill="#e6edf3">after 28</text>
 <text x="1050" y="766" font-size="16" fill="#e6edf3">blocks: output</text>
 <text x="1050" y="788" font-size="16" fill="#e6edf3">head, sampling</text>
-<text x="40" y="912" font-size="16" fill="#e6edf3">Per token: 28 x 10 = 280 experts (0.94 GB). At a 20 GiB arena 1.73 of them are misses on average:</text>
-<text x="40" y="934" font-size="16" fill="#e6edf3">99.38 % of the lookups need no demand read from the SSD (version 1.4.0).</text>
+<text x="40" y="912" font-size="16" fill="#e6edf3">Per token: 28 x 10 = 280 experts (0.94 GB). At a 20 GiB arena 1.77 of them are misses on average:</text>
+<text x="40" y="934" font-size="16" fill="#e6edf3">99.37 % of the lookups need no demand read from the SSD (version 1.5.0).</text>
 </svg>

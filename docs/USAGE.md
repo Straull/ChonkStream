@@ -30,6 +30,7 @@ The engine:
 The chat page and what it can do:
 
 - [The chat page](#the-chat-page)
+  - [New page: where things are now](#new-page-where-things-are-now)
 - [Tools](#tools)
 - [MCP servers](#mcp-servers)
 - [Questions about a large folder](#questions-about-a-large-folder)
@@ -154,7 +155,7 @@ Windows PowerShell 5.1: they write UTF-16, which the engine reads as garbage wit
 | `--system TEXT` | none | system prompt |
 | `--effort low\|high\|max` | `high` | the model's reasoning effort |
 | `--show-thinking` | off | print the reasoning as well as the answer |
-| `--max-tokens N` | 512 (`run`), 2048 (`serve`, for a request that gives none) | generated tokens at most, reasoning included |
+| `--max-tokens N` | 512 (`run`); `serve`: 32,768, at most half of `--ctx`, for a request that gives none | generated tokens at most, reasoning included |
 | `--temp T` | 1.0 | sampling temperature; 0 = greedy |
 | `--min-p P` | 0.005 | drops tokens whose probability is below P times that of the best one |
 | `--top-p P`, `--top-k K` | 1.0, 0 (off) | nucleus and top-K filters |
@@ -280,10 +281,10 @@ dist\nc.exe run --ram-gb 20 --vram-reserve-mb 256                 # or serve, wi
 .\start.bat -RamGB 20 -EngineArgs '--vram-reserve-mb 256'           # the same through start.bat
 ```
 
-It gives 118.24 tokens/s with 1.4.0 (four prompts, learnt statistics, the [library of
+It gives 122.40 tokens/s with 1.5.0 (1.4.0: 118.24; four prompts, learnt statistics, the [library of
 routings](PERFORMANCE.md#the-library-of-routings) in use: [PERFORMANCE.md](PERFORMANCE.md#generation)). Default settings
-gave 117.41 tokens/s. That is nearly the same, because 23.6 GiB or more of RAM were free: the default arena was then 20.3 to
-21.0 GiB, larger than these 20. **The default speed
+gave 121.39 tokens/s (4 runs). That is nearly the same, because 23.6 GiB or more of RAM were free: the default arena was then
+20.5 to 20.6 GiB, larger than these 20. **The default speed
 depends on the RAM that is free at the start; with less it is lower.** At the same arena the VRAM makes the difference:
 with a reserve below 1024 the experts also fill what is physically free on the card
 ([`--vram-floor-mb`](#the-options-that-matter); prompt `code` at 17 GiB with 1.3.0: 87.59 tokens/s against 84.12).
@@ -418,13 +419,13 @@ a guess that looks sure enough runs through the model together with the next tok
 it draws the guessed token, two tokens came out of one step, otherwise the second one is taken back. **The generated
 text is exactly the same as without the option**, for every sampling setting.
 
-- **What it gives.** With 20 GiB for the experts (`--vram-reserve-mb 256`), 127.40 against 118.24 tokens/s, the median
-  of four prompts (+8 %): code +9 %, mathematics +10 %, the story +7 %, French
-  +4 %. At default settings: 124.38 against 117.41.
-- **With less RAM it is not worth it.** At 17 GiB the median is 108.46 against 108.16, and French is slower (104.22 against
+- **What it gives.** With 20 GiB for the experts (`--vram-reserve-mb 256`), 128.21 against 122.40 tokens/s with 1.5.0, the median
+  of four prompts (+5 %): code +7 %, mathematics +8 %, the story +7 %, French
+  +1 %. At default settings with 1.4.0: 124.38 against 117.41.
+- **With less RAM it is not worth it.** At 17 GiB, with 1.4.0, the median is 108.46 against 108.16, and French is slower (104.22 against
   106.10); at 12 GiB, measured with 1.3.0, it was 77.00 against 76.17, and French and the story were slower.
 - **Turn it on from about 20 GiB for the experts.** Below, try it on your own texts.
-- **The longest waits**: the 99th percentile of the time between two tokens is 48 ms against 44 at 20 GiB
+- **The longest waits**: the 99th percentile of the time between two tokens is 48 ms against 43 at 20 GiB
   ([figures](PERFORMANCE.md#the-speculative-head)).
 - **When it helps:** mathematics, code, editing code or text that is quoted back, low temperatures. **When it does not:**
   very open text, or a card short of VRAM: it takes 586 MB, the room of about 190 experts of the main model.
@@ -549,12 +550,43 @@ the generated tokens can differ from those of the token path, both being equally
 
 `start.bat` opens it. `nc serve --page web\chat.html` serves the same page; without `--page` the engine serves an
 older, simpler one. The page speaks English and French, talks only to the local server, and loads nothing from the
-internet.
+internet. It was redrawn in 1.5.0; if you knew the old one, start with the [table below](#new-page-where-things-are-now).
 
-![The chat page after an answer: on the left the sidebar with the buttons for a new chat, the projects and the conversations; at the top the effort, the engine and the statistics strip with 15.0 of 15.9 GB of VRAM, 20.7 GB of experts in RAM, 56 % of the experts found in VRAM, 42 % in RAM and 1 % on the SSD, and 89.8 tokens/s for the last answer; in the middle the question, the folded reasoning and the answer with a drawn formula and a list; under it 376 tokens generated and the buttons of the answer](img/chat.png)
+![The chat page after an answer: on the left the search field, New chat, the list of chats, and below Library and projects, Agent, Runs and Settings; in the middle the question as a heading, the folded thought, the answer with a drawn formula and a list, and under it the buttons and '310 tokens in 3.0 s'; at the bottom the message box with the coloured line, the thinking time, the tools, 'Nothing leaves this PC', Ready and Send](img/chat.png)
 
-The picture shows version 1.3.0 with default settings (21.2 GiB of RAM for the experts) and light thinking. In a window of
-1200 pixels or more the reasoning also has its own pane on the right.
+The picture shows version 1.5.0 with default settings (20.0 GiB of RAM for the experts) and **Short thinking**.
+
+- **At the left** the search field, your chats by day, and four places: **Library and projects**, **Agent**, **Runs** and
+  **Settings**. They open in the middle, not in a window, and `Esc` or the cross brings the chat back. When something waits for you,
+  for example an agent task to review, it stands under **Your turn** above the chats.
+- **In the middle** each question is a heading and the answer is the text below it. Under an answer: copy, write it again, `...` for
+  the rare actions, and at the right its length and time, which open its [record](#the-record-of-an-answer).
+- **The message box** holds the rest: `+` to add something, the thinking time, the tools, whether anything can leave this PC, and what
+  the engine does (**Ready**, the speed, or how much of a prompt is read). Click on that word to see where the experts are, the memory
+  used and the length of the chat. The coloured line at the top of the box shows where the experts came from in the last seconds:
+  graphics card, main memory, SSD.
+- **The name of the chat at the top** opens its menu.
+
+### New page: where things are now
+
+| You look for | It is here now |
+|---|---|
+| Effort: low, high, max | **Thinking time** in the message box: Short, Long, Longest. Programs still say `low`, `high`, `max` |
+| Reasoning at the side | the fold above an answer; for a pane, **Show the thoughts at the side** under the thinking time |
+| Attach, load a folder, prompt library, Compare, sources (index) | `+` in the message box |
+| Settings, Tools and MCP servers | one page, **Settings**. Which kinds of tools the model may use now: the tools menu in the message box |
+| Question of a tool | in the message box, no longer in a window |
+| Statistics strip, Engine, game mode | **Ready** in the message box |
+| Export, print, Compact, rename, chat instructions, freeze the scrolling, forget | the menu under the name of the chat |
+| Library, books, projects, import | **Library and projects** |
+| Fork, Check, Raw, Uncertainty, Delete | `...` under the message |
+| Recipe, "Regenerate identically", nc.exe command | the length and time under an answer |
+| Max tokens | Settings > Answers > **Longest answer** |
+| Backup, retention | Settings > Privacy |
+| Search all | type in the search field, then **Search in all texts**; or `Ctrl+Shift+F` |
+| Agent: accept, refuse | **Keep** or **Leave** chooses; one button writes everything you chose |
+
+Chats, projects, settings and files of older versions are all still there. The commands with `/` and the keys are the same.
 
 **Conversations**
 
@@ -584,55 +616,74 @@ The picture shows version 1.3.0 with default settings (21.2 GiB of RAM for the e
   chat was deleted elsewhere, or when the engine does not answer; in that case the chat is saved as soon as it does.
   Of a project or a prompt of the library, only what you changed is saved; when the same text was changed in another tab
   too, the page asks before it replaces it.
-- **Back up and restore** (in the settings, or `/backup`) saves all conversations with their branches, the projects and the
+- **Back up and restore** (Settings > Privacy, or `/backup`) saves all conversations with their branches, the projects and the
   attachments in one file, and brings them back, also on another PC. A restore only adds: everything gets a new
   identity, and restoring twice gives two copies. A damaged or incomplete file is refused as a whole. **The file is not
   encrypted: anyone who has it can read your chats.** Incognito chats, the prompt library, library documents, books, tasks of
   the agent mode and settings are not in it. In restored chats, tools ask before every call, because the page cannot know who made the
   file. Retention rules count from the dates the chats had. "Forget this" does not reach backup files you saved.
-- **Search all** looks through every conversation, its reasoning and the text files. A chat can be exported as
-  Markdown, HTML or JSON, printed, and imported from JSON, with all its branches and the calls and results of its tools.
-  Attachments, the project, a library document and a book come back only when they are still on this server; the page
-  names what it had to leave out.
+- **Search in all texts** looks through every conversation, its reasoning and the text files. The menu of a chat saves it as
+  Markdown, HTML or JSON, or prints it. A JSON file can be imported (Library and projects), with all its branches and the calls and
+  results of its tools. Attachments, the project, a library document and a book come back only when they are still on this server;
+  the page names what it had to leave out.
 
 **Writing and reading**
 
-- Under the message box, a meter shows the tokens of the conversation against the context, how many the engine can
-  reuse, and how long the rest will take to read. A long prompt shows a progress bar.
-- The reasoning streams in a side pane. **Stop thinking, answer now** ends it early. **Continue** goes on with an
-  answer cut by the length limit. After a stop, the engine reads only what comes after the last question
-  again, not the whole conversation.
+- **This chat**, behind **Ready** in the message box, shows the tokens of the conversation against the context, how many the
+  engine can reuse, and how long the rest will take to read. While a long prompt is read, the box shows how far it is.
+- The reasoning stands in a fold above the answer, or in a side pane if you turn it on. **Stop thinking** ends it early.
+  **Continue** goes on with an answer cut by the length limit. After a stop, the engine reads only what comes after the last
+  question again, not the whole conversation.
 - When a conversation fills the context, the answer ends there and the page says so. **Compact** makes room.
-- **Max tokens** in the settings counts the reasoning too, so a long thought can use up the answer: use **Continue**, or
-  raise it.
-- Settings hold the sampler values, presets, a thinking budget, a locked seed, the text size, the line width, a
-  high-contrast theme and screen-reader announcements.
-- **Compare** shows two answers side by side, with two seeds or two settings, and says whether their tokens are the
+- **Longest answer** (Settings > Answers) counts the reasoning too, so a long thought can use up the answer: use **Continue**, or
+  raise it. Empty, as at first, means the limit of the server: 32,768 tokens, at most half of the context.
+- Settings hold the sampler values, presets, a thinking budget, a locked seed, light and dark, the text size, the reading width,
+  high contrast and screen-reader announcements.
+- **Compare two answers** (in `+`) shows them side by side, with two seeds or two settings, and says whether their tokens are the
   same. Tools that the model calls in a comparison are not run.
-- The **Exact** badge of an answer opens its recipe: seed, options, hashes, build. "Regenerate identically" repeats
-  the answer and compares the hashes; when they differ, it says why, as far as the two recipes tell. "Copy as nc.exe
-  command" gives the `nc run` line for a chat of one question; add your model options to it. There is none for a prompt with
-  double quotes, which Windows PowerShell does not pass on unchanged: use `--prompt-file`.
-- **Uncertainty** (off by default) colours every token by its probability and lists the alternatives. Picking one
-  starts a new version from there. Answers are slower while it is on.
-- **Check** asks the model to review its own answer. **Compact** makes a new conversation without old reasoning, or
+- **Uncertainty** (Settings > Answers, off by default; then `...` under an answer) colours every token by its probability and lists
+  the alternatives. Picking one starts a new version from there. Answers are slower while it is on.
+- **Check** (in `...`) asks the model to review its own answer. **Compact** makes a new conversation without old reasoning, or
   with a summary of the older turns. `Esc` stops the summary; what was written so far can be used.
 - Code is highlighted, and [formulas are drawn](#formulas). Diagrams are shown as code. Images in an answer become
   links: the page loads no remote content.
 
-**Documents**
+### The record of an answer
 
-- **Folder** loads a folder or files with a token budget. It follows `.gitignore`, and leaves out build folders,
+Click on the length and time under an answer ("387 tokens in 3.3 s"). Two linked rings beside them mean that the answer can be made
+again, token for token.
+
+- The record names the seed, the temperature, the thinking time and the version; all options and hashes are in the fold below.
+- **Replay and compare** writes the answer once more with the same seed and settings and compares the tokens. When they are the same,
+  nothing changes in the chat. When they differ, the new answer becomes another version, and the page says why, as far as the two
+  records tell. **Write it again as a branch** keeps the new one in any case.
+- **The strip of the memories** shows for each token whether its experts came from the graphics card, the main memory or the SSD.
+  A replay records it. **Record the memories of each answer** (Settings > Answers, off by default) does it for every new answer;
+  the tokens are the same, but the engine writes more slowly (102 instead of 114 tokens/s in one test with 17 GiB for the
+  experts). It is kept in the chat, never for an incognito one, and not offered to [other
+  computers](#use-the-engine-from-another-computer).
+- **Copy as nc.exe command** gives the `nc run` line for a chat of one question; add your model options to it. There is none for a
+  prompt with double quotes, which Windows PowerShell does not pass on unchanged: use `--prompt-file`.
+
+### Documents
+
+- **A folder or long files to read** (in `+`) loads them with a token budget. It follows `.gitignore`, and leaves out build folders,
   binary files and files whose name looks like a secret (`.env`, `*.pem`, `id_rsa`, ...). "Fill to budget" chooses
   files for you.
-- **Library** reads a document once and keeps the engine's state as a [snapshot](API.md#snapshots). A new chat on it
-  starts at once. After an update of the engine, the document must be read again: "Read again" does it from the saved
-  text and shows the time first.
+- **Save to the library**, in the same window, reads the files once and keeps the engine's state as a
+  [snapshot](API.md#snapshots). A new chat on it starts at once. While it reads, a ruler shows how far it is, which file it is in and
+  the time left. You can already write a question there: it goes out by itself when the reading ends. Keep the page open; you may go to
+  another chat meanwhile. After an update of the engine, the document must be read again: "Read again" does it from the saved
+  text and shows the time first, once a long text was read on this PC.
+
+  ![The page of a document that is being read: a ruler from 0 to 262,144 tokens with 23,879 tokens read, 12 s left, 47 % of the document, 2,121 tokens read per second, 211,871 tokens free after it; the five files with their tokens, two of them done; and a question that goes out by itself at the end of the reading](img/document.png)
+
+  (Version 1.5.0 on the test machine, invented files: 50,273 tokens were read and saved in 25 s.)
 - When loaded files change on the disk, the page says so. It offers to add the new versions to your next message (only
   they are read) or to replace the old ones (the whole conversation is read again). The server can compare the files
   when they lie in one of the [tool folders](#tool-settings); otherwise you choose the folder again in the browser.
-- **Reading** loads a book (`.txt`, `.md`, `.epub`) and asks how far you are. The server gives out no text beyond that
-  point, so an answer cannot quote it. The model may still know a famous book from its training.
+- **Your books** (in Library and projects) loads a book (`.txt`, `.md`, `.epub`) and asks how far you are. The server gives out no
+  text beyond that point, so an answer cannot quote it. The model may still know a famous book from its training.
 - **Word and Excel files** (`.docx`, `.xlsx`, and those with macros) are read in the browser. Before anything is attached, a
   window shows the exact text the model will get, its size in tokens, and what was left out: pictures, comments, headers,
   hidden text, sheets, rows and columns, macros. Hidden parts can be read too, on request. Nothing in the file is run, no link
@@ -664,15 +715,18 @@ A formula that the page does not fully understand is shown as its source, and te
 
 ### Keys
 
-`Enter` sends, `Shift+Enter` starts a new line, `Esc` stops the answer, `Ctrl+K` filters the chats,
-`Ctrl+Shift+F` searches everything, `F8` freezes the scrolling, and `?` lists all of them. `/` in an empty message box
-offers commands and your saved prompts.
+`Enter` sends, `Shift+Enter` starts a new line. `Esc` closes what is open, refuses a tool, or stops the answer. `Ctrl+K` filters the
+chats, `Ctrl+Shift+O` starts a new one, `Ctrl+Shift+F` searches everything, `F8` freezes the scrolling, and `?` lists all of them.
+`/` in an empty message box offers commands and your saved prompts.
 
 ## Tools
 
-The model can use tools of the server. In the chat page, open **Tools** and turn on "Let the model use tools in this
-page". What each tool may do is set below that switch, and everything that reads your files, reaches the network or
-runs a program is off at first.
+The model can use tools of the server. In the chat page, open **Settings > Tools and web** and turn on "Let the model use tools in
+this page". What each tool may do is set below that switch, and everything that reads your files, reaches the network or
+runs a program is off at first. Later, the tools menu in the message box turns each kind on and off, for the whole page.
+
+A question of a tool stands in the message box: **Deny**, **This time** or, where it is allowed, **Always**. `Enter` in the message
+field never allows anything; a message sent meanwhile refuses the tool.
 
 | Tool | Asks you | What it does |
 |---|---|---|
@@ -752,10 +806,10 @@ These entries show the form. **No published MCP server was tried with this versi
 1. Install the server yourself, in a folder of its own. Commands that download code at each start (`npx`, `uvx`,
    `docker run`) are refused.
 2. Write the entry and start `nc serve --mcp on`, or `.\start.bat -EngineArgs '--mcp on'`.
-3. Open Tools in the page and review the server: its program, its access and its tools. Nothing works before you
-   approve. When any of them changes later, the server is stopped and you review it again.
+3. Open **Settings > Tools and web > MCP servers** in the page and review the server: its program, its access and its tools. Nothing
+   works before you approve. When any of them changes later, the server is stopped and you review it again.
 
-A local server that ends by itself is started again, three times at most; after that the Tools settings show `failed`, and
+A local server that ends by itself is started again, three times at most; after that the settings show `failed`, and
 only a restart of `nc serve` starts it.
 
 Every call of an MCP tool asks you. **A server with network access can send out everything it can read.** The file is
@@ -763,8 +817,8 @@ read only when `nc serve` starts.
 
 ## Questions about a large folder
 
-For a folder that does not fit in the context, build a search index with the book button of the page or through the
-[API](API.md#search-indexes). The folder must be one of the tool folders. Each question is then searched first, the
+For a folder that does not fit in the context, build a search index with **Sources** in the `+` of the message box or
+through the [API](API.md#search-indexes). The folder must be one of the tool folders. Each question is then searched first, the
 best passages are put above it, and the answer can cite them.
 
 It is a word search (BM25), not a search by meaning, and it uses no other model. An index holds text files only, at
@@ -773,7 +827,7 @@ Passages of a file that changed since the build are left out: build the index ag
 
 ## Recorded runs and jobs
 
-Both are behind the **Runs** button of the page.
+Both are in **Runs**, at the left of the page.
 
 **Recorded runs.** Every request that offers tools is kept in `<data>\runs` with its messages, seed, token ids, tool
 calls and exact results. `--record off` turns this off; `--record-gb N` limits it (2 GB, the oldest runs go first).
@@ -799,7 +853,7 @@ calls and exact results. `--record off` turns this off; `--record-gb N` limits i
 
 ## Agent mode
 
-Open it with **Agent** beside the chats, or with `/agent`. You name a goal and a folder, and a test command if there is one.
+Open it with **Agent** at the left of the page, or with `/agent`. You name a goal and a folder, and a test command if there is one.
 The model works on a private copy of the folder and you decide at the end what goes back into it.
 
 1. **Look first.** You see how much would be copied and what is left out: ignored files, build and package folders, links,
@@ -812,14 +866,20 @@ The model works on a private copy of the folder and you decide at the end what g
    it read, changed and ran, and the steps and time left. You can write to it (it reads your message after the step in
    progress), pause it or stop it. A plan that you stop before you allow it gives no permission: the model can still only
    read, and the plan can be read and allowed later. It stops by itself at its limits (60 steps, 60 minutes) and when it repeats itself. It goes
-   on when the page is closed and after a restart of the server; a mark above the chat leads back to it.
-4. **The review.** The report of the model stands beside what was measured: whether the tests passed, and with which state of
-   the files. You see each change in parts and accept or refuse a file or some of its parts. Only then is your folder written.
-   A file you changed in the meantime is not overwritten. *Undo* puts an accepted change back, for 30 days.
+   on when the page is closed and after a restart of the server. While a task needs you, it stands under **Your turn** above the chats.
+4. **The review.** The report of the model stands beside what was measured: whether the tests passed, and with which state of the
+   files. You see each change in parts and choose **Keep** or **Leave** for a file or some of its parts. That writes nothing yet:
+   one button, with the names of the files above it, then writes everything you kept into your folder. If something is missing, ask
+   for a correction in the same place and the work goes on. A file you changed in the meantime is not overwritten. *Undo* puts an
+   accepted change back, for 30 days.
+
+![The review of an agent task: in the middle the goal, the folder and the steps, and a box that names the two files that will be written, with the button "Write 2 files into my folder"; on the right what the model says beside what was measured, "Tests: passed", and the changed lines of prices.py and stock.py, each with Keep and Leave](img/agent.png)
+
+(Version 1.5.0, an invented folder with two faults: a plan after 26 s, then 13 s of work.)
 
 **A passed test does not prove that a change is right.** It only shows that these tests found nothing; a weak test, or a test
 that the model changed, passes too. Read the changes. Deletions, scripts, settings, changed tests, texts with invisible
-characters or bytes that are not UTF-8, and changes that are not shown in full are marked, and "Accept the others" leaves them out.
+characters or bytes that are not UTF-8, and changes that are not shown in full are marked, and "Keep what has no warning" leaves them out.
 
 Good to know:
 
@@ -865,15 +925,15 @@ orders, and a goal that cannot be reached. Ten of ten passed, one attempt each, 
 
 Everything stays on your computer. These controls are about what stays on its disk.
 
-- **Incognito** starts a conversation that exists only in the open page: no file, no snapshot, no log line, no
+- **Incognito**, at the top of a new chat, starts a conversation that exists only in the open page: no file, no snapshot, no log line, no
   recorded run. Tools are off in it, because every tool call is logged. The counters of `/metrics` and the expert
   usage statistics still count it, without any text.
-- **Forget this** (the cross in the chat list) shows everything made from a conversation: messages, attachments,
+- **Forget this** (the cross in the chat list, or the menu of the chat) shows everything made from a conversation: messages, attachments,
   engine state, cache entries, snapshots, recorded runs, log lines. It deletes what is ticked, then searches the data
   folder for files that still name the conversation. Copies you made, such as forks and summaries, are listed but not
   ticked. Very short chats from before 1.2.0 may not be recognised everywhere.
-- **Retention** (in Settings) deletes each kind of data after a number of days. Every rule is off at first. The star
-  in the chat list protects a conversation. "What would be deleted now?" shows the effect without deleting.
+- **Retention** (Settings > Privacy > How long things are kept) deletes each kind of data after a number of days. Every rule is off
+  at first. The star in the chat list protects a conversation. "What would be deleted now?" shows the effect without deleting.
 
 Deleting is not erasing: an SSD and Windows can keep old copies for a while. Only an encrypted disk protects deleted
 data.
@@ -898,13 +958,15 @@ the usage file is saved on a clean stop. `start.ps1` runs it with `--page web\ch
 | `--api-key K` | none | required as `Authorization: Bearer K` on `/v1/*`, `/api/*` and `/metrics`; also read from `NC_API_KEY` |
 | `--queue N` | 4 | requests that may wait behind the running one; beyond that the server answers 503 |
 | `--model-name ID` | `mistral-5-nano` | the model id the API reports |
-| `--max-tokens N` | 2048 | `max_tokens` of a request that gives none |
+| `--max-tokens N` | 32768, at most half of `--ctx` | `max_tokens` of a request that gives none, reasoning included |
 | `--page FILE` | the built-in page | serves FILE at `/`: read once at start, at most 4 MB, UTF-8. Its script and style tags need a [nonce](SECURITY-MODEL.md#the-local-server) |
 | `--quit-on-stdin` | off | stop cleanly when `quit` is typed or standard input ends |
 | `--data-dir DIR` | `data` next to `nc.exe` | [the data folder](#the-data-folder) |
 | `--workspace-dir DIR\|off` | `<data>\workspace` | the chats, projects and files of the page |
 | `--sessions-gb N` | 64 | limit of the [snapshots](API.md#snapshots); 0 = off |
 | `--prompt-cache-gb N`, `--prompt-cache-min T` | 0 (off), 4096 | the [prompt cache on the disk](API.md#the-prompt-cache-on-the-disk): its limit, and the shortest state worth keeping, in tokens |
+| `--put-aside on\|off` | on | one long conversation [waits in a file](API.md#a-conversation-put-aside), in clear text, when an unrelated request or a job needs the engine |
+| `--put-aside-minutes N` | 15 | the file is deleted N minutes after it was written, if the conversation has not gone on; it is then read again. 0 = no limit: the file can stay for hours |
 | `--request-log FILE\|off`, `--log-content` | `<data>\logs\requests.jsonl`, off | one line per request without its text; `--log-content` adds the text |
 | `--tools on\|off` | on | [tools](#tools); each still has to be enabled in the settings |
 | `--mcp on\|off` | off | [MCP servers](#mcp-servers) |
@@ -916,7 +978,8 @@ The other options are those of `nc run`, with the same defaults.
 
 **Other programs** use the base URL `http://127.0.0.1:8080/v1`, as for OpenAI's chat completions. Tool calls, images,
 stop strings, log probabilities, penalties, a thinking budget, snapshots and exact token counts are described in
-[API.md](API.md). No third-party client was tried.
+[API.md](API.md). [CLIENTS.md](CLIENTS.md) has settings for Open WebUI and OpenCode, taken from their documentation; no third-party
+client was tried.
 
 ### Use the engine from another computer
 
@@ -967,7 +1030,8 @@ Under `start.bat` the same API answers on the chat page's port.
 - **Conversation reuse.** The server keeps the state of the last conversation, and a request that extends it pays only
   for the new tokens. For this the client must send back `reasoning_content` and tool calls unchanged
   ([API.md](API.md#reuse-of-a-conversation)). A client that drops them gets correct answers but pays for the whole
-  prompt each time.
+  prompt each time. One long conversation survives an unrelated request in between: it
+  [waits in a file](API.md#a-conversation-put-aside) meanwhile, for up to 15 minutes.
 - **Local by default.** Requests that a proxy passed on for another computer are refused unless the server was
   [opened](#use-the-engine-from-another-computer). Requests from web pages of other sites are refused on every route. A program that sends the
   `Origin` header of a web page, as some browser extensions do, is refused too.
@@ -1022,10 +1086,10 @@ the whole card, a long answer ends early with a message, and Continue goes on on
 | `reduced` | the dense weights, the attention caches, and at most N GB of experts |
 | `freed` | the dense weights and the attention caches |
 
-The dense weights (about 6.1 GB) never leave the GPU: for a game that needs nearly the whole card, stop the server.
-Switch by hand with the engine button of the page or with `POST /api/admin/vram`; the change takes about 1 s. With
-`--game-mode auto` the server switches to `reduced` at `--game-vram-gb` when a full-screen program runs, and back 30 s
-after it ends. The automatic switch was not tried with a real game.
+The dense weights (about 6.1 GB) never leave the GPU: for a game that needs nearly the whole card, stop the server. Switch by hand
+in the page (**Ready** in the message box, then **Engine and game mode**) or with `POST /api/admin/vram`; the change takes about 1
+s. With `--game-mode auto` the server switches to `reduced` at `--game-vram-gb` when a full-screen program runs, and back 30 s after
+it ends. The automatic switch was not tried with a real game.
 
 ## GPU status, sleep, a lost GPU
 
@@ -1061,7 +1125,7 @@ earlier behaviour.
 | Option | Default | Meaning |
 |---|---|---|
 | `--evict-by use\|heat` | `use` | which expert leaves RAM for a new one: the one this conversation used least, or the one with the lowest heat, usage file included (1.1.0) |
-| `--promote-ratio X`, `--promote-margin X` | 1.5, 10 | an expert moves from RAM to VRAM when its heat exceeds X times that of the coldest VRAM expert plus the margin (1.1.0: margin 3) |
+| `--promote-ratio X`, `--promote-margin X` | 1.5, 10 | an expert moves from RAM to VRAM when its heat exceeds X times that of the coldest VRAM expert plus the margin (1.1.0: margin 3). Since 1.5.0 the heat is [weighted by layer](HOW-IT-WORKS.md#what-moves-between-the-tiers) |
 | `--read-back N` | `2` | after each token, up to `N` of the experts that promotions threw out of the VRAM are read back from the SSD into the RAM, when they were used more than the least used one there; 0: never. Placement only |
 | `--promote-stream on\|off`, `--promote-tail on\|off` | `on` | promotions are copied on a GPU stream of their own, and prepared while the output head is computed |
 | `--rebalance N` | adaptive | promotions per token, fixed; 0 = none |
@@ -1075,7 +1139,7 @@ earlier behaviour.
 | `--ram-classes N` | 16 | 1 to 16 [slot sizes](HOW-IT-WORKS.md#compact-expert-records) in the arena of compact records: about 2 % more experts in the same RAM. The sizes follow the usage file; without one, or after a very short history, there is a single size |
 | `--topics auto\|off\|PATH` | `auto` | the RAM keeps the experts that similar recorded texts used, by a [library of routings](HOW-IT-WORKS.md#what-moves-between-the-tiers), 2 MB, made from recordings of the model at work. `auto`: `experts-topics.bin` beside `nc.exe` (part of the release ZIP), else in `assets\` or `data\` of the project folder. `off`: without it. For one of your own, made with [`nc topics`](#other-commands), give its path. A missing, damaged or foreign file is reported and not used. It takes no part after a prompt of 1,024 tokens or more. Placement only |
 | `--renew-prior on\|off` | `off` | without a library: every conversation starts again from the placement of the start |
-| `--emb-cache N` | 5120 | embedding rows (6 kB each) of the `N` first token ids kept in RAM, and of up to `N` others once used; 0: every token reads its row from the SSD |
+| `--emb-cache N` | 32768 | embedding rows (6 kB each) of the `N` first token ids kept in RAM, and of up to 5120 others once used; what more than 5120 rows take comes off the RAM arena (170 MB by default); 0: every token reads its row from the SSD |
 | `--mix0-cache N` | 1024 | the large product of the first block, which depends on the token only, kept in RAM for the last `N` distinct tokens (74 kB each); 0: computed for every token. Same tokens |
 
 ### SSD reads and look-ahead

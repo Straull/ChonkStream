@@ -147,7 +147,7 @@ jobs:
           foreach ($f in @('get_nvrtc.ps1', 'fit.ps1', 'storage.ps1', 'bugreport.ps1')) { Copy-Item "tools\$f" (Join-Path $stage "tools\$f") }
           Copy-Item 'web\chat.html' (Join-Path $stage 'web\chat.html')
           Copy-Item 'python' (Join-Path $stage 'python') -Recurse
-          foreach ($d in @('INSTALL.md', 'USAGE.md', 'API.md', 'SECURITY-MODEL.md', 'PERFORMANCE.md', 'TROUBLESHOOTING.md', 'HOW-IT-WORKS.md', 'CORRECTNESS.md', 'EXPFILE.md')) {
+          foreach ($d in @('INSTALL.md', 'USAGE.md', 'API.md', 'CLIENTS.md', 'SECURITY-MODEL.md', 'PERFORMANCE.md', 'TROUBLESHOOTING.md', 'HOW-IT-WORKS.md', 'CORRECTNESS.md', 'EXPFILE.md')) {
             if (Test-Path "docs\$d") { Copy-Item "docs\$d" (Join-Path $stage "docs\$d") }
           }
 

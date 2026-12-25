@@ -202,12 +202,12 @@ Merged cells: B1:C1
     P.size(1400, 900)
     P.open("state.booted && state.ready && LANG === 'en'")
     P.js("startNewChat()")
-    RECIPE = "(async () => { const m = state.activeConv.messages; await openRecipe(m[m.length - 1]); const d = Object.fromEntries(Array.from($('rc-kv').querySelectorAll('dt'), x => [x.textContent, x.nextSibling.textContent])); closeModal('recipe-modal'); return d['Marked as outside content'] || ''; })()"
+    RECIPE = "(async () => { const m = state.activeConv.messages; await openRecipe(m[m.length - 1]); const d = Object.fromEntries(Array.from($('rc-kv').querySelectorAll('dt'), x => [x.textContent, x.nextSibling.textContent])); closeRecipe(); return d['Marked as outside content'] || ''; })()"
     pick(sample("basic.docx")); P.wait(OPEN); P.js("$('of-attach').click()"); P.wait("state.pendingAtts.length === 1"); send("Unmarked.")
     ok("recipe without a mark", P.js(RECIPE), "")
     pick(sample("values.xlsx")); P.wait(OPEN); P.js("$('of-out').click(); $('of-attach').click()"); P.wait("state.pendingAtts.length === 1"); send("Marked.")
     ok("the recipe names the marked file", P.js(RECIPE), "values.xlsx")
-    if SHOTS: P.js("openRecipe(state.activeConv.messages.at(-1))"); P.shot(os.path.join(SHOTS, "recipe.jpg")); P.js("closeModal('recipe-modal')")
+    if SHOTS: P.js("openRecipe(state.activeConv.messages.at(-1))"); P.shot(os.path.join(SHOTS, "recipe.jpg")); P.js("closeRecipe()")
     ids = P.js("(async () => { const old = downloadText; let s = ''; downloadText = (n, x) => { s = x; }; state.recipeNode = state.activeConv.messages.at(-1); await downloadIds(); downloadText = old; return JSON.parse(s).marked_as_outside_content; })()")
     ok("the token ids name it too", ids, ["values.xlsx"])
     PROMPT = "buildApiMessages(state.activeConv).then(m => JSON.stringify(m))"

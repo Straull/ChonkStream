@@ -54,7 +54,7 @@ TITLE = "ChonkStream: how a 63 GB model runs in 16 GB of VRAM and 32 GB of RAM"
 DESC_TEXT = ("Diagram. Top: where the weights live. The graphics card (16 GB) holds the dense weights (6.1 GB), an expert "
         "slab of %(vram)s experts (%(slab)s GB) evaluated on the GPU, and room for the driver and the desktop, of which at least "
         "0.5 GB stays free; attention caches grow into the slab. The RAM (32 GB) holds a pinned arena of %(ram)s experts at 20 GiB, stored as compact records and evaluated "
-        "by an AVX-512 kernel on the processor, and the 1.6 GB embedding table. The NVMe SSD holds the two expert files "
+        "by an AVX-512 kernel on the processor, and 0.2 GB of the 1.6 GB embedding table. The NVMe SSD holds the two expert files "
         "with every expert: 46.5 GB of compact records and 49.6 GB of full records. "
         "A miss reads one expert of 3.3 MB or less in about 1 ms into a free RAM slot or the slot of the least used RAM expert; between tokens "
         "the hottest RAM experts are promoted to VRAM, 2 per token or 4 when misses are many, and the coldest VRAM "
@@ -154,12 +154,12 @@ def draw(theme, fig):
     d.rect(x, y, arena * s, 48, "ram_f", "ram_s", r=4)
     d.text(x + 10, y + 30, "arena 20 GiB: %s experts" % v["ram"], 16, bold=True)
     x += arena * s
-    d.rect(x + 2, y, 1.6 * s - 2, 48, "dense_f", "dense_s", r=4)
-    x += 1.6 * s
+    d.rect(x + 2, y, 0.2 * s, 48, "dense_f", "dense_s", r=4)
+    x += 0.2 * s + 2
     d.rect(x + 2, y, BX + BW - x - 2, 48, "free_f", "dense_s", r=4, dash="3 3")
     d.text(x + 14, y + 30, "Windows", 16, "ink2")
     d.lines(BX, y + 74, ["20 GiB: the headline setting; the default is the available",
-                         "RAM minus 3 GiB. Grey: the embedding table, 1.6 GB. Compact",
+                         "RAM minus 3 GiB. Grey: 0.2 GB of the embedding table. Compact",
                          "records (all-zero hidden units dropped) fit more experts."], N, "ink2", lh=20)
 
     # ---------------------------------------------------------------- SSD row

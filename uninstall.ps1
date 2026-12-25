@@ -96,7 +96,7 @@ function Format-Size([double]$b) {
 # the files of a release ZIP (.github\workflows\release.yml; tests\test_scripts.py compares the two)
 $ReleaseText = @('install.ps1', 'start.bat', 'start.ps1', 'doctor.ps1', 'update.ps1', 'uninstall.ps1', 'README.md', 'LICENSE', 'NOTICE', 'CHANGELOG.md', 'SECURITY.md',
     'tools\get_nvrtc.ps1', 'tools\fit.ps1', 'tools\storage.ps1', 'tools\bugreport.ps1', 'web\chat.html',
-    'docs\INSTALL.md', 'docs\USAGE.md', 'docs\API.md', 'docs\SECURITY-MODEL.md', 'docs\PERFORMANCE.md', 'docs\TROUBLESHOOTING.md', 'docs\HOW-IT-WORKS.md', 'docs\CORRECTNESS.md', 'docs\EXPFILE.md',
+    'docs\INSTALL.md', 'docs\USAGE.md', 'docs\API.md', 'docs\CLIENTS.md', 'docs\SECURITY-MODEL.md', 'docs\PERFORMANCE.md', 'docs\TROUBLESHOOTING.md', 'docs\HOW-IT-WORKS.md', 'docs\CORRECTNESS.md', 'docs\EXPFILE.md',
     'python\README.md', 'python\pyproject.toml', 'python\chonkstream\__init__.py', 'python\chonkstream\client.py', 'python\chonkstream\internals.py',
     'python\examples\attention.py', 'python\examples\chat.py', 'python\examples\experts.py', 'python\examples\tools.py', 'python\tests\mock_server.py', 'python\tests\test_chonkstream.py')
 $ReleaseOther = @('dist\nc.exe', 'dist\nc-sandbox.exe', 'dist\xf_expfile.exe', 'dist\xf_expfile2.exe', 'dist\experts-guess.bin', 'dist\experts-topics.bin',
@@ -204,7 +204,7 @@ $groups = [ordered]@{}
 $groups.Engine = New-Group 'Engine' 'Engine (project folder)' $true $(if ($IsGit) { 'a git checkout: only build outputs and local files; the sources stay' } elseif ($HasSources) { 'only build outputs and local files; the sources stay' } else { 'the files of the release ZIP and what the scripts wrote; other files in the folder stay' })
 $groups.Toolchain = New-Group 'Toolchain' 'Toolchain' $true 'tools\setup_toolchain.ps1 -NoPython downloads it again (about 1 GB); only needed to build the engine'
 $groups.KernelCache = New-Group 'KernelCache' 'Kernel cache' $true 'compiled again at the next start (a few seconds)'
-$groups.ExpertFiles = New-Group 'ExpertFiles' 'Expert files' $true 'install.ps1 builds them again from the model (several minutes each)'
+$groups.ExpertFiles = New-Group 'ExpertFiles' 'Expert files' $true 'install.ps1 -FastFiles builds them again from the model (several minutes each); the engine works without them, slower'
 $groups.Sessions = New-Group 'Sessions' 'Sessions and conversations' $false 'your chats, recorded runs, settings, saved sessions and the learnt usage statistics: NOT regenerable'
 $groups.Model = New-Group 'Model' 'Model' $false 'install.ps1 downloads it again (63.3 GB)'
 $order = @($groups.Keys)
@@ -392,6 +392,13 @@ $last = @('uninstall.ps1', 'start.settings.json', 'data\installed-files.json') |
 foreach ($f in @($del | Where-Object { $_ -notin $last }) + @($del | Where-Object { $_ -in $last })) {
     if ($failed -and $f -in $last) { continue }
     try { $len = (New-Object IO.FileInfo $f).Length; Remove-Item -LiteralPath $f -Force -ErrorAction Stop; $freed += $len } catch { $failed++; Write-Host "  could not delete $f ($($_.Exception.Message))" -ForegroundColor Red }
+}
+# expert files given up here are not begun again by a later install.ps1: only -FastFiles asks for them
+if ($want.Contains('ExpertFiles') -and (Test-Path -LiteralPath $SettingsFile)) {
+    try {
+        $now = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
+        if ($now.BuildFastFiles -eq $true) { $now.BuildFastFiles = $false; ($now | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 }
+    } catch { }
 }
 # then the folders this left empty, deepest first: those above a deleted file, and those that are ours as a whole
 $dirs = @{}

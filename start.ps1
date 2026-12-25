@@ -71,13 +71,15 @@ if (Test-Path -LiteralPath $SettingsFile) {
     try {
         $j = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
         foreach ($k in @('ModelDir', 'ExpertFile', 'ExpertFile2', 'ToolchainDir')) { if ($j.$k) { $saved[$k] = [string]$j.$k } }
-        if ($j.SkipExpertFile2 -eq $true) { $saved.SkipExpertFile2 = $true }      # install.ps1's choice, kept as it is
+        if ($j.SkipExpertFile2 -eq $true) { $saved.SkipExpertFile2 = $true }      # install.ps1's choices, kept as they are
+        if ($null -ne $j.BuildFastFiles) { $saved.BuildFastFiles = [bool]$j.BuildFastFiles }
     } catch { Write-Say "warning: $SettingsFile is not valid JSON; it is ignored (use -Forget to remove it)." 'Yellow' }
 }
 function Save-Settings {
     $o = [ordered]@{ ModelDir = $script:ModelDir; ExpertFile = $script:ExpertFileSaved; ExpertFile2 = $script:ExpertFile2Saved
                      ToolchainDir = $script:ToolchainDirSaved; SkipExpertFile2 = [bool]$saved.SkipExpertFile2
                      Port = $Port }      # the last port used: read by the tray (tools\tray\nc_tray.cpp), not by this script
+    if ($saved.Contains('BuildFastFiles')) { $o.BuildFastFiles = $saved.BuildFastFiles }
     try { ($o | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 } catch { Write-Say "warning: cannot write $SettingsFile ($($_.Exception.Message))" 'Yellow' }
 }
 
@@ -221,12 +223,6 @@ $expArg = ''
 if ($ExpertFile) {
     if (Test-Path -LiteralPath $ExpertFile -PathType Leaf) { $expArg = (Resolve-Path -LiteralPath $ExpertFile).Path }
     else { Write-Say "warning: there is no expert file $ExpertFile$(if ($ExpertFileSaved -and $ExpertFileSaved -ne $ExpertFile) { " (still remembered: $ExpertFileSaved)" }); the engine looks in its default place instead." 'Yellow' }
-} else {
-    # the engine's own default place: data\experts.ncx beside the folder of nc.exe (build\ or dist\), or NC_EXPFILE
-    $def = Join-Path (Split-Path (Split-Path $engine)) 'data\experts.ncx'
-    if (-not $env:NC_EXPFILE -and -not (Test-Path -LiteralPath $def)) {
-        Write-Say "Note: no expert file yet ($def). The engine works without it, a little slower. Building it is $Install, step 5." 'DarkGray'
-    }
 }
 
 # ---------------------------------------------------------------------------------------------- second expert file
@@ -253,6 +249,18 @@ if (-not $PrintOnly) {
         & $doc @docArgs
         if ($LASTEXITCODE -eq 2) { Stop-WithHint 'This PC cannot start the engine (see the MISSING lines above).' 'Run .\doctor.ps1 for the full checklist.' }
     }
+}
+
+# ---------------------------------------------------------------------------------------------- the faster files, in one line
+# The two expert files are optional (the small start of install.ps1 has none). Sizes: docs\EXPFILE.md. The second one helps only
+# with AVX-512, and not when it was refused with -SkipExpertFile2. Places: the engine's own, beside the folder of nc.exe.
+$dataDef = Join-Path (Split-Path (Split-Path $engine)) 'data'
+$no1 = -not $expArg -and -not $env:NC_EXPFILE -and -not (Test-Path -LiteralPath (Join-Path $dataDef 'experts.ncx'))
+$no2 = -not $x2Env -and -not $env:NC_EXPFILE2 -and -not (Test-Path -LiteralPath (Join-Path $dataDef 'experts2.ncx')) -and -not $saved.SkipExpertFile2
+if ($no2 -and ('NcDoctor.Cpu' -as [type]) -and -not [NcDoctor.Cpu]::IsProcessorFeaturePresent(41)) { $no2 = $false }      # the type comes from doctor.ps1
+if (($no1 -or $no2) -and -not $PrintOnly) {
+    $gb = if ($no1 -and $no2) { '96 GB of disk, 160 GB free while it builds' } elseif ($no1) { '50 GB of disk, 110 GB free while it builds' } else { '47 GB of disk, 110 GB free while it builds' }
+    Write-Say "Faster files are available ($gb): powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles" 'DarkCyan'
 }
 
 # ---------------------------------------------------------------------------------------------- Python (relay)
@@ -471,11 +479,12 @@ function Show-EngineLine([string]$l) {
     elseif ($l -match '^engine: loaded in ([\d.]+) s') { $say = "  dense part loaded in $($Matches[1]) s." }
     elseif ($l -match '^tiers: \d+ experts of .*RAM arena ([\d.]+) GB') { $say = "Loading the experts into VRAM and RAM (RAM given to experts: $($Matches[1]) GB)..." }
     elseif ($l -match '^tiers: expert file .* in use') { $say = '  using the expert file (faster SSD reads).' }
-    elseif ($l -match '^tiers: expert file: none found') { $say = "  no expert file found: the engine reads the model files instead (a little slower; $Install, step 5)."; $color = 'DarkYellow' }
+    elseif ($l -match '^tiers: expert file: none found') { $say = '  experts read from the model files (the small start).' }
     elseif ($l -match 'expert file (.+) not used: (.+?);') { $say = "  the expert file is not used: $($Matches[2]). The engine reads the model files instead (a little slower)."; $color = 'Yellow' }
     elseif ($l -match '^tiers: compact file .* in use') { $say = '  using the second expert file (compact records: more experts fit in RAM).' }
     elseif ($l -match 'compact file (.+) not used: (.+?);') { $say = "  the second expert file is not used: $($Matches[2]). The engine runs without it (a little slower)."; $color = 'Yellow' }
     elseif ($l -match 'compact file .*no longer used') { $say = '  the second expert file failed a read and is no longer used for this run (re-verify or rebuild it).'; $color = 'Yellow' }
+    elseif ($l -match '^tiers: compact records: not used \(none found') { }                  # said above, before the start
     elseif ($l -match '^tiers: compact records: not used \((.+)\);') { $say = "  second expert file not used: $($Matches[1])."; $color = 'DarkGray' }
     elseif ($l -match 'expert file .*no longer used') { $say = '  the expert file failed a read and is no longer used for this run (rebuild or re-verify it).'; $color = 'Yellow' }
     elseif ($l -match '^tiers: loading experts (\d+)/(\d+)') { $pct = [int](100 * [double]$Matches[1] / [double]$Matches[2]); Write-Host ("`r  experts loaded: {0,3} %" -f $pct) -NoNewline; return }

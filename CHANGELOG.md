@@ -1,5 +1,86 @@
 # Changes
 
+## 1.5.0 (25 December 2026)
+
+A new chat page, a smaller installation, fewer refusals for other chat programs, a little more speed, and a stop of the engine on long
+prompts repaired. The same request with the same limit gives the same tokens as 1.4.0. At 20 GiB it writes 122.40 tokens/s (1.4.0:
+118.24; [details](docs/PERFORMANCE.md#generation)).
+
+### Before you update to 1.5.0
+
+- **The chat page looks different, and most buttons have moved.** [Where things are now](docs/USAGE.md#new-page-where-things-are-now).
+  Chats, projects, settings and files stay as they are.
+- **Answers may be longer.** A request without `max_tokens` may now get up to 32,768 tokens, at most half of the context; it was 2,048.
+  The chat page uses this limit too unless you set one (Settings > Answers > Longest answer); 2,048, which the old page wrote into
+  every chat, counts as not set. A model that repeats itself runs longer before it stops. `--max-tokens 2048` brings the old limit back.
+- **The installer no longer builds the two expert files by itself.** They make generation faster and take 96 GB: ask for them with
+  `.\install.ps1 -FastFiles`. Files that you have stay in use, and a build that was interrupted goes on. An installation
+  that has only the first file gets an offer for the second one instead of the file.
+- **Read library documents and snapshots again**, as after every update: they fit only the build that wrote them. "Read again" in the
+  library does it from the saved text.
+- **A long conversation is written to the disk, in clear text, when an unrelated request needs the engine** (below). 1.4.0 did this for
+  jobs only, and kept the file until the conversation went on or the server stopped; now it is deleted after 15 minutes.
+  `--put-aside off` stops both.
+- The GPU kernels are those of 1.4.0 and are not compiled again. Coming from 1.3.1 or older, read
+  [the notes of 1.4.0](#before-you-update-to-140) too.
+
+### Repaired
+
+- **The engine could stop with `fatal: expert slab: slot ... out of range` on a long prompt**, when the pass took back VRAM from experts
+  that were about to move in. Seen with a VRAM reserve of 5 GB; by the code possible with the default one too.
+- The file of a conversation put aside for a job could lie on the disk for hours. It is deleted after 15 minutes.
+- White space at the ends of an answer no longer forces a full read of the conversation.
+
+### Chat page
+
+- **The question is a heading, the answer plain text below it.** One message box holds attachments, thinking time, tools, whether
+  anything can leave the PC, and what the engine does.
+- **A tool asks for permission in that box**, not in a window. Deny comes first, and `Enter` in the message field never allows anything.
+  A long command says that it goes on below.
+- **Library and projects, Agent, Runs and Settings are pages.** Tools and MCP servers are part of the settings.
+- **Agent mode:** Keep or Leave only chooses. One button then writes, with the names of the files above it.
+- **Reading a long document:** a ruler, the time left, and a question that waits for the end of the reading.
+- **Each answer has a record** with *Replay and compare*, and a strip that shows token by token which memory its experts came from.
+  Recording it for every answer is off by default and makes writing about 10 % slower (one test).
+- Checked mostly with a stand-in server, in Edge; [what was not tried](docs/CORRECTNESS.md#what-150-tested-only-lightly).
+
+### Speed
+
+- **Generation: 122.40 tokens/s** at `--ram-gb 20 --vram-reserve-mb 256` (1.4.0: 118.24), 128.21 with the speculative head
+  (127.40), 121.39 at default settings (117.41; 4 runs). Three changes: the embedding rows of the first 32,768 tokens are in RAM
+  from the first step on, the host moves experts beside the GPU's work and no longer before it, and promotions prefer the layers
+  in which the GPU waits for the processor.
+- The first of them helps the first use of a token in a process, so short runs gain the most ([what it does and
+  costs](docs/PERFORMANCE.md#the-table-of-embedding-rows)). Its 170 MB come off the RAM arena; `--emb-cache 5120` brings the
+  former state back.
+- A prompt of 4,113 tokens is read as fast as before (3.60 s).
+
+### Installation
+
+- **Small start.** About 75 GB of free space is enough to begin, instead of 225. Without the two expert files the test PC gives 106.81
+  tokens/s instead of 118.24 (1.4.0, 20 GiB of RAM for the experts). The plan names the free space each drive needs and what
+  stays used ([how much, step by step](docs/INSTALL.md#how-much-disk-space)).
+- An interrupted build of an expert file goes on without asking for its space a second time, and a file whose last check was cut is
+  checked again. To give a build up, delete its file.
+- The installer refuses the same name for both expert files.
+- **`doctor.ps1` no longer refuses 12 GB cards.** Drivers report a little less than 12 GB, and the limit was 12.0. Such a card is not
+  confirmed yet: it was only simulated on a 16 GB one ([what was tried](docs/TROUBLESHOOTING.md#other-hardware)).
+- `fit.ps1` uses the speeds of 1.4.0, knows the context of a million tokens, and no longer says "measured" for a PC without AVX-512.
+
+### Other programs
+
+- **User messages in a row are joined**, as Mistral's own library does it. They were refused.
+- **Effort names of other vendors** are accepted: `none` and `minimal` count as `low`, `medium` as `high`, `xhigh` as `max`. The recipe
+  says which effort was used.
+- **A side request no longer costs a long conversation.** Before a title, tags or another chat, a conversation of at least 4,096
+  tokens goes to `<data>\runs\parked.ncsess`, and its next question reads it back instead of reading everything again. One
+  conversation is kept. The file is deleted 15 minutes after it was written (`--put-aside-minutes N`, 0 = no limit), earlier when
+  the conversation goes on, when the server stops, and by "forget this"; an incognito one is never written
+  ([details](docs/API.md#a-conversation-put-aside)). Checked with 16K and 64K tokens, once each: the same tokens as without the
+  interruption.
+- `continue_final_message` means the same as `continue`.
+- [CLIENTS.md](docs/CLIENTS.md) has settings for Open WebUI and OpenCode, from their documentation. The programs themselves were not tried.
+
 ## 1.4.0 (2026-12-24)
 
 Faster, with the same tokens for the same text request, and about 65 corrections. Generation speed at `--ram-gb 20

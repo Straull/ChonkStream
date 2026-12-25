@@ -230,18 +230,28 @@ class H(http.server.BaseHTTPRequestHandler):
         if not isinstance(msgs, list) or not msgs:
             return self.send_json(400, err_body("'messages' must be a non-empty array", "invalid_request_error", "messages"))
         for i, m in enumerate(msgs):
-            if m.get("role") not in ("system", "developer", "user", "assistant"):
+            if m.get("role") not in ("system", "developer", "user", "assistant", "tool"):
                 return self.send_json(400, err_body("messages[%d].role is not supported" % i, "invalid_request_error", "messages[%d].role" % i))
             if m.get("role") in ("system", "developer") and i:
-                return self.send_json(400, err_body("a system message is only allowed as the first message", "invalid_request_error",
-                                                    "messages[%d].role" % i))
-        eff = j.get("reasoning_effort", "high")
+                return self.send_json(400, err_body("messages[%d]: a system message is only allowed as the first message: the model has no place for a "
+                                                    "later one. Put its text into the first system message, or send it as a user message" % i,
+                                                    "invalid_request_error", "messages[%d].role" % i))
+        # as the engine: other vendors' effort names, user messages that follow each other (texts only here)
+        eff = {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}.get(str(j.get("reasoning_effort")), j.get("reasoning_effort", "high"))
+        joined = []
+        for m in msgs:
+            a, b = joined[-1] if joined else {}, m
+            if a.get("role") == b.get("role") == "user" and isinstance(a.get("content"), str) and isinstance(b.get("content"), str):
+                joined[-1] = dict(a, content="\n\n".join(x for x in (a["content"], b["content"]) if x))
+            else:
+                joined.append(m)
+        msgs = joined
         if eff not in ("low", "high", "max"):
             return self.send_json(400, err_body("'reasoning_effort' must be \"low\", \"high\" or \"max\"", "invalid_request_error", "reasoning_effort"))
         t = j.get("temperature", 1.0)
         if not isinstance(t, (int, float)) or not 0 <= t <= 2:
             return self.send_json(400, err_body("'temperature' must be in [0, 2]", "invalid_request_error", "temperature"))
-        mt = j.get("max_tokens", j.get("max_completion_tokens", 2048))
+        mt = j.get("max_tokens", j.get("max_completion_tokens", min(32768, max(2048, O.ctx // 2))))
         if not isinstance(mt, int) or mt < 1:
             return self.send_json(400, err_body("'max_tokens' must be an integer >= 1", "invalid_request_error", "max_tokens"))
         mt = min(mt, O.ctx)

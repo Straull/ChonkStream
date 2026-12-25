@@ -104,9 +104,9 @@ NEEDS = sorted({"/api/admin/vram": "settings", "/api/admin/shutdown": "never", "
                 "/api/backup": "backup", "/api/context": "folders", "/api/privacy/forget": "chats jobs runs snapshots", "/api/privacy/release": "", "/api/privacy/retention": "settings",
                 "/api/tools/settings": "settings", "/api/tools": "tools", "/api/mcp": "mcp", "/api/retrieval": "folders", "/api/pdf": "tools", "/api/runs": "runs", "/api/replay": "runs",
                 "/api/jobs": "jobs", "/api/agent": "never", "/api": "chats"}.items(), key=lambda x: -len(x[0]))
-FEATURE_NEEDS = {"tokenize": "", "sessions": "snapshots", "prompt_cache": "snapshots", "tools": "tools", "tools_switch": "tools", "mcp": "tools mcp", "retrieval": "folders", "game_mode": "settings", "backup": "backup", "pdf": "tools", "agent": "never", "runs": "runs"}
-VERSION = {"version": "1.4.0", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
-           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.4.0-0000000-5e6f7a8b-fp8"}
+FEATURE_NEEDS = {"tokenize": "", "sessions": "snapshots", "prompt_cache": "snapshots", "tools": "tools", "tools_switch": "tools", "mcp": "tools mcp", "retrieval": "folders", "game_mode": "settings", "backup": "backup", "pdf": "tools", "agent": "never", "runs": "runs", "internals": "never"}
+VERSION = {"version": "1.5.0", "commit": "0000000", "dirty": False, "kernel_hash": "5e6f7a8b9c0d1e2f",
+           "checkpoint_id": "0123456789abcdef", "kv": "fp8", "system_fingerprint": "nc-1.5.0-0000000-5e6f7a8b-fp8"}
 
 
 def now_ms():
@@ -548,7 +548,7 @@ class H(BaseHTTPRequestHandler):
                          "mcp": not ARGS.no_tools and not ARGS.no_mcp,
                          "retrieval": not ARGS.no_tools and STATE["tool_settings"].get("enabled", True), "game_mode": not ARGS.no_game,
                          "backup": not ARGS.no_workspace, "pdf": not ARGS.no_pdf,
-                         "agent": not ARGS.no_tools, "runs": not ARGS.no_tools}
+                         "agent": not ARGS.no_tools, "runs": not ARGS.no_tools, "internals": True}
         if not ARGS.no_tools:
             h["features"]["tools_switch"] = True
         h["agent"] = mock_agent.health()
@@ -613,6 +613,8 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(msgs, list) or not msgs:
             return self.err(400, "'messages' must be a non-empty array", param="messages")
         STATE["last_body"] = b
+        if b.get("internals") and self.remote:
+            return self.err(403, "the internals API is for clients on this computer only", "local_only")
         if ARGS.legacy:     # 1.1.0 ignores the 1.2 extensions
             b = {k: v for k, v in b.items() if k not in ("continue", "max_reasoning_tokens", "logprobs", "top_logprobs", "tools",
                                                          "tool_choice", "session", "save_prompt_state", "stop")}
@@ -665,7 +667,7 @@ class H(BaseHTTPRequestHandler):
     def chat_run(self, b, cid, ids, cached, last_user):
         stream = bool(b.get("stream"))
         so = b.get("stream_options") or {}
-        max_tokens = int(b.get("max_tokens") or b.get("max_completion_tokens") or 2048)
+        max_tokens = int(b.get("max_tokens") or b.get("max_completion_tokens") or min(32768, max(2048, ARGS.ctx // 2)))
         seed = b.get("seed")
         cont = bool(b.get("continue"))
         cont_mode = None
@@ -761,6 +763,10 @@ class H(BaseHTTPRequestHandler):
         if stream:
             w(chunk({"role": "assistant", "content": ""}))
         out_r, out_c, gen_ids = "", "", []
+        rec = stream and b.get("internals")         # docs/API.md, internals: made-up tiers, the byte layout of src/server/internals.h
+        event = lambda x: w("data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": created, "model": "mistral-5-nano", "choices": [], "internals": x}) + "\n\n")
+        if rec:
+            event({"header": {"format": "chonkstream-internals", "version": 1, "id": cid, "parts": ["experts"], "moe_blocks": list(range(4, 32)), "top_k": 10, "tiers": ["vram", "ram", "ssd", "unknown"]}})
         t1 = time.time()
         n_r = 0
         for k, (ch, p) in enumerate(seq):
@@ -768,6 +774,12 @@ class H(BaseHTTPRequestHandler):
                 return
             time.sleep(1.0 / ARGS.tps)
             gen_ids += tok(p)
+            if rec:
+                ssd = 3 if k % 11 == 4 else 0
+                vram = 140 + (k * 37) % 41
+                tiers = bytes([0] * vram + [1] * (280 - vram - ssd) + [2] * ssd)
+                body = struct.pack("<IiiiIII", k, len(ids) + k, 1, gen_ids[-1] if gen_ids else 0, 1, 0, 0) + bytes(280 * 6) + tiers
+                event({"index": k, "token_id": gen_ids[-1] if gen_ids else 0, "record": base64.b64encode(struct.pack("<I", len(body) + 4) + body).decode()})
             with LOCK:
                 STATE["tokens_generated"] += 1
                 STATE["lookups"] += 44
@@ -831,7 +843,7 @@ class H(BaseHTTPRequestHandler):
                   "max_reasoning_tokens": b.get("max_reasoning_tokens"), "penalties": False,
                   "system_fingerprint": fp, "prompt_tokens": len(ids), "cached_tokens": cached,
                   "ingest": usage["engine"]["ingest"], "prompt_ids_hash": fnv(ids), "output_ids_hash": fnv(gen_ids),
-                  "reproducible": cont_mode != "rendered"}
+                  "reproducible": (b.get("seed") is not None or not b.get("temperature", 0.7)) and cont_mode != "rendered"}
         if stream:
             fc = json.loads(chunk({}, finish, None if ARGS.legacy else {"recipe": recipe})[6:])
             if truncated:
@@ -1110,7 +1122,20 @@ class H(BaseHTTPRequestHandler):
             if body.get("messages"):
                 msgs = body["messages"]
                 ids, _ = render(msgs, effort)
-                time.sleep(min(6.0, len(ids) / 3000.0))
+                jid, wait = "job-" + "".join(random.choice("0123456789abcdef") for _ in range(24)), min(6.0, len(ids) / 3000.0)
+                with LOCK:
+                    STATE["busy"] = {"id": jid, "kind": "session_save", "state": "ingesting", "position": 0, "created": int(time.time()), "prompt_tokens": len(ids),
+                                     "cached_tokens": 0, "ingested_tokens": 0, "generated_tokens": 0, "reasoning_tokens": 0}
+                try:
+                    for i in range(20):
+                        time.sleep(wait / 20)
+                        with LOCK:
+                            STATE["busy"]["ingested_tokens"] = len(ids) * (i + 1) // 20
+                            if jid in STATE["cancelled"]:
+                                return self.err(409, "the request was cancelled (POST /v1/requests/<id>/cancel)", "cancelled")
+                finally:
+                    with LOCK:
+                        STATE["busy"] = None
             else:
                 if not STATE["last_msgs"] or not STATE["held"]:
                     return self.err(409, "the engine holds no conversation", "no_state")

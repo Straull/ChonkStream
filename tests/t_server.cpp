@@ -92,7 +92,9 @@ static std::vector<std::pair<bool, std::string>> rnd_pieces(unsigned long long s
 }
 
 // ================================================================================================ mock generator
+static bool g_mock_vision = false;                     // GeneratorInfo::vision of the next Mock
 struct Mock : Generator {
+    const bool with_vision = g_mock_vision;
     std::atomic<int> calls{0}, cancels{0}, finished{0}, emitted_last{0};
     std::atomic<long long> cancel_seen_ms{0};          // steady-clock ms when the last cancellation was observed
     bool demo = false;
@@ -121,6 +123,7 @@ struct Mock : Generator {
         g.default_max_tokens = 16;
         g.default_effort = "high";
         g.default_temperature = 0.7f;
+        g.vision = with_vision;
         return g;
     }
     std::string check(const ChatRequest& r) const override {
@@ -1065,7 +1068,7 @@ static void test_errors(Fixture& f) {
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2.5}", 400, "max_tokens"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"seed\":1.5}", 400, "seed"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":\"yes\"}", 400, "stream"},
-        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":\"medium\"}", 400, "reasoning_effort"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":\"extreme\"}", 400, "reasoning_effort"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"n\":2}", 400, "n = 1"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}", 400, "stop"},
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stop\":[\"\"]}", 400, "stop"},
@@ -2863,6 +2866,199 @@ static void test_night_tools() {
     CHECK(r.status == 400 && r.body.find("\"invalid_conversation\"") != std::string::npos, "tool after a plain answer: %d %s", r.status, r.body.c_str());
 }
 
+// The shapes of the requests that Open WebUI 0.14.3 and OpenCode 2.6.7 send, written from their public source (open_webui/
+// utils/middleware.py, utils/misc.py, routers/system_model.py, routers/openai.py; packages/ai/src/protocols/openai-chat.ts,
+// packages/core/src/session/title.ts), and the rules for joined messages, effort names and the default length. The programs
+// themselves were not run.
+static void test_clients() {
+    printf("[1.5] requests of client programs: joined messages, effort names, default length\n");
+    g_mock_vision = true;
+    Fixture f(test_options());
+    g_mock_vision = false;
+    const int P = f.port;
+    Json j;
+    auto post = [&](const std::string& body) { return roundtrip(P, req(P, "POST", "/v1/chat/completions", body)); };
+    auto seen = [&] { std::lock_guard<std::mutex> g(f.mock.m); return f.mock.last; };
+    const std::string png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const std::string img = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + png + "\"}}";
+    auto text = [](const std::string& t) { return "{\"type\":\"text\",\"text\":\"" + t + "\"}"; };
+    auto user = [](const std::string& content) { return "{\"role\":\"user\",\"content\":" + content + "}"; };
+    // ---- user messages that follow each other: Mistral's own rule (mistral-common, _aggregate_content_chunks)
+    Resp r = post("{\"messages\":[" + user("\"one\"") + "," + user("\"\"") + "," + user("\"two\"") + "," + user("[" + text("a") + "," + text("b") + "]") + "]}");
+    ChatRequest q = seen();
+    CHECK(r.status == 200 && q.messages.size() == 1 && q.messages[0].content == "one\n\ntwo\n\na\nb" && q.messages[0].parts.empty(), "joined texts: %d %s", r.status, r.body.c_str());
+    r = post("{\"messages\":[" + user("\"\"") + "," + user("\"x\"") + "," + user("\"\"") + "]}");
+    q = seen();
+    CHECK(r.status == 200 && q.messages.size() == 1 && q.messages[0].content == "x", "an empty text adds nothing: %s", r.body.c_str());
+    r = post("{\"messages\":[" + user("[" + text("look") + "," + img + "]") + "," + user("\"and this\"") + "," + user("[" + text("here") + "," + img + "," + text("end") + "]") + "]}");
+    q = seen();
+    CHECK(r.status == 200 && q.messages.size() == 1 && q.messages[0].parts.size() == 5, "joined pictures: %d %s", r.status, r.body.c_str());
+    if (q.messages.size() == 1 && q.messages[0].parts.size() == 5) {
+        const std::vector<ContentPart>& p = q.messages[0].parts;
+        CHECK(p[0].text == "look" && p[1].kind == ContentPart::IMAGE && p[2].text == "and this\n\nhere" && p[3].kind == ContentPart::IMAGE && !p[3].image.empty() &&
+                  p[3].hash == p[1].hash && p[4].text == "end" && q.messages[0].content == "look\nand this\n\nhere\nend",
+              "joined pictures: the parts in order, \"\\n\\n\" between texts of two messages only");
+    }
+    // one message alone is what it was
+    r = post("{\"messages\":[" + user("[" + text("a") + "," + img + "," + text("") + "," + text("b") + "]") + "]}");
+    q = seen();
+    CHECK(r.status == 200 && q.messages.size() == 1 && q.messages[0].parts.size() == 4 && q.messages[0].content == "a\n\nb", "a single message is not touched");
+    r = post("{\"messages\":[" + user("\"q\"") + ",{\"role\":\"assistant\",\"content\":\"a\"}," + user("\"r\"") + "]}");
+    q = seen();
+    CHECK(r.status == 200 && q.messages.size() == 3 && chat_error(q.messages, q.reasoning_effort).empty(), "messages in turn stay apart");
+    // ---- a later system message: refused, and the answer says what to do
+    r = post("{\"messages\":[" + user("\"q\"") + ",{\"role\":\"system\",\"content\":\"s\"}," + user("\"r\"") + "]}");
+    CHECK(r.status == 400 && r.body.find("first system message, or send it as a user message") != std::string::npos && r.body.find("messages[1].role") != std::string::npos,
+          "later system message: %d %s", r.status, r.body.c_str());
+    // ---- effort names
+    struct E { const char *sent, *used; } es[] = {{"none", "low"}, {"minimal", "low"}, {"low", "low"}, {"medium", "high"}, {"high", "high"}, {"xhigh", "max"}, {"max", "max"}};
+    for (const E& e : es) {
+        r = post(chat_body("hello", false, 5, std::string(",\"reasoning_effort\":\"") + e.sent + "\""));
+        const bool ok = r.status == 200 && parse_json(r.body, j);
+        const bool mapped = std::string(e.sent) != e.used;
+        CHECK(ok && seen().reasoning_effort == e.used && j.at("recipe").at("reasoning_effort").as_string() == e.used && j.at("recipe").has("reasoning_effort_sent") == mapped &&
+                  (!mapped || j.at("recipe").at("reasoning_effort_sent").as_string() == e.sent),
+              "effort %s -> %s: %d %s", e.sent, e.used, r.status, r.body.c_str());
+    }
+    for (const char* bad : {"\"High\"", "\"ultra\"", "\"\"", "3"}) {
+        r = post(chat_body("hello", false, 5, std::string(",\"reasoning_effort\":") + bad));
+        CHECK(r.status == 400 && r.body.find("\"param\":\"reasoning_effort\"") != std::string::npos, "effort %s: %d", bad, r.status);
+    }
+    // ---- length: the default is the generator's (16 here), an explicit limit is obeyed under both names
+    r = post(chat_body("x", false));
+    CHECK(r.status == 200 && seen().max_tokens == 16, "no limit: the default");
+    for (const char* k : {"max_tokens", "max_completion_tokens"}) {
+        r = post(chat_body("x", false, -1, std::string(",\"") + k + "\":3"));
+        CHECK(r.status == 200 && seen().max_tokens == 3, "%s 3 is obeyed", k);
+    }
+    // ---- continue_final_message (Open WebUI with the provider "llama.cpp", its button Continue Response)
+    r = post("{\"model\":\"mock-1\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"continue_final_message\":true,\"add_generation_prompt\":false,\"messages\":[" +
+             user("\"q\"") + ",{\"role\":\"assistant\",\"content\":\"budget so\",\"reasoning_content\":\"r\"}]}");
+    CHECK(r.status == 200 && seen().cont && seen().messages.back().reasoning == "r", "continue_final_message: %d %s", r.status, r.body.c_str());
+    r = post("{\"continue_final_message\":true,\"messages\":[" + user("\"q\"") + "]}");
+    CHECK(r.status == 400 && r.body.find("\"param\":\"continue_final_message\"") != std::string::npos, "continue_final_message after a question: %d", r.status);
+    // ---- the shapes
+    struct Shape { const char* name; std::string body; size_t n; } shapes[] = {
+        {"Open WebUI: a chat", "{\"stream\":true,\"model\":\"mock-1\",\"messages\":[{\"role\":\"system\",\"content\":\"s\"}," + user("\"q1\"") +
+             ",{\"role\":\"assistant\",\"content\":\"a1\",\"reasoning_content\":\"r1\"}," + user("\"q2\"") + "],\"stream_options\":{\"include_usage\":true}}", 4},
+        {"Open WebUI: a title", "{\"model\":\"mock-1\",\"messages\":[" + user("\"### Task: ...\"") + "],\"stream\":false,\"max_tokens\":1000}", 1},
+        {"Open WebUI: follow-up questions, tags", "{\"model\":\"mock-1\",\"messages\":[" + user("\"### Task: ...\"") + "],\"stream\":false}", 1},
+        {"Open WebUI: tool results with a picture", "{\"model\":\"mock-1\",\"stream\":true,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"shot\",\"description\":\"d\","
+             "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}],\"messages\":[" + user("\"q\"") + ",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\","
+             "\"type\":\"function\",\"function\":{\"name\":\"shot\",\"arguments\":\"{}\"}}],\"reasoning_content\":\"\"},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"\"}," +
+             user("[" + text("Here are the images from the tool results above. Please analyze them.") + "," + img + "]") + "," + user("\"go on\"") + "]}", 4},
+        {"OpenCode: a step with tools", "{\"model\":\"mistral-5-nano\",\"messages\":[{\"role\":\"system\",\"content\":\"s\"}," + user("\"q\"") + ",{\"role\":\"assistant\",\"content\":null,"
+             "\"tool_calls\":[{\"id\":\"abcdefghi\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}],\"reasoning_content\":\"r\"},"
+             "{\"role\":\"tool\",\"tool_call_id\":\"abcdefghi\",\"content\":\"text\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"d\","
+             "\"parameters\":{\"type\":\"object\"},\"strict\":false}}],\"tool_choice\":\"auto\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_completion_tokens\":32000}", 4},
+        {"OpenCode: an interrupted step, then a message", "{\"model\":\"mistral-5-nano\",\"messages\":[{\"role\":\"system\",\"content\":\"s\"}," + user("\"q\"") + ",{\"role\":\"assistant\",\"content\":null,"
+             "\"tool_calls\":[{\"id\":\"abcdefghi\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"abcdefghi\",\"content\":\"aborted\"},"
+             "{\"role\":\"assistant\",\"content\":\"Done.\"}," + user("\"go on\"") + "],\"tools\":[],\"stream\":true,\"max_completion_tokens\":32000}", 6},
+        {"OpenCode: a title", "{\"model\":\"mistral-5-nano\",\"messages\":[{\"role\":\"system\",\"content\":\"You name conversations.\"}," + user("\"Here is the first message ...\"") +
+             "],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_completion_tokens\":32000}", 2}};
+    for (const Shape& s : shapes) {
+        r = post(s.body);
+        q = seen();
+        const std::string why = chat_error(q.messages, q.reasoning_effort);          // the check of the real generator
+        CHECK(r.status == 200 && q.messages.size() == s.n && why.empty(), "%s: %d, %zu messages, %s %s", s.name, r.status, q.messages.size(), why.c_str(), r.body.c_str());
+    }
+    // ---- which conversation may wait in the file while another request has the engine
+    auto conv = [](const char* first, bool answered) {
+        SavedConv c;
+        c.msgs.push_back({"system", "s", "", {}});
+        c.msgs.push_back({"user", first, "", {}});
+        if (answered) { c.msgs.push_back({"assistant", "a", "", {}}); c.msgs.push_back({"user", "more", "", {}}); }
+        return c;
+    };
+    const SavedConv chat = conv("long", true), title = conv("### Task", false), other = conv("other", true), again = conv("long", false);
+    CHECK(may_replace_parked(title, 300, nullptr, 0), "nothing waits: anything may");
+    CHECK(!may_replace_parked(title, 300, &chat, 64000) && !may_replace_parked(other, kParkMin - 1, &chat, 64000) && !may_replace_parked(again, 300, &chat, 300),
+          "a short state never replaces a waiting one");
+    CHECK(!may_replace_parked(title, 9000, &chat, 64000), "follow-up questions on six long messages: the chat stays");
+    CHECK(may_replace_parked(title, 70000, &chat, 64000) && may_replace_parked(other, 9000, &chat, 64000) && may_replace_parked(again, 9000, &chat, 64000),
+          "a longer one, another conversation that goes on, the same one tried again");
+}
+
+// the file of the conversation put aside: how long it lives (--put-aside-minutes)
+static void test_aside_file() {
+    printf("[1.5] the file of the conversation put aside\n");
+    const std::string dir = "build\\t_server_aside", path = dir + "\\parked.ncsess";
+    make_dirs(dir);
+    auto put = [&](const std::string& p) { FILE* f = fopen(p.c_str(), "wb"); if (f) { fputs("text of a chat", f); fclose(f); } };
+    auto ex = [&] { int n = 0; for (const char* e : {"", ".json", ".tmp", ".json.tmp"}) n += file_exists(path + e); return n; };
+    auto save = [&](AsideFile& a, long long tokens) { a.begin(); put(path); put(path + ".json"); SideInfo s; s.tokens = tokens; s.conv.content = "c"; a.written(s); };
+    auto gone_after = [&](auto t0) { while (ex() && ms_since(t0) < 5000) sleep_ms(5); return ms_since(t0); };
+    const AsideFile::Test any = [](const SideInfo&) { return true; };
+    SideInfo got;
+    {
+        AsideFile a;
+        put(path); put(path + ".json"); put(path + ".tmp"); put(path + ".json.tmp");
+        a.open(path, true, 300);
+        CHECK(!ex() && !a.look(any) && !a.claim(got), "what a killed server left is deleted at the start");
+        save(a, 5000);
+        auto t0 = Clock::now();
+        CHECK(ex() == 2 && a.look([](const SideInfo& s) { return s.tokens == 5000; }) && !a.look([](const SideInfo&) { return false; }), "it waits");
+        double ms = gone_after(t0);
+        CHECK(ms > 200 && ms < 1500 && !a.look(any) && !a.claim(got), "not needed: deleted after %.0f ms (limit 300)", ms);
+        // a newer one has its own full time
+        save(a, 5000); sleep_ms(180); save(a, 6000); t0 = Clock::now(); sleep_ms(180);
+        CHECK(ex() == 2 && a.look([](const SideInfo& s) { return s.tokens == 6000; }), "a newer one starts its own time");
+        ms = gone_after(t0);
+        CHECK(ms > 200 && ms < 1500, "and is deleted after %.0f ms", ms);
+        // a request that is just reading it keeps it, however long it takes
+        save(a, 7000);
+        CHECK(a.claim(got) && got.tokens == 7000 && got.conv.content == "c" && !a.claim(got), "claimed once");
+        sleep_ms(600);
+        CHECK(ex() == 2, "not deleted while it is read");
+        a.drop();
+        CHECK(!ex() && !a.look(any), "read back: deleted at once");
+        // a write that takes longer than the limit
+        a.begin(); put(path + ".tmp"); sleep_ms(500);
+        CHECK(ex() == 1 && !a.look(any), "not touched while it is written");
+        put(path); a.written(got); a.drop();
+        CHECK(!ex(), "all of its files are deleted");
+    }
+    {
+        AsideFile a;
+        a.open(path, true, 100, 100);
+        save(a, 5000);
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        sleep_ms(400);
+        CHECK(h != INVALID_HANDLE_VALUE && ex() == 1 && !a.look(any), "in use: its text beside it is deleted, and nobody reads it any more");
+        CloseHandle(h);
+        const double ms = gone_after(Clock::now());
+        CHECK(ms < 1500, "deleted %.0f ms after the other program closed it", ms);
+        save(a, 5000);
+        a.close();
+        CHECK(!ex(), "deleted when the server stops");
+    }
+    {
+        AsideFile a;
+        a.open(path, true, 0, 50);
+        save(a, 5000);
+        sleep_ms(500);
+        CHECK(ex() == 2 && a.look(any), "0: no limit");
+    }
+    CHECK(!ex(), "deleted at the end, without a limit too");
+    {   // the race: a request that reads it back at the moment its time is up gets the whole file or nothing
+        AsideFile a;
+        a.open(path, true, 15, 5);
+        int read = 0, none = 0, torn = 0;
+        for (int i = 0; i < 120; i++) {
+            save(a, 5000 + i);
+            const auto t = Clock::now();
+            while (ms_since(t) < 5 + (i % 30)) std::this_thread::yield();
+            if (!a.claim(got)) { none++; torn += ex() != 0; continue; }
+            read++;
+            sleep_ms(1);
+            torn += ex() != 2 || got.tokens != 5000 + i;
+            a.drop();
+        }
+        CHECK(torn == 0 && read > 0 && none > 0, "race: %d read back, %d expired, %d torn", read, none, torn);
+    }
+    RemoveDirectoryA(dir.c_str());
+}
+
 static void test_night_recipe() {
     printf("[1.2] thinking budget, include_reasoning, continue, recipe (A10-A12)\n");
     Fixture f(test_options());
@@ -3352,6 +3548,8 @@ int main(int argc, char** argv) {
     test_internals();
     test_night_sampling();
     test_night_recipe();
+    test_clients();
+    test_aside_file();
     test_night_sessions();
     test_night_metrics();
     {

@@ -48,15 +48,14 @@ Not enough free physical memory for the arena it computed or that you asked for.
 `--ram-gb` that would work at that moment. Close programs, or pass a smaller `--ram-gb`. If it says the arena was
 reduced, the run continues with fewer experts in RAM and is slower.
 
-**"expert file ... not used: ...; experts are read from the checkpoint shards".**
-The file is incomplete, damaged or was built from another checkpoint. The engine works without it, about 6 % slower
-at 17 GiB and 14 % slower at 6 GiB; the JSON report says `degraded` when a file was found but is not in use (a
-missing file is not reported as degraded: the start-up log says `expert file: none found`). Check it from the
-ChonkStream folder with `dist\xf_expfile.exe info` and `dist\xf_expfile.exe verify --checksums` (built from source:
-`build\` instead of `dist\`; a file in another place: add `--file E:\nc-data\experts.ncx`). If a build was interrupted,
-run `install.ps1` again: it completes the file. The engine checks only a few records when it opens the file: after copying or moving it, run
-`verify --checksums`, or run the engine with `--expfile-verify` (each record checked as it is read; a bad record is
-re-read from the checkpoint and the file is dropped).
+**"expert file ... not used: ...; experts are read from the checkpoint shards".** The file is incomplete, damaged or was built
+from another checkpoint. The engine works without it, about 6 % slower at 17 GiB and 14 % slower at 6 GiB; the JSON report says
+`degraded` when a file was found but is not in use (a missing file is not reported as degraded: the start-up log says `expert
+file: none found`). Check it from the ChonkStream folder with `dist\xf_expfile.exe info` and `dist\xf_expfile.exe verify
+--checksums` (built from source: `build\` instead of `dist\`; a file in another place: add `--file E:\nc-data\experts.ncx`). If a
+build was interrupted, run `install.ps1 -FastFiles`: it completes the file. The engine checks only a few records when it opens the
+file: after copying or moving it, run `verify --checksums`, or run the engine with `--expfile-verify` (each record checked as it
+is read; a bad record is re-read from the checkpoint and the file is dropped).
 
 **"compact file ... not used: ...; the RAM arena holds raw records", or "compact records: not used (...)".** The
 second expert file (`data\experts2.ncx`) is missing, incomplete, damaged, or was built from another first file or
@@ -64,7 +63,7 @@ checkpoint; or the engine does not meet its conditions (the AVX-512 CPU kernel, 
 `--rank-sum on`). The engine runs with full records in the RAM arena, as 1.0.1 did: same results, fewer experts in
 RAM, a little slower. On a processor without AVX-512 this is expected and the second file is of no use (the installer
 does not build it there). Check the file with `dist\xf_expfile2.exe info` and `verify` (built from source: `build\`; another place: `--file`); if a build was interrupted,
-run `install.ps1` again, or `xf_expfile2.exe build` until it exits with code 0 (code 3 means "not finished"; [INSTALL.md, step
+run `install.ps1 -FastFiles`, or `xf_expfile2.exe build` until it exits with code 0 (code 3 means "not finished"; [INSTALL.md, step
 5](INSTALL.md#step-5-build-the-expert-files-recommended)). A warning that the compact file is "no longer used after a
 failed read" means a read failed while the engine ran: that run goes on, slower, with identical results and a
 `degraded` report; verify or rebuild the file before the next run, or start with `--expfile2 off`.
@@ -108,11 +107,11 @@ Since 1.2.0 the port is open while the model loads. Wait until `/health` says `"
 tools\make_dist.ps1`). A program in Desktop, Downloads or Documents itself is refused too: put it in a folder of its
 own.
 
-**An MCP server stays in the state `failed`, `new` or `changed`.** `new` and `changed` wait for your review in the
-Tools settings. `failed`: read `<data>\logs\mcp-<name>.log`. A server that ended four times stays `failed` until `nc serve` starts again. During its first start a server has no network and no
-folder, so one that needs them to list its tools cannot be approved
-([why](SECURITY-MODEL.md#mcp-servers-approved-once-then-pinned)). `npx` and `uvx` are refused: install the server and
-start the installed file.
+**An MCP server stays in the state `failed`, `new` or `changed`.** `new` and `changed` wait for your review in the settings of the
+page (Tools and web > MCP servers). `failed`: read `<data>\logs\mcp-<name>.log`. A server that ended four times stays `failed` until
+`nc serve` starts again. During its first start a server has no network and no folder, so one that needs them to list its tools
+cannot be approved ([why](SECURITY-MODEL.md#mcp-servers-approved-once-then-pinned)). `npx` and `uvx` are refused: install the server
+and start the installed file.
 
 **Every tool call asks, although I chose "always allow".** The conversation holds text from outside, or MCP servers
 are on. This is on purpose ([why](SECURITY-MODEL.md#text-from-outside-untrusted-text)). Start a new conversation for a
@@ -125,9 +124,13 @@ It was saved by another build, checkpoint or `--kv`. Read the document again.
 corrected in 1.2.1 ([who is affected](../CHANGELOG.md#121-2026-12-22)). Update, or start 1.2.0 with `--ingest-heat
 legacy`.
 
+**The engine stopped with `fatal: expert slab: slot ... out of range`.** A fault of 1.4.0 with long prompts, repaired in 1.5.0. Update.
+
+**I cannot find a button in the new chat page.** 1.5.0 moved most of them: [where things are now](USAGE.md#new-page-where-things-are-now).
+
 **The server stopped with exit code 3.** The GPU was lost: a driver reset, or a device error. `start.ps1` starts the
 server again by itself, at most 3 times in 10 minutes. If it happens again, update the driver, go back to the default
-`--vram-reserve-mb`, and check the temperature in the engine panel of the page.
+`--vram-reserve-mb`, and check the temperature: click on **Ready** in the message box of the page.
 
 **The PC feels sluggish.**
 By default the engine leaves only about 3 GB of RAM to everything else (2.8 to 3.0 GB measured during generation).
@@ -218,7 +221,8 @@ on. If you put the PC to sleep yourself, the request should go on after the wake
 sleep.
 
 **Can I use my own client (Open WebUI, an OpenAI library)?** The server follows the OpenAI chat-completions layout,
-tool calls included, but was not tested with any third-party client. Use the base URL `http://127.0.0.1:8080/v1`.
+tool calls included, but was not tested with any third-party client. Use the base URL `http://127.0.0.1:8080/v1`;
+[CLIENTS.md](CLIENTS.md) has the other settings.
 Clients must send back `reasoning_content` for the conversation reuse to work; a client that drops it gets correct
 answers, but every turn ingests the whole conversation again ([USAGE.md](USAGE.md#behaviour-to-know)).
 
@@ -245,10 +249,10 @@ to run on other configurations, but no speed can be promised.
 | If you have | What to expect, and what to try |
 |---|---|
 | **More RAM (48 or 64 GB)** | A larger default arena, fewer misses: on the 32 GB machine each GiB above 17 removed about 0.4 ms per token up to the 20.6 GiB of the default arena (version 1.0), and 22.5 GiB still gave 69.81 tokens/s against 67.42 at 21 GiB (prompt `code`, 1.0.1). Holding every expert that is not in VRAM would take an arena of about 40 GB. Not measured |
-| **Less RAM (16 GB)** | A small arena and many misses. On the 32 GB machine a 6 GiB arena gave 30.92 tokens/s (prompt `code`, against 58.18 at 17 GiB); less RAM than that has not been tried. Close everything else and keep the expert file |
+| **Less RAM (16 GB)** | A small arena and many misses. On the 32 GB machine a 6 GiB arena gave 34.14 tokens/s with version 1.1.0 (prompt `code`, against 65.44 at 17 GiB); less RAM than that has not been tried. Close everything else and keep the expert file |
 | **A 24 GB or larger card** | More expert slots; less waiting for the CPU and the SSD. Not tried. A card that does not drive a screen could also use a smaller `--vram-reserve-mb` |
-| **A 12 GB card** | The dense weights need the same 6.1 GB whatever the card, so far fewer expert slots would remain, and more work would fall on the CPU and the SSD. Not tried. Below 12 GB the model is not expected to fit with a useful slab |
-| **A processor without AVX-512 (x86-64-v3: AVX2, FMA, BMI2)** | Supported by the default `x86-64-v3` build through the AVX2 fallback kernel (chosen automatically at start-up via CPUID and XCR0; bit-identical to the canonical arithmetic and to the AVX-512 kernel). **Not tried on such a processor.** Measured on the development machine (Ryzen 7 9800X3D) with the fallback forced (`NC_CPU_KERNEL=avx2`): the kernel alone, on records that left the caches, takes 183 to 190 µs per expert on one thread against 95 to 111 with AVX-512 (about 1.9 times slower; `tools\bench_kernel.cpp` on synthetic records and the same measurement on real ones) and is 5 to 27 % slower on 7 threads, where memory bandwidth limits both kernels; with the 1.0.1 engine, generation over the four reference conversations gave 64.62 against 64.67 tokens/s at a 17 GiB arena (12 paired runs) and 72.55 against 72.86 at 21 GiB with `--vram-reserve-mb 256` (8 paired runs), with 2 to 3.5 % more time in the CPU experts, and a 4,113-token prompt reached its first token in 7.0 s with either kernel. A processor with fewer cores or slower memory may lose more. The compact records of the second expert file are used only with the AVX-512 kernel: with the AVX2 fallback the RAM arena holds full records, so fewer experts fit in it. Processors older than x86-64-v3 (lacking AVX2, FMA or BMI2) are not supported and `nc.exe` says so in one line at start-up |
+| **A 12 GB card** | **Simulated on a 16 GB card, not yet confirmed on a real one.** The simulation (`bench\sim12gb.ps1`): the engine leaves 5 GB of VRAM free instead of 1; for loading, one conversation and one picture also a helper program that really holds 4 GB. On an RTX 5070 Ti with 32 GB of RAM and AVX-512. The four reference conversations, with the speculative head off and on, the answers after 4K, 16K and 64K tokens and the answer to a picture had the same token ids as with 16 GB; by what the card reported, at least 1,774 MB would have stayed free on 12 GB. The dense weights need the same 6.1 GB whatever the card, so 1,248 experts fit in VRAM (1,056 with the head) instead of about 2,500, and more work falls on the CPU and the SSD: 94.97 tokens/s, 96.03 with the head (median of the four conversations of 500 tokens, one run each, `--ram-gb 20`, both expert files, the program of 1.5.0 before its changes to generation). A 64K prompt is read in 4 parts instead of 2 and took 38.9 s to the first token; with the head on, 8 parts and 50.9 s (one run each, `--ram-gb 14`). No 12 GB card has the speed of this one: expect less. Close other programs that use the card: when they take more than about 1.5 GB (1 GB with the speculative head on), prompts of 150 tokens or more no longer fit in the fast pass and are read token by token, about ten times slower (calculated, not tried); `--ingest-long-reserve-mb 512` then lets the pass use half of the reserve. Below 12 GB the model is not expected to fit with a useful slab |
+| **A processor without AVX-512 (x86-64-v3: AVX2, FMA, BMI2)** | Supported by the default `x86-64-v3` build through the AVX2 fallback kernel (chosen automatically at start-up via CPUID and XCR0; bit-identical to the canonical arithmetic and to the AVX-512 kernel). **Not tried on such a processor.** Measured on the development machine (Ryzen 7 9800X3D) with the fallback forced (`NC_CPU_KERNEL=avx2`): the kernel alone, on records that left the caches, takes 183 to 190 µs per expert on one thread against 95 to 111 with AVX-512 (about 1.9 times slower; `tools\bench_kernel.cpp` on synthetic records and the same measurement on real ones) and is 5 to 27 % slower on 7 threads, where memory bandwidth limits both kernels; with the 1.0.1 engine, generation over the four reference conversations gave 64.62 against 64.67 tokens/s at a 17 GiB arena (12 paired runs) and 72.55 against 72.86 at 21 GiB with `--vram-reserve-mb 256` (8 paired runs), with 2 to 3.5 % more time in the CPU experts, and a 4,113-token prompt reached its first token in 7.0 s with either kernel. With 1.4.0 at 20 GiB the difference is larger: 109.99 against 118.24 tokens/s ([PERFORMANCE.md](PERFORMANCE.md#generation)). A processor with fewer cores or slower memory may lose more. The compact records of the second expert file are used only with the AVX-512 kernel: with the AVX2 fallback the RAM arena holds full records, so fewer experts fit in it. Processors older than x86-64-v3 (lacking AVX2, FMA or BMI2) are not supported and `nc.exe` says so in one line at start-up |
 | **Another AVX-512 processor** (other Zen generations, some Intel) | The default `x86-64-v3` build detects AVX-512 F/BW/VL/VBMI/VNNI at start-up and uses the AVX-512 kernel automatically. You can also build with `$env:NC_MARCH = 'native'` (or `'znver5'` for the Zen 5 benchmark reference). Expect different speeds: the CPU evaluates the RAM experts |
 | **Fewer cores** | Tested by restricting the process to 1 to 4 logical CPUs and to masks without CPU 0: the engine runs correctly and places its threads inside the mask; speed depends on the expert threads. Leave `--threads` at its default |
 | **A hybrid processor, two core complexes, more than 64 logical CPUs** | Untested. The engine thread goes to the last usable core, which may be an efficiency core or on the other core complex; try `--thread-placement off` and compare |

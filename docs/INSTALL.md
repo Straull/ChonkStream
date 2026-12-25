@@ -27,10 +27,10 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 | | Needed | Notes |
 |---|---|---|
 | Operating system | Windows 11, 64-bit | Windows 10 has never been tried. Nothing else is supported. |
-| Graphics card | NVIDIA GeForce RTX 30 series, RTX A series or newer, **16 GB of VRAM**, recent driver | Tested on an RTX 5070 Ti. Older cards (compute capability below 8.0) cannot run the engine. Smaller cards were never tried and will very likely not load the model. |
+| Graphics card | NVIDIA GeForce RTX 30 series, RTX A series or newer, **16 GB of VRAM**, recent driver | Tested on an RTX 5070 Ti. Older cards (compute capability below 8.0) cannot run the engine. Cards of 12 GB: simulated on a 16 GB card, not yet confirmed on a real one ([what was tried](TROUBLESHOOTING.md#other-hardware)). Smaller ones are not supported. |
 | Processor | x86-64-v3 (**AVX2, FMA, BMI2**); **AVX-512** (F, BW, VL, VBMI, VNNI) recommended | The default build runs on both: at start-up it selects the AVX-512 kernel for the experts in RAM, or the AVX2 fallback when the processor or Windows does not provide AVX-512, with identical results. Developed and measured on AMD Zen 5 (Ryzen 9000 series) only: no processor without AVX-512 has been tried, the AVX2 kernel was run forced on that machine ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#other-hardware)). CPUs without AVX2, FMA or BMI2 cannot run ChonkStream. |
 | Memory | **32 GB of RAM** | Less was never tried. More free RAM = faster answers. |
-| Disk | an **NVMe SSD** with about **225 GB free** if everything is on one drive (about 175 GB without the second expert file) | 63.3 GB for the model; if you build from source, about 1.3 GB for the compiler and build. The optional expert file needs 49.6 GB plus a 60 GB margin (about 110 GB) free while it is built; the optional second expert file, built after it, needs about 110 GB free too (its largest possible size, 49.7 GB, plus a 60 GB margin) and keeps 46.5 GB. Afterwards about 160 GB stay used (113 GB without the second file). A hard disk (HDD) is far too slow. |
+| Disk | an **NVMe SSD** with about **75 GB free** to begin | [How much, step by step](#how-much-disk-space). The two files that make generation faster are optional and take 96 GB more, at once or on any later day. A hard disk (HDD) is far too slow. |
 | Internet | for installation downloads only | 63.3 GB (model from Hugging Face) + 76 MB (NVIDIA NVRTC wheel) + 191 MB (compiler, only when building from source). ChonkStream (`nc.exe`) never connects to the internet by itself; its web tools do only when you turn them on. |
 | Software | Windows PowerShell 5.1 (built into Windows) | **No Python needed** to install or run ChonkStream. Python 3 is only required for the test suite, NumPy reference and benchmark plotting scripts. |
 
@@ -41,15 +41,29 @@ SHA-256 hash, and asks for your confirmation before downloading anything. The pr
 `powershell -ExecutionPolicy Bypass -File ...`, or uses `start.bat` (which runs `start.ps1` the same way), or follows
 `Set-ExecutionPolicy -Scope Process Bypass`; none of them changes a system setting.
 
+### How much disk space
+
+Sizes of the files as released, 1 GB = 1,000,000,000 bytes. "Free at the start" is what the installer and the two builders check.
+
+| Stage | Free at the start | Stays used |
+|---|---|---|
+| **Small start** (the normal installation): the 7 model files | 64.3 GB: the files and 1 GB. About 75 GB is better: the rest is room for Windows and its page file | 63.3 GB |
+| NVIDIA's NVRTC, the engine, compiled kernels | included above | well under 1 GB; the compiler and the build, if you build from source, about 1.3 GB |
+| `-FastFiles`, first expert file | 109.6 GB: the file and a margin of 60 GB | 49.6 GB |
+| `-FastFiles`, second expert file (AVX-512 only), after the first | 109.7 GB: its largest possible size and 60 GB | 46.5 GB |
+| **Both faster files on one drive**, with the model already there | 159.3 GB | 96.1 GB |
+| **Everything at once on one drive** | 222.7 GB | 159.5 GB |
+
 ---
 
 ## One-command installation
 
 1. **Get ChonkStream** into a **new folder of its own** with a **short path**, for example `C:\nc` (the ZIP holds no folder:
    unpacked straight into Downloads, its files would lie among yours). Spaces are fine; square brackets are not:
-   - **Prebuilt release (no compiler needed), when one is published for your version:** download
-     `ChonkStream-<version>-win-x64.zip` from the Releases page and unpack it into `C:\nc`. Its `nc.exe` is the
-     default x86-64-v3 build: it chooses the AVX-512 or the AVX2 kernel at start-up, like a build from source.
+   - **Prebuilt release (no compiler needed):** download `ChonkStream-<version>-win-x64.zip` from the
+     [newest release](https://github.com/Straull/ChonkStream/releases/latest) (under *Assets*) and unpack it into `C:\nc`. Its
+     `nc.exe` is the default x86-64-v3 build: it chooses the AVX-512 or the AVX2 kernel at start-up, like a build from source.
+     The programs are not signed: Windows may warn.
    - **From source:** download the repository ZIP (**Code > Download ZIP**) or clone it with git into `C:\nc`.
 2. **Preview the plan (`-DryRun`)** in PowerShell inside `C:\nc` — downloads nothing and writes nothing:
 
@@ -88,27 +102,44 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
      pinned SHA-256) into `C:\nc-tc` (changeable with `-ToolchainDir`; if that folder already holds an `llvm-mingw` that
      is not this compiler, it stops before any download and touches nothing), builds `nc.exe`, `xf_expfile.exe` and
      `xf_expfile2.exe`, and copies `nc.exe` and `nc-sandbox.exe` into `dist\`.
-6. **The two optional expert files**, built one after the other from the model files (both resumable if
-   interrupted, both verified after the build):
+6. **Start and chat:** saves your folders in `start.settings.json`, launches `start.ps1`, loads the model, and opens the chat
+   page at `http://127.0.0.1:8080/` in your browser. This is the small start: the engine reads the experts straight from the model
+   files.
+
+### The faster files, whenever you want
+
+Two more files make generation faster: 118.24 instead of 106.81 tokens/s on the test PC with 1.4.0 and 20 GiB of RAM for the
+experts ([conditions](PERFORMANCE.md#generation)). The answers stay the same. The installer never builds them by itself; it tells you this
+command at the end, and `start.bat` repeats it in one line while they are missing:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles
+```
+
+It remembers your folders, checks the space first, and downloads nothing that is there already. You can give `-FastFiles` with the
+first installation too. Stop the engine before; it uses the files from its next start.
+
+- **What it builds**, one file after the other, each verified after the build:
    - **First expert file (`data\experts.ncx`, 49.6 GB, ~8.5 min on NVMe):** runs `xf_expfile selftest`, builds
-     `data\experts.ncx` and verifies its checksums. Pass `-SkipExpertFile` to skip it (and the second file, which is
-     built from it); if less than ~110 GB are free on its drive, `install.ps1` skips it automatically and the engine
-     runs directly from the checkpoint.
+     `data\experts.ncx` and verifies its checksums.
    - **Second expert file (`data\experts2.ncx`, 46.5 GB):** `xf_expfile2` reads the first file and writes every expert
      again as a [compact record](HOW-IT-WORKS.md#compact-expert-records), which lets more experts fit in the RAM given
      to the engine, with identical results (about 8.5 minutes to build and verify on the development machine, measured
      while other work was running). It needs about 110 GB free on its drive when it starts. The engine uses compact
-     records only with its AVX-512 CPU kernel, so on a processor without AVX-512 `install.ps1` skips this file. Pass
-     `-SkipExpertFile2` to skip only this file; the choice is remembered in `start.settings.json`, and giving
-     `-ExpertFile2 PATH` on a later run builds it after all.
-7. **Start and chat:** saves your folders in `start.settings.json`, launches `start.ps1`, loads the model (~15 s with
-   the expert file), and opens the chat page at `http://127.0.0.1:8080/` in your browser.
+     records only with its AVX-512 CPU kernel, so on a processor without AVX-512 `install.ps1` skips this file. Add
+     `-SkipExpertFile2` to leave out only this file; `start.bat` then no longer mentions it, and a later `-FastFiles` or
+     `-ExpertFile2 PATH` builds it after all.
+- **If it is interrupted**, run `.\install.ps1` again, with or without `-FastFiles`: it goes on where it stopped and needs no more
+  free space, because the file already holds its place. To give it up instead, delete the unfinished file, or run
+  `.\tools\storage.ps1 -Reclaim ExpertFile2` or `ExpertFile`; no later run begins it again by itself.
+- **Without the space**, it says how much is missing, builds nothing and leaves nothing behind.
+- **An installation of 1.4.0 or earlier** keeps the files it has. One that has only the first file, or none, gets the offer.
 
-**Leaving it alone for the night.** The PC does not go to sleep by itself while the installer works; the screen may
-switch off, and closing the lid of a laptop can still suspend it. A download that is cut goes on where it stopped, as
-often as needed while it advances. After about half an hour without a single new byte the installer stops: run the same
-command again. The folders are remembered from your yes on, the `-Skip...` options are not all. What it did is in `logs\install.log`: steps, file names, sizes and errors, with folders, names and the
-token replaced. Nothing is sent.
+**Leaving it alone for the night.** The PC does not go to sleep by itself while the installer works; the screen may switch off,
+and closing the lid of a laptop can still suspend it. A download that is cut goes on where it stopped, as often as needed while it
+advances. After about half an hour without a single new byte the installer stops: run the same command again. The folders and
+`-FastFiles` are remembered from your yes on. What it did is in `logs\install.log`: steps, file names, sizes and errors, with
+folders, names and the token replaced. Nothing is sent.
 
 **Useful options:**
 
@@ -116,15 +147,17 @@ token replaced. Nothing is sent.
 |---|---|
 | `-DryRun` | Show the complete plan (URLs, sizes, SHA-256 hashes, resume status) without downloading or changing anything |
 | `-ModelDir D:\models\nano` | Choose where the 63.3 GB model files live (or point to an existing download to verify & reuse it) |
-| `-ExpertFile E:\nc-data\experts.ncx` | Place the 49.6 GB expert file on another NVMe drive |
-| `-SkipExpertFile` | Skip building `data\experts.ncx`, and therefore the second file too (in development measurements of 1.0 the first file made generation 6 % faster at 17 GiB of RAM for experts and 16 % at 6 GiB) |
+| `-FastFiles` | Build the two [faster files](#the-faster-files-whenever-you-want) too, now or later (in development measurements of 1.0 the first one alone made generation 6 % faster at 17 GiB of RAM for experts and 16 % at 6 GiB) |
+| `-ExpertFile E:\nc-data\experts.ncx` | Place the 49.6 GB expert file on another NVMe drive. Naming a place asks for the files, like `-FastFiles` |
 | `-ExpertFile2 E:\nc-data\experts2.ncx` | Place the 46.5 GB second expert file on another NVMe drive (saved for `start.bat`, which passes it to the engine); also cancels a remembered `-SkipExpertFile2` |
-| `-SkipExpertFile2` | Skip building `data\experts2.ncx` only; remembered in `start.settings.json` until a run with `-ExpertFile2` (skipped anyway on a processor without AVX-512) |
+| `-SkipExpertFile2` | With `-FastFiles`: leave out `data\experts2.ncx`; remembered in `start.settings.json` until a run with `-FastFiles` or `-ExpertFile2` (left out anyway on a processor without AVX-512) |
+| `-SkipExpertFile` | Give up an unfinished build. Not needed for the small start; accepted as before |
 | `-ToolchainDir C:\nc-tc` | Where to install `llvm-mingw` when building from source (keep the path short) |
 | `-NoStart` | Complete installation and save `start.settings.json` without launching `start.ps1` |
 | `-HfToken <token>` | Hugging Face access token (also read from `$env:HF_TOKEN`), sent only to `huggingface.co`. Needed only if the model page asks you to log in or accept conditions: do that on the page first, then pass a token of your account |
 
-**What you should see** when `start.ps1` launches the engine (from the development machine; your figures differ):
+**What you should see** when `start.ps1` launches the engine (from the development machine, with both faster files; your figures
+differ, and without the files it says `experts read from the model files (the small start)`):
 
 ```text
 ChonkStream: starting Mistral 5 Nano (model files: D:\models\nano)
@@ -168,7 +201,7 @@ Then your browser opens the chat page. Type a message and press Enter.
 | Stop | press **Ctrl+C** in the engine window, or close it. The engine saves its statistics and exits. |
 | Reopen the chat page | press **O** in the engine window, or open `http://127.0.0.1:8080/` |
 | Start a new conversation | **New chat** in the page; the others stay in the list |
-| Delete a conversation | the cross in the chat list: it shows everything made from the chat, then deletes it |
+| Delete a conversation | the cross in the chat list, or the menu of the chat: it shows everything made from the chat, then deletes it |
 | Stop an answer | **Stop** button, or **Esc** |
 | Chat without the browser | `.\start.bat -Console` (`/reset` = new conversation, `/exit` or an empty line = quit) |
 | Give the experts less RAM (to keep RAM for other programs) | `.\start.bat -RamGB 12` (default: free RAM minus 3 GB; less is slower) |
@@ -179,7 +212,7 @@ Then your browser opens the chat page. Type a message and press Enter.
 | Use it from another computer at home | a key first: [how, and what it does not protect](USAGE.md#use-the-engine-from-another-computer) |
 | Turn on MCP servers | `.\start.bat -EngineArgs '--mcp on'` ([MCP servers](USAGE.md#mcp-servers)) |
 | See the state of the engine beside the clock | [the notification-area icon](USAGE.md#the-notification-area-icon) |
-| See what a PC can run | `powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1`: a verdict, settings and an estimate from the measurements of 1.1.0 |
+| See what a PC can run | `powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1`: a verdict, settings and an estimate from the published measurements |
 | See the disk space used, check the files | `powershell -ExecutionPolicy Bypass -File .\tools\storage.ps1` ([below](#storage)) |
 | Use expert files in another place | `.\start.bat -ExpertFile E:\nc-data\experts.ncx` and `-ExpertFile2 E:\nc-data\experts2.ncx` (remembered when the file is there) |
 | See what `start.bat` would run | `.\start.bat -PrintOnly` |
@@ -197,8 +230,8 @@ it starts and uses what it finds.
 **With a release ZIP**, `update.ps1` does the work and can undo it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip -DryRun   # shows the plan
-powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip -DryRun   # shows the plan
+powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip
 powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
 ```
 
@@ -228,10 +261,11 @@ Then:
 
 1. Keep the expert files; those of 1.1.0 stay valid. If a later version changes their layout, the engine says at
    start-up `the expert file is not used: ...` (or `the second expert file is not used: ...`) and runs without it.
-   Delete that file then and run `.\install.ps1` again. Coming from 1.0.1, run `.\install.ps1` once to build
-   `data\experts2.ncx` (46.5 GB more, on a processor with AVX-512 only), or pass `-SkipExpertFile2`.
-2. The first start after an update to 1.4.0 compiles the GPU kernels again, once, and is slower. With 1.3.0 such a start was ready after
-   about 20 s instead of 14, and its first long prompt (4K tokens) took about 19 s instead of 4 (one run). Later starts are normal.
+   Delete that file then and run `.\install.ps1 -FastFiles`. Coming from 1.0.1, the same command builds
+   `data\experts2.ncx` (46.5 GB more, on a processor with AVX-512 only).
+2. Coming from 1.3.1 or older, the first start compiles the GPU kernels again, once, and is slower; from 1.4.0 it does not. With
+   1.3.0 such a start was ready after about 20 s instead of 14, and its first long prompt (4K tokens) took about 19 s instead of 4
+   (one run). Later starts are normal.
 3. **If you start the server with `--allow-remote` and have no key, add one before the update**: since 1.3.0 it does not start without
    a key of at least 20 characters. `dist\nc.exe newkey` of the new version makes one; put it in `NC_API_KEY`
    ([how](USAGE.md#use-the-engine-from-another-computer)). Visitors then get the model and nothing else.
@@ -239,8 +273,12 @@ Then:
 5. Since 1.4.0 two data files lie beside `nc.exe`: `experts-guess.bin` (23 MB) and `experts-topics.bin` (2 MB). `update.ps1` brings
    them, and a source checkout has them in `assets\`. Without them the engine works, a little slower, and says so.
 
-What changes in behaviour: [with 1.4.0](../CHANGELOG.md#before-you-update-to-140), [with 1.3.1](../CHANGELOG.md#131-2026-12-23), [with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and
-[with 1.2.0](../CHANGELOG.md#know-this-before-you-update) if you come from an older version.
+The chat page of 1.5.0 looks different: [where things are now](USAGE.md#new-page-where-things-are-now).
+
+What changes in behaviour: [with 1.5.0](../CHANGELOG.md#before-you-update-to-150),
+[with 1.4.0](../CHANGELOG.md#before-you-update-to-140), [with 1.3.1](../CHANGELOG.md#131-2026-12-23),
+[with 1.3.0](../CHANGELOG.md#before-you-update-to-130), and [with 1.2.0](../CHANGELOG.md#know-this-before-you-update) if you come
+from an older version.
 
 ## Storage
 
@@ -306,13 +344,13 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | `fatal: this graphics card is too old for ChonkStream` | the card is older than the RTX 30 series | none: the engine needs compute capability 8.0 or higher |
 | `fatal: CUDA error ...` or `NVRTC compile failed` | driver too old or GPU in a bad state | update the NVIDIA driver; restart the PC |
 | `fatal: checkpoint: ... truncated download?`, `no *.safetensors file in ...`, `has no params.json` | model folder wrong or incomplete | run `powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir <folder>`, or re-run `.\install.ps1` to resume/verify |
-| `no expert file found` / `the expert file is not used: ...` | expert file not built yet, or does not match these model files | the engine runs anyway, a little slower; build or rebuild the file (`.\install.ps1` or manual step 5 below) |
-| `the second expert file is not used: ...` | second expert file not built yet, damaged, or built from another first file, or the engine runs fewer than 3 CPU expert threads or the AVX2 kernel | the engine runs anyway with full records in RAM, a little slower; rebuild it (`.\install.ps1` or manual step 5 below) |
+| `no expert file found` / `the expert file is not used: ...` | expert file not built yet, or does not match these model files | the engine runs anyway, a little slower; build or rebuild the file (`.\install.ps1 -FastFiles` or manual step 5 below) |
+| `the second expert file is not used: ...` | second expert file not built yet, damaged, or built from another first file, or the engine runs fewer than 3 CPU expert threads or the AVX2 kernel | the engine runs anyway with full records in RAM, a little slower; rebuild it (`.\install.ps1 -FastFiles` or manual step 5 below) |
 | `Port 8080 is used by another program` | another server uses that port | `.\start.bat -Port 8090` |
 | The page says that the server is not reachable | the engine window was closed or the engine stopped | start it again; the conversations are saved |
 | The page shows the loading of the model | the engine is still loading | wait |
-| The conversation is longer than the context window | it exceeds `--ctx`, 262,144 tokens by default | **Compact**, a new chat, or a [larger window](USAGE.md#long-contexts) |
-| The answer reached the length limit | the limit in Settings is too low | **Continue**, or raise the limit |
+| The conversation is longer than the context window | it exceeds `--ctx`, 262,144 tokens by default | **Compact** (in the menu under the name of the chat), a new chat, or a [larger window](USAGE.md#long-contexts) |
+| The answer reached the length limit | the limit in Settings is too low | **Continue**, or raise it (Settings > Answers > Longest answer) |
 | **The engine is busy with other requests** | another program is using the same engine | wait a moment; the engine answers one request at a time |
 | `host_not_allowed` | the page was opened through another name or address | use `http://127.0.0.1:8080/` or `http://localhost:8080/`, or start with `--allow-host NAME` |
 | `dist\nc.exe is missing from this release folder` | it was not unpacked, or the antivirus took it (the program is not signed) | look into the quarantine of the antivirus, unpack the ZIP again |
@@ -416,7 +454,7 @@ window where `. .\env.ps1` already ran.
 ### Step 5. Build the expert files (recommended)
 
 Two files, both optional: the first, `data\experts.ncx`, built from the model files; then the second,
-`data\experts2.ncx`, built from the first. `install.ps1` runs this step for you (its own steps 4 and 5).
+`data\experts2.ncx`, built from the first. `install.ps1 -FastFiles` runs this step for you (its own steps 4 and 5).
 
 The first expert file needs ~110 GB free on its drive while building; 49.6 GB remain used afterwards (~8.5 min on
 NVMe, resumable if interrupted):

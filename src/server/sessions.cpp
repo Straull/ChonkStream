@@ -147,6 +147,21 @@ u64 fnv64(const void* p, size_t n, u64 h) {
     return h;
 }
 
+bool may_replace_parked(const SavedConv& now, long long now_tokens, const SavedConv* saved, long long saved_tokens) {
+    if (!saved) return true;
+    if (now_tokens < kParkMin) return false;
+    if (now_tokens >= saved_tokens) return true;
+    for (const ChatMessage& m : now.msgs) if (m.role == "assistant") return true;       // a conversation that goes on
+    auto first = [](const SavedConv& c) -> const ChatMessage* {
+        for (const ChatMessage& m : c.msgs) if (m.role == "user") return &m;
+        return nullptr;
+    };
+    const ChatMessage *a = first(now), *b = first(*saved);
+    if (!a || !b || a->content != b->content || a->parts.size() != b->parts.size()) return false;
+    for (size_t i = 0; i < a->parts.size(); i++) if (a->parts[i].kind != b->parts[i].kind || a->parts[i].hash != b->parts[i].hash) return false;
+    return true;
+}
+
 std::vector<u64> conv_hashes(const std::string& effort, const std::string& tools_json, const std::vector<ChatMessage>& msgs) {
     u64 h = FNV64_INIT;
     auto num = [&](u64 v) { h = fnv64(&v, 8, h); };
@@ -240,6 +255,78 @@ bool write_file_atomic(const std::string& path, const std::string& text) {
     if (ok && MoveFileExW(widen_path(tmp).c_str(), widen_path(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
     erase_file(tmp);
     return false;
+}
+
+// ------------------------------------------------------------------------------------------------ the conversation put aside
+void AsideFile::open(const std::string& path, bool on, long long limit_ms, long long look_ms) {
+    close();
+    path_ = path;
+    on_ = on;
+    limit_ = limit_ms;
+    look_ = std::max(1ll, look_ms);
+    stop_ = warned_ = false;
+    { std::lock_guard<std::mutex> g(mu_); erase(); }
+    th_ = std::thread([this] { run(); });
+}
+void AsideFile::close() {
+    { std::lock_guard<std::mutex> g(mu_); stop_ = true; }
+    cv_.notify_all();
+    if (th_.joinable()) th_.join();
+    if (!path_.empty()) drop();
+    path_.clear();
+    on_ = false;
+}
+bool AsideFile::look(const Test& f) const {
+    std::lock_guard<std::mutex> g(mu_);
+    return (state_ == WAITS || state_ == CLAIMED) && f(s_);
+}
+bool AsideFile::claim(SideInfo& out) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (state_ != WAITS) return false;
+    out = s_;
+    state_ = CLAIMED;
+    return true;
+}
+void AsideFile::begin() {
+    std::lock_guard<std::mutex> g(mu_);
+    state_ = WRITING;
+    left_ = false;                       // the new file replaces it, or drop() follows
+}
+void AsideFile::written(SideInfo s) {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        s_ = std::move(s);
+        state_ = WAITS;
+        since_ = (long long)GetTickCount64();                  // counts while the PC sleeps
+    }
+    cv_.notify_all();
+}
+void AsideFile::drop() {
+    { std::lock_guard<std::mutex> g(mu_); erase(); }
+    cv_.notify_all();
+}
+void AsideFile::erase() {
+    state_ = NONE;
+    s_ = SideInfo();
+    left_ = false;
+    for (const char* e : {"", ".json", ".tmp", ".json.tmp"}) if (!erase_file(path_ + e)) left_ = true;
+    if (left_ && !warned_) fprintf(stderr, "warning: the file of the conversation put aside is in use and is still there (it is tried again): %s\n", path_.c_str());
+    warned_ = left_;
+}
+void AsideFile::run() {
+    std::unique_lock<std::mutex> lk(mu_);
+    while (!stop_) {
+        const bool timed = state_ == WAITS && limit_ > 0;
+        const long long rest = timed ? limit_ - ((long long)GetTickCount64() - since_) : 0;
+        if (timed && rest <= 0) {
+            erase();
+            fprintf(stderr, "serve: the conversation put aside was not needed for %g min: its file %s\n", limit_ / 60000.0, left_ ? "will be deleted" : "is deleted");
+        } else if (timed) cv_.wait_for(lk, std::chrono::milliseconds(std::min(rest, look_)));
+        else if (state_ == NONE && left_) {
+            cv_.wait_for(lk, std::chrono::milliseconds(look_));
+            if (state_ == NONE && left_) erase();
+        } else cv_.wait(lk);
+    }
 }
 
 u64 disk_free_bytes(const std::string& dir) {

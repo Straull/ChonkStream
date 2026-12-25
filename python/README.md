@@ -32,7 +32,7 @@ stream.answer                                      # the complete answer
 
 Every field of the server's API can be given as a keyword: `temperature`, `stop`, `reasoning_effort`, `max_reasoning_tokens`, ...
 Errors of the server are raised as `ChonkStreamError` with `status` and `code`; so is a connection that ends in the middle of an answer
-(`status` is then 0). Without `max_tokens` an answer ends after 2,048 tokens, reasoning included.
+(`status` is then 0). Without `max_tokens` an answer ends after 32,768 tokens at the latest, reasoning included.
 
 ## Tools
 

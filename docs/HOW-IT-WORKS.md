@@ -4,6 +4,11 @@ How a 63 GB mixture-of-experts model runs on a 16 GB GPU and 32 GB of RAM: the t
 expert files, 12-bit packing, the path of one token, the attention cache, prompt ingestion and the compiled kernels.
 Measured speeds are in [PERFORMANCE.md](PERFORMANCE.md); the options named here are in [USAGE.md](USAGE.md).
 
+Version 1.5.0 keeps more [rows of the embedding table](PERFORMANCE.md#the-table-of-embedding-rows) in RAM and moves experts
+between RAM and VRAM beside the GPU's work, [the layers in which the GPU waits first](#what-moves-between-the-tiers). No token
+changes. It also adds a chat page that can show [which memory](USAGE.md#the-record-of-an-answer) the experts of each token came
+from, and lets [one long conversation wait in a file](API.md#a-conversation-put-aside).
+
 Version 1.4.0 queues the work of several layers [before their routing is known](#gates-queued-before-the-routing), guesses
 [which experts come next](#fewer-bytes-per-token) and reads them early, keeps RAM experts in [slots of several
 sizes](#compact-expert-records), comes with a [library of routings](#what-moves-between-the-tiers) that is on by default, and reads
@@ -97,7 +102,7 @@ rows, one per vocabulary entry. A multi-token-prediction block holds another 512
 |---|---|---|
 | Routed experts: 14,336 (28 x 512), MXFP4 (4-bit, one scale per block of 32 values) | 47.9 GB (49.6 GB with the prediction block) | three tiers |
 | Dense weights: BF16, some rounded to FP8 at load | 7.6 GB, 6.1 GB in VRAM once packed, with the draft head; all of it read per token | VRAM |
-| Embedding table | 1.6 GB | RAM, one row read per token |
+| Embedding table | 1.6 GB | SSD, one row read per token; 0.2 GB of it, the rows of the first 32,768 tokens, stays in RAM (since 1.5.0) |
 | Vision tower | 3.3 GB | nowhere permanently: read from the checkpoint when an [image](#images) is encoded |
 
 ## Why 63 GB fits
@@ -114,15 +119,19 @@ usage file decides which ones are worth memory.
 - **GPU (16 GB):** the dense weights of all 40 blocks and the output head (6.1 GB), the expert slab (on the tested
   card 2,528 slots, 8.45 GB, when 1 GB is left to the desktop, the default; 2,784 slots, 9.3 GB, with
   `--vram-reserve-mb 256`; 2,496 and 2,720 with 1.2.0, whose [draft head](#the-draft-head) takes some of the room; 2,560 and 2,907 with 1.3.0; 2,528 and 2,900 with
-  1.4.0), and
+  1.4.0 and 1.5.0), and
   the attention caches, which grow with the context.
 - **CPU and RAM:** routing, sampler, tokenizer and scheduler; the arena (by default the available RAM minus 3 GB)
   with the next most used experts, evaluated by the CPU kernel (AVX-512, or its AVX2 fallback) on the other cores;
-  the embedding table. 1.1.0 holds [compact records](#compact-expert-records) there, so more experts fit in the same
+  a part of the embedding table. 1.1.0 holds [compact records](#compact-expert-records) there, so more experts fit in the same
   arena: with the default arena on the 32 GB test machine (20.5 to 21.1 GiB in the 1.1.0 runs), 6,888 to 7,072
   experts are in RAM (1.0.1: 6,765 to 6,915 in 21.1 to 21.5 GiB), and 7,039 at 21 GiB against 6,746.
 - **NVMe SSD:** `experts2.ncx` and `experts.ncx`, or the checkpoint shards when there is no expert file. A miss is one
   read of 3.3 MB or less.
+
+With 1.5.0 at `--ram-gb 20`, a 256 MB VRAM reserve and the library of routings: 99.37 % of the lookups need no on-demand read
+(1.77 misses per token), with 2,900 experts in VRAM and 6,790 in RAM. That is 53 experts fewer in RAM than with 1.4.0, because the
+[table of embedding rows](PERFORMANCE.md#the-table-of-embedding-rows) takes 170 MB of the arena.
 
 With 1.4.0, a 20 GiB arena, a 256 MB VRAM reserve and the library of routings: 99.38 % of the lookups need no on-demand read
 (1.73 misses per token), with 2,900 experts in VRAM and 6,843 in RAM. At default settings, with a 20.3 to 21.0 GiB arena: 2,528
@@ -370,9 +379,10 @@ the CPU experts finish and rings. About 26 of the 27 gates of a step are queued 
 
 - **A gate that gives up** closes the ones behind it: they see the word it left and end at once. The host hears of it, tells the
   experts queued beside those gates to compute nothing, and queues the layer again as described for the doorbell.
-- **The host can take back what it queued** when a layer needs a kernel of its own first, which happens when an expert's record has just
-  arrived in the slab. It writes a number into the doorbell that is higher than that of every gate queued, and all of them give up. To
-  make this rare, promoted experts change over to the VRAM between two steps, and their second matrix is turned there.
+- **The host can take back what it queued** when a layer needs a kernel of its own first, which happens when an expert's record
+  has just arrived in the slab. It writes a number into the doorbell that is higher than that of every gate queued, and all of
+  them give up. To make this rare, promoted experts change over to the VRAM behind the last expert of a step (since 1.5.0 while
+  the card computes the output head), and their second matrix is turned there.
 - **The pieces of the [draft head](#the-draft-head)'s certified pass** run while the GPU waits for the SSD. They are a branch beside
   the gate that asks the host which of them to compute. Should the answer not come within 10 ms, nothing is computed and the host repeats the
   whole pass before a token is shown.
@@ -574,6 +584,8 @@ the usage file. These rules decide where an expert is held and when it is read, 
   expert plus a margin. The margin is 10 since 1.2.0 (it was 3): with the small one, experts of nearly equal use were
   swapped, and the one pushed out of VRAM returned to the SSD and was soon missed. The copy runs on a GPU stream of
   its own while the output head is computed, and the expert stays usable in RAM until the copy has finished.
+  Since 1.5.0 the heat is first multiplied by a factor of the layer, 0.4 to 2.5: larger where the GPU has lately waited for the
+  processor, because one expert more in VRAM saves time only there.
 - **Eviction from RAM.** When an expert is read from the SSD, one RAM resident leaves. In 1.1.0 it was the one with
   the lowest heat, so an expert that earlier conversations used a lot stayed although the present one never asked for
   it. Since 1.2.0 a second counter without the usage file decides (`--evict-by use`): experts that this conversation
@@ -599,7 +611,7 @@ the usage file. These rules decide where an expert is held and when it is read, 
   one. `--topics off` turns it off, and [`nc topics`](USAGE.md#other-commands) makes a library of your own.
 
 `--evict-by heat`, `--promote-margin 3`, `--promote-stream off`, `--promote-tail off`, `--ingest-heat legacy`,
-`--read-back 0` and `--topics off` restore the rules of 1.1.0.
+`--read-back 0` and `--topics off` restore the rules of 1.1.0, except the factor of the layer, which has no option.
 
 ## The VRAM that is really free
 
@@ -675,7 +687,8 @@ Up to about 8,000 tokens a prompt waits for its experts, not for the GPU. Versio
 
 - **The checkpoint is never read through the Windows file cache.** Once a process has read a file through the cache, Windows
   serialises its other reads of that file: the SSD gave 4.0 GB/s where it can give 6.4. Every read of the model files is now
-  unbuffered, and the token embedding rows in use stay in RAM (`--emb-cache`).
+  unbuffered, and the token embedding rows in use stay in RAM (`--emb-cache`; since 1.5.0 the rows of the first
+  32,768 tokens are there from the first step on).
 - **RAM experts become GPU experts in one step**, 0.67 ms per expert instead of 1.08 (with AVX-512).
 - **More read-ahead** (`--ingest-ahead`). Below 8,192 tokens the router of the next block runs early on the values of the
   current one, and the experts it asks for are read first. At 2,000 tokens, 90 % of the first three quarters of that list
@@ -805,7 +818,7 @@ the load log names the kernel in its `cpu experts (...)` line).
 
 While it serves, the engine publishes its counters (tokens, expert lookups and where they were served, SSD reads,
 experts and memory per tier) after every generated token; `GET /health` and each answer's `usage.engine` carry them
-([API.md](API.md#health-and-live-statistics)), and the chat page draws its statistics strip from them.
+([API.md](API.md#health-and-live-statistics)), and the chat page draws the memory line of its message box from them.
 
 ## Around the engine: server, tools, sandbox, network exit
 
@@ -881,7 +894,8 @@ tools\                toolchain set-up, distribution folder, expert-file tools (
                       recorder (demo\), the map of the expert guess (route_map\), helpers
 probe\                hardware probe
 bench\                benchmark suite (run_bench.ps1, summarize.py, prompts\), charts (plot.py), diagrams
-                      (make_architecture.py), fidelity\ and the trial tasks of the agent mode (agent\)
+                      (make_architecture.py), fidelity\, the trial tasks of the agent mode (agent\), a 16 GB card made
+                      to look like a 12 GB one (sim12gb.ps1, with tools\vramhold.cpp)
 assets\               params.nano.json, a stand-in configuration for tests
 LICENSE, NOTICE       MIT licence; third-party notices
 ```

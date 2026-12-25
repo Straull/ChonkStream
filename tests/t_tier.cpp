@@ -13,6 +13,7 @@
 //   t_tier.exe --x8-only        only the adversarial prefetch tests X8 / X9 (tiny arenas, storms, record audit)
 //   t_tier.exe --vac-only       only the VRAM hand-over test V (Tiers::shrink_vram + gpu::slab_shrink)
 //   t_tier.exe --promo-only     only the asynchronous promotion tests X10 (Tiers::promote_async)
+//   t_tier.exe --scan-only      only G0: the choices of src/tier/scan.h against loops over every slot (no GPU, no expert is read)
 //   t_tier.exe --xf-only        only the expert-file tests S1-0..S1-10 (namespace s1)
 //   t_tier.exe --xf-perf        only the expert-file measurements (shards vs file, split pieces, verification)
 //   t_tier.exe --xf PATH|off    the expert file to test; default: a scratch file written by expfile::write_full into
@@ -35,6 +36,7 @@
 
 #include "../src/tier/tier.h"
 #include "../src/tier/tprov.h"
+#include "../src/tier/scan.h"
 #include "../src/cpu/canon.h"
 #include "../src/expfile/expfile.h"
 #include <memory>
@@ -1407,6 +1409,101 @@ static void test_refill_plan(Harness& H) {
            strf("(48 slots; %d, %d, %d from the SSD; %d records differ)", ssd_n[0], ssd_n[1], ssd_n[2], bad));
 }
 
+// G0: src/tier/scan.h against the loops over the slots that made these choices before it (kept here as the reference): the same
+// expert every time, with equal keys, several slot sizes, pinned slots, few experts left in a tier, and after changes.
+static void test_scan() {
+    Rng rg(77);
+    int bad[4] = {0, 0, 0, 0}, asked = 0, none = 0;
+    for (int it = 0; it < 4000; it++) {
+        const int NO = 1 + rg.below(28), NE = it % 3 ? 512 : 1 + rg.below(300), N = NO * NE;
+        const int NV = rg.below(N / 2 + 1), NR = rg.below(N - NV + 1), NC = 1 + rg.below(16);
+        const int kinds = it % 4 == 0 ? 3 : it % 4 == 1 ? 40 : 1 << 24;                 // few different uses: many ties
+        std::vector<f32> v((size_t)N), w((size_t)NO, 1.0f);
+        for (f32& x : v) x = (f32)rg.below(kinds) * 0.37f;
+        const bool weighted = it % 2;
+        if (weighted) for (f32& x : w) x = 0.4f + (f32)rg.below(100) * 0.021f;
+        std::vector<int> perm((size_t)N);
+        for (int g = 0; g < N; g++) perm[(size_t)g] = g;
+        for (int g = N - 1; g > 0; g--) std::swap(perm[(size_t)g], perm[(size_t)rg.below(g + 1)]);
+        std::vector<u8> tier((size_t)N, 0), scls((size_t)NR), gcls((size_t)N), pin((size_t)NR);      // 0 SSD, 1 RAM, 2 VRAM, 4 a read in flight
+        std::vector<i32> slot((size_t)N, -1), vown((size_t)NV, -1), rown((size_t)NR, -1);
+        for (int s = 0; s < NV; s++) if (rg.below(20)) { const int g = perm[(size_t)s]; vown[(size_t)s] = g; tier[(size_t)g] = 2; slot[(size_t)g] = s; }
+        for (int s = 0; s < NR; s++) {
+            scls[(size_t)s] = (u8)((i64)s * NC / NR);
+            pin[(size_t)s] = rg.below(it % 5 ? 30 : 2) == 0;
+            if (rg.below(20)) { const int g = perm[(size_t)(NV + s)]; rown[(size_t)s] = g; tier[(size_t)g] = rg.below(50) ? 1 : 4; slot[(size_t)g] = s; }
+        }
+        for (u8& c : gcls) c = (u8)rg.below(NC);
+        const auto key = [&](int g) { return weighted ? v[(size_t)g] * w[(size_t)(g / NE)] : v[(size_t)g]; };
+        // the loops
+        const auto old_most = [&](int t) { f32 best = 0.0f; int g = -1; for (int x = 0; x < N; x++) if (key(x) > best && tier[(size_t)x] == t) { best = key(x); g = x; } return g; };
+        const auto old_ram = [&](int k) {
+            int b = -1; f32 bh = 0;
+            for (int s = 0; s < NR; s++) {
+                const i32 g = rown[(size_t)s];
+                if (g < 0 || scls[(size_t)s] > k || pin[(size_t)s] || tier[(size_t)g] != 1) continue;
+                if (b < 0 || key(g) < bh) { b = s; bh = key(g); }
+            }
+            return b;
+        };
+        const auto old_vram = [&] {
+            int vs = -1; f32 vh = 0;
+            for (int s = 0; s < NV; s++) { const i32 g = vown[(size_t)s]; if (g >= 0 && (vs < 0 || key(g) < vh)) { vh = key(g); vs = s; } }
+            return vs;
+        };
+        const auto old_best = [&](int n, f32 thr) {
+            std::vector<std::pair<f32, int>> best;
+            for (int s = 0; s < NR; s++) {
+                const i32 g = rown[(size_t)s];
+                if (g < 0 || tier[(size_t)g] != 1 || pin[(size_t)s]) continue;
+                const f32 h = key(g);
+                if (!(h > thr)) continue;
+                if ((int)best.size() == n && !(h > best.back().first)) continue;
+                auto at = std::upper_bound(best.begin(), best.end(), std::make_pair(h, s), [](const std::pair<f32, int>& a, const std::pair<f32, int>& b) { return a.first > b.first; });
+                best.insert(at, std::make_pair(h, s));
+                if ((int)best.size() > n) best.pop_back();
+            }
+            return best;
+        };
+        const f32* wp = weighted ? w.data() : nullptr;
+        const auto free_slot = [&](int, int s) { return !pin[(size_t)s]; };
+        tierscan::Scan a, b;
+        a.run(v.data(), wp, tier.data(), slot.data(), NO, NE, 0, 1);
+        b.run(v.data(), wp, tier.data(), slot.data(), NO, NE, 1, 2);
+        for (int round = 0; round < 6; round++) {
+            asked++;
+            const int g = a.largest(0.0f), k = g >= 0 ? gcls[(size_t)g] : rg.below(NC);
+            bad[0] += g != old_most(0);
+            const int end = (int)(std::upper_bound(scls.begin(), scls.end(), (u8)k) - scls.begin());
+            const int r = a.smallest(end, free_slot), s = r < 0 ? -1 : slot[(size_t)r];
+            bad[1] += s != old_ram(k);
+            none += s < 0;
+            const int x = b.smallest(NV, [](int, int) { return true; }), vs = x < 0 ? -1 : slot[(size_t)x];
+            bad[2] += vs != old_vram();
+            const int n = 1 + rg.below(6);
+            const f32 thr = round % 2 ? 0.0f : (f32)rg.below(kinds) * 0.3f;
+            std::vector<std::pair<f32, int>> l;
+            b.best(n, thr, l, free_slot);
+            bad[3] += l != old_best(n, thr);
+            // as read_back: g takes the slot of r; as promote_async: the hottest one goes into the slot of the coldest
+            if (g >= 0 && r >= 0) {
+                tier[(size_t)r] = 0; slot[(size_t)r] = -1; tier[(size_t)g] = 4; slot[(size_t)g] = s; rown[(size_t)s] = g;
+                for (int c : {r, g}) { a.changed(c); b.changed(c); }
+            }
+            if (vs >= 0 && !l.empty()) {
+                const int p = rown[(size_t)l[0].second];
+                if (p >= 0 && tier[(size_t)p] == 1) {
+                    tier[(size_t)x] = 0; slot[(size_t)x] = -1; rown[(size_t)l[0].second] = -1;
+                    tier[(size_t)p] = 2; slot[(size_t)p] = vs; vown[(size_t)vs] = p;
+                    for (int c : {x, p}) { a.changed(c); b.changed(c); }
+                }
+            }
+        }
+    }
+    report("G0: scan.h chooses what the loops over the slots chose", !(bad[0] | bad[1] | bad[2] | bad[3]),
+           strf("(%d questions of each kind; wrong: %d most used, %d least used, %d coldest in VRAM, %d lists; %d without an answer)", asked, bad[0], bad[1], bad[2], bad[3], none));
+}
+
 // read_back: experts that promotions threw out of the VRAM come back into the RAM while the conversation drifts; steps that name
 // them at once (their read is in flight) are exact, and the bytes of every resident are those of a read.
 static void test_read_back(Harness& H) {
@@ -1479,6 +1576,72 @@ static void test_read_back(Harness& H) {
     report("G5: read_back: experts thrown out by promotions come back into the RAM", ok && bad == 0 && worst <= 1e-4,
            strf("(%d read back, %llu routed during the read, %d wanted at once; %d residents, %d differ; max rel err %.2e)", started,
                 (unsigned long long)st.back_inflight, at_once, nr, bad, worst));
+}
+
+// G6: promotions by heat x benefit of the block. Two blocks are used alike; the card waits at the gate of the second one only:
+// its experts get the VRAM. The factors, the steps that say nothing, and the averages as part of the state.
+static void test_gate_wait(Harness& H) {
+    const ModelConfig& c = H.cfg;
+    const int NE = c.n_experts, K = c.top_k, NV = 24, NR = 90;
+    if (!H.slab || c.n_moe < 2 || NE < 100) { report("G6: gate_wait", true, "(skipped)"); return; }
+    gpu::ExpertSlab* slab = gpu::slab_create(c, NV, 8);
+    gpu::ExpertSlab* saved = H.slab;
+    H.slab = slab;
+    bool ok = true, tables = true, state = true, missed = false;
+    double worst = 0;
+    int in[3][2] = {};
+    f32 f0 = 0, f1 = 0;
+    for (int mode = 0; mode < 3; mode++) {                              // 0: no reports, 1: reports, 2: reports, switched off
+        TierOptions o;
+        o.ram_bytes = (size_t)NR * ((H.rec + 63) & ~(size_t)63);
+        o.vram_slots = NV;
+        o.n_moe = 2;
+        o.verbose = false;
+        o.half_life_tokens = 20;
+        o.promote_stream = true;
+        o.promote_ratio = 1.1f;
+        o.promote_margin = 0.2f;
+        o.promote_benefit = mode != 2;
+        std::unique_ptr<Tiers> tp(new Tiers(H.ck, slab, *H.cpu, o));
+        Tiers& T = *tp;
+        T.load_initial();
+        ok &= T.block_benefit(0) == 1.0f && T.block_benefit(1) == 1.0f;
+        Rng rg(5);
+        for (int t = 0; t < 150; t++) {
+            std::vector<int> ids;
+            while ((int)ids.size() < K) { const int e = rg.below(30); if (std::find(ids.begin(), ids.end(), e) == ids.end()) ids.push_back(e); }
+            for (int ord = 0; ord < 2; ord++) {
+                worst = std::max(worst, H.step(T, ord, ids, rand_weights(rg, K), t % 3).err);
+                if (mode) { T.gate_wait(ord, 4, ord ? 60.0f : 0.0f); T.gate_wait(1 - ord, 4, 1e6f); }      // (not the step opened last: ignored)
+            }
+            T.promote_async(2);
+            tables &= tables_ok(T);
+        }
+        T.promote_drain();
+        T.prefetch_wait();
+        gpu::sync();
+        for (int g = 0; g < 2 * NE; g++) in[mode][g / NE] += T.tier_of(g) == Tiers::VRAM;
+        const Tiers::Stats st = T.stats();
+        if (mode == 1) {
+            f0 = T.block_benefit(0);
+            f1 = T.block_benefit(1);
+            ok &= f0 >= 0.4f && f0 < 0.5f && f1 > 1.5f && f1 <= 2.5f && st.us_gate_cpu > 0 && st.us_gate_cpu < 150 * 60.5;
+            const auto snap = T.snapshot();
+            T.gate_wait(1, 0, 1.0f);                                    // (counted as a wait for the SSD when the last step had a miss)
+            missed = T.stats().us_gate_ssd > st.us_gate_ssd;
+            state &= missed == T.state_equal(*snap);
+            T.restore(*snap);
+            state &= T.state_equal(*snap) && T.block_benefit(1) == f1;
+        } else ok &= T.block_benefit(1) == 1.0f;
+        tp.reset();
+    }
+    H.slab = saved;
+    gpu::slab_free(slab);
+    ok &= in[1][1] >= in[1][0] + 8 && in[0][0] + in[0][1] == NV && in[0][0] == in[2][0] && std::abs(in[0][0] - in[0][1]) <= 8;
+    report("G6: promotions follow heat x benefit of the block (gate_wait)", ok && tables && state && worst <= 1e-4,
+           strf("(experts in VRAM of block 0 / 1: no reports %d / %d, waits at block 1 %d / %d, switched off %d / %d; factors %.2f, %.2f; tables %s, snapshot %s, last step with a miss: %s; max rel err %.2e)", in[0][0],
+                in[0][1], in[1][0], in[1][1], in[2][0], in[2][1], (double)f0, (double)f1, tables ? "right" : "WRONG",
+                state ? "right" : "WRONG", missed ? "yes" : "no", worst));
 }
 
 #include "t_tier_topics.inl"
@@ -1965,6 +2128,62 @@ static void test_vacate(Harness& H) {
         gpu::slab_free(s2);
     }
     DeleteFileW(widen(up).c_str());
+}
+
+// A hand-over while promotions are held back (hold_promoted, as the engine runs them: a copy that is complete changes over only
+// between two steps). Their slots are among those released, since a promotion takes the slot of the coldest expert and those lie at
+// the end of the slab: no expert may be left in a slot that is gone, now or when the promotions are drained later.
+static void test_vacate_held(Harness& H) {
+    const ModelConfig& c = H.cfg;
+    const int NE = c.n_experts, K = c.top_k, NV = 24, KEEP = 8, NR = 60;
+    if (!H.slab || c.n_moe < 2 || NE < 100) { report("V0: hand-over with promotions held back", true, "(skipped)"); return; }
+    gpu::ExpertSlab* slab = gpu::slab_create(c, NV, 8);
+    gpu::ExpertSlab* saved = H.slab;
+    H.slab = slab;
+    TierOptions o;
+    o.ram_bytes = (size_t)NR * ((H.rec + 63) & ~(size_t)63);
+    o.vram_slots = NV;
+    o.n_moe = 2;
+    o.verbose = false;
+    o.half_life_tokens = 6;
+    o.promote_stream = true;
+    o.promote_ratio = 1.0f;
+    o.promote_margin = 0.2f;
+    std::unique_ptr<Tiers> tp(new Tiers(H.ck, slab, *H.cpu, o));
+    Tiers& T = *tp;
+    T.load_initial();
+    T.hold_promoted(true);
+    Rng rg(43);
+    int rounds = 0, held = 0, wrong = 0;
+    double worst = 0;
+    for (int t = 0; t < 200; t++) {
+        const int base = (t / 8 * 7) % (NE - 40);
+        for (int ord = 0; ord < 2; ord++) {
+            std::vector<int> ids;
+            while ((int)ids.size() < K) { const int e = base + rg.below(rg.below(3) ? 16 : 40); if (std::find(ids.begin(), ids.end(), e) == ids.end()) ids.push_back(e); }
+            worst = std::max(worst, H.step(T, ord, ids, rand_weights(rg, K), t % 3).err);
+        }
+        T.promote_async(2);
+        if (t % 8 == 7) {                                             // promotions issued just now: the engine shrinks the slab here
+            held += T.promote_outstanding();
+            T.shrink_vram(KEEP);
+            gpu::slab_shrink(slab, KEEP);
+            const bool now = tables_ok(T);
+            T.promote_drain();
+            wrong += !now || !tables_ok(T);
+            rounds++;
+            if (wrong) break;                                         // (a further step would end the test: a slot that does not exist)
+            gpu::slab_grow(slab, NV, 0);
+            T.grow_vram(gpu::slab_slots(slab));
+        } else T.swap_promoted();
+    }
+    T.promote_drain();
+    gpu::sync();
+    tp.reset();
+    H.slab = saved;
+    gpu::slab_free(slab);
+    report("V0: hand-over with promotions held back: no expert stays in a slot that is gone", wrong == 0 && rounds == 25 && held > 10 && worst <= 1e-4,
+           strf("(%d hand-overs, %d promotions outstanding, %d with a wrong table; max rel err %.2e)", rounds, held, wrong, worst));
 }
 
 // ------------------------------------------------------------------------------------------------ V5: hand-over storm
@@ -4559,6 +4778,7 @@ int main(int argc, char** argv) {
     bool use_gpu = true, do_perf = true, do_corr = true, do_scan = false, do_adv = true, do_pf = true, x8_only = false, vac_only = false, promo_only = false;
     bool c3_only = false, rows_only = false, die_child = false, xf_only = false, xf_given = false;
     std::string xf_arg;
+    if (argc == 2 && !strcmp(argv[1], "--scan-only")) { test_scan(); return g_fails ? 1 : 0; }
     const char* env = getenv("NC_CKPT");
     std::string dir = env && *env ? env : "<NC_CKPT not set>";
     for (int i = 1; i < argc; i++) {
@@ -4637,6 +4857,7 @@ int main(int argc, char** argv) {
         }
     }
     const std::string usage = exe_dir() + "/t_tier_usage.bin";
+    if (do_corr || rows_only) test_scan();
     if (do_corr) {
         test_reference(H);
         std::vector<u64> totals = test_all_tiers(H, S, usage);
@@ -4653,10 +4874,11 @@ int main(int argc, char** argv) {
         test_conv_counts(H, exe_dir() + "/c3_rev_t_tier_usage_u2.bin");
         if (use_gpu) test_grow(H);
         if (use_gpu) test_fill_storm(H);
-        if (use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_topics(H); }
+        if (use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_gate_wait(H); test_topics(H); }
         test_provider(H, S, true);
         test_provider(H, S, false);
         test_provider(H, S, true, true);
+        if (use_gpu) test_vacate_held(H);
         test_vacate(H);
         test_retain(H);
         test_set_heat(H);
@@ -4665,8 +4887,8 @@ int main(int argc, char** argv) {
         DeleteFileW(widen(usage).c_str());
         printf("reference: %llu experts read and evaluated by the scalar reference\n", (unsigned long long)H.ref_reads);
     }
-    if (rows_only && use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_topics(H); }
-    if (vac_only) { test_vacate(H); test_retain(H); test_set_heat(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
+    if (rows_only && use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_gate_wait(H); test_topics(H); }
+    if (vac_only) { test_vacate_held(H); test_vacate(H); test_retain(H); test_set_heat(H); for (u64 sd : {11ull, 12ull, 13ull}) test_vacate_storm(H, sd); }
     if (c3_only) {
         test_lock_shrink(H);
         test_commit_limit(H);
@@ -4677,7 +4899,7 @@ int main(int argc, char** argv) {
         test_conv_counts(H, exe_dir() + "/c3_rev_t_tier_usage_u2.bin");
         if (use_gpu) test_grow(H);
         if (use_gpu) test_fill_storm(H);
-        if (use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_topics(H); }
+        if (use_gpu) { for (int B : {1, 2, 4}) test_rows_refill(H, B); test_refill_plan(H); test_read_back(H); test_gate_wait(H); test_topics(H); }
     }
     if (xf_only && !do_perf) s1::test_expfile(H);
     if (do_pf) {

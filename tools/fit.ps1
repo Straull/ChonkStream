@@ -1,5 +1,5 @@
 # fit.ps1 - ChonkStream: does this PC fit, and with which settings? Reads the GPU, the RAM, the processor and the free
-# disk space, and proposes --ram-gb, the VRAM reserve, the context and whether the second expert file is worth building.
+# disk space, and proposes --ram-gb, the VRAM reserve, the context and whether the faster files are worth building.
 # It reads only; it starts no engine and changes nothing.
 #
 #   powershell -ExecutionPolicy Bypass -File .\tools\fit.ps1                  this PC
@@ -8,19 +8,20 @@
 #
 # Where the numbers come from. Every speed and memory figure below is a measurement of docs/PERFORMANCE.md, all made
 # on ONE machine: a 16 GB card (15.9 GiB reported), 32 GB of RAM (31.1 GiB usable), an 8-core processor with AVX-512,
-# one NVMe SSD. That machine with 32 GB is the only "measured" configuration. Everything else is an ESTIMATE derived
-# from those figures, and fit.ps1 says so on every line:
-#   - VRAM: 15.45 GiB of engine VRAM with 2,784 experts in VRAM (reserve 256 MB) and 14.59 GiB with 2,528 (1024 MB),
-#     so about 0.0034 GiB per expert slot and about 6.1 GiB for everything else; the desktop used about 0.25 GiB.
+# one NVMe SSD, both expert files. That machine with 32 GB is the only "measured" configuration. Everything else is an
+# ESTIMATE derived from those figures, and fit.ps1 says so on every line:
+#   - VRAM (1.4.0): 2,900 experts in VRAM with a reserve of 256 MB, 2,528 with 1024 MB; one expert takes 3.34 MB.
 #   - RAM: 23.8 to 25.0 GiB of the 31.1 GiB were available on the empty machine (about 6.7 GiB for Windows and the rest);
-#     the default arena is the available RAM minus 3 GiB; 21 GiB is the largest arena measured with every feature
-#     working, and it needed about 3.4 GiB of RAM above the arena for the ingestion pass of long prompts.
-#   - Arena contents: 7,039 experts in 21 GiB with the second expert file's compact records (1.1.0), 6,746 with full
-#     records (1.0.1): about 335 and 321 experts per GiB. The model has 14,336 experts.
-#   - Speed (1.1.0, prompt `code`, 256 tokens, learnt statistics): 34.14 tokens/s at 6 GiB, 52.24 at 12, 65.44 at 17
-#     (reserve 1024 MB), 73.19 at the default arena (about 21 GiB, 1024 MB), 75.43 at 21 GiB with 256 MB; all prompts
-#     80.65 at 21 GiB / 256 MB and 78.50 at default settings.
-#   - Context: validated up to 262,144 tokens; its caches take 1.36 GB of VRAM at 259K, taken from the expert slots.
+#     the default arena is the available RAM minus 3 GiB; the pass for long prompts needed about 3.4 GiB above the arena.
+#   - Arena contents: 6,843 experts in 20 GiB with the second expert file's compact records (1.4.0), 6,746 in 21 GiB with
+#     full records (1.0.1): about 342 and 321 experts per GiB. The model has 14,336 experts.
+#   - Speed, median of four prompts, 256 tokens, learnt statistics. 1.4.0: 108.16 tokens/s at 17 GiB and 118.24 at 20 GiB
+#     (reserve 256 MB), 117.41 with no option at all (20.3 to 21.0 GiB, 1024 MB). Lower arenas were not measured with it:
+#     76.17 at 12 GiB is of 1.3.0, 34.14 at 6 GiB of 1.1.0 (prompt `code` only). 1.5.0 gave 122.40 at 20 GiB and 121.39 with
+#     no option; 17 GiB was not measured with it, so the estimates stay with 1.4.0.
+#   - Context: 262,144 tokens by default; one prompt of 1,045,097 tokens was read with 1.4.0 at 17 GiB (521.4 s).
+#   - 1.4.0 at 20 GiB, reserve 256 MB, on the same machine: 109.99 tokens/s with the AVX2 kernel forced (no processor without
+#     AVX-512 was tried), 106.81 without the two expert files.
 # Disk sizes are those of the installation guide (sizes, not measurements).
 [CmdletBinding()]
 param(
@@ -38,14 +39,12 @@ $Root = [IO.Path]::GetFullPath($Root)
 # ---------------------------------------------------------------------------------------------- the documented figures
 $F = @{
     RefVramGiB = 15.9; RefRamGiB = 31.1; RefAvailGiB = 24.4                          # reference machine
-    DenseGiB = 6.10; SlotGiB = (0.86 / 256); DesktopGiB = 0.25                       # VRAM model (see the header)
+    DenseGiB = 6.10; SlotGiB = (3342336 / 1GB); Slots1024 = 2528; Slots256 = 2900    # VRAM model (see the header)
     OsGiB = 6.7; DefaultMarginGiB = 3.0; PassMarginGiB = 3.4; MaxMeasuredArena = 21.0; MinMeasuredArena = 6.0
-    PerGiBCompact = (7039 / 21.0); PerGiBFull = (6746 / 21.0); Experts = 14336
-    KvGiB259K = 1.36; CtxValidated = 262144
+    PerGiBCompact = (6843 / 20.0); PerGiBFull = (6746 / 21.0); Experts = 14336
 }
-# tokens/s against arena, 1.1.0, `code`, reserve 1024 MB (and the 21 GiB / 256 MB point)
-$Speed = @( @(6.0, 34.14), @(12.0, 52.24), @(17.0, 65.44), @(21.0, 73.19) )
-$Speed256At21 = 75.43
+# tokens/s against arena, four prompts: 1.3.0 at 12 GiB, 1.4.0 at 17 GiB and at default settings (20.3 to 21.0 GiB)
+$Speed = @( @(12.0, 76.17), @(17.0, 108.16), @(20.3, 117.41), @(21.0, 117.41) )
 
 function Get-SpeedAt([double]$Arena) {
     # linear between measured points; $null outside them
@@ -60,7 +59,7 @@ function Get-SpeedAt([double]$Arena) {
 # ---------------------------------------------------------------------------------------------- the advice for one machine
 function Get-Fit([double]$Vram, [double]$Ram, $HasAvx512, [bool]$IsThisPc, [double]$AvailNow = -1) {
     $r = [ordered]@{ Vram = $Vram; Ram = $Ram; Verdict = ''; Measured = $false; Lines = New-Object System.Collections.Generic.List[string]; RamGb = $null; Reserve = 1024; Ctx = 262144; Exp2 = ''; Speed = '' }
-    $r.Measured = ([math]::Abs($Vram - 16) -lt 1.2 -and [math]::Abs($Ram - 32) -lt 1.5)
+    $r.Measured = ([math]::Abs($Vram - 16) -lt 1.2 -and [math]::Abs($Ram - 32) -lt 1.5 -and $HasAvx512 -ne $false)
     $est = if ($r.Measured) { 'measured' } else { 'estimate' }
     if ($Vram -lt 11.5) { $r.Verdict = 'cannot work'; $r.Lines.Add(("{0:N0} GB of VRAM: below 12 GB is not supported; the weights that always stay on the GPU take about {1:N1} GiB on their own (estimate)." -f $Vram, $F.DenseGiB)); return $r }
     if ($Ram -lt 15.5) { $r.Verdict = 'cannot work'; $r.Lines.Add(("{0:N0} GB of RAM: below 16 GB is not supported (the smallest arena ever measured is 6 GiB, and Windows needs about {1:N1} GiB beside it)." -f $Ram, $F.OsGiB)); return $r }
@@ -69,8 +68,8 @@ function Get-Fit([double]$Vram, [double]$Ram, $HasAvx512, [bool]$IsThisPc, [doub
     if ($AvailNow -ge 0) { $avail = $AvailNow }
     # VRAM: expert slots at both reserves
     $tot = $Vram * ($F.RefVramGiB / 16.0)
-    $slots1024 = [math]::Max(0, [int](($tot - $F.DesktopGiB - 1.0 - $F.DenseGiB) / $F.SlotGiB))
-    $slots256 = [math]::Max(0, [int](($tot - $F.DesktopGiB - 0.25 - $F.DenseGiB) / $F.SlotGiB))
+    $slots1024 = [math]::Max(0, [int]($F.Slots1024 + ($tot - $F.RefVramGiB) / $F.SlotGiB))
+    $slots256 = [math]::Max(0, [int]($F.Slots256 + ($tot - $F.RefVramGiB) / $F.SlotGiB))
     # RAM arena
     # the arena that would hold every expert not in VRAM: with full records, and with the compact ones
     $ceilFull = [math]::Ceiling((($F.Experts - $slots1024) / $F.PerGiBFull) * 2) / 2
@@ -88,13 +87,13 @@ function Get-Fit([double]$Vram, [double]$Ram, $HasAvx512, [bool]$IsThisPc, [doub
         return $r
     }
     $r.RamGb = $arena.ToString([Globalization.CultureInfo]::InvariantCulture)
-    $r.Verdict = if ($r.Measured) { 'works (measured)' } elseif ($Vram -lt 15) { 'might work (never tried)' } else { 'should work (estimate)' }
-    if ($Vram -lt 15) { $r.Lines.Add('Cards below 16 GB were never tried: the model will very likely fail to load with "GPU out of memory". The figures below assume it loads.') }
+    $r.Verdict = if ($r.Measured) { 'works (measured)' } elseif ($Vram -lt 15) { $(if ([math]::Abs($Ram - 32) -lt 1.5) { 'simulated, not confirmed' } else { 'might work (never tried)' }) } else { 'should work (estimate)' }
+    if ($Vram -lt 15) { $r.Lines.Add('Cards of 12 GB: simulated on a 16 GB card with 32 GB of RAM, not yet confirmed on a real one (docs\TROUBLESHOOTING.md, "Other hardware"). Long prompts are read in smaller parts.') }
 
     # VRAM reserve
     $r.Reserve = 1024
-    $r.Lines.Add(("VRAM: about {0:N0} expert slots with the default 1024 MB reserve, {1:N0} with 256 MB ({2}; reference: 2,528 / 2,784)." -f $slots1024, $slots256, $est))
-    if ($Vram -ge 15) { $r.Lines.Add('VRAM reserve: keep 1024 MB (default). 256 MB gave a few % more on the reference machine (75.43 against 73.19 tokens/s, code) but only on an otherwise idle card: the card also drives the display.') }
+    $r.Lines.Add(("VRAM: about {0:N0} expert slots with the default 1024 MB reserve, {1:N0} with 256 MB ({2}; reference: 2,528 / 2,900)." -f $slots1024, $slots256, $est))
+    if ($Vram -ge 15) { $r.Lines.Add('VRAM reserve: keep 1024 MB (default). 256 MB with --ram-gb 20 gave 118.24 tokens/s on the reference machine, against 117.41 with no option (1.4.0), and only on an otherwise idle card: the card also drives the display.') }
     else { $r.Lines.Add('VRAM reserve: keep 1024 MB; do not lower it on a small card (more risk of running out, no measurement).') }
 
     # RAM
@@ -102,18 +101,20 @@ function Get-Fit([double]$Vram, [double]$Ram, $HasAvx512, [bool]$IsThisPc, [doub
     if ($arena -ge $ceiling) {
         $r.Lines.Add(("--ram-gb {0}: holds every expert that is not in VRAM (about {1:N0} experts per GiB); more RAM brings nothing (estimate: never measured above 22.5 GiB)." -f $r.RamGb, $perGiB))
     } elseif ($arena -gt $F.MaxMeasuredArena) {
-        $r.Lines.Add(("--ram-gb {0}: never measured above 21 GiB with 1.1.0 (1.0.1: 22.5 GiB was 3.5 % faster than 21); leave about 3.4 GiB above the arena for long prompts." -f $r.RamGb))
+        $r.Lines.Add(("--ram-gb {0}: more than was measured with 1.4.0 (1.3.0: 21.5 GiB gave 108.19 tokens/s against 105.36 at 20, short prompts only); leave about 3.4 GiB above the arena for long prompts." -f $r.RamGb))
     } else {
-        $r.Lines.Add(("--ram-gb {0}: leaves about 3.4 GiB above the arena, what the ingestion pass of long prompts needed at 21 GiB on the reference machine. The engine default (available minus 3 GiB) is as fast for short prompts." -f $r.RamGb))
+        $r.Lines.Add(("--ram-gb {0}: leaves about 3.4 GiB above the arena, what the pass for long prompts needed on the reference machine. The engine default (available minus 3 GiB) is as fast for short prompts." -f $r.RamGb))
     }
     $sp = $null
     if ([math]::Abs($Vram - 16) -lt 1.2) {
         $sp = Get-SpeedAt ([math]::Min($arena, 21.0))
         if ($sp) {
-            $label = if ($r.Measured -and $arena -ge 20.5) { 'measured on the reference machine' } else { 'estimate, interpolated between the measured arenas of 6, 12, 17 and 21 GiB' }
-            $r.Speed = ('about {0:N0} tokens/s on code ({1})' -f $sp, $label)
+            $label = if ($r.Measured -and $arena -ge 20.3) { 'measured on the reference machine with version 1.4.0; version 1.5.0 gave 121 there' } else { 'estimate, interpolated between 12 GiB, version 1.3.0, and 17 and 21 GiB, version 1.4.0' }
+            $r.Speed = ('about {0:N0} tokens/s ({1})' -f $sp, $label)
             if ($arena -gt 21) { $r.Speed += '; above 21 GiB not measured' }
-        } elseif ($arena -lt $F.MinMeasuredArena) { $r.Speed = ('below 34 tokens/s on code (estimate: the arena is under the smallest measured, 6 GiB = 34.14 tokens/s)') }
+        } elseif ($arena -lt $F.MinMeasuredArena) { $r.Speed = 'not measured with so little RAM; the smallest arena ever tried, 6 GiB, gave 34.14 tokens/s with version 1.1.0 on one prompt' }
+        else { $r.Speed = 'not measured with 1.3.0 or later; 6 GiB gave 34.14 tokens/s with version 1.1.0 on one prompt, 12 GiB gave 76.17 with 1.3.0' }
+        if ($r.Speed) { $r.Speed += '. All with AVX-512 and both faster files' + $(if ($HasAvx512 -eq $false) { ': this processor has no AVX-512, so expect less: at 20 GiB the reference machine gave 109.99 tokens/s instead of 118.24 with the AVX2 kernel forced (1.4.0)' } else { '; the small start without these files gave 106.81 tokens/s instead of 118.24 at 20 GiB (1.4.0)' }) }
     } else {
         $r.Speed = if ($Vram -gt 16) { 'no figure: only a 16 GB card was measured (more expert slots in VRAM should help, by an unmeasured amount)' } else { 'no figure: only a 16 GB card was measured (fewer expert slots in VRAM: slower than the 16 GB figures, by an unmeasured amount)' }
     }
@@ -125,17 +126,17 @@ function Get-Fit([double]$Vram, [double]$Ram, $HasAvx512, [bool]$IsThisPc, [doub
         $r.Lines.Add(("Context: --ctx 65536 suggested. Its caches come out of the expert slots (1.36 GB at 259K on the reference card); with about {0:N0} slots a long context leaves few (estimate; 262,144 is validated on the 16 GB card only)." -f $slots1024))
     } else {
         $r.Ctx = 262144
-        $r.Lines.Add('Context: 262,144 tokens (the default and the largest validated; the 1,048,576 positions of the model are not validated). Generation right after a 256K prompt measured 41.76 tokens/s (1.0.1, 21 GiB).')
+        $r.Lines.Add('Context: 262,144 tokens by default, up to 1,048,576 with --ctx 1048576. On the reference machine a prompt of 1,045,097 tokens was read in 8.7 minutes with --ram-gb 17 (one run); it left 5.3 GB of RAM free at the lowest, so start nothing else beside it.')
     }
 
     # second expert file
     if ($HasAvx512 -eq $false) {
         $r.Exp2 = 'no'; $r.Lines.Add('Second expert file: not worth building: the engine uses its compact records only with the AVX-512 CPU kernel, and this processor has no AVX-512.')
     } elseif ($roomy) {
-        $r.Exp2 = 'no'; $r.Lines.Add(("Second expert file: little or nothing to gain: {0} GiB already holds every expert with full records (estimate); skip it (-SkipExpertFile2) and keep 46.5 GB of disk." -f $r.RamGb))
+        $r.Exp2 = 'no'; $r.Lines.Add(("Second expert file: little or nothing to gain: {0} GiB already holds every expert with full records (estimate); leave it out (-FastFiles -SkipExpertFile2) and keep 46.5 GB of disk." -f $r.RamGb))
     } else {
         $r.Exp2 = if ($HasAvx512 -eq $true) { 'yes' } else { 'probably' }
-        $r.Lines.Add(("Second expert file: worth it{0}: the same arena holds about 4 % more experts (7,039 against 6,746 at 21 GiB; 2,011 against 1,927 at 6 GiB). It costs 46.5 GB of disk and about 110 GB free while it is built." -f $(if ($HasAvx512 -eq $true) { '' } else { ' if the processor has AVX-512 (F, BW, VL, VBMI, VNNI; the engine checks at start)' })))
+        $r.Lines.Add(("Second expert file: worth it{0}: the same RAM holds more experts (6,843 in 20 GiB with it, 6,746 in 21 GiB without). It costs 46.5 GB of disk and about 110 GB free while it is built." -f $(if ($HasAvx512 -eq $true) { '' } else { ' if the processor has AVX-512 (F, BW, VL, VBMI, VNNI; the engine checks at start)' })))
     }
     return $r
 }
@@ -152,21 +153,21 @@ function Get-StartLine($r) {
 # ---------------------------------------------------------------------------------------------- the grid
 if ($Table) {
     Write-Host ''; Write-Host 'ChonkStream: settings by machine (only 16 GB VRAM + 32 GB RAM was measured; every other cell is an estimate)' -ForegroundColor Cyan
-    Write-Host 'Processor with AVX-512 assumed; without it the second expert file is useless and the arena holds about 4 % fewer experts.' -ForegroundColor DarkGray
+    Write-Host 'Processor with AVX-512 assumed; without it the second expert file is useless, the same RAM holds about 6 % fewer experts, and the reference machine gave 109.99 instead of 118.24 tokens/s at 20 GiB (1.4.0). Speeds: of 1.4.0, with both faster files.' -ForegroundColor DarkGray
     Write-Host ''
-    Write-Host ('  {0,-6} {1,-6} {2,-26} {3,-9} {4,-8} {5,-6} {6}' -f 'VRAM', 'RAM', 'verdict', '--ram-gb', 'ctx', 'exp2', 'speed (code)')
+    Write-Host ('  {0,-6} {1,-6} {2,-26} {3,-9} {4,-8} {5,-6} {6}' -f 'VRAM', 'RAM', 'verdict', '--ram-gb', 'ctx', 'exp2', 'speed')
     foreach ($v in @(12, 16, 24)) {
         foreach ($m in @(16, 24, 32, 48, 64, 96, 128)) {
             $r = Get-Fit $v $m $true $false
-            $sp = if ($r.Speed -match '^about (\d+) tokens/s') { $num = $Matches[1]; $(if ($r.Speed -match 'above 21') { '>=' } else { '~' }) + "$num tok/s" + $(if ($r.Measured) { ' (measured)' } elseif ($r.Speed -match 'above 21') { ' (estimate; >21 GiB not measured)' } else { ' (estimate)' }) } elseif ($r.Speed -match '^below') { '<34 tok/s (estimate)' } elseif ($r.Speed) { 'not measured' } else { '' }
-            $ctx = if ($r.RamGb) { if ($r.Ctx -eq 262144) { '256K' } else { '64K' } } else { '' }
+            $sp = if ($r.Speed -match '^about (\d+) tokens/s') { $num = $Matches[1]; $(if ($r.Speed -match 'above 21') { '>=' } else { '~' }) + "$num tok/s" + $(if ($r.Measured) { ' (measured)' } elseif ($r.Speed -match 'above 21') { ' (estimate; >21 GiB not measured)' } else { ' (estimate)' }) } elseif ($r.Speed -match 'version 1\.1\.0 on one') { 'not measured (34 tok/s at 6 GiB with 1.1.0)' } elseif ($r.Speed) { 'not measured' } else { '' }
+            $ctx = if ($r.RamGb) { if ($r.Ctx -eq 262144) { '256K-1M' } else { '64K' } } else { '' }
             Write-Host ('  {0,-6} {1,-6} {2,-26} {3,-9} {4,-8} {5,-6} {6}' -f "$v GB", "$m GB", $r.Verdict, $(if ($r.RamGb) { $r.RamGb } else { '' }), $ctx, $r.Exp2, $sp) -ForegroundColor $(if ($r.Measured) { 'Green' } elseif ($r.Verdict -eq 'cannot work') { 'Red' } else { 'Gray' })
         }
     }
     Write-Host ''
-    Write-Host '  --ram-gb leaves about 3.4 GiB above the arena (what long prompts needed at 21 GiB); the engine default (available minus 3 GiB) is fine for short prompts.' -ForegroundColor DarkGray
+    Write-Host '  --ram-gb leaves about 3.4 GiB above the arena (what long prompts needed); the engine default (available minus 3 GiB) is fine for short prompts.' -ForegroundColor DarkGray
     Write-Host '  RAM figures assume an otherwise empty machine (about 6.7 GiB for Windows, as on the reference machine); a browser or a game takes more.' -ForegroundColor DarkGray
-    Write-Host '  12 GB cards were never tried and will very likely not load the model; their rows assume that it loads.' -ForegroundColor DarkGray
+    Write-Host '  12 GB cards: simulated on a 16 GB card with 32 GB of RAM, not yet confirmed on a real one.' -ForegroundColor DarkGray
     exit 0
 }
 
@@ -254,11 +255,12 @@ if ($r2 -and $r2.RamGb -and [double]$r2.RamGb -lt [double]$r.RamGb) {
 if ($cpu -and $cpu.NumberOfCores -lt 4) { Write-Host "  - $($cpu.NumberOfCores) cores: the compact records of the second expert file need at least 3 CPU expert threads; thread placement was measured on 8 cores only." -ForegroundColor Yellow }
 # disk for what is not built yet
 $need = @()
-if (-not $have1) { $need += 'the expert file: 49.6 GB, about 110 GB free while it is built' }
-if (-not $have2 -and $r.Exp2 -in 'yes', 'probably') { $need += 'the second expert file: 46.5 GB, about 110 GB free while it is built' }
-if ($need.Count) { Write-Host "  - Not built yet: $($need -join '; ')." }
+if (-not $have1) { $need += 'the first: 49.6 GB, about 110 GB free while it is built' }
+if (-not $have2 -and $r.Exp2 -in 'yes', 'probably') { $need += 'the second: 46.5 GB, about 110 GB free while it is built' }
+if (-not ($saved -and $saved.ModelDir)) { Write-Host '  - Disk: about 75 GB free to begin (a download of 63.4 GB), on an NVMe SSD.' }
+if ($need.Count) { Write-Host "  - Faster files, optional, now or later (.\install.ps1 -FastFiles): $($need -join '; ')." }
 elseif ($have2 -and $r.Exp2 -eq 'no') { Write-Host "  - The second expert file is built but brings little here; .\tools\storage.ps1 -Reclaim ExpertFile2 frees 46.5 GB." -ForegroundColor DarkGray }
 $sl = Get-StartLine $r
 if ($sl) { Write-Host ''; Write-Host "  Suggested: $sl" -ForegroundColor Cyan; Write-Host '  (or no option at all: the engine sizes the arena itself from the RAM free at start)' -ForegroundColor DarkGray }
-if (-not $r.Measured) { Write-Host ''; Write-Host '  This PC is not the measured configuration (16 GB card, 32 GB RAM): every figure above is an estimate.' -ForegroundColor Yellow }
+if (-not $r.Measured) { Write-Host ''; Write-Host '  This PC is not the measured configuration (16 GB card, 32 GB RAM, AVX-512): every figure above is an estimate.' -ForegroundColor Yellow }
 exit 0

@@ -44,7 +44,7 @@ TEST = r"""
   // what a second tab does: it read the chat at some moment and saves its own version
   const otherTab = async (id, change) => { const c = JSON.parse(JSON.stringify(await get(id))); change(c); return storeUpdateConversation(id, c); };
   try {
-    await until(() => state.booted && state.ready, "the page starts");
+    await until(() => state.booted && state.ready && state.activeConv, "the page starts");
     window.confirm = () => true;
     const alerts = [];
     window.alert = m => alerts.push(m);
@@ -268,7 +268,7 @@ TEST = r"""
       await idle();
       const cut = last(state.activeConv), n1 = cut.content.length;
       check("cut by the length limit", cut.finish === "length");
-      check("the note says what the limit counts and how to go on", cut.note.includes("(Max tokens in Settings)") && cut.note.includes("This number counts the reasoning too. Continue "), cut.note);
+      check("the note says what the limit counts and how to go on", cut.note.includes("(Longest answer, in the settings)") && cut.note.includes("This number counts the reasoning too. Continue "), cut.note);
       const going = continueAnswer(cut);
       await startNewChat();
       await openConversation(K.id);
@@ -320,7 +320,7 @@ TEST = r"""
       say("!web from the first chat");
       await until(() => state.gen, "it runs");
       await startNewChat();
-      await until(() => $("apr-modal").classList.contains("show"), "the question");
+      await until(() => !$("u-ask").hidden, "the question");
       check("the question names its chat", !$("apr-chat").hidden && $("apr-chat").textContent.includes("!web from the first chat"));
       state.aprResolve("deny");
       await idle();

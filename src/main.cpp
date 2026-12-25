@@ -68,7 +68,7 @@ static const char* const USAGE =
     "                      --session-verify on|off (load: check every CRC before touching the engine, default on: a file that\n"
     "                      is refused then leaves a running conversation, chat /load, as it was)\n"
     "  nc serve  [--port N (8080)] [--host 127.0.0.1] [--allow-remote] [--api-key K | env NC_API_KEY] [--queue N (4)]\n"
-    "            [--model-name ID (mistral-5-nano)] [--max-tokens N (2048: a request without max_tokens)] [--page FILE]\n"
+    "            [--model-name ID (mistral-5-nano)] [--max-tokens N (32768, at most half of --ctx: a request without max_tokens)] [--page FILE]\n"
     "            [--workspace-dir DIR|off] [--quit-on-stdin]\n"
     "            local server: GET / serves a chat page; http://HOST:PORT/v1 is the OpenAI-compatible base URL\n"
     "            (POST /v1/chat/completions with text + image_url vision inputs, GET /v1/models); /api/* stores\n"
@@ -93,6 +93,9 @@ static const char* const USAGE =
     "                          default 2, 0 = no files; see the internals API in the documentation)\n"
     "            --prompt-cache-gb N (on-disk prompt cache in data\\prompt-cache; default 0 = off)  --prompt-cache-min T (the\n"
     "                          shortest prompt, in tokens, whose state is cached; default 4096)\n"
+    "            --put-aside on|off (one long conversation waits in data\\runs, in clear text, while an unrelated request or a\n"
+    "                          job runs, and is deleted when it goes on and when the server stops; default on)\n"
+    "            --put-aside-minutes N (and at the latest N minutes after it was written; default 15, 0 = no limit)\n"
     "            --request-log FILE|off (one JSON line per request, default data\\logs\\requests.jsonl; off = none)\n"
     "            --log-content (the request log also keeps the messages and answers; default: sizes and timings only)\n"
     "            --tools on|off (the server's tools; default on, every tool still needs to be enabled in data\\tools.json)\n"
@@ -216,8 +219,9 @@ static const char* const USAGE =
     "                          promotions threw out of the VRAM are read back into the RAM; 0 = never; default 2)\n"
     "                          --mix0-cache N (the large product of the first block, kept for the last N distinct tokens, 74 kB of RAM\n"
     "                          each; same values; default 1024, 0 = computed every time)\n"
-    "                          --emb-cache N (embedding rows of the N first token ids, and of up to N others once used, stay in\n"
-    "                          RAM; 0: every token reads its row from the file)\n"
+    "                          --emb-cache N (embedding rows of the N first token ids, and of up to 5120 others once used, stay in\n"
+    "                          RAM; the arena is smaller by what more than 5120 take; default 32768, 0: every token reads its\n"
+    "                          row from the file)\n"
     "                          --evict-by heat|use (the RAM resident that leaves for a new expert: the one with the lowest heat, usage\n"
     "                          file included, or the one this conversation used least)\n"
     "                          --topics auto|off|PATH (library of past expert routings made by nc topics: the experts that similar\n"
@@ -421,7 +425,7 @@ static Args parse_args() {
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
                                                  // 1.2 (every lane; options of features absent from a build are accepted and unused)
-                                                 "data-dir", "sessions-gb", "internals-gb", "prompt-cache-gb", "prompt-cache-min", "request-log",
+                                                 "data-dir", "sessions-gb", "internals-gb", "prompt-cache-gb", "prompt-cache-min", "put-aside", "put-aside-minutes", "request-log",
                                                  "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
                                                  "vram-test", "record", "record-gb",
                                                  // 1.2, speed of the generation
@@ -620,8 +624,9 @@ static const bool kDefaultPromoteTail = true;
 static const int  kDefaultReadBack = 2;             // against 0: -0.19 ms per token (all 8 pairs), with --mtp-spec on -0.10 (7 of 8)
 static const double kDefaultPromoteMargin = 10.0;    // against 3 (the default until 1.1.0): median -0.36 ms per token at --ram-gb 17 (all 9 undisturbed pairs)
 static const int  kDefaultRamClasses = 16;           // against 1 at --ram-gb 20: 139 more records, -0.10 ms per token (8 of 8 pairs)
-static const int  kDefaultEmbCache = 5120;           // rows of 6 kB: the shards are read unbuffered, a row read at every token would cost a disk request. 32768: under 0.03 ms
-                                                     // per token once the arena is smaller by its 170 MB
+static const int  kDefaultEmbCache = 32768;          // rows of 6 kB: the shards are read unbuffered, and the read of a row waits behind those of the experts (kDefaultReadBack).
+                                                     // Against 5120, the arena smaller by the difference: -0.09 ms per token (5 of 5 prompts, first use of a token in the process)
+static const int  kFreeEmbCache = 5120;              // rows beside the RAM arena; what a larger table takes comes off the arena
 static const char* const kDefaultEvictBy = "use";
 static const char* const kDefaultTopics = "auto";    // TierOptions::topics_path
 static const bool kDefaultRenewPrior = false;
@@ -1160,6 +1165,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
         const double gib = 1024.0 * 1024.0 * 1024.0;
         const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;      // everything that is not in VRAM
         double ram = a.has("ram-gb") ? a.num("ram-gb", 0) * gib : (double)ms.ullAvailPhys - a.num("reserve-gb", 3.0) * gib;
+        ram -= (double)std::max(0, std::min(eo.emb_cache, c.vocab) - kFreeEmbCache) * (double)c.dim * 2.0;      // BF16
         ram = std::max(ram, 64.0 * (double)rec);
         to.ram_bytes = (size_t)std::min(rest, ram);
         to.vram_slots = eo.vram_slots;
@@ -4204,13 +4210,16 @@ struct EngineGenerator : Generator {
         if (r.messages.size() > n && r.messages[n].role != "assistant") return false;
         return std::equal(m.msgs.begin(), m.msgs.end(), r.messages.begin(), same);
     }
-    int default_max = 2048;
+    // max_tokens of a request that gives none (--max-tokens; 0 = by itself): room for a long thought and the answer after it,
+    // at most half of the context, so that the conversation can go on
+    int default_max = 0;
+    static int auto_max(int ctx) { return std::min(32768, std::max(2048, ctx / 2)); }
     EngineGenerator(Session& s_, const Tekken& t, std::string i) : s(s_), tok(t), id(std::move(i)) {}
     GeneratorInfo info() const override {           // also before the model is loaded (nc serve answers while it loads)
         GeneratorInfo g;
         g.model_id = id;
         g.context_length = s.eng ? s.eng->options().max_ctx : 0;
-        g.default_max_tokens = default_max;
+        g.default_max_tokens = default_max > 0 ? default_max : auto_max(g.context_length);
         g.default_min_p = 0.005f;
         g.vision = vision != nullptr;
         return g;
@@ -4268,7 +4277,8 @@ struct EngineGenerator : Generator {
         if (!c.eos || r.reasoning_effort != c.effort || r.tools_json != c.tools_json || r.messages.size() < n + 2) return false;
         const ChatMessage& a = r.messages[n];
         if (a.role != "assistant" || !(a.reasoning == c.reasoning || (c.hidden && a.reasoning.empty())) || !same_calls(a.tool_calls, c.calls)) return false;
-        if (c.calls.empty() ? a.content != c.content : strip_space(a.content) != strip_space(c.content)) return false;
+        // white space at the ends is not compared: null comes back for white space, and some programs trim the answers they keep
+        if (strip_space(a.content) != strip_space(c.content)) return false;
         const std::string& next = r.messages[n + 1].role;
         if (next != "user" && !(next == "tool" && !c.calls.empty())) return false;
         return std::equal(c.msgs.begin(), c.msgs.end(), r.messages.begin(), same);
@@ -4578,38 +4588,43 @@ struct EngineGenerator : Generator {
         held_by_client = true;
         a.body = "{\"name\":\"" + name + strf("\",\"tokens\":%zu,\"load_ms\":%.0f}", held.size(), t.ms());
     }
-    // ---- background work (src/runs): before a job or a replay takes the engine, the conversation of the user is written to
-    // one file (its text is in it: deleted at every start and stop). The next request that continues it reads the file
-    // instead of the whole conversation again.
-    std::string park_path;               // "" = never
+    // ---- one conversation put aside (--put-aside): before a job, a replay (src/runs) or an unrelated request of a client (a
+    // title, tags, another chat) takes the engine, the conversation of the user is written to one file (its text is in it:
+    // AsideFile in sessions.h deletes it, after --put-aside-minutes at the latest). The next request that continues it reads
+    // the file instead of the whole conversation again.
+    AsideFile park;
+    struct ParkDrop { AsideFile& f; bool on = true; ~ParkDrop() { if (on) f.drop(); } };      // also when an exception leaves the scope
     bool held_by_client = false;
-    bool park_ok = false;                // under pub_mu
-    SideInfo park;                       // under pub_mu; changed on the engine thread only
-    void park_drop() {
-        { std::lock_guard<std::mutex> g(pub_mu); park_ok = false; }
-        if (park_path.empty()) return;
-        for (const char* e : {"", ".json", ".tmp", ".json.tmp"}) DeleteFileW(widen_path(park_path + e).c_str());
-    }
-    void park_client() {
-        if (incog) img_cache.clear();                // an incognito conversation is never put aside: it is read again
-        if (!held_by_client || park_path.empty()) return;
+    // job: background work follows; otherwise an unrelated request of a client. true: written
+    bool park_client(bool job) {
+        if (job && incog) img_cache.clear();         // an incognito conversation is never put aside: it is read again
+        if (!held_by_client || !park.on()) return false;
         held_by_client = false;
-        if (incog) return;
-        if (held.size() < 256 || !(last.eos || !last.msgs.empty())) return;      // read again as quickly
-        const u64 need = state_bytes(held.size()), fr = disk_free_bytes(park_path);
-        const size_t cut_at = park_path.find_last_of("\\/");
-        if ((fr && fr < need + ((u64)2 << 30)) || !make_dirs(park_path.substr(0, cut_at))) return;
-        { std::lock_guard<std::mutex> g(pub_mu); park_ok = false; }
+        if (incog) return false;
+        if (held.size() < (job ? 256 : (size_t)kParkMin) || !(last.eos || !last.msgs.empty())) return false;      // read again as quickly
+        if (park.look([&](const SideInfo& p) { return !may_replace_parked(last, (long long)held.size(), &p.conv, p.tokens); })) return false;
+        if (cache.enabled()) {                       // the prompt cache has just saved it: one file is enough
+            const std::string key = hex16(state_key(held, held_sig, held.size())), bk = build_key(build);
+            for (const CacheEntry& x : cache.entries()) if (x.key == key && x.build == bk && (!last.eos || !x.conv.empty())) return false;
+        }
+        const u64 need = state_bytes(held.size()), fr = disk_free_bytes(park.path());
+        const size_t cut_at = park.path().find_last_of("\\/");
+        if ((fr && fr < need + ((u64)2 << 30)) || !make_dirs(park.path().substr(0, cut_at))) return false;
         SideInfo si;
         si.conv = last;
-        if (const std::string e = save_state(park_path, si); !e.empty()) { fprintf(stderr, "warning: the conversation was not put aside for a job: %s\n", e.c_str()); return; }
-        std::lock_guard<std::mutex> g(pub_mu);
-        park = std::move(si);
-        park_ok = true;
+        park.begin();
+        ParkDrop failed{park};                       // what a failed attempt leaves behind
+        if (const std::string e = save_state(park.path(), si); !e.empty()) {
+            fprintf(stderr, "warning: the conversation was not put aside: %s\n", e.c_str());
+            return false;
+        }
+        failed.on = false;
+        park.written(std::move(si));
+        return true;
     }
-    bool parked_by_msgs(const ChatRequest& r) const { return park_ok && !r.cont && extends_saved(r, park.conv); }
-    bool parked_by_ids(const std::vector<int>& ids, const std::vector<u64>& sig) const {
-        return park_ok && park.tokens > 0 && (size_t)park.tokens < ids.size() && hex16(state_key(ids, sig, (size_t)park.tokens)) == park.key;
+    static bool parked_by_msgs(const ChatRequest& r, const SideInfo& p) { return !r.cont && extends_saved(r, p.conv); }
+    static bool parked_by_ids(const std::vector<int>& ids, const std::vector<u64>& sig, const SideInfo& p) {
+        return p.tokens > 0 && (size_t)p.tokens < ids.size() && hex16(state_key(ids, sig, (size_t)p.tokens)) == p.key;
     }
     const vision::EncodedImage* find_cached_image(u64 hash) {
         for (auto& c : img_cache) {
@@ -4665,12 +4680,15 @@ struct EngineGenerator : Generator {
         pub_incog = incog;
     }
     bool state_matches(const StateMatch& match) const override {
-        std::lock_guard<std::mutex> g(pub_mu);
-        return (!pub_held.empty() && match(pub_last, pub_incog)) || (park_ok && match(park.conv, false));
+        {
+            std::lock_guard<std::mutex> g(pub_mu);
+            if (!pub_held.empty() && match(pub_last, pub_incog)) return true;
+        }
+        return park.look([&](const SideInfo& p) { return match(p.conv, false); });
     }
     bool drop_state_if(const StateMatch& match) override {
-        const bool parked = park_ok && match(park.conv, false);
-        if (parked) park_drop();
+        const bool parked = park.look([&](const SideInfo& p) { return match(p.conv, false); });
+        if (parked) park.drop();
         if (held.empty() || !match(last, incog)) return parked;
         s.eng->reset();
         drop_state();
@@ -4720,8 +4738,11 @@ struct EngineGenerator : Generator {
         for (const PromptEmbedRef& rf : refs) sig[rf.token_index] = patch_sig(img_hash[(size_t)rf.image_ordinal], rf.patch_index);
         // what chat() would reuse: the message-level continuation, else the held ids as a proper prefix
         if (const CacheHit h = find_cached(r, out.ids, sig, 0); h.ok) out.cache_hit_tokens = (int)h.e.tokens;
+        park.look([&](const SideInfo& p) {
+            if (parked_by_msgs(r, p) || parked_by_ids(out.ids, sig, p)) out.cache_hit_tokens = std::max(out.cache_hit_tokens, (int)p.tokens);
+            return true;
+        });
         std::lock_guard<std::mutex> g(pub_mu);
-        if (parked_by_msgs(r) || parked_by_ids(out.ids, sig)) out.cache_hit_tokens = std::max(out.cache_hit_tokens, (int)park.tokens);
         const bool extends = extends_last(r, pub_last, !pub_held.empty());
         if (extends || (pub_cut && !pub_held.empty() && cut_matches(r, *pub_cut))) out.reusable_tokens = (int)pub_held.size();
         else if (!pub_held.empty() && pub_held.size() < out.ids.size() && pub_sig.size() == pub_held.size() &&
@@ -4760,7 +4781,7 @@ struct EngineGenerator : Generator {
     }
     void chat(const ChatRequest& r, TokenSink& sink) override {
         struct Publish { EngineGenerator& g; ~Publish() { g.publish_state(); } } publish{*this};     // every way out
-        if (r.background) park_client();
+        if (r.background) park_client(true);
         chat_impl(r, sink);
     }
     void chat_impl(const ChatRequest& r, TokenSink& sink) {
@@ -4957,6 +4978,22 @@ struct EngineGenerator : Generator {
         }
         // A13: the snapshot the request starts from. Nothing to do when the state in use already begins with it.
         double session_ms = 0;
+        const char* aside = nullptr;      // usage.engine "put_aside": this request found the other conversation in the engine, or its own in the file
+        double aside_ms = 0;
+        // an unrelated request takes the engine: the conversation in it waits in a file (jobs did that before)
+        auto put_aside = [&] {
+            Timer tp;
+            if (!r.background && park_client(false)) { aside = "saved"; aside_ms = tp.ms(); }
+        };
+        // the conversation that was put aside: once claimed, its file is not deleted while it is read. (Its time may end between the
+        // two calls; it cannot be another one, because this thread alone writes the file.)
+        auto claim_aside = [&](SideInfo& p) {
+            if (r.forced || cont_state || extends || (int)ids.size() >= ctx) return false;
+            int n = 0;
+            if (!park.look([&](const SideInfo& w) { n = (int)w.tokens; return (size_t)w.tokens > from && (parked_by_msgs(r, w) || parked_by_ids(ids, cur_sig, w)); })) return false;
+            return eng.can_hold(n) && park.claim(p);
+        };
+        SideInfo waiting;
         const std::string snap = !r.state_file.empty() ? r.state_file : r.session.empty() ? std::string() : snaps.path(r.session);
         if (!snap.empty()) {
             SideInfo si;
@@ -4971,6 +5008,7 @@ struct EngineGenerator : Generator {
                 if (!by_msgs && !(sn < ids.size() && hex16(state_key(ids, cur_sig, sn)) == si.key))
                     return sink.error(409, "the conversation does not start with the snapshot " + r.session, "session_mismatch");
                 if ((int)ids.size() < ctx) {
+                    if (from == 0) put_aside();
                     Timer tl;
                     if (const std::string e = load_state(snap, true, si.key, si.conv); !e.empty())
                         return sink.error(500, "the snapshot could not be loaded: " + e);
@@ -4980,26 +5018,26 @@ struct EngineGenerator : Generator {
                     how = "snapshot";
                 }
             }
-        } else if (!r.forced && !cont_state && !extends && (int)ids.size() < ctx && park_ok && (size_t)park.tokens > from &&
-                   (parked_by_msgs(r) || parked_by_ids(ids, cur_sig)) && eng.can_hold((int)park.tokens)) {
-            // the conversation that was put aside for a job (the engine thread is the only writer of park)
+        } else if (claim_aside(waiting)) {
+            ParkDrop used{park};
             Timer tl;
-            const bool by_msgs = parked_by_msgs(r);
-            const SavedConv conv = park.conv;
-            if (const std::string e = load_state(park_path, false, park.key, conv); e.empty()) {
+            const bool by_msgs = parked_by_msgs(r, waiting);
+            const SavedConv& conv = waiting.conv;
+            if (const std::string e = load_state(park.path(), false, waiting.key, conv); e.empty()) {
                 if (by_msgs) render_after(conv.msgs.size());
                 from = held.size();
-                how = "put aside for a job";
-                session_ms = tl.ms();
+                how = "put aside";
+                aside = "restored";
+                aside_ms = tl.ms();
             } else {
-                fprintf(stderr, "warning: the conversation put aside for a job could not be read back: %s\n", e.c_str());
+                fprintf(stderr, "warning: the conversation put aside could not be read back: %s\n", e.c_str());
                 from = held_is_prefix() ? held.size() : 0;
                 if (from == 0) how = "reset";
             }
-            park_drop();
         } else if (!r.forced && !cont_state && !extends && (int)ids.size() < ctx) {
             // A14: a longer prefix of the request on the disk than in the engine
             if (const CacheHit h = find_cached(r, ids, cur_sig, from); h.ok && eng.can_hold((int)h.e.tokens)) {
+                if (from == 0) put_aside();
                 Timer tl;
                 if (const std::string e = load_state(cache.path(h.e.key), false, h.e.key, h.conv); e.empty()) {
                     if (h.by_msgs) render_after(h.conv.msgs.size());
@@ -5040,7 +5078,7 @@ struct EngineGenerator : Generator {
             iw = recordings.create(r.id, st, msg);
             if (!iw) return sink.error(st, msg, st == 507 ? "storage_quota" : st == 501 ? "not_implemented" : "");
         }
-        if (from == 0) { eng.reset(); drop_state(); }
+        if (from == 0) { put_aside(); eng.reset(); drop_state(); }
         // no VRAM for this prompt: refused before the state is touched (a prompt for the ingestion pass is checked by the pass)
         std::string no_vram;
         if (const int n_pass = (int)(ids.size() - from) - 1; (r.forced || !g_ing.pass_for(n_pass)) && !eng.can_hold((int)ids.size(), &no_vram)) {
@@ -5461,6 +5499,7 @@ struct EngineGenerator : Generator {
                                   (unsigned long long)(x.right - sp0.right), (unsigned long long)(kept + drop), (unsigned long long)kept, (unsigned long long)(x.paused - sp0.paused));
         }
         if (!r.session.empty()) { u.engine_json += ",\"session\":"; json_quote(u.engine_json, r.session); u.engine_json += strf(",\"session_load_ms\":%.0f", session_ms); }
+        if (aside) u.engine_json += strf(",\"put_aside\":\"%s\",\"put_aside_ms\":%.0f", aside, aside_ms);
         if (!u.stopped_by.empty()) u.engine_json += ",\"stopped_by\":\"" + u.stopped_by + "\"";
         if (!ing_note.empty()) { u.engine_json += ",\"ingest_note\":"; json_quote(u.engine_json, ing_note); }
         if (s.tiers && st1[0] >= st0[0] && st1[1] >= st0[1] && st1[2] >= st0[2] && st1[3] >= st0[3] && st1[4] >= st0[4]) {
@@ -5588,10 +5627,10 @@ static int cmd_serve(const Args& a) {
     if (const std::string e = remote::configure(a.kv, host, api_key, door); !e.empty()) die("serve: %s", e.c_str());
     // the other serve options are checked before the model is loaded too (a bad --port was reported after
     // 10 s of loading; --max-tokens 0 or less silently became 1 token per request, the API's lower clamp)
-    const int port = a.integer("port", 8080), queue = a.integer("queue", 4), default_max = a.integer("max-tokens", 2048);
+    const int port = a.integer("port", 8080), queue = a.integer("queue", 4), default_max = a.integer("max-tokens", 0);
     if (port < 0 || port > 65535) die("serve: --port %d outside 0..65535 (0 = any free port)", port);
     if (queue < 0) die("serve: --queue must be >= 0");
-    if (default_max < 1) die("serve: --max-tokens (the default of a request without max_tokens) must be >= 1");
+    if (a.has("max-tokens") && default_max < 1) die("serve: --max-tokens (the default of a request without max_tokens) must be >= 1");
     // --page FILE: served at GET / instead of the built-in page, read once here, before the model is loaded
     std::string page;
     if (a.has("page")) {
@@ -5700,8 +5739,10 @@ static int cmd_serve(const Args& a) {
     if (!(rgb > 0 && rgb <= 1e6)) die("serve: --record-gb must be above 0 (--record off records nothing)");
     runs::open(data_dir, a.str("record", "on") == "on", rgb);
     if (runs::recorder().on()) o.on_step = [](const StepRecord& r) { runs::recorder().step(r); };
-    gen.park_path = data_dir + "\\runs\\parked.ncsess";
-    gen.park_drop();                             // left by a server that was killed
+    if (a.has("put-aside") && a.str("put-aside") != "on" && a.str("put-aside") != "off") die("serve: --put-aside must be on or off");
+    const double pam = a.num("put-aside-minutes", 15);
+    if (!(pam >= 0 && pam <= 1e6)) die("serve: --put-aside-minutes must be >= 0 (0 = no limit)");
+    gen.park.open(data_dir + "\\runs\\parked.ncsess", a.str("put-aside", "on") == "on", (long long)std::ceil(pam * 60000));
     ApiServer srv(gen, o);
     privacy::start(&gen.snaps, &gen.cache, &reqlog);       // "forget this" works while the model loads
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());
@@ -5769,7 +5810,7 @@ static int cmd_serve(const Args& a) {
     // missing: "27 chat requests: 18 completed, 2 cancelled, 6 errors")
     srv.stop();
     runs::stop();
-    gen.park_drop();
+    gen.park.close();
     privacy::stop();
     guard::remove_token_file();
     caps::stop_mcp();

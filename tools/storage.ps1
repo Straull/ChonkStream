@@ -159,8 +159,8 @@ function Get-Inventory {
     $items = New-Object System.Collections.Generic.List[object]
     function Add-Inv($Name, $Paths, $Regen, $How, $Key = '') { $items.Add([pscustomobject]@{ Name = $Name; Paths = @($Paths | Where-Object { $_ }); Regen = $Regen; How = $How; Key = $Key }) }
     Add-Inv 'Model files' (Get-ModelFiles) 'no' 'download again with install.ps1 (63.3 GB, hours on a slow connection); never deleted here'
-    Add-Inv 'Expert file' @($ExpertFile, "$ExpertFile.sha256.json") 'yes' 'install.ps1 builds it again from the model (49.6 GB; about 8.5 min on the development NVMe, write-bound); the engine runs without it, slower' 'ExpertFile'
-    Add-Inv 'Second expert file' @($ExpertFile2, "$ExpertFile2.sha256.json") 'yes' 'install.ps1 builds it again from the first expert file (46.5 GB, several minutes, write-bound); the engine runs without it, slower' 'ExpertFile2'
+    Add-Inv 'Expert file' @($ExpertFile, "$ExpertFile.sha256.json") 'yes' 'install.ps1 -FastFiles builds it again from the model (49.6 GB; about 8.5 min on the development NVMe, write-bound); the engine runs without it, slower' 'ExpertFile'
+    Add-Inv 'Second expert file' @($ExpertFile2, "$ExpertFile2.sha256.json") 'yes' 'install.ps1 -FastFiles builds it again from the first expert file (46.5 GB, several minutes, write-bound); the engine runs without it, slower' 'ExpertFile2'
     Add-Inv 'Kernel cache' $kc 'yes' 'compiled again by the next start (a few seconds once; the first long prompt after it is slower)' 'KernelCache'
     Add-Inv 'Logs' @((Join-Path $Root 'logs')) 'yes' 'written again by the next start (only needed for a bug report)' 'Logs'
     Add-Inv 'Benchmark results' @((Join-Path $Root 'bench\results'), (Join-Path $Root 'bench\fidelity\results')) 'yes' 'written again by the next benchmark' 'BenchResults'
@@ -381,7 +381,7 @@ function Invoke-Verify {
     $badN = @($all | Where-Object { $_ -match 'MISMATCH' }).Count
     Write-Host ''
     if ($badN) {
-        Write-Host "$badN file(s) differ. A model shard: download it again with install.ps1 (it re-checks every file). An expert file: delete it and run install.ps1 to build it again." -ForegroundColor Red
+        Write-Host "$badN file(s) differ. A model shard: download it again with install.ps1 (it re-checks every file). An expert file: delete it and run install.ps1 -FastFiles to build it again." -ForegroundColor Red
         exit 1
     }
     Write-Host 'All checked files are intact (or their baseline was recorded now).' -ForegroundColor Green
@@ -427,6 +427,13 @@ function Invoke-Reclaim {
                 else { Write-Host ('  deleted {0} ({1}){2}' -f $p, (Format-Size $b), $(if (Test-Path -LiteralPath $p) { "; what is not ChonkStream's stays in it" } else { '' })) -ForegroundColor Green }
             }
         }
+    }
+    # an expert file given up here is not begun again by a later install.ps1: only -FastFiles asks for it
+    if (-not $WhatIfPreference -and @($want | Where-Object { $_ -like 'ExpertFile*' }).Count -and (Test-Path -LiteralPath $SettingsFile)) {
+        try {
+            $now = Get-Content -LiteralPath $SettingsFile -Raw | ConvertFrom-Json
+            if ($now.BuildFastFiles -eq $true) { $now.BuildFastFiles = $false; ($now | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8 -Confirm:$false }
+        } catch { }
     }
     Write-Host ('Freed {0}.' -f (Format-Size $freed))
     exit 0

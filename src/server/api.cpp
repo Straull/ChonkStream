@@ -1411,6 +1411,41 @@ void ApiServer::Impl::cancel_request(const std::string& id, http::Request& rq, h
     ex.respond(200, "application/json", "{\"id\":" + jq(id) + ",\"cancelled\":true}", {{"X-Request-Id", id}});
 }
 
+const char* effort_level(std::string_view name) {
+    static constexpr std::pair<std::string_view, const char*> kNames[] = {
+        {"low", "low"}, {"high", "high"}, {"max", "max"}, {"none", "low"}, {"minimal", "low"}, {"medium", "high"}, {"xhigh", "max"}};
+    for (const auto& n : kNames) if (n.first == name) return n.second;
+    return "";
+}
+
+void join_user(ChatMessage& m, ChatMessage&& next) {
+    if (m.parts.empty() && next.parts.empty()) {
+        if (!m.content.empty() && !next.content.empty()) m.content += "\n\n";
+        m.content += next.content;
+        return;
+    }
+    auto as_parts = [](ChatMessage& x) {
+        if (!x.parts.empty() || x.content.empty()) return;
+        ContentPart t;
+        t.kind = ContentPart::TEXT;
+        t.text = x.content;
+        x.parts.push_back(std::move(t));
+    };
+    as_parts(m);
+    as_parts(next);
+    size_t k = 0;
+    while (k < next.parts.size() && next.parts[k].kind == ContentPart::TEXT && next.parts[k].text.empty()) k++;
+    while (!m.parts.empty() && m.parts.back().kind == ContentPart::TEXT && m.parts.back().text.empty()) m.parts.pop_back();
+    if (k < next.parts.size() && !m.parts.empty() && m.parts.back().kind == ContentPart::TEXT && next.parts[k].kind == ContentPart::TEXT)
+        m.parts.back().text += "\n\n" + next.parts[k++].text;
+    for (; k < next.parts.size(); k++) m.parts.push_back(std::move(next.parts[k]));
+    // with parts, `content` only serves to compare messages: the texts joined as parse_chat and sessions.cpp do it
+    m.content.clear();
+    bool any = false;
+    for (const ContentPart& p : m.parts)
+        if (p.kind == ContentPart::TEXT) { if (any) m.content += "\n"; m.content += p.text; any = true; }
+}
+
 // ---- request body -> ChatRequest
 bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_usage, BadParam& bad) {
     auto B = [&](const std::string& m, const std::string& p, const std::string& code = "") { bad = {m, p, code}; return false; };
@@ -1433,7 +1468,9 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         if (cm.role == "developer") cm.role = "system";
         if (cm.role != "system" && cm.role != "user" && cm.role != "assistant" && cm.role != "tool")
             return B(p + ".role '" + api_utf8_sanitize(cm.role.substr(0, 40)) + "' is not supported (system, user, assistant, tool)", p + ".role");
-        if (cm.role == "system" && i != 0) return B("a system message is only allowed as the first message", p + ".role");
+        if (cm.role == "system" && i != 0)
+            return B(p + ": a system message is only allowed as the first message: the model has no place for a later one. Put its text into the first "
+                     "system message, or send it as a user message", p + ".role");
         if (cm.role == "tool") {
             // A6: after an assistant message with tool calls, or after another tool message
             const ChatMessage* prev = r.messages.empty() ? nullptr : &r.messages.back();
@@ -1538,7 +1575,8 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
                 cm.tool_calls.push_back(std::move(call));
             }
         }
-        r.messages.push_back(std::move(cm));
+        if (cm.role == "user" && !r.messages.empty() && r.messages.back().role == "user") join_user(r.messages.back(), std::move(cm));
+        else r.messages.push_back(std::move(cm));
     }
     // sampling
     auto num = [&](const char* k, double lo, double hi, bool lo_open, bool hi_open, float& out) -> bool {
@@ -1585,9 +1623,12 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
     // effort
     r.reasoning_effort = info.default_effort;
     if (const Json* v = present("reasoning_effort")) {
-        if (!v->is_string() || (v->as_string() != "low" && v->as_string() != "high" && v->as_string() != "max"))
-            return B("'reasoning_effort' must be \"low\", \"high\" or \"max\"", "reasoning_effort");
-        r.reasoning_effort = v->as_string();
+        const std::string sent = v->is_string() ? v->as_string() : std::string(), used = effort_level(sent);
+        if (used.empty())
+            return B("'reasoning_effort' must be \"low\", \"high\" or \"max\" (\"none\" and \"minimal\" count as low, \"medium\" as high, \"xhigh\" as max)",
+                     "reasoning_effort");
+        if (used != sent) r.effort_sent = sent;
+        r.reasoning_effort = used;
     }
     // streaming
     if (const Json* v = present("stream")) {
@@ -1662,14 +1703,17 @@ bool ApiServer::Impl::parse_chat(const Json& j, ChatRequest& r, bool& include_us
         if (!v->is_bool()) return B("'include_reasoning' must be a boolean", "include_reasoning");
         r.include_reasoning = v->as_bool();
     }
-    // A11 continue: the last message is the partial answer
-    if (const Json* v = present("continue")) {
-        if (!v->is_bool()) return B("'continue' must be a boolean", "continue");
+    // A11 continue: the last message is the partial answer ("continue_final_message": the name of vLLM and llama.cpp)
+    for (const char* k : {"continue_final_message", "continue"}) {
+        const Json* v = present(k);
+        if (!v) continue;
+        const std::string q = std::string("'") + k + "'";
+        if (!v->is_bool()) return B(q + " must be a boolean", k);
         r.cont = v->as_bool();
         if (r.cont && r.messages.back().role != "assistant")
-            return B("'continue': true needs an assistant message (the partial answer) as the last message", "continue");
+            return B(q + ": true needs an assistant message (the partial answer) as the last message", k);
         if (r.cont && !r.messages.back().tool_calls.empty())
-            return B("'continue' of an answer with tool calls is not supported", "continue", "not_supported");
+            return B(q + " of an answer with tool calls is not supported", k, "not_supported");
     }
     // A13 / A14
     if (const Json* v = present("session")) {
@@ -1787,7 +1831,7 @@ static std::string recipe_json(const ChatRequest& r, const Usage& u, const std::
     std::string o = "{\"seed\":" + std::to_string((long long)(u.seed_known ? u.seed_used : r.seed));
     o += ",\"temperature\":" + short_float(r.temperature) + ",\"top_p\":" + short_float(r.top_p) + ",\"min_p\":" + short_float(r.min_p) +
          ",\"top_k\":" + std::to_string(r.top_k) + ",\"reasoning_effort\":" + str_or_null(r.reasoning_effort) +
-         ",\"max_tokens\":" + std::to_string(r.max_tokens) +
+         (r.effort_sent.empty() ? std::string() : ",\"reasoning_effort_sent\":" + str_or_null(r.effort_sent)) + ",\"max_tokens\":" + std::to_string(r.max_tokens) +
          ",\"max_reasoning_tokens\":" + (r.max_reasoning_tokens > 0 ? std::to_string(r.max_reasoning_tokens) : std::string("null"));
     const bool pen = r.presence_penalty != 0.0f || r.frequency_penalty != 0.0f || !r.logit_bias.empty();
     o += std::string(",\"penalties\":") + (pen ? "true" : "false");

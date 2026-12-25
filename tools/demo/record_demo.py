@@ -175,7 +175,7 @@ def find_edge(given):
 def start_edge(exe, profile, width, height):
     args = [exe, "--headless=new", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
             "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check", "--disable-extensions",
-            "--disable-sync", "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
+            "--disable-sync", "--disable-gpu", "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
             "--disable-domain-reliability", "--disable-client-side-phishing-detection", "--no-pings",
             "--metrics-recording-only", "--disable-breakpad", "--mute-audio", "--hide-scrollbars", "--lang=en-US",
             "--disable-lcd-text",                 # grey edges on the letters, not coloured ones: fewer colours in the GIF
@@ -440,8 +440,8 @@ def _add_delay(out, d):
 
 
 # ============================================================================================ recording
-# What the recorder reads in the page (web/chat.html of 1.3.0): the state dot, the Stop button of a running answer, the
-# strip with the statistics and the line under the answer.
+# What the recorder reads in the page (web/chat.html of 1.5.0): the state dot, the Stop button of a running answer, the
+# figures behind the word beside Send ("Ready") and the line under the answer.
 READY = "document.getElementById('h-dot').classList.contains('ok') && !!document.querySelector('.empty-state')"
 RUNNING = "getComputedStyle(document.getElementById('btn-stop')).display !== 'none'"
 SETTLED = "document.getElementById('t-tps').textContent.includes('last answer')"
@@ -449,7 +449,7 @@ FIGURES = """(() => { const t = id => document.getElementById(id).textContent.tr
   const last = s => { const l = document.querySelectorAll(s); return l.length ? l[l.length - 1].textContent.trim() : ''; };
   return { speed: t('t-tps'), vram: t('t-vram'), ram: t('t-ram'), tiers: t('t-tiers'),
            thinking: last('.msg-wrap.assistant details.reason summary'),
-           under_the_answer: last('.msg-wrap.assistant .msg-foot > span:first-child'), status: t('comp-status'),
+           under_the_answer: last('.msg-wrap.assistant .took'), figures_of_the_answer: last('.msg-wrap.assistant .msg-foot > span:first-child'), status: t('comp-status'),
            drawn_formulas: document.querySelectorAll('.msg-wrap.assistant math').length, note: last('.msg-note'),
            wider_than_the_window: document.documentElement.scrollWidth > window.innerWidth }; })()"""
 
@@ -459,6 +459,7 @@ def page_settings(a):
     s = {"cs_effort": a.effort, "cs_theme": a.theme, "nc.lang": "en"}
     if a.max_tokens:
         s["cs_maxt"] = str(a.max_tokens)
+        s["nc.maxt.own"] = "1"
     if a.reasoning_pane != "page":
         s["nc.rpane"] = "1" if a.reasoning_pane == "open" else "0"
     return s
@@ -546,7 +547,7 @@ def record(a):
             elif started or now - t_send > 10:
                 ended = ended or now
                 outcome = "answer complete" if started else "the page never started an answer"
-                # the strip shows the speed of the whole answer at the page's next look at the engine
+                # the page has the speed of the whole answer at the page's next look at the engine
                 if not started or (now - ended > 0.5 and cdp.js(SETTLED)) or now - ended > 5:
                     break
             if not ended and now - t_send > a.max_seconds:
@@ -668,8 +669,8 @@ def main():
     ap.add_argument("--theme", choices=("light", "dark"), default="light")
     ap.add_argument("--effort", choices=("low", "high", "max"), default="low", help="the page's Effort setting (default low)")
     ap.add_argument("--reasoning-pane", choices=("page", "open", "closed"), default="page",
-                    help="the pane with the reasoning beside the chat (default: as the page opens, shown from 1200 pixels)")
-    ap.add_argument("--max-tokens", type=int, default=0, help="the page's Max tokens setting (default: the page's own)")
+                    help="the pane with the reasoning beside the chat (default: as the page opens, closed)")
+    ap.add_argument("--max-tokens", type=int, default=0, help="the page's setting Longest answer (default: none, the server's own limit)")
     ap.add_argument("--max-seconds", type=float, default=60, help="stop the answer (Esc) and the recording after this (default 60)")
     ap.add_argument("--type-cps", type=float, default=45, help="typing speed in characters per second (default 45)")
     ap.add_argument("--hold", type=float, default=3.0, help="how long the last frame stays (default 3 s)")

@@ -4,6 +4,7 @@
 #endif
 #define NOMINMAX
 #include "tier.h"
+#include "scan.h"
 #include "topics.h"
 
 #include <windows.h>
@@ -267,6 +268,7 @@ struct Tiers::Impl {
     int pf_fresh = 0;                    // slots with PF_FRESH
     u64 nstep = 0;                       // begin() calls since construction
     int last_ord = -1;                   // ordinal of the last begin()
+    bool step_missed = false;            // ... which waits, or waited, for a read
     bool pf_any = false;
     std::vector<int> pf_slots, pf_gs;
 
@@ -333,7 +335,6 @@ struct Tiers::Impl {
     std::vector<f32> ones;
     std::vector<const u8*> ev_rec;
     std::vector<f32> ev_w, ztmp;
-    std::vector<std::pair<f32, int>> cand;
 
     u64 ident = 0;
     u32 usage_version = 0;               // version of the usage file read (0: none)
@@ -526,6 +527,8 @@ struct Tiers::Impl {
     std::vector<size_t> soff;            // per slot: offset in the arena
     size_t slot_bytes(int g) const { return gcls.empty() ? stride : csize[gcls[(size_t)g]]; }
     bool fits(int g, int s) const { return gcls.empty() || scls[(size_t)s] <= gcls[(size_t)g]; }
+    // slots 0 .. this - 1 take expert g's record
+    int fit_end(int g) const { return gcls.empty() ? n_ram : (int)(std::upper_bound(scls.begin(), scls.begin() + n_ram, gcls[(size_t)g]) - scls.begin()); }
     size_t slot_end(int s) const { return gcls.empty() ? (size_t)(s + 1) * stride : soff[(size_t)s] + csize[scls[(size_t)s]]; }
     // Chooses the sizes that minimise the mean slot over the experts that will probably live in the arena (those that follow the
     // VRAM's in the order of the usage history, a little more than fit), and as many slots of each as they ask for. The largest
@@ -1352,7 +1355,7 @@ struct Tiers::Impl {
     // out[i] takes the record of expert gs[i].
     void take_ram_slots(const std::vector<int>& gs, std::vector<int>& out, bool may_fail = false) {
         const int m = (int)gs.size();
-        const std::vector<f32>& cold = opt.evict_by_use ? use : heat;
+        bool scanned = false;
         out.clear();
         if (!gcls.empty()) {
             // several slot sizes: the largest records choose first, each the coldest resident of the slots it fits
@@ -1363,12 +1366,8 @@ struct Tiers::Impl {
                     if (gcls[(size_t)gs[(size_t)i]] != k) continue;
                     int b = pop_free(gs[(size_t)i]);
                     if (b < 0) {
-                        f32 bh = 0;
-                        for (int s = 0; s < n_ram; s++) {
-                            const i32 g = ram_owner[(size_t)s];
-                            if (g < 0 || scls[(size_t)s] > k || ram_pin[(size_t)s] == epoch || ram_pf[(size_t)s] == PF_FRESH || tier[(size_t)g] != RAM || ram_prot[(size_t)s]) continue;
-                            if (b < 0 || cold[(size_t)g] < bh) { b = s; bh = cold[(size_t)g]; }
-                        }
+                        if (!scanned) { scan_cold(); scanned = true; }
+                        b = coldest_ram(gs[(size_t)i]);
                         if (b >= 0) evict_slot(b);
                     }
                     if (b >= 0) found++;
@@ -1382,26 +1381,26 @@ struct Tiers::Impl {
             return;
         }
         while ((int)out.size() < m && !ram_free.empty()) { out.push_back(ram_free.back()); ram_free.pop_back(); }
-        const int need = m - (int)out.size();
-        if (need <= 0) return;
-        cand.clear();                                           // ascending by heat, at most `need` entries
-        f32 worst = 0;
-        for (int s = 0; s < n_ram; s++) {
-            const i32 g = ram_owner[(size_t)s];
-            if (g < 0 || ram_pin[(size_t)s] == epoch || ram_pf[(size_t)s] == PF_FRESH || tier[(size_t)g] != RAM || ram_prot[(size_t)s]) continue;
-            const f32 h = cold[(size_t)g];
-            if ((int)cand.size() == need && !(h < worst)) continue;
-            auto it = std::upper_bound(cand.begin(), cand.end(), std::make_pair(h, s));
-            cand.insert(it, std::make_pair(h, s));
-            if ((int)cand.size() > need) cand.pop_back();
-            worst = cand.back().first;
+        if ((int)out.size() >= m) return;
+        scan_cold();
+        while ((int)out.size() < m) {
+            const int b = coldest_ram(gs[out.size()]);
+            if (b < 0) break;
+            evict_slot(b);
+            out.push_back(b);
         }
-        if ((int)cand.size() < need && !may_fail)
-            die("tier: internal error: no evictable RAM slot (%d needed, %d found, arena of %d records)", need, (int)cand.size(), n_ram);
-        for (auto& c : cand) {
-            evict_slot(c.second);
-            out.push_back(c.second);
-        }
+        if ((int)out.size() < m && !may_fail)
+            die("tier: internal error: no evictable RAM slot (%d needed, %d found, arena of %d records)", m, (int)out.size(), n_ram);
+    }
+    // the most used experts of the SSD and the least used of the RAM (scan.h), by the measure of the RAM eviction
+    tierscan::Scan scan;
+    const std::vector<f32>& cold_by() const { return opt.evict_by_use ? use : heat; }
+    void scan_cold() { scan.run(cold_by().data(), nullptr, tier.data(), slot.data(), n_ord, n_exp, SSD, RAM); }
+    // after scan_cold(): the slot of the least used resident that may leave, among those that take expert g's record; -1: none.
+    // Never: slots of the pending step, prefetched experts whose target step has not passed, experts being promoted
+    int coldest_ram(int g) const {
+        const int r = scan.smallest(fit_end(g), [this](int, int x) { return ram_pin[(size_t)x] != epoch && ram_pf[(size_t)x] != PF_FRESH && !ram_prot[(size_t)x]; });
+        return r < 0 ? -1 : slot[(size_t)r];
     }
     void drop_note(int g) {                         // a promotion threw g out of the VRAM (read_back)
         if (dropped_v.size() >= 64) dropped_v.erase(dropped_v.begin());
@@ -1459,16 +1458,30 @@ struct Tiers::Impl {
         promos.push_back(std::move(j));
         return promos.back().get();
     }
-    // the coldest VRAM resident (slot), -1 if every managed slot is empty
+    // the hottest experts of the RAM and the coldest of the VRAM (scan.h)
+    void scan_heat() { scan.run(heat.data(), benefit.empty() ? nullptr : benefit.data(), tier.data(), slot.data(), n_ord, n_exp, RAM, VRAM); }
+    // Tiers::gate_wait. One expert of the RAM takes the pool about 34 us; an average over some 30 steps
+    std::vector<f32> gate_ema;               // per ordinal: what one RAM expert less would have saved, us; < 0: never reported
+    std::vector<f32> benefit;                // the factors of this promote_async (empty: by heat alone)
+    void set_benefit() {
+        benefit.clear();
+        if (!opt.promote_benefit) return;
+        f32 sum = 0;
+        int m = 0;
+        for (f32 x : gate_ema) if (x >= 0) { sum += x; m++; }
+        if (!m) return;
+        benefit.assign((size_t)n_ord, 1.0f);
+        for (int o = 0; o < n_ord; o++)
+            if (gate_ema[(size_t)o] >= 0) benefit[(size_t)o] = std::clamp((gate_ema[(size_t)o] + 2.0f) / (sum / (f32)m + 2.0f), 0.4f, 2.5f);
+    }
+    // the heat above which an expert may take the place of one with heat vh. Factors above 1 let more experts pass: a wider margin
+    // keeps the number of promotions
+    f32 promote_above(f32 vh) const { return opt.promote_ratio * vh + opt.promote_margin * (benefit.empty() ? 1.0f : 1.15f) * (f32)inc; }
+    // after scan_heat(): the coldest VRAM resident (slot), -1 if every managed slot is empty
     int coldest_vram(f32* heat_out) const {
-        int vs = -1;
-        f32 vh = 0;
-        for (int s = 0; s < n_vram; s++) {
-            const i32 g = vram_owner[(size_t)s];
-            if (g >= 0 && (vs < 0 || heat[(size_t)g] < vh)) { vh = heat[(size_t)g]; vs = s; }
-        }
-        *heat_out = vh;
-        return vs;
+        const int g = scan.smallest(n_vram, [](int, int) { return true; });
+        *heat_out = g < 0 ? 0.0f : scan.key(g);
+        return g < 0 ? -1 : slot[(size_t)g];
     }
     // P leaves its RAM slot ps for the VRAM: prefetch bookkeeping as in rebalance()
     void promo_leave_ram(int p, int ps) {
@@ -1598,6 +1611,7 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     if (I.n_ord < 1 || I.n_ord > I.n_ord_all) die("Tiers: n_moe = %d out of range [1, %d]", I.n_ord, I.n_ord_all);
     if (I.n_exp < 1 || I.top_k < 1) die("Tiers: the model has no routed experts");
     I.n = I.n_ord * I.n_exp;
+    I.gate_ema.assign((size_t)I.n_ord, -1.0f);
     I.rec = expert_bytes(c);
     if (cpu.record_bytes() != I.rec || cpu.latent() != c.latent || cpu.hidden() != c.exp_hidden)
         die("Tiers: the CpuExperts object was built for other dimensions (record %zu bytes, checkpoint %zu)", cpu.record_bytes(), I.rec);
@@ -2228,6 +2242,7 @@ void Tiers::begin_impl(int moe_ord, const int* ids, const f32* weights, int k, s
         } else i++;
     }
     I.last_ord = moe_ord;
+    I.step_missed = !I.miss.empty();
     int n_new = 0;
     for (const Impl::Miss& m : I.miss) n_new += m.slot < 0;
     if (n_new > 0) {
@@ -2763,6 +2778,21 @@ int Tiers::rebalance(int max_moves) {
 }
 
 // ====================================================================================================================
+void Tiers::gate_wait(int block, int ram_experts, float us) {
+    Impl& I = *im;
+    if (block < 0 || block >= I.n_ord) die("Tiers::gate_wait: MoE ordinal %d is not managed (0..%d)", block, I.n_ord - 1);
+    if (block != I.last_ord || !(us >= 0)) return;
+    if (I.step_missed) { I.st.us_gate_ssd += us; return; }
+    I.st.us_gate_cpu += us;
+    const f32 x = ram_experts > 0 ? std::min((f32)us, 34.0f) : 0.0f;
+    f32& e = I.gate_ema[(size_t)block];
+    e = e < 0 ? x : e + (x - e) * 0.03f;
+}
+f32 Tiers::block_benefit(int block) const {
+    im->set_benefit();
+    return im->benefit.empty() ? 1.0f : im->benefit.at((size_t)block);
+}
+
 int Tiers::promote_async(int prepare) {
     Impl& I = *im;
     if (I.pending) die("Tiers::promote_async between begin() and finish()");
@@ -2779,12 +2809,13 @@ int Tiers::promote_async(int prepare) {
             if (j->done.load(std::memory_order_acquire)) ready.push_back(j.get());
             else I.st.promo_late++;
         }
-    std::sort(ready.begin(), ready.end(), [&](const Promo* a, const Promo* b) { return I.heat[(size_t)a->p] > I.heat[(size_t)b->p]; });
     int issued = 0;
+    if (!ready.empty() || prepare > 0) { I.set_benefit(); I.scan_heat(); }
+    std::sort(ready.begin(), ready.end(), [&](const Promo* a, const Promo* b) { return I.scan.key(a->p) > I.scan.key(b->p); });
     bool stream_ordered = false;
     for (Promo* j : ready) {
         const int p = j->p, ps = j->ps;
-        const f32 ph = I.heat[(size_t)p];
+        const f32 ph = I.scan.key(p);
         if (I.n_vram == 0) { I.promo_cancel(j); continue; }                 // the slab was handed over meanwhile
         if (j->fill) {                                                      // refill_vram from the SSD: a free slot only
             if (I.tier[(size_t)p] != T_FILLING || I.vram_free.empty()) { I.promo_cancel(j); continue; }   // routed meanwhile / no slot
@@ -2793,6 +2824,7 @@ int Tiers::promote_async(int prepare) {
             gpu::slab_upload_async(I.slab, vs, j->up);
             gpu::record(j->ev);
             I.tier[(size_t)p] = VRAM; I.slot[(size_t)p] = vs; I.vram_owner[(size_t)vs] = p;
+            I.scan.changed(p);
             j->vs = vs;
             j->v = -1;
             j->fill = false;
@@ -2810,7 +2842,7 @@ int Tiers::promote_async(int prepare) {
         } else {
             f32 vh = 0;
             vs = I.coldest_vram(&vh);
-            if (vs < 0 || !(ph > I.opt.promote_ratio * vh + I.opt.promote_margin * (f32)I.inc)) { I.promo_cancel(j); continue; }
+            if (vs < 0 || !(ph > I.promote_above(vh))) { I.promo_cancel(j); continue; }
             v = I.vram_owner[(size_t)vs];
         }
         if (I.opt.promote_stream && !I.opt.demote_keep && I.n_vram + I.n_ram < I.n) {
@@ -2821,6 +2853,7 @@ int Tiers::promote_async(int prepare) {
                 I.tier[(size_t)v] = SSD; I.slot[(size_t)v] = -1; I.vram_owner[(size_t)vs] = -1;
                 I.st.demote_ssd++;
                 I.drop_note(v);
+                I.scan.changed(v);
             } else I.st.promo_free++;
             if (!stream_ordered) {
                 gpu::record(I.pstream_ev);
@@ -2866,6 +2899,8 @@ int Tiers::promote_async(int prepare) {
             I.ram_free.push_back(ps);
             I.promo_busy--;
         }
+        I.scan.changed(p);
+        if (v >= 0) I.scan.changed(v);
         j->state = PR_ISSUED;
         I.st.promotions++;
         issued++;
@@ -2880,19 +2915,9 @@ int Tiers::promote_async(int prepare) {
         f32 vh = 0;
         const int vs = n_free_v > 0 ? -1 : I.coldest_vram(&vh);
         if (n_free_v > 0 || vs >= 0) {
-            const f32 thr = n_free_v > 0 ? 0.0f : I.opt.promote_ratio * vh + I.opt.promote_margin * (f32)I.inc;
+            const f32 thr = n_free_v > 0 ? 0.0f : I.promote_above(vh);
             std::vector<std::pair<f32, int>> best;                           // (heat, slot), descending, at most `prepare`
-            for (int s = 0; s < I.n_ram; s++) {
-                const i32 g = I.ram_owner[(size_t)s];
-                if (g < 0 || I.tier[(size_t)g] != RAM || I.ram_prot[(size_t)s]) continue;
-                const f32 h = I.heat[(size_t)g];
-                if (!(h > thr)) continue;
-                if ((int)best.size() == prepare && !(h > best.back().first)) continue;
-                auto it = std::upper_bound(best.begin(), best.end(), std::make_pair(h, s),
-                                           [](const std::pair<f32, int>& a, const std::pair<f32, int>& b) { return a.first > b.first; });
-                best.insert(it, std::make_pair(h, s));
-                if ((int)best.size() > prepare) best.pop_back();
-            }
+            I.scan.best(prepare, thr, best, [&](int, int s) { return !I.ram_prot[(size_t)s]; });
             for (const auto& b : best) {
                 if (I.spec_out + I.pf_fresh + I.promo_busy + 1 > I.n_ram - I.step_k) break;
                 Promo* j = I.promo_alloc();
@@ -3140,36 +3165,34 @@ int Tiers::read_back(int max_reads) {
     if (max_reads <= 0 || (I.dropped_v.empty() && !any)) return 0;
     const i64 t0 = qpc();
     I.collect();
-    const std::vector<f32>& cold = I.opt.evict_by_use ? I.use : I.heat;
+    const std::vector<f32>& cold = I.cold_by();
     std::vector<int>& d = I.dropped_v;
     d.erase(std::remove_if(d.begin(), d.end(), [&](int g) { return I.tier[(size_t)g] != SSD; }), d.end());       // back already, or being read
     int started = 0;
+    bool scanned = false;
     while ((any || !d.empty()) && I.real_out == 0 && I.back_out < max_reads && I.inflight < (int)I.reqs.size() - I.step_k - I.opt.prefetch_inflight &&
            I.spec_out + I.back_out + I.pf_fresh + I.promo_busy < I.n_ram - I.step_k) {
+        if (!scanned) { I.scan_cold(); scanned = true; }
         size_t bi = 0;
         for (size_t i = 1; i < d.size(); i++) if (cold[(size_t)d[i]] > cold[(size_t)d[bi]]) bi = i;
         int g = d.empty() ? -1 : d[bi];
         if (any) {
-            f32 best = 0.0f;                                                 // (never one without any use or prior)
-            g = -1;
-            for (int x = 0; x < I.n; x++) if (cold[(size_t)x] > best && I.tier[(size_t)x] == SSD) { best = cold[(size_t)x]; g = x; }
+            g = I.scan.largest(0.0f);                                        // (never one without any use or prior)
             if (g < 0) break;
         }
         int s = I.pop_free(g);
         if (s < 0) {
-            f32 sh = 0;
-            for (int x = 0; x < I.n_ram; x++) {                              // (the filter of take_ram_slots)
-                const i32 r = I.ram_owner[(size_t)x];
-                if (r < 0 || I.ram_pin[(size_t)x] == I.epoch || I.ram_pf[(size_t)x] == PF_FRESH || I.tier[(size_t)r] != RAM || I.ram_prot[(size_t)x] || !I.fits(g, x)) continue;
-                if (s < 0 || cold[(size_t)r] < sh) { s = x; sh = cold[(size_t)r]; }
-            }
-            if (s < 0 || !(sh < cold[(size_t)g])) break;
+            s = I.coldest_ram(g);
+            const int r = s < 0 ? -1 : I.ram_owner[(size_t)s];
+            if (s < 0 || !(cold[(size_t)r] < cold[(size_t)g])) break;
             I.evict_slot(s);
+            I.scan.changed(r);
         }
         d.erase(std::remove(d.begin(), d.end(), g), d.end());
         Req* q = I.alloc_req(g, K_RAM, s, -1, I.opt.miss_streaming);
         q->eng_spec = q->back = true;
         I.tier[(size_t)g] = T_PREFETCH;
+        I.scan.changed(g);
         I.ram_owner[(size_t)s] = g;
         I.ram_pf[(size_t)s] = 0;
         I.back_out++;
@@ -3212,7 +3235,9 @@ int Tiers::shrink_vram(int keep, bool drop) {
                 I.promo_cancel(j.get());
             }
         }
-    if (!I.pending) I.promo_poll(false);
+    // also those held back until the end of a step (hold_promoted): left as copies, they would move into their slot later, when it is
+    // gone (tests/t_tier.cpp V0)
+    if (!I.pending) I.promo_poll(false, true);
     if (I.n_vram + I.n_ram >= I.n) drop = false;
     // the experts of the vacated slots, hottest first
     std::vector<std::pair<f32, int>> out;                     // (heat, vram slot)
@@ -3594,6 +3619,7 @@ struct Tiers::State {
     std::vector<f32> heat, use;
     topics::Prior prior;
     double inc = 1.0;
+    std::vector<f32> gate_ema;
     std::vector<i32> ram_owner, ram_free;
     std::vector<u32> ram_pin;
     std::vector<i32> vram_owner, vram_free;
@@ -3618,7 +3644,7 @@ std::shared_ptr<const Tiers::State> Tiers::snapshot() const {
     s->n = I.n; s->n_ram = I.n_ram; s->n_vram = I.n_vram;
     s->tier = I.tier; s->slot = I.slot; s->total = I.total; s->conv = I.conv; s->n_conv = I.n_conv;
     s->conv_seen = I.conv_seen; s->conv_open = I.conv_open; s->heat = I.heat; s->use = I.use; s->inc = I.inc;
-    s->prior = I.prior;
+    s->prior = I.prior; s->gate_ema = I.gate_ema;
     s->ram_owner = I.ram_owner; s->ram_free = I.ram_free; s->ram_pin = I.ram_pin;
     s->vram_owner = I.vram_owner; s->vram_free = I.vram_free;
     s->ram_pf = I.ram_pf; s->ram_pf_rank = I.ram_pf_rank; s->pf_live = I.pf_live; s->pf_fresh = I.pf_fresh; s->dropped_v = I.dropped_v;
@@ -3638,6 +3664,7 @@ bool Tiers::state_equal(const State& s, std::string* why) const {
     if (s.conv != I.conv || s.n_conv != I.n_conv || s.conv_seen != I.conv_seen || s.conv_open != I.conv_open) return no("conversation counts");
     if (s.heat != I.heat || s.use != I.use || s.inc != I.inc) return no("heat");
     if (!(s.prior == I.prior)) return no("prior of the RAM eviction");
+    if (s.gate_ema != I.gate_ema) return no("waits at the gates");
     if (s.ram_owner != I.ram_owner || s.ram_free != I.ram_free) return no("RAM slot owners / free list");
     if (s.ram_pin != I.ram_pin || s.epoch != I.epoch) return no("RAM pins / epoch");
     if (s.vram_owner != I.vram_owner || s.vram_free != I.vram_free) return no("VRAM slot owners / free list");
@@ -3727,7 +3754,7 @@ Tiers::RestoreInfo Tiers::restore(const State& s) {
     // the tables
     I.tier = s.tier; I.slot = s.slot; I.total = s.total; I.conv = s.conv; I.n_conv = s.n_conv;
     I.conv_seen = s.conv_seen; I.conv_open = s.conv_open; I.heat = s.heat; I.use = s.use; I.inc = s.inc;
-    I.prior = s.prior;
+    I.prior = s.prior; I.gate_ema = s.gate_ema;
     if (I.topic) I.topic->cancel();
     I.ram_owner = s.ram_owner; I.ram_free = s.ram_free; I.ram_pin = s.ram_pin;
     I.vram_owner = s.vram_owner; I.vram_free = s.vram_free;

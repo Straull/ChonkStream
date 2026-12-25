@@ -46,6 +46,7 @@ $programs = [ordered]@{
     'probe'        = 'probe\probe.cpp'
     'flushprobe'   = 'tools\flushprobe.cpp'
     'pids'         = 'tools\pids.cpp'
+    'vramhold'     = 'tools\vramhold.cpp'               # holds VRAM for a time: a smaller card, for bench\sim12gb.ps1
     'xf_expfile'   = 'tools\expfile\xf_expfile.cpp'
     'xf_expfile2'  = 'tools\expfile2\xf_expfile2.cpp'
     'bench_kernel' = 'tools\bench_kernel.cpp'

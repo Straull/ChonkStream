@@ -18,6 +18,7 @@
 // rebalance_async = false the synchronous Tiers::rebalance (a move costs ~1 ms on the engine thread and synchronises
 // with the GPU). A call that finds nothing to move costs one scan of the slot tables (t_tier: RESULT rebalance_noop_us).
 #pragma once
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -177,12 +178,23 @@ class TierProvider : public ExpertProvider {
         promote_step(tokens_ + 1);
         promoted_ = true;
     }
+    void gate_wait(int moe_ord, int cpu_rows, f32 us) override { t_.gate_wait(moe_ord, cpu_rows, us); }
     void end_token() override {
         tokens_++;
         if (!promoted_) promote_step(tokens_);
         promoted_ = false;
+        rest_step();
         if (!pair_) t_.swap_promoted();           // (two rows: in pair_done, behind the second one's head)
         end_token_rest();
+    }
+    bool beside_head() override {
+        rest_step();
+        if (pair_ || t_.promote_outstanding() == 0) return true;      // (two rows: in pair_done)
+        const auto now = std::chrono::steady_clock::now();
+        if (now - polled_ < std::chrono::microseconds(15)) return false;
+        t_.swap_promoted();                       // their kernel is queued behind the head: nothing of this step reads a slot after it
+        polled_ = std::chrono::steady_clock::now();
+        return false;
     }
 
   private:
@@ -195,9 +207,15 @@ class TierProvider : public ExpertProvider {
         if (o_.rebalance_async) {
             // every token: completes / issues what earlier tokens prepared; prepares new moves on the due tokens
             if (moves > 0 || t_.promote_outstanding() > 0) t_.promote_async(due ? moves : 0);
-            t_.topic_step();
-            if (o_.read_back > 0) t_.read_back(o_.read_back);
+            rest_ = true;
         } else if (due) t_.rebalance(moves);
+    }
+    // the part of promote_step that no copy waits for
+    void rest_step() {
+        if (!rest_) return;
+        rest_ = false;
+        t_.topic_step();
+        if (o_.read_back > 0) t_.read_back(o_.read_back);
     }
     void end_token_rest() {
         if (burst_in_ > 0 && --burst_in_ == 0) refill_now();
@@ -510,6 +528,8 @@ class TierProvider : public ExpertProvider {
     double pair_loads_ = 0;
     u64 saved_ = 0;                    // periodic saves of the usage file so far (tokens / save_every)
     bool promoted_ = false;            // moe_done() did this token's promotion work
+    bool rest_ = false;                // ... but rest_step() is still to be called
+    std::chrono::steady_clock::time_point polled_{};      // the last look at the copies (beside_head)
     bool refill_due_ = true;           // free VRAM slots may exist: try refill_vram at the end of the tokens
     double ema_ = 0;
     u64 last_loads1_ = 0;              // of last_loads_, those only the second row of a step needed

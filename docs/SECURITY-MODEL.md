@@ -43,7 +43,7 @@ features: [USAGE.md](USAGE.md#tools). How to report a problem: [SECURITY.md](../
 - An MCP server works only after you have seen its tools and approved it. If its program, its access or its tools change
   later, it is stopped and you see what changed.
 - **The weak point is what you allow.** An allowed site receives whatever the model puts in the address. An MCP server
-  with network access can send out anything it can read. Read the approval card before you click.
+  with network access can send out anything it can read. Read the question in the message box before you click.
 
 ## Who the attacker is
 
@@ -245,9 +245,9 @@ shows harmless tools at first and other ones later. So ChonkStream remembers wha
    folders and nothing writable. An argument or a variable that names a folder of `sandbox.folders` (or `cwd`), or a
    folder below one, names an empty temporary folder instead, made for that session and deleted after it. The server
    only lists its tools, then it is stopped. The model does not see them.
-2. **You review it** in the Tools settings of the chat page. The card shows the program, its arguments, its access and
-   its tools in full, says which folders were replaced by an empty one, and quotes what looks like an order to the
-   model. Nothing works until you approve.
+2. **You review it** in the settings of the chat page (Tools and web > MCP servers). The card shows the program, its arguments, its
+   access and its tools in full, says which folders were replaced by an empty one, and quotes what looks like an order to the model.
+   Nothing works until you approve.
 3. **After your approval it starts with the access of `mcp.json`**, and its tools are compared again. A server that
    shows other tools outside the quarantine is stopped.
 4. **Any later difference stops it** and shows you the old and the new version side by side: the command, the
@@ -468,15 +468,18 @@ for it could keep the server busy for ever. The registry (above) remains.
 
 ## What is stored on your disk
 
-Nothing in the data folder is encrypted. Any program of your Windows account can read it.
+Nothing in the data folder is encrypted. Any program of your Windows account can read it. **In a folder directly on the drive, such as
+`C:\nc`, the other Windows accounts of this PC can usually read it too**, because Windows gives them access there; a folder inside your
+user folder is closed to them, administrators excepted.
 
 | What | Where in the data folder | Default |
 |---|---|---|
 | chats, projects, attachments, books | `workspace\` | on (`--workspace-dir off`) |
 | recorded runs of requests with tools: messages, results, everything the tools read | `runs\` | on, 2 GB (`--record off`) |
-| jobs and their questions | `runs\jobs\` | only when you make jobs |
+| jobs and their questions; the state of an unfinished job after a tool call, deleted when the job ends (a job that waits for you can keep it for days) | `runs\jobs\`, `runs\state\` | only when you make jobs |
 | agent tasks: the copy of the folder, the changes, the backups of accepted changes | `agent\` | only when you start a task; copies go after the review or 14 days, backups after 30 days |
 | snapshots | `sessions\` | only when you save one |
+| one conversation of at least 4,096 tokens (256 before a job), [put aside](API.md#a-conversation-put-aside) while another request or a job uses the engine. Also of a program that uses `/v1/`. Deleted 15 minutes after it was written (`--put-aside-minutes N`; 0 = no limit, it can then stay for hours), earlier when it goes on, when the server stops, and by "forget this". After a crash it stays until the next start. Never an incognito one | `runs\parked.ncsess` | on (`--put-aside off`) |
 | conversation states | `prompt-cache\` | off |
 | request log: counts, times, hashes, no text | `logs\requests.jsonl` | on (`--request-log off`); text only with `--log-content` |
 | tool calls with their arguments; web requests without query or content | `tools\audit.jsonl`, `tools\egress.jsonl` | on, cannot be turned off; `audit_content` false leaves the arguments out |
@@ -619,8 +622,9 @@ nor the home folder, leaves no process and cannot fill the disk, that the folder
 change is accepted, that a file changed meanwhile is not overwritten, and that a folder made by a stranger (orders in names and
 texts, forged markers, programs with the names of system programs, streams, reserved names, patterns that take for ever,
 thousands of files) gets nothing more than that. `python tests/test_page_untrusted.py` runs the page in a headless browser and requires
-hostile text (scripts, images, links, forged markers) to stay plain text in messages, in the approval card and in exports;
-`python tests/test_page_agent.py` does the same for the window of the agent mode.
+hostile text (scripts, images, links, forged markers) to stay plain text in messages, in the question of a tool and in exports;
+`python tests/test_page_agent.py` does the same for the agent mode. `python tests/test_page_ask.py` tries the question itself: text of the
+model can neither make nor reach it, a key pressed in the message field never allows anything, and a hidden end of a command is announced.
 `python tests/test_page_office.py` gives the page hostile Word and Excel files: archives that unpack to far too much, damaged and
 contradictory ones, forged markers.
 

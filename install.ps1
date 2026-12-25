@@ -5,21 +5,29 @@
 #
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano
-#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelDir D:\models\nano -SkipExpertFile -NoStart
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles
+#
+# The normal run is the small start: the model (63.3 GB), the engine, the first answer. The two expert files, which make
+# generation faster and take 96 GB more, are built only when you ask with -FastFiles, at once or on any later day. A run
+# without it never begins them; it goes on with a build that you asked for and that was interrupted.
 #
 # Options:
 #   -ModelDir DIR        Where to store the 7 Mistral 5 Nano files (63.3 GB). Defaults to start.settings.json,
 #                        $env:NC_CKPT, or .\models\nano.
 #   -ToolchainDir DIR    Where to install llvm-mingw if building from source (default C:\nc-tc). Not downloaded
 #                        when prebuilt dist\nc.exe is already present.
-#   -ExpertFile PATH     Where to build data\experts.ncx (49.6 GB, optional; default .\data\experts.ncx).
-#   -SkipExpertFile      Skip building the optional 49.6 GB expert file (also skips the second one, built from it).
+#   -FastFiles           Also build the two expert files below, one after the other. On one drive about 160 GB must be free
+#                        when it starts (after the model); 96 GB stay used. If it is interrupted, the next run goes on.
+#   -ExpertFile PATH     Where to build data\experts.ncx (49.6 GB, optional; default .\data\experts.ncx). Naming a place
+#                        for a file that is not there asks for it, as -FastFiles does.
+#   -SkipExpertFile      Do not build or use the expert files in this run, and give up an unfinished build (its file stays:
+#                        delete it, or finish it with -FastFiles). Not needed for the small start.
 #   -ExpertFile2 PATH    Where to build data\experts2.ncx (46.5 GB more, optional; default .\data\experts2.ncx): the
 #                        same experts as compact records, built from the first file. The engine runs without it, slower.
 #                        Compact records need the AVX-512 CPU kernel: on a processor without it the engine never uses
 #                        this file, so it is skipped by default there; give -ExpertFile2 PATH to build it anyway.
-#   -SkipExpertFile2     Skip building the optional 46.5 GB second expert file. Remembered in start.settings.json;
-#                        run again with -ExpertFile2 PATH to build it later.
+#   -SkipExpertFile2     With -FastFiles: build only the first expert file. Remembered in start.settings.json;
+#                        run again with -FastFiles or -ExpertFile2 PATH to build it later.
 #   -NoStart            Finish after installation without launching start.ps1 / the browser.
 #   -DryRun              Print the complete plan (URLs, sizes, SHA-256 digests, disk space, actions) without
 #                        downloading or modifying anything.
@@ -30,6 +38,7 @@
 param(
     [string]$ModelDir = '',
     [string]$ToolchainDir = '',
+    [switch]$FastFiles,
     [string]$ExpertFile = '',
     [switch]$SkipExpertFile,
     [string]$ExpertFile2 = '',
@@ -113,25 +122,38 @@ function Load-State {
     return $map
 }
 function Save-State([hashtable]$Verified) {
-    $obj = [ordered]@{ revision = $HfRev; verified = $Verified }
+    $obj = [ordered]@{ revision = $HfRev; verified = $Verified; unchecked = @($script:Unchecked) }
     ($obj | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $StateFile -Encoding UTF8
 }
 
-function Test-ExpertFileComplete([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+# Expert files built here and not verified to the end yet: a run that was stopped in between checks them again.
+$script:Unchecked = @()
+$stateNow = Read-JsonFile $StateFile
+if ($stateNow -and $stateNow.unchecked) { $script:Unchecked = @($stateNow.unchecked | Where-Object { $_ }) }
+function Set-Unchecked([string]$Path, [bool]$On) {
+    $script:Unchecked = @(@($script:Unchecked | Where-Object { $_ -ine $Path }) + $(if ($On) { $Path }))
+    Save-State $verified
+}
+
+# First expert file: 'COMPLETE', 'BUILDING' (an unfinished build, resumable, whose space is already reserved), 'NONE' (no
+# file) or 'OTHER' (neither, as far as the header shows).
+function Get-ExpertFileState([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'NONE' }
     try {
         $len = (Get-Item -LiteralPath $Path).Length
         $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try {
             $h = New-Object byte[] 4096
-            if ($fs.Read($h, 0, 4096) -lt 4096) { return $false }
-            if ([Text.Encoding]::ASCII.GetString($h, 0, 8) -ne 'NCEXPREC') { return $false }
-            if ([BitConverter]::ToUInt32($h, 8) -ne 1) { return $false }
-            if ([Text.Encoding]::ASCII.GetString($h, 24, 4) -ne 'COMP') { return $false }
-            if ([BitConverter]::ToUInt64($h, 128) -ne [uint64]$len) { return $false }
-            return $true
+            if ($fs.Read($h, 0, 4096) -lt 4096) { return 'OTHER' }
+            if ([Text.Encoding]::ASCII.GetString($h, 0, 8) -ne 'NCEXPREC') { return 'OTHER' }
+            if ([BitConverter]::ToUInt32($h, 8) -ne 1) { return 'OTHER' }
+            if ([BitConverter]::ToUInt64($h, 128) -ne [uint64]$len) { return 'OTHER' }
+            $st = [Text.Encoding]::ASCII.GetString($h, 24, 4)
+            if ($st -eq 'COMP') { return 'COMPLETE' }
+            if ($st -eq 'BUIL') { return 'BUILDING' }
+            return 'OTHER'
         } finally { $fs.Dispose() }
-    } catch { return $false }
+    } catch { return 'OTHER' }
 }
 
 # Second expert file (format version 2): 'COMPLETE', 'BUILDING' (an unfinished build the builder resumes), 'NONE' (no
@@ -346,6 +368,11 @@ $ExpertFile2  = Select-First @($ExpertFile2, $(if ($saved) { $saved.ExpertFile2 
 # full paths: the .NET calls below do not know the current folder of PowerShell (cd)
 function Get-FullPath([string]$p) { try { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) } catch { return $p } }
 $ModelDir = Get-FullPath $ModelDir; $ToolchainDir = Get-FullPath $ToolchainDir; $ExpertFile = Get-FullPath $ExpertFile; $ExpertFile2 = Get-FullPath $ExpertFile2
+# the second file is built from the first one: the same name would write over what it reads
+if ($ExpertFile -ieq $ExpertFile2) {
+    Write-Host "The two expert files need two different names: both are $ExpertFile. Nothing was done." -ForegroundColor Red
+    exit 1
+}
 # no final backslash (PowerShell 5.1 passes a folder with a space and a final backslash to a program as a broken line)
 if ($ModelDir.Length -gt 3) { $ModelDir = $ModelDir.TrimEnd('\', '/') }
 if ($ToolchainDir.Length -gt 3) { $ToolchainDir = $ToolchainDir.TrimEnd('\', '/') }
@@ -353,11 +380,29 @@ if ($ToolchainDir.Length -gt 3) { $ToolchainDir = $ToolchainDir.TrimEnd('\', '/'
 $SkipFromSaved = $false
 $SkipAsked2 = [bool]$SkipExpertFile2
 $Exp2Explicit = $PSBoundParameters.ContainsKey('ExpertFile2')
-if (-not $SkipExpertFile2 -and -not $PSBoundParameters.ContainsKey('ExpertFile2') -and $saved -and $saved.SkipExpertFile2 -eq $true) {
+if (-not $SkipExpertFile2 -and -not $FastFiles -and -not $Exp2Explicit -and $saved -and $saved.SkipExpertFile2 -eq $true) {
     $SkipExpertFile2 = $true; $SkipFromSaved = $true
 }
-if ($SkipExpertFile) { $SkipExpertFile2 = $true }      # the second file is built from the first one
+if ($SkipExpertFile -and $FastFiles) {
+    Write-Host '-FastFiles builds the expert files and -SkipExpertFile leaves them out: give one of the two. Nothing was done.' -ForegroundColor Red
+    exit 1
+}
+# The two expert files are built when they are asked for: -FastFiles, or a place for one of them, now or in an earlier run that
+# did not finish (BuildFastFiles in start.settings.json; before 1.5 there was no such entry, and an unfinished file says the same).
+$exp1State = Get-ExpertFileState $ExpertFile
+$exp2State = Get-ExpertFile2State $ExpertFile2
+$FastSaved = if ($saved -and $null -ne $saved.BuildFastFiles) { [bool]$saved.BuildFastFiles } else { $exp1State -eq 'BUILDING' -or $exp2State -eq 'BUILDING' }
+# (a build that began and whose file is gone: you deleted it, so it is given up)
+if (($exp1State -eq 'NONE' -and $script:Unchecked -contains $ExpertFile) -or ($exp2State -eq 'NONE' -and $script:Unchecked -contains $ExpertFile2)) { $FastSaved = $false }
+$FastWanted = (-not $SkipExpertFile) -and ($FastFiles -or $PSBoundParameters.ContainsKey('ExpertFile') -or $Exp2Explicit -or $FastSaved)
+$Skip1Why = '-SkipExpertFile'
 $Skip2Why = if ($SkipExpertFile) { '-SkipExpertFile: it is built from the first expert file' } elseif ($SkipFromSaved) { 'remembered from an earlier -SkipExpertFile2; give -ExpertFile2 PATH to build it' } else { '-SkipExpertFile2' }
+$SkipAll = [bool]$SkipExpertFile
+if ($SkipAll) { $SkipExpertFile2 = $true }      # the second file is built from the first one
+elseif (-not $FastWanted) {                     # the small start; a file that is there stays in use
+    if ($exp1State -ne 'COMPLETE') { $SkipExpertFile = $true; $Skip1Why = 'small start; -FastFiles builds it' }
+    if ($exp2State -ne 'COMPLETE' -and -not $SkipExpertFile2) { $SkipExpertFile2 = $true; $Skip2Why = 'small start; -FastFiles builds it' }
+}
 if (-not $HfToken -and $env:HF_TOKEN) { $HfToken = $env:HF_TOKEN }
 
 # ---------------------------------------------------------------------------------------------- inspect current state
@@ -373,14 +418,13 @@ $hasSrc   = Test-Path -LiteralPath (Join-Path $Root 'build.ps1') -PathType Leaf
 $haveNc      = (Test-Path -LiteralPath $distNc -PathType Leaf)
 $needBuildNc = (-not $haveNc) -and (-not (Test-Path -LiteralPath $buildNc -PathType Leaf))
 $haveXf      = (Test-Path -LiteralPath $distXf -PathType Leaf) -or (Test-Path -LiteralPath $buildXf -PathType Leaf)
-$expDone     = Test-ExpertFileComplete $ExpertFile
+$expDone     = $exp1State -eq 'COMPLETE'
 $needBuildXf = $hasSrc -and (-not $SkipExpertFile) -and (-not $expDone) -and (-not $haveXf)
 # second expert file: builder dist\xf_expfile2.exe (prebuilt zip) or build\xf_expfile2.exe (built here if build.ps1 knows it)
 $distXf2  = Join-Path $DistDir 'xf_expfile2.exe'
 $buildXf2 = Join-Path $BuildDir 'xf_expfile2.exe'
 $haveXf2  = (Test-Path -LiteralPath $distXf2 -PathType Leaf) -or (Test-Path -LiteralPath $buildXf2 -PathType Leaf)
 $canBuildXf2 = $hasSrc -and ((Get-Content -LiteralPath (Join-Path $Root 'build.ps1') -Raw) -match "'xf_expfile2'")
-$exp2State = Get-ExpertFile2State $ExpertFile2
 $exp2Done  = $exp2State -eq 'COMPLETE'
 # Without the AVX-512 CPU kernel the engine never uses the second file: skip it by default (an explicit -ExpertFile2
 # still builds it, for example for another PC). A file that is already complete is kept and reported as such.
@@ -448,8 +492,8 @@ Write-Host 'ChonkStream Installer' -ForegroundColor Cyan
 Write-Host ('  Mode         : {0}' -f $(if ($DryRun) { 'DRY RUN (no downloads, no writes)' } else { 'install / resume' }))
 Write-Host ('  Project root : {0}' -f $Root)
 Write-Host ('  Model folder : {0}' -f $ModelDir)
-Write-Host ('  Expert file  : {0}{1}' -f $ExpertFile, $(if ($SkipExpertFile) { ' (skipped by -SkipExpertFile)' } elseif ($expDone) { ' (already complete)' } else { ' (49.6 GB, optional)' }))
-Write-Host ('  Expert file 2: {0}{1}' -f $ExpertFile2, $(if ($SkipExpertFile2) { " (skipped: $Skip2Why)" } elseif ($Skip2Cpu) { ' (skipped: no AVX-512 CPU kernel on this processor)' } elseif ($exp2Done) { ' (already complete)' } elseif ($exp2State -eq 'BUILDING') { ' (unfinished build: will resume)' } elseif ($exp2State -eq 'OTHER') { ' (not a complete or resumable second expert file: left as it is)' } else { ' (46.5 GB more, optional)' }))
+Write-Host ('  Expert file  : {0}{1}' -f $ExpertFile, $(if ($SkipExpertFile) { " (not built: $Skip1Why)" } elseif ($expDone) { ' (already complete)' } elseif ($exp1State -eq 'BUILDING') { ' (unfinished build: will resume)' } elseif ($exp1State -eq 'OTHER') { ' (not a complete or resumable expert file: left as it is)' } else { ' (49.6 GB, optional)' }))
+Write-Host ('  Expert file 2: {0}{1}' -f $ExpertFile2, $(if ($SkipExpertFile2) { " (not built: $Skip2Why)" } elseif ($Skip2Cpu) { ' (skipped: no AVX-512 CPU kernel on this processor)' } elseif ($exp2Done) { ' (already complete)' } elseif ($exp2State -eq 'BUILDING') { ' (unfinished build: will resume)' } elseif ($exp2State -eq 'OTHER') { ' (not a complete or resumable second expert file: left as it is)' } else { ' (46.5 GB more, optional)' }))
 if ($needBuildNc -or $needBuildXf -or $needBuildXf2) {
     Write-Host ('  Toolchain    : {0}' -f $ToolchainDir)
 } else {
@@ -518,13 +562,22 @@ function Get-FreeLater([string]$Path) {
     if ([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path)) -ieq [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ModelDir))) { $f -= $modelDownloadBytes }
     return [math]::Max(0.0, $f)
 }
+# An unfinished file that this run does not go on with: said in the plan and in the step
+function Show-LeftBuild([string]$State, [string]$Path, [string]$Margin) {
+    if ($State -eq 'BUILDING') { Write-Host ("{0}The unfinished build {1} keeps its {2} of disk: -FastFiles finishes it, or delete the file." -f $Margin, $Path, (Format-Size (Get-Item -LiteralPath $Path).Length)) -ForegroundColor Yellow }
+}
 Write-Host '  4. Expert file (data\experts.ncx, optional, ~8.5 min, 49.6 GB; needs ~110 GB free while building)'
 if ($SkipExpertFile) {
-    Write-Host '     - Skipped (-SkipExpertFile).' -ForegroundColor DarkGray
+    Write-Host "     - Not built ($Skip1Why)." -ForegroundColor DarkGray
+    Show-LeftBuild $exp1State $ExpertFile '       '
 } elseif ($expDone) {
     Write-Host ("     - Already complete: {0} [OK]" -f $ExpertFile) -ForegroundColor Green
+} elseif ($exp1State -eq 'OTHER') {
+    Write-Host ("     - {0} exists but is not a complete or resumable expert file: skipped (delete it to build it again)." -f $ExpertFile) -ForegroundColor Yellow
 } elseif (-not $haveXf -and -not $needBuildXf) {
     Write-Host '     - xf_expfile.exe not found and no source to build it: skipped (the engine runs from the checkpoint).' -ForegroundColor Yellow
+} elseif ($exp1State -eq 'BUILDING') {
+    Write-Host ("     - Resume the unfinished build of {0} (its space is already reserved) and verify checksums." -f $ExpertFile)
 } else {
     $efFree = Get-FreeLater $ExpertFile
     if ($efFree -ge 0 -and $efFree -lt $ExpNeedFree) {
@@ -537,9 +590,9 @@ Write-Host ''
 
 # Will the first expert file exist when step 5 starts? (the second one is built from it)
 $exp1Planned = $expDone
-if (-not $expDone -and -not $SkipExpertFile -and ($haveXf -or $needBuildXf)) {
+if (-not $SkipExpertFile -and $exp1State -in 'NONE', 'BUILDING' -and ($haveXf -or $needBuildXf)) {
     $f1 = Get-FreeLater $ExpertFile
-    $exp1Planned = -not ($f1 -ge 0 -and $f1 -lt $ExpNeedFree)
+    $exp1Planned = $exp1State -eq 'BUILDING' -or -not ($f1 -ge 0 -and $f1 -lt $ExpNeedFree)
 }
 # The free space the second file needs, as it will be when its step starts: a first file still to be built on the same
 # drive takes its 49.6 GB first.
@@ -547,7 +600,7 @@ function Get-Exp2FreeAtStart {
     $f2 = Get-FreeLater $ExpertFile2
     if ($f2 -lt 0) { return $f2 }
     $sameDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile2)) -ieq [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ExpertFile))
-    if ($sameDrive -and -not $expDone -and -not $SkipExpertFile) { $f2 = [math]::Max(0.0, $f2 - $ExpBytes) }
+    if ($sameDrive -and $exp1State -eq 'NONE' -and -not $SkipExpertFile) { $f2 = [math]::Max(0.0, $f2 - $ExpBytes) }
     return $f2
 }
 Write-Host '  5. Second expert file (data\experts2.ncx, optional, 46.5 GB; built from the first file, then every record verified)'
@@ -558,7 +611,8 @@ if ($cxSupport.State -eq 'no') {
     Write-Host ("     CPU check: {0}." -f $cxSupport.Why) -ForegroundColor DarkGray
 }
 if ($SkipExpertFile2) {
-    Write-Host "     - Skipped ($Skip2Why)." -ForegroundColor DarkGray
+    Write-Host "     - Not built ($Skip2Why)." -ForegroundColor DarkGray
+    Show-LeftBuild $exp2State $ExpertFile2 '       '
 } elseif ($Skip2Cpu) {
     Write-Host '     - Skipped: the engine uses compact records only with the AVX-512 CPU kernel, which this processor cannot run, so' -ForegroundColor Yellow
     Write-Host '       it would never read this file (46.5 GB saved). Give -ExpertFile2 PATH to build it anyway, for example for another PC.' -ForegroundColor Yellow
@@ -591,6 +645,40 @@ if ($NoStart) {
 }
 Write-Host ''
 Write-Host ("Total remaining download: {0}" -f (Format-Size $totalDownloadBytes)) -ForegroundColor Cyan
+
+# What each drive needs: the steps that write there, in their order, each with the free space it asks for when it starts
+function Get-DiskNeed([bool]$WithModel, [bool]$With1, [bool]$With2) {
+    $steps = @()
+    if ($WithModel -and $modelDownloadBytes -gt 0) { $steps += , @($ModelDir, $modelDownloadBytes, ($modelDownloadBytes + 1e9)) }
+    if ($With1 -and $exp1State -eq 'NONE') { $steps += , @($ExpertFile, $ExpBytes, $ExpNeedFree) }
+    if ($With2 -and $exp2State -eq 'NONE') { $steps += , @($ExpertFile2, $Exp2Bytes, $Exp2NeedFree) }
+    $o = [ordered]@{}
+    foreach ($s in $steps) {
+        $d = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($s[0])).ToUpperInvariant()
+        if (-not $o.Contains($d)) { $o[$d] = @{ Free = [double]0; Kept = [double]0 } }
+        $o[$d].Free = [math]::Max($o[$d].Free, $o[$d].Kept + $s[2]); $o[$d].Kept += $s[1]
+    }
+    return $o
+}
+# The files that would make this installation faster and that this run does not build ('' = none, or refused by you)
+$want2 = (-not $exp2Done) -and $cxSupport.State -ne 'no' -and -not ($SkipFromSaved -or $SkipAsked2)
+function Get-FastOffer {
+    $m1 = $exp1State -ne 'COMPLETE'
+    if (-not $m1 -and -not $want2) { return '' }
+    $need = Get-DiskNeed $false $m1 $want2
+    $kept = 0.0; foreach ($d in $need.Keys) { $kept += $need[$d].Kept }
+    $free = (@($need.Keys) | ForEach-Object { '{0:N0} GB free on {1} when it starts' -f [math]::Ceiling($need[$_].Free / 1e9), $_ }) -join ', '
+    return ('{0} faster generation{1}' -f $(if ($m1 -and $want2) { 'two more files for' } else { 'one more file for' }), $(if ($kept) { ' ({0:N0} GB of disk; {1})' -f ($kept / 1e9), $free } else { '' }))
+}
+$FastCommand = 'powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles'
+$planNeed = Get-DiskNeed $true ($FastWanted -and -not $SkipExpertFile) ($FastWanted -and -not $SkipExpertFile2 -and -not $Skip2Cpu)
+foreach ($d in $planNeed.Keys) {
+    Write-Host ("Disk space for this plan: {0} free on {1} at the start, of which {2} stay used" -f (Format-Size $planNeed[$d].Free), $d, (Format-Size $planNeed[$d].Kept)) -ForegroundColor Cyan
+}
+if (-not $FastWanted) {
+    $offer = Get-FastOffer
+    if ($offer) { Write-Host "Small start: this plan is all you need to chat. Later, if you want: $offer" -ForegroundColor Cyan; Write-Host "  $FastCommand" -ForegroundColor Cyan }
+}
 
 # Disk space sanity check for remaining downloads
 $mdFree = Get-DriveFree $ModelDir
@@ -649,6 +737,7 @@ if (-not $Yes) {
         exit 0
     }
 }
+$engineRuns = @(Get-Process -Name nc -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$Root\", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
 Set-KeepAwake $true
 Write-Host ''
 Write-Host 'The PC stays awake until the installer ends (the screen may switch off). Log: logs\install.log' -ForegroundColor DarkGray
@@ -662,7 +751,9 @@ if ($PSBoundParameters.ContainsKey('ExpertFile')) { $early.ExpertFile = $ExpertF
 if ($Exp2Explicit) { $early.ExpertFile2 = $ExpertFile2 }
 if ($PSBoundParameters.ContainsKey('ToolchainDir')) { $early.ToolchainDir = $ToolchainDir }
 $early.SkipExpertFile2 = [bool]($SkipFromSaved -or $SkipAsked2)
+$early.BuildFastFiles = [bool]$FastWanted                 # until the files are there: a plain run after a stop goes on with them
 ($early | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
+foreach ($p in @($script:Unchecked)) { if (-not (Test-Path -LiteralPath $p)) { Set-Unchecked $p $false } }
 
 # ---------------------------------------------------------------------------------------------- step 1: model files
 Write-Host ''
@@ -815,8 +906,11 @@ Write-Host '=== Step 4: Expert file (optional) ===' -ForegroundColor Cyan
 Write-Log 'step 4: expert file'
 $expUsed = ''
 if ($SkipExpertFile) {
-    Write-Host '  skipped (-SkipExpertFile).' -ForegroundColor DarkGray
-} elseif ($expDone) {
+    Write-Host "  not built ($Skip1Why)." -ForegroundColor DarkGray
+    Show-LeftBuild $exp1State $ExpertFile '  '
+} elseif ($exp1State -eq 'OTHER') {
+    Write-Host ("  {0} exists but is not a complete or resumable expert file; skipping. Delete it and run install.ps1 -FastFiles to build it." -f $ExpertFile) -ForegroundColor Yellow
+} elseif ($expDone -and $script:Unchecked -notcontains $ExpertFile) {
     Write-Host ("  [OK] {0} already complete" -f $ExpertFile) -ForegroundColor Green
     $expUsed = $ExpertFile
 } else {
@@ -827,7 +921,7 @@ if ($SkipExpertFile) {
     $efFree = Get-DriveFree $efParent
     if (-not $xfExe) {
         Write-Host '  xf_expfile.exe not found; skipping expert file (the engine runs directly from the checkpoint).' -ForegroundColor Yellow
-    } elseif ($efFree -ge 0 -and $efFree -lt $ExpNeedFree) {
+    } elseif ($exp1State -eq 'NONE' -and $efFree -ge 0 -and $efFree -lt $ExpNeedFree) {
         Write-Host ("  not enough free space for expert file ({0} free, needs {1}); skipping (the engine runs directly from the checkpoint)." -f (Format-Size $efFree), (Format-Size $ExpNeedFree)) -ForegroundColor Yellow
     } else {
         # xf_expfile reads the model folder from NC_CKPT only (it has no --ckpt option); selftest needs it too
@@ -835,14 +929,16 @@ if ($SkipExpertFile) {
         Write-Host '  running xf_expfile selftest ...'
         & $xfExe selftest
         if ($LASTEXITCODE -ne 0) { throw "xf_expfile selftest failed (exit $LASTEXITCODE)" }
-        Write-Host ("  building {0} (49.6 GB, resumable; ~8.5 min on NVMe with the check) ..." -f $ExpertFile)
+        Write-Host ("  {0} {1} (49.6 GB, resumable; ~8.5 min on NVMe with the check) ..." -f $(if ($exp1State -eq 'NONE') { 'building' } else { 'going on with' }), $ExpertFile)
+        Set-Unchecked $ExpertFile $true
         & $xfExe build --out $ExpertFile
         if ($LASTEXITCODE -ne 0) {
             throw "xf_expfile build exited with code $LASTEXITCODE (run install.ps1 again to resume)"
         }
         Write-Host '  verifying expert file checksums ...'
         & $xfExe verify --checksums --file $ExpertFile
-        if ($LASTEXITCODE -ne 0) { throw "xf_expfile verify failed (exit $LASTEXITCODE)" }
+        if ($LASTEXITCODE -ne 0) { throw "xf_expfile verify failed (exit $LASTEXITCODE): delete $ExpertFile and run install.ps1 -FastFiles to build it again" }
+        Set-Unchecked $ExpertFile $false
         $expUsed = $ExpertFile
         Write-Host ("  [OK] {0} built and verified" -f $ExpertFile) -ForegroundColor Green
     }
@@ -861,11 +957,12 @@ if (-not $SkipExpertFile2 -and $exp2State -ne 'COMPLETE' -and -not $Exp2Explicit
     $Skip2CpuNow = $cxSupport.State -eq 'no'
 }
 if ($SkipExpertFile2) {
-    Write-Host "  skipped ($Skip2Why)." -ForegroundColor DarkGray
+    Write-Host "  not built ($Skip2Why)." -ForegroundColor DarkGray
+    Show-LeftBuild $exp2State $ExpertFile2 '  '
 } elseif ($Skip2CpuNow) {
     Write-Host ("  skipped: {0}. The engine uses compact records only with the AVX-512 CPU kernel, so it would never read" -f $cxSupport.Why) -ForegroundColor Yellow
     Write-Host '  this file (46.5 GB saved). Run install.ps1 again with -ExpertFile2 PATH to build it anyway, for example for another PC.' -ForegroundColor Yellow
-} elseif ($exp2State -eq 'COMPLETE') {
+} elseif ($exp2State -eq 'COMPLETE' -and -not ($expUsed -and $script:Unchecked -contains $ExpertFile2)) {
     Write-Host ("  [OK] {0} already complete" -f $ExpertFile2) -ForegroundColor Green
     $exp2Used = $ExpertFile2
 } else {
@@ -877,7 +974,7 @@ if ($SkipExpertFile2) {
     } elseif (-not $xf2Exe) {
         Write-Host '  xf_expfile2.exe not found; skipping the second expert file (the engine runs without it, slower).' -ForegroundColor Yellow
     } elseif ($exp2State -eq 'OTHER') {
-        Write-Host ("  {0} exists but is not a complete or resumable second expert file; skipping. Delete it and run install.ps1 again to build it." -f $ExpertFile2) -ForegroundColor Yellow
+        Write-Host ("  {0} exists but is not a complete or resumable second expert file; skipping. Delete it and run install.ps1 -FastFiles to build it." -f $ExpertFile2) -ForegroundColor Yellow
     } else {
         New-Item -ItemType Directory -Force $e2Parent | Out-Null
         $e2Free = Get-DriveFree $e2Parent
@@ -890,7 +987,8 @@ if ($SkipExpertFile2) {
             Write-Host '  running xf_expfile2 selftest ...'
             & $xf2Exe selftest
             if ($LASTEXITCODE -ne 0) { throw "xf_expfile2 selftest failed (exit $LASTEXITCODE)" }
-            Write-Host ("  building {0} from {1} (46.5 GB, resumable) ..." -f $ExpertFile2, $srcFull)
+            Write-Host ("  {0} {1} from {2} (46.5 GB, resumable) ..." -f $(if ($exp2State -eq 'NONE') { 'building' } else { 'going on with' }), $ExpertFile2, $srcFull)
+            Set-Unchecked $ExpertFile2 $true
             # xf_expfile2 exit codes: 0 = complete, 3 = time budget reached, run again (resume until complete),
             # 4 = a difference was found or the file was refused, anything else = an error.
             $pass = 0
@@ -910,6 +1008,7 @@ if ($SkipExpertFile2) {
             if ($code -eq 3) { throw "xf_expfile2 verify: $ExpertFile2 is not complete (exit 3): run install.ps1 again to finish the build" }
             if ($code -eq 4) { throw "xf_expfile2 verify FAILED: $ExpertFile2 differs from the first expert file or was refused (exit 4, see the lines above). Do not use it: delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
             if ($code -ne 0) { throw "xf_expfile2 verify failed (exit $code, see the lines above): delete $ExpertFile2 and run install.ps1 again, or run with -SkipExpertFile2" }
+            Set-Unchecked $ExpertFile2 $false
             $exp2Used = $ExpertFile2
             Write-Host ("  [OK] {0} built and verified" -f $ExpertFile2) -ForegroundColor Green
         }
@@ -925,6 +1024,7 @@ $settingsObj = [ordered]@{
     ExpertFile   = $(if ($expUsed) { (Resolve-Path -LiteralPath $expUsed).Path } elseif ($keep1) { $ExpertFile } else { '' })
     ExpertFile2  = $(if ($exp2Used) { (Resolve-Path -LiteralPath $exp2Used).Path } elseif ($keep2) { $ExpertFile2 } else { '' })
     SkipExpertFile2 = [bool]($SkipFromSaved -or $SkipAsked2)
+    BuildFastFiles = $false      # built, or skipped for a reason that was said: a later run without -FastFiles begins nothing
     ToolchainDir = $(if (Test-Path -LiteralPath $clangExe -PathType Leaf) { (Resolve-Path -LiteralPath $ToolchainDir).Path } else { '' })
 }
 ($settingsObj | ConvertTo-Json) | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
@@ -942,6 +1042,14 @@ Write-Log ('complete (second expert file: {0})' -f $(if ($exp2Used) { 'in use' }
 Write-Host ''
 Write-Host 'Installation complete.' -ForegroundColor Green
 Show-ExtraWeights
+$exp1State = Get-ExpertFileState $ExpertFile; $exp2State = Get-ExpertFile2State $ExpertFile2
+$want2 = $want2 -and $exp2State -ne 'COMPLETE'
+$offer = Get-FastOffer
+if ($offer) {
+    Write-Host "Whenever you want: $offer. Your chats and the model stay as they are." -ForegroundColor Cyan
+    Write-Host "  $FastCommand" -ForegroundColor Cyan
+}
+if ($engineRuns -and $FastWanted) { Write-Host 'ChonkStream is running from this folder: stop it (Ctrl+C in its window) and start it again, then it uses the new files.' -ForegroundColor Yellow }
 if ($NoStart) {
     Write-Host 'Run .\start.bat (or .\start.ps1) whenever you want to chat.' -ForegroundColor Cyan
     exit 0

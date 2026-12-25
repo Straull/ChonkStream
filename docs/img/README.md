@@ -10,29 +10,31 @@ a results folder of the benchmark suite (`bench\results\<date-time>\summary.json
 
 | File | What it shows | How it is made |
 |---|---|---|
-| `demo-light.gif`, `demo-dark.gif` | The chat page of 1.3.0 answering a question in real time: the empty page, the question typed, the folded thinking, the answer streaming with its formula, and the statistics strip (memory, where the experts came from, speed). 1180 x 750 pixels, 13.6 s each (the last picture stays 3 s), about 11 pictures a second, about 140 KB each; no cut, nothing edited. Default settings: 20.7 GiB of RAM for the experts in the light one, 21.2 in the dark one, speculative head off | Start ChonkStream with `.\start.ps1 -NoBrowser` and wait until it is ready. Ask it one question that is not recorded, so that the first answer after the start is not the one you film; then record: `python tools\demo\record_demo.py --url http://127.0.0.1:8080/ --prompt "Why is the sky blue? Two sentences, the formula, then three short facts." --theme light --out docs\img\demo-light.gif --png docs\img\chat.png`, and the same with `--theme dark --out docs\img\demo-dark.gif` without `--png` ([tools/demo/README.md](../../tools/demo/README.md)). The page must have no saved chat: see "Before you record" there |
+| `demo-light.gif`, `demo-dark.gif` | The chat page of 1.5.0 answering a question in real time: the empty page, the question typed, the folded thinking, the answer streaming with its formula and its speed in the message box, the finished answer. 1180 x 750 pixels, 12.6 s each (the last picture stays 3 s), about 11 pictures a second, under 150 KB each; no cut, nothing edited. Default settings: 20.0 GiB of RAM for the experts, speculative head off | Start ChonkStream with `.\start.ps1 -NoBrowser` and wait until it is ready. Ask it one question that is not recorded, so that the first answer after the start is not the one you film; then record: `python tools\demo\record_demo.py --url http://127.0.0.1:8080/ --prompt "Why is the sky blue? Two sentences, the formula, then three short facts." --theme light --out docs\img\demo-light.gif --png docs\img\chat.png`, and the same after another start with `--theme dark --out docs\img\demo-dark.gif` without `--png` ([tools/demo/README.md](../../tools/demo/README.md)). The page must have no saved chat: see "Before you record" there |
 | `chat.png` | The page at the end of the light recording, 1180 x 750 pixels: the finished answer and its figures | Written by the same command (`--png`), as the browser drew it, nothing edited |
+| `document.png`, `agent.png` | The page of a document that is being read, and the review of an agent task, both with invented files: 1280 x 800 pixels, version 1.5.0, default settings, nothing edited | Taken from the running page in a headless browser, by a script that is not in the repository |
 | `architecture-light.svg`, `architecture-dark.svg` | Where the weights live (dense weights and expert slab in VRAM, the pinned RAM arena of compact records, the two expert files on the SSD), how experts move between the tiers (miss, promotion, eviction), and the path of one token through a mixture-of-experts block | `python -I bench/make_architecture.py --out docs/img`. The counts of experts, the misses and the version come from `bench/figures.json`; the other figures are written in the script |
 | `chart-memory-*.svg` | Generation speed against the RAM given to the experts (`--ram-gb`), one series per VRAM reserve, with default settings as their own point (the published chart: one series per version, all with the default 1024 MB reserve, the run at default settings as the last point of each line) | `python -I bench/plot.py SUMMARY_JSON --out docs/img` on a summary of the `standard` profile (the memory sweep needs at least two points) |
 | `chart-domain-*.svg` | Generation speed by kind of prompt (code, French, story, mathematics) | same command; the published one: `python -I bench/plot.py --figures bench/figures.json --out docs/img` |
 | `chart-ingestion-*.svg` | Prompt ingestion speed inside the engine against prompt length (logarithmic axis), layer-major pass and token steps (the published chart: three series of the pass, by version, at 20 GiB with a 256 MB reserve; the million tokens of 1.4.0 at 17 GiB) | same command for the profile's sizes (1K to 16K in `standard`). The published chart: `python -I bench/plot.py --figures bench/figures.json --out docs/img`; its points are the request shapes and the million-token prompt, which was measured beside the suite |
 
-**The published charts.** `bench/figures.json` holds the measured values of 1.4.0, and `bench/published.json` the points of the
-versions before; one command draws the domain and the ingestion chart from them, another the architecture figure. The memory chart
-is still the one of 1.3.0: its input was put together by hand from the `summary.json` of several results folders of 21 to 23
-December 2026, with the optional `plot` keys and per-point keys that `bench/plot.py` documents at its top. The README's benchmark
-block is written by hand from the generated blocks. A chart whose scenario is missing from the summary, or has fewer than two measured points,
-is skipped with a message and its old files are left untouched: delete them if they no longer apply.
+**The published charts.** `bench/figures.json` holds the measured values of 1.5.0 (prompt reading: of 1.4.0, `ingestion_version`),
+and `bench/published.json` the points of the versions before; one command draws the domain and the ingestion chart from them,
+another the architecture figure. The memory chart is still the one of 1.3.0: its input was put together by hand from the
+`summary.json` of several results folders of 21 to 23 December 2026, with the optional `plot` keys and per-point keys that
+`bench/plot.py` documents at its top. The README's benchmark block is written by hand from the generated blocks. A chart whose
+scenario is missing from the summary, or has fewer than two measured points, is skipped with a message and its old files are left
+untouched: delete them if they no longer apply.
 
-**Which version the images show.** The memory chart shows 1.3.0, 1.2.0 and 1.1.0 (1.4.0 was not measured with these settings; `code`, speculative head off, 1024 MB VRAM
-reserve everywhere); the points with a 256 MB reserve, the headline setting included, are only in the tables, so that no
-line mixes two settings. The domain chart shows 1.4.0 only, with the library of routings; the ingestion chart 1.4.0, 1.3.0 and 1.2.0 at 20 GiB with a
-256 MB reserve, except the million tokens of 1.4.0, read with 17 GiB (dashed). Points that were not measured for a version are left out. The architecture figure shows the 1.4.0 tiers at 20 GiB,
-speculative head off. The recordings
-(`demo-*.gif`, `chat.png`) show the chat page of 1.3.0 and were made on 23 December 2026 with the program of the release, a
-new, empty data folder and a new browser profile. Before each start Windows was asked to take back the idle memory of the
-other programs, as for the benchmarks. One question ("What is a lighthouse for?") was asked first over the API and
-not recorded; then the page was opened with a new chat. Each file is the first recording made with this question on the page as
-it is published. The server read the question in 0.4 s (light) and 0.5 s (dark) (its request log; the
-page does not show it). When an image is redrawn for a later version, change its row, this paragraph and the sentences of
-the pages that name the version, together.
+**Which version the images show.** The memory chart shows 1.3.0, 1.2.0 and 1.1.0 (1.4.0 was not measured with these settings;
+`code`, speculative head off, 1024 MB VRAM reserve everywhere); the points with a 256 MB reserve, the headline setting included,
+are only in the tables, so that no line mixes two settings. The domain chart shows 1.5.0 only, with the library of routings; the
+ingestion chart 1.4.0, 1.3.0 and 1.2.0 at 20 GiB with a 256 MB reserve, except the million tokens of 1.4.0, read with 17 GiB
+(dashed). Points that were not measured for a version are left out. The architecture figure shows the 1.5.0 tiers at 20 GiB,
+speculative head off. The recordings (`demo-*.gif`, `chat.png`, `document.png`, `agent.png`) show the chat page of 1.5.0 and were
+made on 25 December 2026 with a program built that day from the branch of the release, before its last changes to the speed of
+generation, a new, empty data folder and a new browser profile. Before each start Windows was asked to take back the idle memory
+of the other programs, as for the benchmarks. One question ("What is a lighthouse for?") was asked first over the API and not
+recorded; then the page was opened with a new chat. Each GIF is the first answer to this question after its own start. The server
+read the question in 0.3 s (its request log; the page does not show it). When an image is redrawn for a later version, change its
+row, this paragraph and the sentences of the pages that name the version, together.

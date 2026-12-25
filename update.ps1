@@ -1,10 +1,10 @@
 # update.ps1 - ChonkStream: updates this installation from a release ZIP, keeps the previous version for a rollback.
 # It never downloads anything by itself: you give the ZIP, or you ask for a download explicitly with -Fetch.
 #
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.4.0-win-x64.zip -DryRun
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 E:\ChonkStream-v1.5.0-win-x64.zip -DryRun
 #   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.4.0      downloads that release, then updates
+#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Fetch -Version v1.5.0      downloads that release, then updates
 #
 # What it does, in order:
 #  1. checks the ZIP against a checksum file when there is one: -Sums FILE, else SHA256SUMS (or SHA256SUMS.txt) in the
@@ -148,7 +148,7 @@ function Get-ExpertHeader([string]$Path) {
         $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try { $h = New-Object byte[] 32; $n = $fs.Read($h, 0, 32) } finally { $fs.Dispose() }
         if ($n -lt 12) { return $null }
-        return [pscustomobject]@{ Magic = ([Text.Encoding]::ASCII.GetString($h, 0, 8)); Format = [BitConverter]::ToUInt32($h, 8) }
+        return [pscustomobject]@{ Magic = ([Text.Encoding]::ASCII.GetString($h, 0, 8)); Format = [BitConverter]::ToUInt32($h, 8); Unfinished = ([Text.Encoding]::ASCII.GetString($h, 24, 4) -ceq 'BUIL') }
     } catch { return $null }
 }
 function Get-ExpectedFormat([string]$Tree, [string]$JsonKey, [string]$Header, [int]$Known) {
@@ -200,12 +200,14 @@ function Get-RebuildNotes([string]$NewTree, [string]$Kind) {
     $h1 = Get-ExpertHeader $e1; $h2 = Get-ExpertHeader $e2
     $rebuild1 = $false
     if ($h1) {
-        if ($h1.Magic -ne 'NCEXPREC' -or $h1.Format -ne $x1.Format) { $rebuild1 = $true; $n.Add("Expert file: $e1 has format $($h1.Format), the new engine reads format $($x1.Format) ($($x1.From)). The engine would run without it, slower. Delete it and run .\install.ps1 to build it again (49.6 GB, about 8.5 min on a fast NVMe).") }
+        if ($h1.Magic -ne 'NCEXPREC' -or $h1.Format -ne $x1.Format) { $rebuild1 = $true; $n.Add("Expert file: $e1 has format $($h1.Format), the new engine reads format $($x1.Format) ($($x1.From)). The engine would run without it, slower. Delete it and run .\install.ps1 -FastFiles to build it again (49.6 GB, about 8.5 min on a fast NVMe).") }
+        elseif ($h1.Unfinished) { $n.Add("Expert file: its build did not finish. .\install.ps1 -FastFiles goes on with it; deleting $e1 frees its space. The engine works without it, slower.") }
         else { $n.Add("Expert file: format $($h1.Format), still valid ($($x1.From)); kept.") }
-    } else { $n.Add('Expert file: none found; nothing to rebuild (.\install.ps1 builds it if you want it).') }
+    } else { $n.Add('Expert file: none (the small start); nothing to do. .\install.ps1 -FastFiles builds the two files that make generation faster, if you want them.') }
     if ($h2) {
-        if ($h2.Magic -ne 'NCEXPRC2' -or $h2.Format -ne $x2.Format) { $n.Add("Second expert file: $e2 has format $($h2.Format), the new engine reads format $($x2.Format) ($($x2.From)). Delete it and run .\install.ps1 to build it again (46.5 GB).") }
-        elseif ($rebuild1) { $n.Add("Second expert file: it is built from the first expert file, so it must be built again after it: delete $e2 too before .\install.ps1.") }
+        if ($h2.Magic -ne 'NCEXPRC2' -or $h2.Format -ne $x2.Format) { $n.Add("Second expert file: $e2 has format $($h2.Format), the new engine reads format $($x2.Format) ($($x2.From)). Delete it and run .\install.ps1 -FastFiles to build it again (46.5 GB).") }
+        elseif ($rebuild1) { $n.Add("Second expert file: it is built from the first expert file, so it must be built again after it. Delete $e2 too before .\install.ps1 -FastFiles.") }
+        elseif ($h2.Unfinished) { $n.Add("Second expert file: its build did not finish. .\install.ps1 -FastFiles goes on with it; deleting $e2 frees its space.") }
         else { $n.Add("Second expert file: format $($h2.Format), still valid ($($x2.From)); kept.") }
     }
     $n.Add('Kernel cache: the first start after the update compiles the GPU kernels once (a few seconds more); nothing to do.')
@@ -465,7 +467,7 @@ function Invoke-Update([string]$ZipPath) {
         Write-Manifest $new $newFiles
         Remove-Item -LiteralPath $Marker -Force
         Write-Say ''; Write-Say ("Updated to {0}. Back to {1}: .\update.ps1 -Rollback" -f $(if ($new) { $new } else { 'the new version' }), $(if ($old) { $old } else { 'the previous version' })) 'Green'
-        $todo = @($notes | Where-Object { $_ -match 'Rebuild|Run \.\\install|Delete' })
+        $todo = @($notes | Where-Object { $_ -cmatch 'Rebuild|Run \.\\install|Delete' })
         if ($todo.Count) { Write-Say 'To do now:' 'Yellow'; foreach ($l in $todo) { Write-Say "  $l" 'Yellow' } }
     } finally {
         if (Test-Path -LiteralPath $Staging) { Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue }

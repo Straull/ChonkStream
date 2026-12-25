@@ -95,7 +95,7 @@ struct EngineOptions {
     int lookahead_skip = 0;
     // rows of the token embedding kept in host memory, so that a token does not begin with a file read: the rows of the
     // first emb_cache token ids (byte tokens and the earliest, most frequent merges) are read at the first step, and up to
-    // as many others as they are used. Same bytes, same conversion. 0: every row is read from the checkpoint file
+    // 5120 others as they are used (as many as emb_cache when that is less). Same bytes, same conversion. 0: every row is read from the checkpoint file
     int emb_cache = 0;
     // block 0's mixer reads the embedding of the token and nothing else: its large product is kept per token id, for the last
     // mix0_cache distinct tokens, in page-locked host memory (74 kB each for Nano), and a token met again takes it from there.

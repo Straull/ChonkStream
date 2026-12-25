@@ -6,7 +6,7 @@
 #   - runs the numpy reference (ref/ncref.py --selftest) and the tiny synthetic checkpoint (ref/make_tiny.py)
 #   - runs the chat-page relay against the mock engine (tests/test_relay.py)
 #   - runs the page's own functions on hostile text in the installed browser, without a network (tests/test_page_untrusted.py)
-#   - runs the page against a stand-in server in the same browser (tests/test_page_details.py)
+#   - runs the page against a stand-in server in the same browser (tests/test_page_details.py, _ask, _read)
 #   - runs the installer against a small local server that cuts the connection (tests/test_install.py; no download)
 #   - runs uninstall, update, storage and start on invented folders (tests/test_scripts.py): what is not ours stays
 #   - builds a small program in a folder without .git whose path has a space, as from the repository ZIP
@@ -219,6 +219,17 @@ jobs:
         run: |
           python -I tests\test_page_details.py $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { throw "test_page_details.py failed ($LASTEXITCODE; 2 = no browser)" }
+
+      - name: New chat page, tool questions, records and long documents (headless browser, stand-in server)
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($n in 'ask', 'read') {
+            Write-Host "=== test_page_$n.py"
+            python -I "tests\test_page_$n.py" $env:RUNNER_TEMP
+            if ($LASTEXITCODE -ne 0) { $failed += "test_page_$n.py ($LASTEXITCODE; 2 = no browser)" }
+          }
+          if ($failed.Count) { throw "failed: $($failed -join ', ')" }
 
       - name: Installer against a server that cuts the connection
         shell: pwsh

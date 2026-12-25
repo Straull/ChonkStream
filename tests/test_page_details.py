@@ -178,10 +178,18 @@ def settings(p):
       await startNewChat(); set("s-temp", 1.2); set("s-seedlock", false); set("s-rbudget", ""); set("effort", "max"); set("s-topk", 0); $("input").value = "warm"; await send(); window.W = state.activeConvId; out.push(now());
       await openConversation(C); out.push(now(), $("comp-status").textContent); set("s-maxt", 512); await until(() => !state.saving.size); await startNewChat(); out.push(now()); await openConversation(W); await openConversation(C); out.push(now());
       return out; })()""".replace("(async () => {", "(async () => { const until = async f => { while (!f()) await new Promise(r => setTimeout(r, 30)); };", 1))
-    check(r[0] == "0.7,1,0.005,0,,2048,,high", "the first values", r)
-    check(r[3] == r[1] == "0,1,0.005,40,42,2048,300,low" and "own settings" in r[4], "back, and the page says so", r)
-    check(r[2] == "1.2,1,0.005,0,,2048,,max" and r[5] == "1.2,1,0.005,0,,512,,max", "a new chat has the settings chosen last, not those of the old chat", r)
+    check(r[0] == "0.7,1,0.005,0,,,,high", "the first values", r)
+    check(r[3] == r[1] == "0,1,0.005,40,42,,300,low" and "own settings" in r[4], "back, and the page says so", r)
+    check(r[2] == "1.2,1,0.005,0,,,,max" and r[5] == "1.2,1,0.005,0,,512,,max", "a new chat has the settings chosen last, not those of the old chat", r)
     check(r[6] == "0,1,0.005,40,42,512,300,low", "a change in an old chat is kept with it", r)
+    r = p.js("""(async () => { const last = () => fetch("/mock/last").then(r => r.json()), say = () => $("maxt-now").textContent, out = [requestBody([], samplerFromFields()).max_tokens];
+      const own = localStorage.getItem("cs_maxt"), set = v => { $("s-maxt").value = v; $("s-maxt").dispatchEvent(new Event("change")); }, room = Math.min(32768, Math.floor(state.ctx / 2));
+      set(""); await startNewChat(); state.autoMax = 0; maxSay(); out.push(say().includes("normally " + fmtInt(room))); $("input").value = "no limit"; await send(); out.push("max_tokens" in await last(), say().endsWith("server, " + fmtInt(room)), state.activeConv.settings.max_tokens);
+      const c = await storeCreateConversation({ title: "v140", messages: [{ id: "n1", role: "user", content: "x" }], file_ids: [], settings: { max_tokens: 2048 } }); await openConversation(c.id); out.push($("s-maxt").value);
+      set("2048"); await until(() => !state.saving.size); await openConversation(C); await openConversation(c.id); out.push($("s-maxt").value);
+      localStorage.removeItem("nc.maxt.own"); localStorage.setItem("cs_maxt", "2048"); loadSamplerPrefs(); out.push($("s-maxt").value); localStorage.setItem("cs_maxt", "2048"); loadSamplerPrefs(); out.push($("s-maxt").value);
+      localStorage.setItem("cs_maxt", own); await startNewChat(); return out; })()""".replace("(async () => {", "(async () => { const until = async f => { while (!f()) await new Promise(r => setTimeout(r, 30)); };", 1))
+    check(r == [512, True, False, True, None, "", "2048", "", "2048"], "no limit of one's own: none is sent, the settings show the server's; the 2048 of older versions was no choice", r)
     r = p.js("""(async () => { const key = $("s-key").value, on = state.toolsOn, ls = JSON.stringify(Object.entries(localStorage).filter(x => !/^nc.rates/.test(x[0])).sort());
       const c = await storeCreateConversation({ title: "from a file", messages: [{ id: "n1", role: "user", content: "x" }], file_ids: [], settings: { temperature: 99, top_p: "0.2", seed: -1, effort: "root", toolsOn: true, tools: true, key: "k",
         cs_key: "k", api_key: "k", approvals: { fs_write: "always" }, access: { opened: ["tools"] } } });
@@ -343,7 +351,7 @@ def early(p):
     p.js(HELP)
     p.js("(async () => { await startNewChat(); await ask('!coded'); })()")
     p.cmd("Emulation.setEmulatedMedia", media="print")
-    r = p.js("(() => { const s = document.querySelector('#log .code-blk pre'), v = e => getComputedStyle(e).display; return [s.scrollWidth <= s.clientWidth + 1, v($('settings-drawer')), v(document.querySelector('#log .code-head button')), Math.abs(document.body.getBoundingClientRect().bottom - document.querySelector('#log').lastElementChild.getBoundingClientRect().bottom) < 1]; })()")
+    r = p.js("(() => { const s = document.querySelector('#log .code-blk pre'), v = e => getComputedStyle(e).display; return [s.scrollWidth <= s.clientWidth + 1, v($('set-view')), v(document.querySelector('#log .code-head button')), Math.abs(document.body.getBoundingClientRect().bottom - document.querySelector('#log').lastElementChild.getBoundingClientRect().bottom) < 1]; })()")
     p.cmd("Emulation.setEmulatedMedia", media="")
     check(r == [True, "none", "none", True], "on paper: no line is cut, no buttons, no edge of the closed settings, no room after the last message (it can make an empty page)", r)
 
@@ -413,13 +421,14 @@ def still(p):
     print("[still] nothing moves when an answer runs")
     for w in (1000, 1180, 1400, 1920):
         p.size(w, 750)
-        r = p.js("""(async () => { await startNewChat(); const s = $("engine-stats"), h = new Set(), see = () => { $("t-tps").textContent = "100.5 tok/s (now)"; $("t-tiers").textContent = "57% / 42% / 1%"; h.add(s.offsetHeight); };
-          $("t-tps").textContent = $("t-tiers").textContent = "-"; h.add(s.offsetHeight); $("input").value = "!think"; const d = send();
-          while (isBusy()) { await pollHealth(); see(); await new Promise(r => setTimeout(r, 40)); } await d; await pollHealth(); see(); $("t-tps").textContent = "100.5 tok/s (last answer)"; h.add(s.offsetHeight);
-          return [Array.from(h), $("t-q-item").hidden, Array.from(document.querySelectorAll("details.reason summary")).pop().textContent, getComputedStyle($("settings-drawer")).boxShadow]; })()""")
-        check(len(r[0]) == 1 and r[1], "the statistics strip keeps its height at %d pixels" % w, r)
+        r = p.js("""(async () => { await startNewChat(); const s = $("engine-stats"), h = new Set(), box = new Set(), strip = () => { openBox("u-mem"); h.add(s.offsetHeight); openBox(""); }, see = () => { $("t-tps").textContent = "100.5 tok/s (now)"; $("t-tiers").textContent = "57% / 42% / 1%"; strip(); box.add($("box").offsetHeight); };
+          $("t-tps").textContent = $("t-tiers").textContent = "-"; strip(); $("input").value = "!think"; const d = send();
+          while (isBusy()) { await pollHealth(); see(); await new Promise(r => setTimeout(r, 40)); } await d; await pollHealth(); see(); $("t-tps").textContent = "100.5 tok/s (last answer)"; strip();
+          return [Array.from(h), $("t-q-item").hidden, Array.from(document.querySelectorAll("details.reason summary")).pop().textContent, getComputedStyle($("set-view")).display, Array.from(box)]; })()""")
+        check(len(r[0]) == 1 and r[0][0] > 0 and r[1], "the statistics, unfolded in the message box, keep their height at %d pixels" % w, r)
+        check(len(r[4]) == 1, "and so does the message box at %d pixels" % w, r)
         check(r[2].startswith("Thought for "), "how long the model thought stays when the answer is done", r)
-        check(r[3] == "none", "no shadow of the closed settings", r)
+        check(r[3] == "none", "nothing of the closed settings", r)
     p.size(1400, 900)
 
 
@@ -431,9 +440,9 @@ def french(p):
     print("[french] nothing left in English, numbers")
     p.js("localStorage.setItem('nc.lang', 'fr')")
     p.open()
-    scan = """((keep) => { const out = [], re = new RegExp("%s", "i"), chats = /from a file|unless the host|^files$|Program Files(,| et) Python/, w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    scan = """((keep) => { const out = [], re = new RegExp("%s", "i"), chats = /from a file|unless the host|^files(, search)?$|Program Files(,| et) Python/, w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
       const see = s => { s = (s || "").trim().replace(/\\s+/g, " "); if (s && re.test(s) && !chats.test(s) && !keep.some(k => s.startsWith(k))) out.push(s.slice(0, 160)); };
-      for (let n = w.nextNode(); n; n = w.nextNode()) { if (n.nodeType === 3) { if (!n.parentElement.closest("script, style, .ag-text, .ag-diff, .ag-call, .ag-side li, .ag-file b, #ag-modal pre, .conv-title, .bubble .md, .bubble > div:not([class]), #apr-args, .tl-table .hint-txt, .reason-body, #rp-body, #rc-cmd, .snip, .file-badge")) see(n.nodeValue); }
+      for (let n = w.nextNode(); n; n = w.nextNode()) { if (n.nodeType === 3) { if (!n.parentElement.closest("script, style, .ag-text, .ag-diff, .ag-call, .ag-side li, .ag-file b, #ag-view pre, .conv-title, .bubble .md, .bubble > div:not([class]), #apr-args, .tl-table .hint-txt, .reason-body, #rp-body, #rc-cmd, .snip, .file-badge")) see(n.nodeValue); }
         else for (const a of ["title", "placeholder", "aria-label"]) if (n.id !== "fm-title") see(n.getAttribute(a)); }
       return Array.from(new Set(out)); })(%s)""" % (ENGLISH, json.dumps(KEEP))
     left = p.js(scan)
@@ -447,8 +456,8 @@ def french(p):
     check([x for x in left if x != "File preview"] == [], "the windows, filled", left)
     # a task of the agent, from the plan to the review: every state of its window, the mark above the chat and the title of the tab
     left = p.js("""(async () => { const out = [], wait = ms => new Promise(r => setTimeout(r, ms)), until = async s => { for (let i = 0; i < 400 && !(state.ag.t && state.ag.t.stage === s && state.ag.shape.includes(s)); i++) await wait(50); await wait(200); };
-      const see = () => { document.querySelectorAll("#ag-modal details").forEach(d => { d.open = true; }); return wait(80).then(() => { for (const s of %s) if (!out.includes(s)) out.push(s); }); };
-      $("ag-goal").value = "Réparer."; $("ag-folder").value = "D:/x"; $("ag-test").value = "python -m unittest"; await agLook(true); await agStart(); await until("approve"); await see();
+      const see = () => { document.querySelectorAll("#ag-view details").forEach(d => { d.open = true; }); return wait(80).then(() => { for (const s of %s) if (!out.includes(s)) out.push(s); }); };
+      $("ag-goal").value = "Réparer."; $("ag-folder").value = "D:/x"; $("ag-test").value = "python -m unittest"; await agLook(true); await agStart(); await until("approve"); await see(); await wait(700);
       Array.from(document.querySelectorAll("#ag-task button.primary")).pop().click(); await until("working"); await see(); await until("review"); await see();
       await agDecide("refuse", [{ id: state.ag.ch[0].id }]); await see(); await agDo("/finish"); await until("closed"); await see(); await agGo("list"); await wait(200); await see(); return out; })()""" % scan)
     check([x for x in left if x != "File preview"] == [], "a task of the agent", left)

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -476,7 +477,7 @@ struct Engine::Impl {
             if (token >= 0 && token < emb_low_n) r = emb_low.data() + (size_t)token * (size_t)H;
             else {
                 auto it = emb_seen.find(token);
-                if (it == emb_seen.end() && (int)emb_seen.size() < rows) {
+                if (it == emb_seen.end() && (int)emb_seen.size() < std::min(rows, 5120)) {
                     std::vector<u16> v((size_t)H);
                     read_embedding_rows(ck, token, 1, v.data());
                     it = emb_seen.emplace(token, std::move(v)).first;
@@ -1797,6 +1798,7 @@ bool Engine::draft_step_(f32 delta) {
         gpu::signal_host(m.dh_flag_d + 64, ++m.dh_seq);
         if (t == 0) mtp_arm_(); else mtp_cancel_();
         gpu::flush();
+        if (t == 0 && prov_) while (!prov_->beside_head() && *(volatile u32*)(m.dh_flag_h + 16) != m.dh_seq) _mm_pause();
         wait_flag(m.dh_flag_h + 16, m.dh_seq);
         if (rec[2] != 2) break;
         stats_.dh.retries++;
@@ -3004,6 +3006,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 if (wait_flag_bell(m.flag_h, seq, m.bres_h, bp.g)) {
                     const double sp = (double)((volatile u32*)m.bspin_h)[pord];
                     stats_.bell.spin_us += sp;
+                    prov_->gate_wait(pord, B * c.top_k - std::popcount(bp.mask[0]) - (two ? std::popcount(bp.mask[1]) : 0), (f32)sp);
                     stats_.bell.hist[sp < 2 ? 0 : sp < 5 ? 1 : sp < 20 ? 2 : sp < 50 ? 3 : sp < 200 ? 4 : sp < 1000 ? 5 : 6]++;
                 } else {
                     // the gate gave up: nothing behind it changed state; the same kernels again, without the gate
@@ -3256,7 +3259,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             const u32 tk = m.tl.t;
             m.tl.t = 0;
             if (!tail_settled(tk)) queue_experts(n_gpu);
-            if (b == last_moe) prov_->moe_done();
             if (gp) {
                 // the queue is empty here (flushed after the experts), so this query submits nothing
                 const bool late = gpu::event_done(m.gap_ev[(size_t)ord].a);
@@ -3278,6 +3280,10 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             if (gp) {
                 gpu::record(m.gap_ev[(size_t)ord].c);
                 m.gap_wait_r = ord;
+            }
+            if (b == last_moe) {                             // the card goes on while the host moves experts
+                if (opt_.flush) { gap_submit(); gpu::flush(); }
+                prov_->moe_done();
             }
             // EngineOptions::early_flush: submit them now rather than with the next block's router at its pre-wait flush
             if (cpu && opt_.early_flush) {

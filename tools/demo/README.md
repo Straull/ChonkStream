@@ -1,8 +1,8 @@
 # ChonkStream demo recorder
 
 `record_demo.py` records the real ChonkStream chat page (`web/chat.html`) while the engine (`nc.exe`) answers a
-question, and writes an animated GIF for the README: the question typed, the thinking, the answer being written, and the
-statistics strip above it (VRAM and RAM in use, where the experts came from, tokens per second).
+question, and writes an animated GIF for the README: the question typed, the thinking, the answer being written with its
+speed in the message box, and the line at the top of the box that shows from which memory the experts came.
 
 Requirements: Windows with Microsoft Edge (installed with Windows), Python 3 with numpy (the toolchain's Python has
 it). No other package, no download, no network: the browser runs headless with a temporary profile, its DevTools port
@@ -32,8 +32,8 @@ shows, the errors in the page's console, browser stopped, temporary profile dele
 duration and frame rate.
 
 Useful options (all have defaults): `--width 1180 --height 750` (page size in pixels), `--fps 12` (frames captured
-per second), `--theme light|dark`, `--effort low|high|max` and `--max-tokens N` (the page's own Effort and Max tokens
-settings), `--reasoning-pane page|open|closed` (from 1200 pixels the page opens with the pane), `--type-cps 45` (typing
+per second), `--theme light|dark`, `--effort low|high|max` and `--max-tokens N` (the page's own settings: thinking time
+and longest answer), `--reasoning-pane page|open|closed` (the page opens with the pane closed), `--type-cps 45` (typing
 speed), `--hold 3` (seconds the last frame stays), `--max-seconds 60` (after this, Esc stops the answer and the
 recording ends), `--png FILE` (also a still picture of the finished page), `--colors 255`, `--scale 1.0`, `--edge PATH`,
 `--profile-dir DIR` (a new, empty folder for the temporary browser profile; deleted afterwards).

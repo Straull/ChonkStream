@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -350,7 +351,9 @@ class Engine(BaseHTTPRequestHandler):
         if self.path == "/api/tools":
             return self.reply(200 if self.headers.get("X-NC-Token") == "tok" else 403, b"{}")
         d = b'data: {"choices": [{"delta": {"content": "hello "}}]}\n\n'
-        self.reply(200, d * 8 + b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
+        self.reply(200, d * 8)
+        time.sleep(0.05)                # as an engine: the end comes later than the first word, also on a coarse clock
+        self.wfile.write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
 
     do_GET = do_POST = handle_one
 
@@ -442,8 +445,64 @@ foreach ($n in $args) { 'new' | Set-Content "$PSScriptRoot\\build\\$n.exe" }; ex
     check("doctor.ps1 refuses a card below compute capability 8.0, also for install.ps1", code == 2 and "too old: compute capability 7.5" in o, (code, o))
     code, o = ps(os.path.join(ROOT, "tools\\fit.ps1"), env=old)
     check("and so does fit.ps1", code == 1 and "TITAN RTX" in o and "capability 7.5" in o, (code, o))
+    # a card of 12 GB reports a little less than that: a warning, not "this PC cannot run ChonkStream"
+    put(smi, "nvidia-smi.cmd", data=b"@echo off\r\necho %* | %SystemRoot%\\System32\\findstr.exe compute_cap >nul && (echo 8.9) || (echo NVIDIA GeForce RTX 4070, 12282, 500, 11782, 581.10)\r\n")
+    code, o = ps(os.path.join(ROOT, "doctor.ps1"), "-ModelDir", "'%s'" % m2, env=old)
+    check("doctor.ps1 lets a 12 GB card pass with a warning", "less than 12 GB" not in o and "not yet confirmed on a real one" in o, (code, o))
     fit = read("tools/fit.ps1")
     check("fit.ps1 compares amounts of RAM as numbers", "[double]$r2.RamGb -lt [double]$r.RamGb" in fit)
+
+
+def test_small(tmp):
+    """An installation without the two expert files (the small start of install.ps1)."""
+    root, m = os.path.join(tmp, "small"), os.path.join(tmp, "small model")
+    release_tree(root)
+    put(m, *MODEL)
+    settings, e1, e2 = (os.path.join(root, x) for x in ("start.settings.json", "data\\experts.ncx", "data\\experts2.ncx"))
+
+    def saved():
+        with open(settings, encoding="utf-8-sig") as f:
+            return json.load(f)
+
+    def pending():
+        json.dump(dict(saved(), BuildFastFiles=True) if os.path.exists(settings) else {"ModelDir": m, "BuildFastFiles": True}, open(settings, "w"))
+    code, o = ps(os.path.join(root, "doctor.ps1"), "-ModelDir", "'%s'" % m)
+    check("doctor.ps1: no expert file is a normal state", "OK       Expert file: not built: the small start" in o and "-FastFiles" in o and "expert file (49.6 GB" not in o, o)
+    put(root, "doctor.ps1", data=b"exit 0")
+    put(root, "dist\\nvrtc64_120_0.dll", "dist\\nvrtc-builtins64_129.dll")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    start = [os.path.join(root, "start.ps1"), "-NoBrowser", "-ModelDir", "'%s'" % m, "-Port", str(srv.server_address[1])]
+    pending()
+    code, o = ps(*start)
+    line = [x for x in o.splitlines() if "expert file" in x.lower() or "faster files" in x.lower()]
+    check("start.ps1 says in one line that faster files are available", code == 0 and len(line) == 1 and "96 GB" in line[0] and "install.ps1 -FastFiles" in line[0], (code, o))
+    check("and keeps what install.ps1 remembered", saved()["BuildFastFiles"] is True, saved())
+    put(root, "data\\experts.ncx", data=expert(b"NCEXPREC"))
+    code, o = ps(*start)
+    check("with the first file: the second one alone", o.count("Faster files are available (47 GB") == 1, o)
+    put(root, "data\\experts2.ncx", data=expert(b"NCEXPRC2"))
+    code, o = ps(*start)
+    srv.shutdown()
+    check("with both files: not a word", code == 0 and "aster files" not in o, o)
+    code, o = ps(os.path.join(root, "tools\\storage.ps1"), "-Reclaim", "ExpertFile2", "-Confirm:$false")
+    check("storage.ps1 -Reclaim ExpertFile2: a later install.ps1 does not begin it again", code == 0 and not os.path.exists(e2) and saved()["BuildFastFiles"] is False, (code, saved(), o))
+    pending()
+    code, o = ps(os.path.join(root, "uninstall.ps1"), "-Remove", "ExpertFiles", "-Yes", "-ToolchainDir", "'%s'" % os.path.join(tmp, "none"), env={"LOCALAPPDATA": os.path.join(tmp, "appdata")})
+    check("uninstall.ps1 -Remove ExpertFiles: the same", code == 0 and not os.path.exists(e1) and saved()["BuildFastFiles"] is False and saved()["ModelDir"] == m, (code, saved(), o))
+
+    new, zp = os.path.join(tmp, "small-new"), os.path.join(tmp, "ChonkStream-v99.0.0-win-x64.zip")
+    release_tree(new)
+    put(new, "CHANGELOG.md", data=b"# Changes\n\n## 99.0.0\n")
+    with zipfile.ZipFile(zp, "w") as z:
+        for f in files(new):
+            z.write(os.path.join(new, f), f)
+    code, o = ps(os.path.join(root, "update.ps1"), "'%s'" % zp, "-Yes")
+    check("update.ps1: nothing to do for the small start, and it stays one", code == 0 and "none (the small start); nothing to do" in o and "To do now" not in o and saved()["BuildFastFiles"] is False, (code, o))
+    put(root, "data\\experts.ncx", data=expert(b"NCEXPREC").replace(b"COMP", b"BUIL"))
+    code, o = ps(os.path.join(root, "update.ps1"), "'%s'" % zp, "-DryRun", "-Force")
+    check("update.ps1 names an unfinished expert file and the command for it", code == 0 and "its build did not finish" in o and "-FastFiles goes on" in o, (code, o))
 
 
 def test_library():
@@ -506,7 +565,7 @@ def main():
     sys.stdout.reconfigure(errors="replace")
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="nc_scripts_"))
     try:
-        for t in (test_uninstall, test_storage, test_update, test_start, test_toolchain):
+        for t in (test_uninstall, test_storage, test_update, test_start, test_small, test_toolchain):
             t(tmp)
         test_library()
     finally:

@@ -15,9 +15,12 @@
 //
 // Threads: every method may be called from any thread (own locks). The engine thread is the only one that writes states.
 #pragma once
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../common/base.h"
@@ -43,6 +46,13 @@ struct SavedConv {
 // h[k] = hash of effort, tools and the first k messages (compared like EngineGenerator::same): the message-level index
 std::vector<u64> conv_hashes(const std::string& effort, const std::string& tools_json, const std::vector<ChatMessage>& msgs);
 
+// One conversation waits in a file while another request has the engine (park_client in main.cpp). May the state that the
+// engine holds now take that place? A side request of a client program (a title, tags) must not push the long conversation
+// out: never below kParkMin tokens; and a state that answered a single question, unless it is the longer one or belongs to
+// the same conversation (its first user message), leaves the file alone. saved = null: nothing waits.
+constexpr long long kParkMin = 4096;
+bool may_replace_parked(const SavedConv& now, long long now_tokens, const SavedConv* saved, long long saved_tokens);
+
 struct SideInfo {
     std::string name, title, effort, ids_hash, key, build;     // build: JSON object text (version.h build_json)
     long long created = 0, tokens = 0;
@@ -63,6 +73,40 @@ void messages_json(std::string& o, const std::vector<ChatMessage>& msgs);      /
 bool write_file_atomic(const std::string& path, const std::string& text);
 // free bytes on the volume of `dir` (or of its nearest existing parent); 0 = unknown
 u64 disk_free_bytes(const std::string& dir);
+
+// The file of the conversation put aside (--put-aside; park_client in main.cpp), and what is known of it. Its text is in it, so it
+// does not stay: it is deleted when it has been read back, at every start and stop, by "forget this", and when nobody needed it for
+// `limit_ms` after it was written (--put-aside-minutes). A thread of its own sees to that, so a long answer or an engine that hangs
+// does not keep the file. The engine thread alone writes, claims and drops; a claimed file is not deleted while it is read.
+class AsideFile {
+  public:
+    ~AsideFile() { close(); }
+    // Deletes what a killed server left behind. on false: nothing is ever written. limit_ms 0: no limit. look_ms: the thread looks at
+    // least so often while a file waits (after a sleep of the PC), and tries again to delete one that another program had open.
+    void open(const std::string& path, bool on, long long limit_ms, long long look_ms = 15000);
+    void close();                                              // ends the thread and deletes the file
+    bool on() const { return on_; }
+    const std::string& path() const { return path_; }
+    using Test = std::function<bool(const SideInfo&)>;
+    bool look(const Test& f) const;                            // f(what waits, or is being read); false when there is nothing
+    bool claim(SideInfo& out);                                 // about to be read: the file stays until drop(); false when nothing waits
+    void begin();                                              // about to be written: what waited no longer counts
+    void written(SideInfo s);                                  // it waits from now on
+    void drop();
+  private:
+    enum State { NONE, WRITING, WAITS, CLAIMED };
+    void erase();                                              // mu_ held
+    void run();
+    std::string path_;
+    bool on_ = false;
+    long long limit_ = 0, look_ = 15000, since_ = 0;
+    mutable std::mutex mu_;                                    // held for the deletion too: never by an open file
+    std::condition_variable cv_;
+    std::thread th_;
+    State state_ = NONE;
+    SideInfo s_;
+    bool left_ = false, warned_ = false, stop_ = false;        // left_: a file could not be deleted
+};
 
 class SnapshotStore {
   public:

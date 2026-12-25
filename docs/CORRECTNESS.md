@@ -12,6 +12,7 @@ test programs exist, and what has been verified and what has not. The mechanisms
 - [Test programs](#test-programs)
 - [The fidelity benchmark](#the-fidelity-benchmark)
 - [What has been verified, and what has not](#what-has-been-verified-and-what-has-not)
+- [What 1.5.0 tested only lightly](#what-150-tested-only-lightly)
 - [What 1.4.0 tested only lightly](#what-140-tested-only-lightly)
 - [What 1.3.0 tested only lightly](#what-130-tested-only-lightly)
 - [What the agent mode was tried on](#what-the-agent-mode-was-tried-on)
@@ -34,6 +35,16 @@ vendor's implementation.
   zero and stores the scale bytes as palettes; it is verified record by record against the first file, by bytes where
   no unit is dropped and by the outputs of the canonical arithmetic otherwise
   ([why that is exact](HOW-IT-WORKS.md#compact-expert-records)).
+- **What 1.5.0 changes.** Nothing in the tokens of a request with the same prompt, options and limit: no kernel, no sum and no draw
+  changed. Rows of the embedding table come from RAM instead of the SSD, and experts are moved at another moment of the step and in
+  another order. A request without a limit may now go on for 32,768 tokens instead of 2,048. User messages in a row, refused before,
+  are joined as Mistral's own library does it. A conversation that waited in a file goes on with the tokens it would have had without
+  the interruption.
+- **How the engine of 1.5.0 was checked**, on its final engine sources. Against the token ids of the earlier versions: the four 500-token
+  conversations below and the answer after 4K tokens, head off and on; after 16K with the head off; with gates made to fail on
+  purpose, at default settings, without a statistics file, and with VRAM given away and taken back. Against the program without
+  the new moves: 554 rows of logits bit for bit, and a series of chats through the server, with a picture, stopped answers, a
+  conversation put aside and the game mode switched during answers.
 - **What 1.4.0 changes.** Nothing in the tokens of a text request, with the speculative head off or on. The work of the next
   layers is queued earlier and in other groups, but the same operations run in the same order on the same values. The library of
   routings, the guess map, the late look-ahead and the slot sizes decide where an expert is and what is read early, never what is
@@ -200,11 +211,19 @@ table.
 | New in 1.3.0, on the GPU (also run by `build.ps1 check`) | `t_graph` (launches replayed as CUDA graphs against the same launches one by one), `t_mix11` (the 11.4-bit mixer matrices against the 12-bit ones, with injected faults; `--real <model folder>` for every one), `t_vram` (which figure of free VRAM the slab follows, with a made-up card), `t_pair` (steps of two tokens against single steps, with every second token wrong; needs `NC_PY`), `t_mtpd` (the speculative head against its reference, then the whole loop with right, wrong and mixed guesses; needs `NC_PY`) |
 | New in 1.3.0, not in `check` | `t_ckptio` (unbuffered reads of the model files against cached ones; `--real DIR`), `t_cxcanon` with `--real FILE`, `--encode FILE` (the conversion between compact and full records, for every record), `python tests\test_install.py` (the installer against a server that cuts the connection), and the page tests `test_page_office.py`, `test_page_maths.py`, `test_page_lock.py`, `test_page_details.py`, `test_page_agent.py` |
 | New in 1.4.0 | `t_guess` (the guess map: its file, damaged files, the names it gives), `t_topics` now also checks the shipped library, `t_graph` and `t_belladv` with several layers per graph and gates that give up, `t_pexp` with two streams, `t_gemm` with inputs down to 2^-150; `python tests\test_scripts.py` has more cases for updates and for old cards |
+| New in 1.5.0 | `python tests\test_page_ask.py` (the question of a tool in the message box, the keyboard inside dialogs, the settings page), `python tests\test_page_read.py` (the record of an answer with its replay, the reading of a long document); `t_server` also checks joined messages, effort names, the default length and the conversation put aside, `t_tier` the VRAM that is taken back while an expert moves in, the faster search of the experts to move (`--scan-only`) and the promotions by layer, and `test_install.py` and `test_scripts.py` the small start |
 | Need nothing either (not in `check`) | `t_placement` (thread placement under 11 process affinity masks; CPU only), `t_cpucheck` (the start-up processor check runs before any other code: run it plain, with `$env:NC_CPUCHECK_TEST = 'report'`, and with `'lack:avx2'`, which must print one `fatal:` line and exit 1; `'lack:avx512vbmi'` does the same in a build made with `NC_MARCH = 'znver5'` and changes nothing in the default build), and on the GPU `t_session`, `t_belladv` (the doorbell: the gate kernel alone, other block layouts, late and never-released gates, against the doorbell off bit for bit; tiny checkpoints it writes itself, needs `NC_PY`), `t_earlyadv` (the early start of the CPU experts and the start / join protocol, same kind of references), `t_ffn1adv` and `t_h2adv` without arguments (synthetic parts); `t_sandbox <scratch folder> [--no-public]` (the sandbox; it creates and removes sandbox identities on the machine, and needs `nc-sandbox.exe` and `sb-probe.exe`), `python tests\test_page_untrusted.py` (the chat page in a headless browser against hostile text), `python tests\test_page_chats.py` (the chat page against the stand-in server: answers in the background, the waiting message, two tabs, an engine that stops, backup), `python -m unittest discover -s tests` in `python\`; `t_attn --lc huge` and `t_attnb --refhuge` (contexts of 524,288 and 1,048,576 positions against the token path and a CPU reference); `t_canon`, `t_cpuexp`, `t_gexpert`, `t_pexp` with `--no-real` |
 | Use the real model (`NC_CKPT`) | `t_load` (all parts), `t_canon` (canonical expert arithmetic: CPU = GPU = scalar reference), `t_cpuexp`, `t_gexpert --no-bench`, `t_pexp`, `t_linear --no-bench`, `t_tier --no-perf` (tier manager), `t_ffn1 --real <model folder>` and `t_ffn1adv --real <model folder>` (every dense feed-forward layer and shared expert of the checkpoint), `t_head2 --real <model folder> <dump.npz>` and `t_h2adv --real <model folder>` (the checkpoint's output head); `t_fp8val` is a tool for the FP8 attention cache, checked with `tools\fp8val.py` |
 | Need the real model and the expert files | `t_expfile [FILE]`, `t_xfadv <scratch folder> [--xf FILE]`, `t_compact` (also real records of the first file), `t_cxadv` (compact records as the RAM arena uses them, each record between inaccessible pages; CPU only), `t_cxtier <scratch folder>` (the tier manager with a compact arena: every read path and the fallbacks after injected failures), `t_tsnap` and `t_abadv` (the tier state snapshot behind `nc abbench`, for the compact arena, the full arena and the checkpoint); `t_s2read <model folder> <FILE>` is a read-speed measurement, not a pass/fail test |
 | Need generated inputs (`tests\make_inputs.ps1`) | `t_prefill`, `t_ingest` (the ingestion pass inside the engine), `t_ingadv` (the heat weighting after the pass against a closed form, and the graded reader), `t_s2radv` (its part T7 also runs `build\nc.exe` when it is built), `t_mtp`, `t_kvadv build\kv_tk8 build\kv_tk8_fp32_fp32.npz` (part B also needs `build\kv_tk8_40k_32.npz`: `make_inputs.ps1 -Long`, several minutes of numpy), part 6 of `t_load`; `t_gsamp` needs a dump of the real model's logits (header of `make_inputs.ps1`) |
 | Draft head and GPU chain (1.2.0) | `t_head2` part S5 (the bound for four states on every row, candidates against the one-state pass, checkpoint copy); `nc run --draft-fault MODE[:N]` disturbs every N-th proposal on the real model and the ids must not change; `t_chain <model folder>` (all read-ahead variants bit for bit on real weights); `t_gemm --mv-wide` (the dense products of the ingestion pass) |
+
+**On the joined sources of 1.5.0** these passed once: `t_tier --no-perf` (with the expert file), `t_graph`, `t_engine`, `t_server`,
+`t_pair`, the relay test and all nine page tests, `test_install.py` and `test_scripts.py` (its stand-in server had to be
+corrected first: one check could fail by chance). On the real model, with 17 GiB for the experts, the four 500-token conversations and
+the answer after 4K tokens had the reference token ids (head off; two of the conversations also with it on). `t_gdp --noperf` passed on
+the same engine sources shortly before. The other tests that CI runs passed before the last changes to generation were joined. Not
+repeated, because their code did not change: the other GPU tests.
 
 **On the sources of 1.4.0** these passed: the steps that CI runs on Windows, `t_graph`, `t_guess`, `t_topics`, `t_tier --rows-only`,
 `t_head2`, `t_mtpd`, `t_pair`, `t_attn`, `t_mix11`, `t_linear`, `t_cpuexp`, `t_vram`, `t_ffn1`, `t_belladv`, `t_gemm --quick` and `--mv-wide`, `t_pexp`, `t_gdp --prefill`, `t_prefill`, `t_ingest`, `t_s2radv`, `t_engine`.
@@ -250,6 +269,23 @@ two independent programs). The start-up processor check was exercised by simulat
   ([PERFORMANCE.md](PERFORMANCE.md#contexts-beyond-262144-tokens)); reproducibility at those lengths was checked on
   one case only.
 - One machine: no other processor, GPU or driver was tested, and no processor without the required instruction sets.
+
+## What 1.5.0 tested only lightly
+
+As before, the project checked this version itself, mostly once, on one PC. Rough edges to expect:
+
+- **The new chat page** was tested mostly against a server that imitates the engine, in Edge, in two languages, in light, dark and high
+  contrast, and at three widths. Not tried: a real phone, a screen reader, printing, other browsers. The cost of
+  recording the memories of an answer was measured once.
+- **Open WebUI and OpenCode**: the settings come from their documentation. Neither program was tried.
+- **A conversation put aside** was read back once with 16K tokens and once with 64K.
+- **The small start** was tried with stand-ins for the two builders. No real installation from nothing was made, and no real build with
+  `-FastFiles`.
+- **The stop on long prompts** was seen with a VRAM reserve of 5 GB and does not come back there. With the default reserve it was never
+  seen, before or after.
+- **Cards with 12 GB** were simulated on a card of 16 GB ([what was tried](TROUBLESHOOTING.md#other-hardware)). After the last changes
+  to generation only the answer after 4K tokens was repeated; it had the same tokens.
+- Processors without AVX-512: not tried, as before.
 
 ## What 1.4.0 tested only lightly
 

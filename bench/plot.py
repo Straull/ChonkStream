@@ -36,6 +36,7 @@ With --figures the "domain" and "ingestion" charts of a release are drawn from a
     {"version": "1.4.0",
      "by_prompt": {"code": X, "fr": X, "story": X, "math": X}, "all_prompts": X, "runs_per_prompt": 3,   tokens/s
      "ingestion": [[prompt tokens, tokens/s], ...], "ingestion_runs": "median of 2 runs, ...",
+     "ingestion_version": "1.4.0",              optional: the version of these points, when it is not that of the release
      "experts_vram": N, "experts_ram": N, "served": percent, "misses": per token}     for make_architecture.py
 The lines of the two versions before come from published.json beside this script. The memory chart is not drawn that way.
 """
@@ -495,6 +496,7 @@ def published_charts(fig, earlier):
         "Version %s. %s--ram-gb 20 --vram-reserve-mb 256, speculative head off, learnt statistics and the shipped library of "
         "routings, 256 generated tokens, fixed seeds, median of %s runs per prompt. Higher is better." % (
             ver, PUBLISHED_HW, fig["runs_per_prompt"])}}}
+    ver = fig.get("ingestion_version", ver)                 # the pass was not measured again with this version
     old = [v for v in earlier if v != ver][:2]
     ctx = []
     for i, v in enumerate(reversed(old)):                   # oldest first: it keeps the first colour

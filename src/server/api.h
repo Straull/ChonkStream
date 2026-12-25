@@ -36,7 +36,8 @@
 // Request body of /v1/chat/completions (Content-Type application/json, UTF-8; anything not listed is ignored):
 //   messages            required, non-empty array of {role, content}. role: "system" (or "developer", same thing),
 //                       "user", "assistant". content: string, null, or an array of {"type":"text","text":...} parts
-//                       (joined with "\n"; any other part type -> 400). An assistant message may carry its earlier
+//                       (joined with "\n"; any other part type -> 400). User messages that follow each other are joined
+//                       into one, "\n\n" between their texts (join_user). An assistant message may carry its earlier
 //                       reasoning in "reasoning_content" (or "reasoning"): it is replayed as [THINK]...[/THINK], which
 //                       keeps the conversation a token prefix of the engine state (see "state reuse" below).
 //                       An assistant message may carry "tool_calls":[{"id","type":"function","function":{"name",
@@ -48,10 +49,11 @@
 //                       tools_json_canonical() (src/tok/chat.h). tool_choice "auto" (default) | "none" (the tools block
 //                       is still rendered, [TOOL_CALLS] is banned: full-logit sampling, opt-in); "required" or an
 //                       object -> 400 not_supported. parallel_tool_calls is ignored.
-//   max_tokens | max_completion_tokens   integer >= 1; default GeneratorInfo::default_max_tokens; clamped to
+//   max_tokens | max_completion_tokens   integer >= 1; without one: GeneratorInfo::default_max_tokens; clamped to
 //                       ApiOptions::max_tokens_cap (0 = the context length)
 //   temperature [0,2], top_p (0,1], seed (integer, any int64), stream (bool), stream_options.include_usage (bool)
-//   reasoning_effort    extension: "low" | "high" | "max" (default GeneratorInfo::default_effort)
+//   reasoning_effort    extension: "low" | "high" | "max" (default GeneratorInfo::default_effort), or a name of another
+//                       vendor, mapped by effort_level(): none, minimal -> low; medium -> high; xhigh -> max
 //   top_k (integer >= 0), min_p [0,1)    extensions (same meaning as the CLI sampler)
 //   stop                a string or an array of at most 4 strings of 1..256 bytes ("" / [] / null = none): the answer
 //                       ends before the earliest match in the CONTENT (never streamed); the choice gets "stop_reason"
@@ -66,6 +68,7 @@
 //   continue            bool (A11): the last message is an assistant message, the partial answer to continue (its
 //                       tool_calls -> 400 not_supported). usage.engine.continue = "state" (exact continuation of the
 //                       answer the engine still holds) or "rendered" (the partial answer rendered open).
+//                       "continue_final_message": true (vLLM, llama.cpp) means the same.
 //   internals           object, opt-in (docs/API.md; loopback clients only, the tokens do not change): {"experts",
 //                       "attention","hidden": bool, "top_logits": 0..100, "output": "stream"|"file"}. "stream" (the default
 //                       with stream:true): chunks with "choices":[] and "internals":{"header":{...}}, then one {"index",
@@ -99,6 +102,7 @@
 //             "completion_tokens_details":{"reasoning_tokens":r}[,"engine":{...}]},   (engine: Usage::engine_json, when set)
 //    "recipe":{"seed","temperature","top_p","min_p","top_k","reasoning_effort","max_tokens","max_reasoning_tokens",
 //              "penalties","system_fingerprint","prompt_tokens","cached_tokens","ingest","prompt_ids_hash",
+//              ("reasoning_effort_sent" too when the request named another effort than the one used)
 //              "output_ids_hash","reproducible"}}    (A12; also on the final chunk, the one with finish_reason)
 // Response (stream true): 200 text/event-stream, chunked; events "data: <json>\n\n":
 //   {"object":"chat.completion.chunk",...,"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
@@ -223,7 +227,8 @@ struct InternalsRequest {
 struct ChatRequest {
     std::vector<ChatMessage> messages;   // roles "system" (first message only), "user", "assistant" — validated in
                                          // shape by the server; alternation rules are Generator::check's job
-    std::string reasoning_effort;        // "low" | "high" | "max"
+    std::string reasoning_effort;        // "low" | "high" | "max": the effort used
+    std::string effort_sent;             // the name in the request when it was mapped to another one ("" = it was not)
     int max_tokens = 0;                  // >= 1 (already defaulted and clamped)
     float temperature = 1.0f;            // [0, 2]; 0 = greedy
     float top_p = 1.0f;                  // (0, 1]
@@ -316,6 +321,14 @@ class TokenSink {
     // it, or after ApiOptions::stream_open_ms, they are an error event of the stream instead of an HTTP status).
     virtual void progress(int done, int total, double elapsed_ms) { (void)done; (void)total; (void)elapsed_ms; }
 };
+
+// The effort of the model behind a name of reasoning_effort ("" = unknown name). The model knows low, high and max; the
+// other names are those of OpenAI and vLLM (docs/API.md has the same table).
+const char* effort_level(std::string_view name);
+// The user message `next` right after the user message `m`: one message, as Mistral's own library makes it (mistral-common,
+// normalize.py, _aggregate_user_messages): "\n\n" between texts of different messages, nothing beside a picture, an empty
+// text left out.
+void join_user(ChatMessage& m, ChatMessage&& next);
 
 struct GeneratorInfo {
     std::string model_id = "nc";

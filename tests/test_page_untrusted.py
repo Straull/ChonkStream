@@ -105,7 +105,8 @@ TEST = r"""
     const ctl = new AbortController();
     const p = askApproval({ approval_id: "a", risk: "read", summary: EVIL, can_always: false, tier: "strict", expires_in: 300, warnings: [EVIL],
                             untrusted: { sources: src, passages: [{ text: EVIL, why: "w", source: "s" }] } }, { function: { name: "fs_read", arguments: EVIL } }, ctl.signal, "");
-    inert("approval card", $("apr-modal"));
+    inert("approval card", $("apr-body"));
+    check("around it only what the page itself says", $("apr-h").textContent === "Read this file?" && Array.from($("u-ask").querySelectorAll("button"), b => b.id).join() === "apr-fold,apr-rest,apr-deny,apr-once,apr-always" && !$("u-ask").querySelector(".ask-foot").textContent.includes("PWNED"), $("u-ask").querySelector(".ask-foot").textContent);
     check("the full arguments are closed when the summary is whole", !$("apr-full").open && $("apr-cut").hidden);
     check("strict part shown, no always, the yes is not the main button", !$("apr-ut").hidden && getComputedStyle($("apr-always")).display === "none" && getComputedStyle($("apr-ut")).display !== "none" && $("apr-once").className !== "primary" && document.activeElement !== $("apr-once"));
     ctl.abort();
@@ -156,7 +157,7 @@ TEST = r"""
     // characters that hide or reorder text are written out where something is approved, and the page says so
     const RLO = "\u202e", bat = "Write 3 bytes to notes/photo" + RLO + "gpj.bat (create)", raw = '{"path":"notes/photo' + RLO + 'gpj.bat"}';
     const p5 = askApproval({ approval_id: "a", risk: "write", summary: bat, tier: "normal", untrusted: null }, { function: { name: "fs_write", arguments: raw } }, new AbortController().signal, "");
-    check("approval card: direction characters", $("apr-summary").textContent.includes("photo[U+202E]gpj.bat") && $("apr-args").textContent.includes("[U+202E]") && !$("apr-modal").textContent.includes(RLO) && !$("apr-warn").hidden && /cannot be seen/.test($("apr-warn").textContent), $("apr-modal").textContent.slice(0, 300));
+    check("approval card: direction characters", $("apr-summary").textContent.includes("photo[U+202E]gpj.bat") && $("apr-args").textContent.includes("[U+202E]") && !$("u-ask").textContent.includes(RLO) && !$("apr-warn").hidden && /cannot be seen/.test($("apr-warn").textContent), $("u-ask").textContent.slice(0, 300));
     state.aprResolve("deny");
     await p5;
     const jq = show(rnQuestion({ id: "j", question: { tool: "fs_write", risk: "write", summary: bat, arguments: raw, warnings: [] } }));
@@ -216,10 +217,10 @@ TEST = r"""
     host.appendChild(live);
     renderStream(live, txt);
     const block = live.querySelector(".code-blk"), item = live.querySelector("li"), word = live.querySelectorAll("li")[1].firstChild;
-    block.querySelector("button").textContent = "Copied";
+    block.querySelector("button .lbl").textContent = "Copied";
     for (let k = 1; k <= tail.length; k++) renderStream(live, txt + tail.slice(0, k));
     check("a finished block, a finished item and the growing text are the same nodes", live.querySelector(".code-blk") === block && live.querySelector("li") === item && live.querySelectorAll("li")[1].firstChild === word && word.data === "second");
-    block.querySelector("button").textContent = "Copy";
+    block.querySelector("button .lbl").textContent = "Copy";
     const whole = el("div", "md");
     renderMarkdown(whole, txt + tail, true);
     check("and the result is what one drawing gives", live.isEqualNode(whole), live.innerHTML.slice(0, 380));

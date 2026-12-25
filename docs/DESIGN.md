@@ -1195,8 +1195,8 @@ interfaces and the rules that later changes must keep.
 - **A direct driver call that touches a stream needs `gpu::graph_cut()` first.** Code that unloads kernel modules calls
   `graphs_clear()`. At most `GraphTune::max_graphs` (384) graphs and `max_bytes` (64 MB) exist; the one not launched for longest makes room.
 - **While gates are queued ahead (`EngineOptions::chain_gates`) nothing on the default stream may be waited for** except what
-  comes before the first of them: they wait for the host. Copies into slots and turned matrices belong between two steps
-  (`Tiers::swap_promoted`), and a kernel that a chain needs is compiled before the first gate is queued.
+  comes before the first of them: they wait for the host. Copies into slots and turned matrices belong behind the last expert of a
+  step (`Tiers::swap_promoted`, called while the card computes the head), and a kernel that a chain needs is compiled before the first gate is queued.
 - **Whoever frees or unmaps the RAM arena calls `CpuExperts::warm_quiesce()` first** (`--warm`).
 - **Kernels of the ingestion pass are listed in `prefill::load_kernels`**, or the first prompt of a process pays for them.
   `Engine::load_pass_kernels` starts the side thread; a thread that compiles calls `gpu::use_context()` first, and a
