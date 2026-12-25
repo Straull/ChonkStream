@@ -2,7 +2,7 @@ NOTICE
 
 ChonkStream
 Copyright (c) 2026 Straull
-Written by Straull, with the assistance of Claude Fable 5.2 (Anthropic).
+Written by Straull.
 
 This repository contains the source code of the ChonkStream inference engine (nc.exe), its tests, a numpy reference
 implementation, the easy-start scripts and chat page, the benchmark suites, the tools that draw the documentation's
