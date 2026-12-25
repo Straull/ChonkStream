@@ -117,7 +117,7 @@ class Page:
             self.cmd(m)
         self.size(width, height)
 
-    def open(self, ready="state.booted && state.ready"):
+    def open(self, ready="state.booted && state.ready && state.activeConv"):      # the last thing of the start is to open a chat
         self.cmd("Page.navigate", url=self.url)
         if not self.wait("typeof state !== 'undefined' && " + ready, 40):
             raise RuntimeError("the page did not start: " + str(self.log))
