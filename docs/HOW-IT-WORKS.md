@@ -237,8 +237,8 @@ the first file (else from the checkpoint) and encoded into its slot, and the sec
 the run. Reads for the VRAM slab come from the first file when it is in use.
 
 **When it applies.** With `--expfile2 auto` (the default when `--expfile` is `auto`), the engine uses the file when
-it finds it, when the CPU kernel is the AVX-512 one, when it runs at least 3 CPU expert threads (on one thread the
-compact kernel is slower than the full-record kernel) and with `--rank-sum on` (the default); otherwise one line
+it finds it, when it runs at least 3 CPU expert threads (on one thread the AVX-512 kernel is slower on compact records
+than on full ones; the AVX2 kernel is not, and has no such limit) and with `--rank-sum on` (the default); otherwise one line
 says why and the arena holds full records. `--expfile v1` gives the engine without compact records, exactly.
 
 ## Lossless 12-bit packing

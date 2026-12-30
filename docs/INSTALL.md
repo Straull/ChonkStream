@@ -125,8 +125,8 @@ first installation too. Stop the engine before; it uses the files from its next 
    - **Second expert file (`data\experts2.ncx`, 46.5 GB):** `xf_expfile2` reads the first file and writes every expert
      again as a [compact record](HOW-IT-WORKS.md#compact-expert-records), which lets more experts fit in the RAM given
      to the engine, with identical results (about 8.5 minutes to build and verify on the development machine, measured
-     while other work was running). It needs about 110 GB free on its drive when it starts. The engine uses compact
-     records only with its AVX-512 CPU kernel, so on a processor without AVX-512 `install.ps1` skips this file. Add
+     while other work was running). It needs about 110 GB free on its drive when it starts. Its gain was measured
+     only with the AVX-512 CPU kernel, so on a processor without AVX-512 `install.ps1` skips this file by default. Add
      `-SkipExpertFile2` to leave out only this file; `start.bat` then no longer mentions it, and a later `-FastFiles` or
      `-ExpertFile2 PATH` builds it after all.
 - **If it is interrupted**, run `.\install.ps1` again, with or without `-FastFiles`: it goes on where it stopped and needs no more
@@ -150,7 +150,7 @@ folders, names and the token replaced. Nothing is sent.
 | `-FastFiles` | Build the two [faster files](#the-faster-files-whenever-you-want) too, now or later (in development measurements of 1.0 the first one alone made generation 6 % faster at 17 GiB of RAM for experts and 16 % at 6 GiB) |
 | `-ExpertFile E:\nc-data\experts.ncx` | Place the 49.6 GB expert file on another NVMe drive. Naming a place where the file is not there yet asks for the files, like `-FastFiles`; naming a complete file only says where it is |
 | `-ExpertFile2 E:\nc-data\experts2.ncx` | Place the 46.5 GB second expert file on another NVMe drive (saved for `start.bat`, which passes it to the engine); also cancels a remembered `-SkipExpertFile2` |
-| `-SkipExpertFile2` | With `-FastFiles`: leave out `data\experts2.ncx`; remembered in `start.settings.json` until a run with `-FastFiles` or `-ExpertFile2` (left out anyway on a processor without AVX-512) |
+| `-SkipExpertFile2` | With `-FastFiles`: leave out `data\experts2.ncx`; remembered in `start.settings.json` until a run with `-FastFiles` or `-ExpertFile2` (on a processor without AVX-512 left out unless `-ExpertFile2 PATH` is given) |
 | `-SkipExpertFile` | Give up an unfinished build. Not needed for the small start; accepted as before |
 | `-ToolchainDir C:\nc-tc` | Where to install `llvm-mingw` when building from source (keep the path short) |
 | `-NoStart` | Complete installation and save `start.settings.json` without launching `start.ps1` |
@@ -346,7 +346,7 @@ common cases (more in [TROUBLESHOOTING.md](TROUBLESHOOTING.md)):
 | `fatal: CUDA error ...` or `NVRTC compile failed` | driver too old or GPU in a bad state | update the NVIDIA driver; restart the PC |
 | `fatal: checkpoint: ... truncated download?`, `no *.safetensors file in ...`, `has no params.json` | model folder wrong or incomplete | run `powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -ModelDir <folder>`, or re-run `.\install.ps1` to resume/verify |
 | `no expert file found` / `the expert file is not used: ...` | expert file not built yet, or does not match these model files | the engine runs anyway, a little slower; build or rebuild the file (`.\install.ps1 -FastFiles` or manual step 5 below) |
-| `the second expert file is not used: ...` | second expert file not built yet, damaged, or built from another first file, or the engine runs fewer than 3 CPU expert threads or the AVX2 kernel | the engine runs anyway with full records in RAM, a little slower; rebuild it (`.\install.ps1 -FastFiles` or manual step 5 below) |
+| `the second expert file is not used: ...` | second expert file not built yet, damaged, or built from another first file, or the engine runs fewer than 3 CPU expert threads with the AVX-512 kernel | the engine runs anyway with full records in RAM, a little slower; rebuild it (`.\install.ps1 -FastFiles` or manual step 5 below) |
 | `Port 8080 is used by another program` | another server uses that port | `.\start.bat -Port 8090` |
 | The page says that the server is not reachable | the engine window was closed or the engine stopped | start it again; the conversations are saved |
 | The page shows the loading of the model | the engine is still loading | wait |
@@ -480,8 +480,8 @@ from the shard sizes, the tensor layout and three of the experts; model files th
 identity, so the check does not tell them apart.
 
 Then the second expert file (optional, 46.5 GB, built from the first; needs about 110 GB free on its drive when it
-starts). It is useful only on a processor with AVX-512: the engine uses compact records only with its AVX-512 CPU
-kernel, and `install.ps1` skips this file on other processors. `build` works for a limited time per run (170 s by
+starts). Its gain was measured on a processor with AVX-512. The engine uses it on others too, but `install.ps1` skips it
+there unless you give `-ExpertFile2 PATH`. `build` works for a limited time per run (170 s by
 default, `--budget-s S`) and then exits with code 3, "not finished": run it again until it exits with 0. The loop
 below does that, and also resumes a build that was interrupted:
 
@@ -492,9 +492,7 @@ do { build\xf_expfile2.exe build } while ($LASTEXITCODE -eq 3)
 build\xf_expfile2.exe verify
 ```
 
-`verify` checks every record against the first file (exit code 4 on any difference or if the file is refused). On a
-processor without AVX-512 it skips only the comparison of the two fast CPU kernels, says so in one line, and runs
-every other check. To place it on another drive, add `--out E:\nc-data\experts2.ncx` to `build` and `--file
+`verify` checks every record against the first file (exit code 4 on any difference or if the file is refused). To place it on another drive, add `--out E:\nc-data\experts2.ncx` to `build` and `--file
 E:\nc-data\experts2.ncx` to `verify` (and `--src` with the first file's path if that one is not `data\experts.ncx`),
 then start once with `.\start.bat -ExpertFile2 E:\nc-data\experts2.ncx`. Format and checks:
 [EXPFILE.md](EXPFILE.md#9-the-second-file-dataexperts2ncx-compact-records).

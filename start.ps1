@@ -263,8 +263,8 @@ if (-not $PrintOnly) {
 }
 
 # ---------------------------------------------------------------------------------------------- the faster files, in one line
-# The two expert files are optional (the small start of install.ps1 has none). Sizes: docs\EXPFILE.md. The second one helps only
-# with AVX-512, and not when it was refused with -SkipExpertFile2. Places: the engine's own, beside the folder of nc.exe.
+# The two expert files are optional (the small start of install.ps1 has none). Sizes: docs\EXPFILE.md. The second one is offered
+# only with AVX-512 (where its gain was measured), and not when it was refused with -SkipExpertFile2. Places: the engine's own, beside the folder of nc.exe.
 $dataDef = Join-Path (Split-Path (Split-Path $engine)) 'data'
 $no1 = -not $expArg -and -not $env:NC_EXPFILE -and -not (Test-Path -LiteralPath (Join-Path $dataDef 'experts.ncx'))
 $no2 = -not $x2Env -and -not $env:NC_EXPFILE2 -and -not (Test-Path -LiteralPath (Join-Path $dataDef 'experts2.ncx')) -and -not $saved.SkipExpertFile2

@@ -273,8 +273,8 @@ renamed or opened for writing): every routed expert once as a COMPACT record, sm
 transformations whose exactness is shown in 9.2. The engine reads it for its RAM arena; the VRAM slab and its fills
 keep the full records of the first file. Why and how the engine uses it: [HOW-IT-WORKS.md, Compact expert
 records](HOW-IT-WORKS.md#compact-expert-records). Files: `src/cpu/compact.{h,cpp}` (record layout, encoder, expander,
-validator, scalar canonical evaluator, thread pool), `src/cpu/compact_avx512.{h,cpp}` (the compact-record kernel,
-compiled for AVX-512 only: with the AVX2 kernel the engine does not use compact records), `src/expfile/expfile2.{h,cpp}`
+validator, scalar canonical evaluator, thread pool), `src/cpu/compact_avx512.{h,cpp}` and `src/cpu/compact_avx2.{h,cpp}`
+(the compact-record kernels, the same bits from both), `src/expfile/expfile2.{h,cpp}`
 (file format and reader), `tools/expfile2/` (the tool `xf_expfile2.exe`), `tests/t_compact.cpp`, `tests/t_cxadv.cpp`,
 `tests/t_cxtier.cpp`.
 
@@ -367,11 +367,11 @@ not finished (`build` reached its time budget: run it again), 4 a difference was
 | Command | What it does |
 |---|---|
 | `build [--out F] [--src F] [--budget-s S] [--classes K]` | Opens the first file with all its reader's checks and a spot check; creates the output (after checking free space >= the reservation + 60 GB; reservation = 1 MiB + 14,848 x the largest possible record, 49.7 GB) or resumes it (same encoder probe, identity, source hashes and reservation required); reads each source record unbuffered, checks its XXH64 against the first file's table, encodes, hashes, writes write-through, marks the entry DONE only after the write completed; stops after S seconds (default 170; exit 3: run again). At the end: K size classes (default 4, at most 8), exact file size, table, flush, header COMPLETE last. Test-only flag: `--subset N` (the first N records, in a PARTIAL file). |
-| `verify [--file F] [--src F] [--from G] [--to G] [--inputs K] [--threads T] [--real FILE]` | For EVERY record of the range: the first file's checksum; this file's checksum and structure; the expansion compared with the full record (a record without dead units must expand to all 3,342,336 bytes; otherwise every live byte identical and every dropped column only zero codes); the canonical arithmetic of both forms on six inputs (special values included), bit for bit; the two fast CPU kernels on both forms, on K inputs (default 8), bit for bit. Without AVX-512, or with `NC_CPU_KERNEL=avx2`, only that kernel comparison is skipped: one line says so and every other check runs (the compact-record kernel exists for AVX-512 only). `--real FILE` (optional) adds real expert inputs to the synthetic ones (file format in the header of `tools/expfile2/xf_expfile2.cpp`). `--threads` (default 6) runs the canonical checks in parallel. Ends with `VERIFY OK`, or `VERIFY FAILED` and exit 4. |
+| `verify [--file F] [--src F] [--from G] [--to G] [--inputs K] [--threads T] [--real FILE]` | For EVERY record of the range: the first file's checksum; this file's checksum and structure; the expansion compared with the full record (a record without dead units must expand to all 3,342,336 bytes; otherwise every live byte identical and every dropped column only zero codes); the canonical arithmetic of both forms on six inputs (special values included), bit for bit; the two fast CPU kernels on both forms, on K inputs (default 8), bit for bit. Without AVX-512, or with `NC_CPU_KERNEL=avx2`, these are the AVX2 kernels. `--real FILE` (optional) adds real expert inputs to the synthetic ones (file format in the header of `tools/expfile2/xf_expfile2.cpp`). `--threads` (default 6) runs the canonical checks in parallel. Ends with `VERIFY OK`, or `VERIFY FAILED` and exit 4. |
 | `open [--file F] [--spot N] [--seed S]` | The reader's checks and a spot check of N random records (default 6) besides the first and the last: `OPEN OK`, or `REFUSED: reason` and exit 4. |
 | `info [--file F]` | Header, identity, sizes and size classes. |
 | `selftest` | Encoder probe stable; size-class computation against brute force. Needs no AVX-512. |
-| `bench --real FILE [--src F] ...` | Times the compact-record kernel against the full-record kernel on real inputs (`--real` required). Needs AVX-512; refuses to run without it. |
+| `bench --real FILE [--src F] ...` | Times the compact-record kernel against the full-record kernel on real inputs (`--real` required). |
 | `sizes --out F [--file F]` | Writes the length, live-unit count and size class of every record (u32 each), for analysis. |
 | `poke --file F --offset O [--xor X]` | Tests only: flips bits of one byte of a file under `build\`, to check that the reader refuses damaged files. |
 

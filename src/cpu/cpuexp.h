@@ -50,7 +50,6 @@ struct CpuExperts {
 
     bool   fast() const { return fast_; }                 // true: ek kernel (AVX-512 or AVX2), records in ek layout
     const char* kernel_name() const;                      // "AVX-512", "AVX2", or "generic"
-    bool   avx512() const;                                // true: the fast kernel runs its AVX-512 form (compact records need it)
     int    latent() const { return latent_; }
     int    hidden() const { return hidden_; }
     int    threads() const;                                // 1 on the generic path
@@ -89,8 +88,8 @@ struct CpuExperts {
     void evaluate_each(const f32* r, const u8* const* records, int n, f32* const* y);
     // The same where records of a second layout are evaluated by `ak` on the same pool (ek::Pool::evaluate_each with
     // an AltKernel; the compact records of src/cpu/compact.h: cx::alt_kernel()). alt[k] != 0 marks records[k] as such a
-    // record; alt == nullptr: every record is. Bit-identical rows (expert_kernel.h, AltKernel). Fast path with AVX-512 only
-    // (dies otherwise: the second layout exists for the Nano dimensions and has no AVX2 kernel).
+    // record; alt == nullptr: every record is. Bit-identical rows (expert_kernel.h, AltKernel). Fast path only (dies
+    // otherwise: the second layout exists for the Nano dimensions).
     void evaluate_each_alt(const f32* r, const u8* const* records, const u8* alt, const ek::AltKernel* ak, int n, f32* const* y);
     // evaluate_each (ak == nullptr) or evaluate_each_alt (ak != nullptr) in two halves (n >= 1): start returns at once
     // with the pool's helpers already evaluating (ek::Pool::evaluate_each_start), join completes the call; the rows are

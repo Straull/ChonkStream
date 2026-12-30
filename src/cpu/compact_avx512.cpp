@@ -326,7 +326,6 @@ void run_task(TaskState& w, const XDigits& xq, const u8* rec, int u, float* out,
 }
 
 // ---- the AltKernel of ek::Pool (avx512::alt_kernel() below)
-static_assert(sizeof(TaskState) <= 4096, "task scratch");
 void alt_task(const XDigits& xq, const u8* rec, int u, float* out, void* scratch, const u8* pf, const u8* pf_end, bool touch_w2) {
     TaskState& w = *(TaskState*)scratch;
     w.pf_cur = pf;
@@ -342,7 +341,6 @@ const ek::AltKernel ALT_KERNEL = {alt_task, alt_w1_stream, alt_hint_next, sizeof
 } // namespace
 
 namespace avx512 {
-static_assert(sizeof(TaskState) <= TASK_SCRATCH, "task scratch");
 void run_task(void* scratch, const ek::XDigits& xq, const u8* rec, int u, float* out, const u8* pf, const u8* pf_end, bool touch_w2,
               bool prefetch_scales, bool pair_w1) {
     TaskState& w = *(TaskState*)scratch;

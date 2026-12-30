@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "common/config.h"
+#include "common/cpudispatch.h"
 #include "common/opsrt.h"
 #include "common/program_dir.h"
 #include "gpu/graph.h"
@@ -190,7 +191,7 @@ static const char* const USAGE =
     "                          off = the shards only; default auto)\n"
     "                          --expfile2 auto|off|PATH (COMPACT records in the RAM arena, read from data\\experts2.ncx: the same\n"
     "                          results, more experts per GB of arena, shorter reads; auto = %NC_EXPFILE2% if set, else data\\experts2.ncx\n"
-    "                          beside the directory of nc.exe, used with the AVX-512 CPU kernel, 3 or more CPU expert threads and\n"
+    "                          beside the directory of nc.exe, used with 3 or more CPU expert threads (AVX2 kernel: any number) and\n"
     "                          --rank-sum on; a refused file leaves the arena raw; reads that fail at run time fall back to the first\n"
     "                          expert file, then the shards;\n"
     "                          default auto with --expfile auto, else off)  --expfile2-verify (checksum of every compact record read)\n"
@@ -1244,8 +1245,9 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             if (to.expfile_spot < 0 || to.expfile_spot > 1000) die("--expfile-spot must be in [0, 1000]");
             // compact records in the RAM arena (the version-2 file, tier.h "COMPACT ARENA"): --expfile2 auto | off | PATH;
             // default auto with --expfile auto, off with --expfile v1 / off / PATH (their earlier meaning, exactly).
-            // auto uses the file only where it was measured to pay (kDefaultExpfile2): the fast CPU kernel with at least 3
-            // expert threads (the compact kernel is ~10 % slower on one thread) and the rank-order sum (the weighted path
+            // auto uses the file only where it was measured to pay (kDefaultExpfile2): the fast CPU kernel, in its AVX-512
+            // form with at least 3 expert threads (the compact one is ~10 % slower on one thread; the AVX2 one is ~10 % faster
+            // than the raw one on any number, t_compact --bench on a Ryzen 5 5600X) and the rank-order sum (the weighted path
             // evaluates compact records as rows); PATH uses it whenever the tier manager accepts it.
             const std::string x2 = a.str("expfile2", xs == "auto" ? kDefaultExpfile2 : "off");
             std::string why_not;
@@ -1255,8 +1257,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
                 to.expfile2_path = expfile2_auto_path(&looked);
                 if (to.expfile2_path.empty()) why_not = "none found (" + looked + ")";
                 else if (!s.cpu->fast()) why_not = "the CPU experts do not run the fast kernel";
-                else if (!s.cpu->avx512()) why_not = strf("the CPU experts run the %s kernel; compact records need AVX-512", s.cpu->kernel_name());
-                else if (s.cpu->threads() < 3) why_not = strf("%d CPU expert thread(s): the compact kernel is slower than the raw one below 3", s.cpu->threads());
+                else if (cpu_use_avx512() && s.cpu->threads() < 3) why_not = strf("%d CPU expert thread(s): the compact kernel is slower than the raw one below 3", s.cpu->threads());
                 else if (!eo.rank_sum) why_not = "--rank-sum off";
                 if (!why_not.empty()) to.expfile2_path.clear();
             } else to.expfile2_path = x2;

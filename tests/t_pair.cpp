@@ -156,7 +156,6 @@ static void test_experts() {
     CpuExperts cpu(mc, 4, true);
     std::vector<f32> ref((size_t)N * 2 * L), got;
     for (int layout = 0; layout < 2; layout++) {
-        if (layout && !cpu.avx512()) { printf("  (compact records: no AVX-512 here)\n"); continue; }
         std::vector<u8*> rec;
         for (auto& c : can) {
             u8* p = (u8*)_aligned_malloc(std::max((size_t)ek::RECORD_BYTES, (size_t)cx::MAX_BYTES) + 4096, 64);

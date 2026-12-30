@@ -131,7 +131,7 @@ function Get-Fit([double]$Vram, [double]$Ram, $HasAvx512, [bool]$IsThisPc, [doub
 
     # second expert file
     if ($HasAvx512 -eq $false) {
-        $r.Exp2 = 'no'; $r.Lines.Add('Second expert file: not worth building: the engine uses its compact records only with the AVX-512 CPU kernel, and this processor has no AVX-512.')
+        $r.Exp2 = 'no'; $r.Lines.Add('Second expert file: not built by default: this processor has no AVX-512, and the gain was measured only with it. The engine can use the file (install.ps1 -ExpertFile2 PATH, 46.5 GB of disk): the same RAM then holds about 6 % more experts.')
     } elseif ($roomy) {
         $r.Exp2 = 'no'; $r.Lines.Add(("Second expert file: little or nothing to gain: {0} GiB already holds every expert with full records (estimate); leave it out (-FastFiles -SkipExpertFile2) and keep 46.5 GB of disk." -f $r.RamGb))
     } else {
@@ -153,7 +153,7 @@ function Get-StartLine($r) {
 # ---------------------------------------------------------------------------------------------- the grid
 if ($Table) {
     Write-Host ''; Write-Host 'ChonkStream: settings by machine (only 16 GB VRAM + 32 GB RAM was measured; every other cell is an estimate)' -ForegroundColor Cyan
-    Write-Host 'Processor with AVX-512 assumed; without it the second expert file is useless, the same RAM holds about 6 % fewer experts, and the reference machine gave 109.99 instead of 118.24 tokens/s at 20 GiB (1.4.0). Speeds: of 1.4.0, with both faster files.' -ForegroundColor DarkGray
+    Write-Host 'Processor with AVX-512 assumed; without it the second expert file is not built by default, the same RAM then holds about 6 % fewer experts, and the reference machine gave 109.99 instead of 118.24 tokens/s at 20 GiB (1.4.0). Speeds: of 1.4.0, with both faster files.' -ForegroundColor DarkGray
     Write-Host ''
     Write-Host ('  {0,-6} {1,-6} {2,-26} {3,-9} {4,-8} {5,-6} {6}' -f 'VRAM', 'RAM', 'verdict', '--ram-gb', 'ctx', 'exp2', 'speed')
     foreach ($v in @(12, 16, 24)) {

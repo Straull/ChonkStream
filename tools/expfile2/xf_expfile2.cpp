@@ -15,9 +15,7 @@
 // --real FILE (optional for verify, required for bench): real MoE inputs and their routed experts, int32 n_ord, n_tok,
 // 768, k, then n_ord x n_tok x 768 f32 inputs and n_ord x n_tok x k int32 expert ids.
 //
-// The compact-record kernel exists for AVX-512 only (src/cpu/compact_avx512.h). On a processor without it, or with
-// NC_CPU_KERNEL=avx2, verify runs every check but the comparison of the two fast kernels (it says so in one line, and the
-// exit code is that of the other checks); bench refuses to run.
+// verify and bench run the kernels of this processor: AVX-512, or AVX2 without it or with NC_CPU_KERNEL=avx2.
 //
 // Every file is opened unbuffered (FILE_FLAG_NO_BUFFERING; writes also WRITE_THROUGH). The source file is opened with
 // the version-1 reader (all its checks) and never written. Exit codes: 0 ok, 1 error (or unknown command), 3 build not
@@ -363,12 +361,7 @@ static int cmd_verify(const Args& a) {
     RealInputs R;
     const bool have_real = !realp.empty() && R.load(realp);
     if (!realp.empty() && !have_real) die("cannot read the real inputs %s", realp.c_str());
-    // the comparison of the two fast kernels needs the compact-record kernel, which exists for AVX-512 only
-    const bool kernels = nc::cpu_use_avx512();
     printf("verify %s records %d..%d against %s (%d inputs per record%s, %d threads)\n", file.c_str(), from, to, src.c_str(), K, have_real ? " incl. 2 real MoE inputs" : "", threads);
-    if (!kernels)
-        printf("kernel comparison skipped: the compact-record kernel needs AVX-512 (%s); every other check runs\n",
-               nc::cpu_has_avx512() ? "NC_CPU_KERNEL=avx2 is set" : "this processor has none");
     ek::Pool::Options eo; eo.leave_first_core = true; eo.spin_us = 2000;
     ek::Pool ekp(eo);
     cx::Pool::Options co; for (int t = 0; t < ekp.threads(); t++) co.masks.push_back(ekp.thread_mask(t)); co.spin_us = 2000;
@@ -434,7 +427,7 @@ static int cmd_verify(const Args& a) {
         std::vector<float> x(cx::NI), ya((size_t)nb * cx::NO), yb((size_t)nb * cx::NO);
         std::vector<float*> oa(nb), ob(nb);
         for (int i = 0; i < nb; i++) { oa[i] = ya.data() + (size_t)i * cx::NO; ob[i] = yb.data() + (size_t)i * cx::NO; }
-        for (int k = 0; kernels && k < K; k++) {
+        for (int k = 0; k < K; k++) {
             if (k < 2 && have_real) { const int o = (g0 / 512) % R.n_ord; memcpy(x.data(), R.at(o, (g0 / BATCH * 3 + k * 17) % R.n_tok), sizeof(float) * cx::NI); }
             else { static const int kk[8] = {0, 2, 1, 3, 4, 8, 9, 5}; make_input(k == 7 ? 5 + (g0 / BATCH) % 3 : kk[k], (u64)g0 * 977 + k, x.data()); }
             ekp.evaluate_each(x.data(), (const u8* const*)raw.data(), nb, oa.data());
@@ -453,9 +446,9 @@ static int cmd_verify(const Args& a) {
     const double el = now_s() - t0;
     printf("records %d..%d: %llu ok, %llu different; %llu without dead units (expanded byte for byte to the source record), %llu with dead units "
            "(live bytes identical, dropped columns all zero codes); canonical evaluations %llu (%llu of %llu inputs with a dead unit active), kernel "
-           "evaluations %llu%s; %.1f s (I/O %.1f, canonical %.1f, kernels %.1f)\n",
+           "evaluations %llu (%s); %.1f s (I/O %.1f, canonical %.1f, kernels %.1f)\n",
            from, to, (unsigned long long)n_ok, (unsigned long long)bad, (unsigned long long)n_full, (unsigned long long)n_dead_rec, (unsigned long long)cevals,
-           (unsigned long long)nontrivial, (unsigned long long)evals, (unsigned long long)kevals, kernels ? "" : " (skipped: no AVX-512 kernel)", el, t_io,
+           (unsigned long long)nontrivial, (unsigned long long)evals, (unsigned long long)kevals, nc::cpu_kernel_name(), el, t_io,
            t_canon, t_kern);
     for (int i = 0; i < BATCH; i++) { vfree(raw[i]); vfree(cmp[i]); }
     if (bad) { printf("VERIFY FAILED\n"); return 4; }
@@ -509,7 +502,6 @@ static int cmd_bench(const Args& a) {
         for (size_t p = 0; p < s.size();) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); ords.push_back(atoi(s.substr(p, q - p).c_str())); p = q + 1; }
     }
     RealInputs R;
-    if (!nc::cpu_use_avx512()) die("bench compares the compact-record kernel, which needs AVX-512 (none here, or NC_CPU_KERNEL=avx2)");
     if (realp.empty() || !R.load(realp)) die("bench needs --real FILE (real MoE inputs and routed experts, see the header of this file)");
     Source S(src);
     ek::Pool::Options eo; eo.leave_first_core = true; eo.threads = nthreads;

@@ -1,12 +1,14 @@
 // compact.cpp — see compact.h. Encoder, expander, validator, scalar canonical evaluator and the thread pool of the
-// compact expert record. The AVX-512 kernel is in compact_avx512.cpp (its own translation unit); without AVX-512 the
-// compact records are not used (alt_kernel() returns null and cx::Pool refuses to evaluate).
+// compact expert record. The kernels are in compact_avx512.cpp and compact_avx2.cpp (their own translation units);
+// alt_kernel() selects one, as cpu_use_avx512() says for every other kernel of the program.
 #define NOMINMAX
 #include "compact.h"
 #include "canon.h"
 #include "expert_kernel.h"
 #include "compact_avx512.h"
+#include "compact_avx2.h"
 #include "cpuexp_avx2.h"
+#include "expert_kernel_avx2.h"
 #include "../common/cpudispatch.h"
 
 #include <windows.h>
@@ -439,7 +441,7 @@ void eval_canonical(const u8* cxr, const float* x, float* y, float* hout) {
 }
 
 // ================================================================================================ thread pool (cx::Pool)
-// The arithmetic of a task and of the reduction is in compact_avx512.cpp; this part is compiled for the baseline.
+// The arithmetic of a task and of the reduction is in the kernels' units; this part is compiled for the baseline.
 namespace {
 struct alignas(64) PadAtomicI32 { std::atomic<int32_t> v{0}; char pad[60]; };
 struct alignas(64) PadAtomicU64 { std::atomic<uint64_t> v{0}; char pad[56]; };
@@ -459,7 +461,7 @@ void quantise_x_p2(const float* x, XDigits& q) {
 }
 
 struct alignas(64) Worker {
-    alignas(64) unsigned char ts[avx512::TASK_SCRATCH];   // the task's scratch (compact_avx512.cpp, TaskState)
+    void* ts;                                             // the task's scratch (AltKernel::scratch_bytes; the kernel's TaskState)
     float* lpart;
     int lcap, lused;
     bool dirty;
@@ -477,7 +479,9 @@ void alt_hint_next(const u8* rec, int u) {                    // the first lines
     _mm_prefetch((const char*)s0 + 128, _MM_HINT_T1);
 }
 
-const ek::AltKernel* alt_kernel() { return nc::cpu_has_avx512() ? avx512::alt_kernel() : nullptr; }
+const ek::AltKernel* alt_kernel() { return cpu_use_avx512() ? avx512::alt_kernel() : avx2::alt_kernel(); }
+
+void copy_nt(u8* dst, const u8* src, size_t n) { cpu_use_avx512() ? avx512::copy_nt(dst, src, n) : avx2::copy_nt(dst, src, n); }
 
 struct Pool::Impl {
     const float* x = nullptr;
@@ -493,6 +497,8 @@ struct Pool::Impl {
     std::atomic<bool> quit{false};
     std::atomic_flag in_call = ATOMIC_FLAG_INIT;
     int nthreads = 1;
+    const bool use512 = cpu_use_avx512();                 // the kernel of this pool, chosen once
+    const ek::AltKernel* ak = alt_kernel();
     Worker* workers = nullptr;
     std::vector<std::thread> threads;
     std::vector<u64> masks;
@@ -523,14 +529,16 @@ void Pool::Impl::run(Worker& w) {
             pfe = pf + next_pf;
             if (spf) alt_hint_next(r, kn % NTASK);           // and the first lines of its scale units
         }
-        avx512::run_task(w.ts, xq, recs[e], u, out, pf, pfe, touch, spf, pair);
+        if (use512) avx512::run_task(w.ts, xq, recs[e], u, out, pf, pfe, touch, spf, pair);
+        else ak->task(xq, recs[e], u, out, w.ts, pf, pfe, touch);
         done.v.fetch_add(1, std::memory_order_release);
         k = kn;
     }
     while (done.v.load(std::memory_order_acquire) < total) _mm_pause();
     for (int k2 = next2.v.fetch_add(1, std::memory_order_relaxed); k2 < total2; k2 = next2.v.fetch_add(1, std::memory_order_relaxed)) {
         const int e = k2 / (NO / 64), sl = (k2 % (NO / 64)) * 64;
-        avx512::reduce_slice(pptr.data() + (size_t)e * NTASK, sl, outs[e] + sl);
+        if (use512) avx512::reduce_slice(pptr.data() + (size_t)e * NTASK, sl, outs[e] + sl);
+        else ek::kernel_ops_avx2().reduce_each(pptr.data() + (size_t)e * NTASK, NTASK, sl, outs[e] + sl);
     }
 }
 
@@ -580,6 +588,11 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
     I.sem = CreateSemaphoreW(nullptr, 0, 1 << 20, nullptr);
     I.workers = (Worker*)_aligned_malloc(sizeof(Worker) * (size_t)I.nthreads, 64);
     std::memset((void*)I.workers, 0, sizeof(Worker) * (size_t)I.nthreads);
+    for (int t = 0; t < I.nthreads; t++) {
+        I.workers[t].ts = _aligned_malloc(I.ak->scratch_bytes, 64);
+        if (!I.workers[t].ts) { fputs("cx::Pool: out of memory\n", stderr); abort(); }
+        std::memset(I.workers[t].ts, 0, I.ak->scratch_bytes);
+    }
     I.closed.v.store(1);
     if (!I.masks.empty()) { I.caller_old = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)I.masks[0]); I.caller_tid = GetCurrentThreadId(); }
     for (int t = 1; t < I.nthreads; t++) I.threads.emplace_back([this, t] { impl_->worker_main(t); });
@@ -593,7 +606,10 @@ Pool::~Pool() {
     for (auto& t : I.threads) t.join();
     if (I.caller_old && GetCurrentThreadId() == I.caller_tid) SetThreadAffinityMask(GetCurrentThread(), I.caller_old);
     CloseHandle(I.sem);
-    for (int t = 0; t < I.nthreads; t++) if (I.workers[t].lpart) _aligned_free(I.workers[t].lpart);
+    for (int t = 0; t < I.nthreads; t++) {
+        if (I.workers[t].lpart) _aligned_free(I.workers[t].lpart);
+        _aligned_free(I.workers[t].ts);
+    }
     _aligned_free(I.workers);
     delete impl_;
 }
@@ -603,7 +619,6 @@ int Pool::threads() const { return impl_->nthreads; }
 void Pool::evaluate_each(const float* x, const u8* const* records, int n, float* const* outs) {
     Impl& I = *impl_;
     if (n <= 0) return;
-    if (!nc::cpu_has_avx512()) { fputs("cx::Pool::evaluate_each: the compact-record kernel needs AVX-512 (F/BW/VL/VBMI/VNNI)\n", stderr); abort(); }
     if (I.in_call.test_and_set(std::memory_order_acquire)) { fputs("cx::Pool::evaluate_each: concurrent calls on one pool are not allowed\n", stderr); abort(); }
     I.x = x; I.recs = records; I.n = n; I.outs = outs;
     I.total = n * NTASK; I.total2 = n * (NO / 64);

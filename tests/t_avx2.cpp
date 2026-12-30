@@ -9,7 +9,7 @@
 //   6. direct.cpp (mv_mxfp4_avx2 vs scalar tolerance + vs mv_mxfp4_avx512 bit-for-bit on AVX-512 CPUs)
 //   7. sampler.cpp (argmax + filter + sample: AVX2 vs scalar reference + vs AVX-512 bit-for-bit on AVX-512 CPUs)
 //   8. Forcing the AVX2 path via NC_CPU_KERNEL=avx2 (in-process and in a child process from cold startup); the kernel
-//      is kept by CpuExperts::reset_pool; the compact records (AVX-512 only) are refused on the AVX2 path
+//      is kept by CpuExperts::reset_pool; compact records take the AVX2 kernel then
 //   9. The pool's start / join split (ek::Pool::evaluate_each_start / _join, used by the doorbell and the early start of
 //      the CPU experts): AVX2 and AVX-512, 1 / 3 / 7 threads, other work between start and join, against
 //      canon::eval_canonical, against the one-call evaluate_each and across the two kernels, bit for bit; the same
@@ -27,6 +27,7 @@
 #include "../src/cpu/cpuexp_avx2.h"
 #include "../src/cpu/cpuexp_avx512.h"
 #include "../src/cpu/compact.h"
+#include "../src/cpu/compact_avx2.h"
 #include "../src/cpu/expert_kernel.h"
 #include "../src/cpu/expert_kernel_avx2.h"
 #include "../src/cpu/expert_kernel_avx512.h"
@@ -476,7 +477,7 @@ static int run_child_force_avx2() {
         return 2;
     }
     CpuExperts ce(nano_cfg(), 2);
-    if (!ce.fast() || strcmp(ce.kernel_name(), "AVX2") != 0 || ce.avx512()) {
+    if (!ce.fast() || strcmp(ce.kernel_name(), "AVX2") != 0) {
         fprintf(stderr, "child: expected fast AVX2, got fast=%d kernel=%s\n", (int)ce.fast(), ce.kernel_name());
         return 3;
     }
@@ -509,10 +510,9 @@ static void test_force_avx2_env(const char* argv0) {
         CpuExperts ce(nano_cfg(), 1);
         report("NC_CPU_KERNEL=avx2 forces AVX2 in CpuExperts (in-process)", ok_inproc && ce.fast() && strcmp(ce.kernel_name(), "AVX2") == 0,
                strf("(hw_avx512=%d, forced=%d, kernel=%s)", (int)cpu_has_avx512(), (int)cpu_avx2_forced(), ce.kernel_name()));
-        report("forced AVX2: no compact records (CpuExperts::avx512() false)", !ce.avx512());
-        report("cx::alt_kernel() exists iff the processor has AVX-512", (nc::cx::alt_kernel() != nullptr) == cpu_has_avx512());
+        report("forced AVX2: compact records take the AVX2 kernel", nc::cx::alt_kernel() == nc::cx::avx2::alt_kernel());
         ce.reset_pool(2, false);
-        report("forced AVX2: reset_pool keeps the AVX2 kernel", ce.fast() && strcmp(ce.kernel_name(), "AVX2") == 0 && !ce.avx512());
+        report("forced AVX2: reset_pool keeps the AVX2 kernel", ce.fast() && strcmp(ce.kernel_name(), "AVX2") == 0);
     }
     _putenv_s("NC_CPU_KERNEL", saved.c_str());
     cpu_refresh_dispatch();

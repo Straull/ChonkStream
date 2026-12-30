@@ -6,6 +6,10 @@
   space, another order of the keys, `1.0` for `1`. The prompt cache on the disk compares them in the same way.
 - The threads that route the rows of a long prompt live as long as the reading of it. They were started again for every micro-batch and
   MoE block. The tokens are the same. The gain on a real prompt was not measured.
+- **Compact expert records without AVX-512**: the CPU kernel for processors that have only AVX2 now evaluates the records of the second expert
+  file (`data\experts2.ncx`), with the same bits. On a Ryzen 5 5600X it takes 8 to 12 % less time per expert than with full records
+  (synthetic records), and the same RAM holds about 6 % more experts. Generation was not measured, so the installer still leaves the file
+  out on these processors; `install.ps1 -ExpertFile2 PATH` builds it.
 
 ## 1.6.0 (25 December 2026)
 

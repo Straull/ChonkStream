@@ -24,8 +24,8 @@
 #                        delete it, or finish it with -FastFiles). Not needed for the small start.
 #   -ExpertFile2 PATH    Where to build data\experts2.ncx (46.5 GB more, optional; default .\data\experts2.ncx): the
 #                        same experts as compact records, built from the first file. The engine runs without it, slower.
-#                        Compact records need the AVX-512 CPU kernel: on a processor without it the engine never uses
-#                        this file, so it is skipped by default there; give -ExpertFile2 PATH to build it anyway.
+#                        On a processor without the AVX-512 CPU kernel the engine can use it too, but what it gains there was
+#                        not measured with the model, so it is skipped by default; give -ExpertFile2 PATH to build it.
 #   -SkipExpertFile2     With -FastFiles: build only the first expert file. Remembered in start.settings.json;
 #                        run again with -FastFiles or -ExpertFile2 PATH to build it later.
 #   -NoStart            Finish after installation without launching start.ps1 / the browser.
@@ -178,9 +178,9 @@ function Get-ExpertFile2State([string]$Path) {
     } catch { return 'OTHER' }
 }
 
-# Can the engine use the compact records of the second expert file on this processor? They need the AVX-512 CPU
-# kernel (AVX-512 F, BW, VL, VBMI and VNNI, with AVX-512 registers saved by the operating system); with the AVX2
-# fallback kernel the engine never opens the second file. Returns @{ State = 'yes' | 'no' | 'unknown'; Why = text }.
+# Is the second expert file built by default on this processor? Where the engine runs its AVX-512 CPU kernel (AVX-512 F, BW,
+# VL, VBMI and VNNI, with AVX-512 registers saved by the operating system): the gain was measured there. The AVX2 kernel reads
+# compact records too, but its gain with the model was not measured. Returns @{ State = 'yes' | 'no' | 'unknown'; Why = text }.
 #  1. Windows' own flag for AVX-512 F, read exactly as doctor.ps1 does: no AVX-512 F means no AVX-512 kernel.
 #  2. If an engine binary is present, its own start-up CPU check (NC_CPUCHECK_TEST=report, set for that child process
 #     only; `nc help` does nothing else) names the CPU kernel it selects. That covers the other four sets, which
@@ -428,8 +428,8 @@ $buildXf2 = Join-Path $BuildDir 'xf_expfile2.exe'
 $haveXf2  = (Test-Path -LiteralPath $distXf2 -PathType Leaf) -or (Test-Path -LiteralPath $buildXf2 -PathType Leaf)
 $canBuildXf2 = $hasSrc -and ((Get-Content -LiteralPath (Join-Path $Root 'build.ps1') -Raw) -match "'xf_expfile2'")
 $exp2Done  = $exp2State -eq 'COMPLETE'
-# Without the AVX-512 CPU kernel the engine never uses the second file: skip it by default (an explicit -ExpertFile2
-# still builds it, for example for another PC). A file that is already complete is kept and reported as such.
+# Without the AVX-512 CPU kernel the gain of the second file was not measured: skip it by default (an explicit -ExpertFile2
+# builds it, and the engine then uses it). A file that is already complete is kept and reported as such.
 $cxSupport = Get-CompactKernelSupport @($distNc, $buildNc)
 $Skip2Cpu  = (-not $SkipExpertFile2) -and (-not $exp2Done) -and (-not $Exp2Explicit) -and ($cxSupport.State -eq 'no')
 $needBuildXf2 = $canBuildXf2 -and (-not $SkipExpertFile2) -and (-not $Skip2Cpu) -and (-not $exp2Done) -and (-not $haveXf2)
@@ -611,7 +611,7 @@ function Get-Exp2FreeAtStart {
 }
 Write-Host '  5. Second expert file (data\experts2.ncx, optional, 46.5 GB; built from the first file, then every record verified)'
 Write-Host '     The same experts as compact records: more of them fit in the RAM given to the engine, so fewer are read from' -ForegroundColor DarkGray
-Write-Host '     the disk while generating and generation is faster. Used only with the AVX-512 CPU kernel.' -ForegroundColor DarkGray
+Write-Host '     the disk while generating and generation is faster (measured with the AVX-512 CPU kernel).' -ForegroundColor DarkGray
 Write-Host '     It costs 46.5 GB more on top of the 49.6 GB first file and the 63 GB of model files; the engine runs without it, slower.' -ForegroundColor DarkGray
 if ($cxSupport.State -eq 'no') {
     Write-Host ("     CPU check: {0}." -f $cxSupport.Why) -ForegroundColor DarkGray
@@ -620,8 +620,8 @@ if ($SkipExpertFile2) {
     Write-Host "     - Not built ($Skip2Why)." -ForegroundColor DarkGray
     Show-LeftBuild $exp2State $ExpertFile2 '       '
 } elseif ($Skip2Cpu) {
-    Write-Host '     - Skipped: the engine uses compact records only with the AVX-512 CPU kernel, which this processor cannot run, so' -ForegroundColor Yellow
-    Write-Host '       it would never read this file (46.5 GB saved). Give -ExpertFile2 PATH to build it anyway, for example for another PC.' -ForegroundColor Yellow
+    Write-Host '     - Skipped: this processor cannot run the AVX-512 CPU kernel. The engine can use the file without it, but the gain' -ForegroundColor Yellow
+    Write-Host '       was not measured there (46.5 GB saved). Give -ExpertFile2 PATH to build it.' -ForegroundColor Yellow
     if ($exp2State -eq 'BUILDING') { Write-Host ("       The unfinished build {0} is left as it is; delete it to free its space." -f $ExpertFile2) -ForegroundColor Yellow }
 } elseif ($exp2Done) {
     Write-Host ("     - Already complete: {0} [OK]" -f $ExpertFile2) -ForegroundColor Green
@@ -968,8 +968,8 @@ if ($SkipExpertFile2) {
     Write-Host "  not built ($Skip2Why)." -ForegroundColor DarkGray
     Show-LeftBuild $exp2State $ExpertFile2 '  '
 } elseif ($Skip2CpuNow) {
-    Write-Host ("  skipped: {0}. The engine uses compact records only with the AVX-512 CPU kernel, so it would never read" -f $cxSupport.Why) -ForegroundColor Yellow
-    Write-Host '  this file (46.5 GB saved). Run install.ps1 again with -ExpertFile2 PATH to build it anyway, for example for another PC.' -ForegroundColor Yellow
+    Write-Host ("  skipped: {0}. The engine can use this file without it, but the gain was not measured there" -f $cxSupport.Why) -ForegroundColor Yellow
+    Write-Host '  (46.5 GB saved). Run install.ps1 again with -ExpertFile2 PATH to build it.' -ForegroundColor Yellow
 } elseif ($exp2State -eq 'COMPLETE' -and -not ($expUsed -and $script:Unchecked -contains $ExpertFile2)) {
     Write-Host ("  [OK] {0} already complete" -f $ExpertFile2) -ForegroundColor Green
     $exp2Used = $ExpertFile2

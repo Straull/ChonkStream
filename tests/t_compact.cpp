@@ -1,5 +1,5 @@
 // t_compact.cpp — tests of the compact expert record (src/cpu/compact.h): encoder, expander, validator, the scalar
-// canonical evaluator and the AVX-512 kernel, against ek's raw record and canon::eval_canonical, with negative controls.
+// canonical evaluator and the fast kernels (AVX-512, AVX2), against ek's raw record and canon::eval_canonical, with negative controls.
 //
 //   t_compact [--real FILE] [--no-real] [--bench]
 //
@@ -9,9 +9,9 @@
 // +-inf, +-FLT_MAX, denormals, signed zeros. Real records are read from the version-1 expert file (read-only,
 // unbuffered) when it is present: --real FILE, default %NC_ROOT%\data\experts.ncx.
 // Exit 0 and "ALL: PASS" when every check passes.
-// The compact-record kernel exists for AVX-512 only. Without it (a processor without AVX-512, or NC_CPU_KERNEL=avx2)
-// every check of the kernel is skipped with a message: the encoder, expander, validator, scalar evaluator, the raw
-// kernel (AVX2) and the negative controls (outputs compared through the scalar evaluator) still run.
+// Every check runs once with each kernel the processor has: AVX-512, then AVX2 as NC_CPU_KERNEL=avx2 selects it (only AVX2 when
+// that is already set). --bench: times of the kernel in use, compact records beside raw ones; without the version-1 file on
+// synthetic records.
 #define NOMINMAX
 #include <windows.h>
 
@@ -34,7 +34,6 @@ using u8 = uint8_t;
 using u64 = uint64_t;
 
 static int g_fail = 0, g_pass = 0;
-static bool g_kern = true;        // the compact-record kernel can run (AVX-512 in use)
 static void check(bool ok, const char* what) {
     if (ok) g_pass++; else { g_fail++; printf("FAIL: %s\n", what); }
 }
@@ -152,6 +151,17 @@ struct Pools {
     ~Pools() { delete cxp; delete ekp; }
 };
 
+// A copy of a compact record whose last byte is the last one before an inaccessible page: a kernel that reads past it faults.
+static const u8* guarded(const u8* rec, size_t len) {
+    static const size_t room = (cx::MAX_BYTES + 4095) & ~(size_t)4095;
+    static u8* const mem = [] {
+        u8* p = (u8*)VirtualAlloc(nullptr, room + 4096, MEM_RESERVE, PAGE_NOACCESS);
+        if (!p || !VirtualAlloc(p, room, MEM_COMMIT, PAGE_READWRITE)) { puts("alloc failed"); exit(1); }
+        return p;
+    }();
+    return (const u8*)memcpy(mem + room - len, rec, len);
+}
+
 // One record: every comparison. Returns the number of evaluations in which a dead unit had a non-zero activation.
 static int full_check(const char* label, const u8* raw, const u8* canonical_bytes, Pools& P, u64 seed, int n_inputs) {
     char msg[256];
@@ -166,6 +176,7 @@ static int full_check(const char* label, const u8* raw, const u8* canonical_byte
     snprintf(msg, sizeof msg, "%s: expansion vs raw", label); check(cx::check_against_raw(cxb.data(), raw, &why, &rc), msg);
     int nontrivial = 0;
     std::vector<float> x(ek::NI), y0(ek::NO), y1(ek::NO), y2(ek::NO), y3(ek::NO), y4(ek::NO), h0(ek::NH);
+    const u8* rec = guarded(cxb.data(), len);
     u8 dead[ek::NH];
     cx::dead_units(raw, dead);
     for (int k = 0; k < n_inputs; k++) {
@@ -175,8 +186,8 @@ static int full_check(const char* label, const u8* raw, const u8* canonical_byte
         const u8* rr[1] = {raw};
         float* o2[1] = {y2.data()};
         P.ekp->evaluate_each(x.data(), rr, 1, o2);
-        if (g_kern) {
-            const u8* cr[1] = {cxb.data()};
+        {
+            const u8* cr[1] = {rec};
             float* o3[1] = {y3.data()};
             P.cxp->evaluate_each(x.data(), cr, 1, o3);
             const u8 one = 1;
@@ -189,82 +200,97 @@ static int full_check(const char* label, const u8* raw, const u8* canonical_byte
         nontrivial += nt;
         snprintf(msg, sizeof msg, "%s input %d: cx::eval_canonical == canon::eval_canonical", label, k); check(same_bits(y0.data(), y1.data(), ek::NO), msg);
         snprintf(msg, sizeof msg, "%s input %d: ek raw kernel == canon::eval_canonical", label, k); check(same_bits(y0.data(), y2.data(), ek::NO), msg);
-        if (g_kern) { snprintf(msg, sizeof msg, "%s input %d: cx kernel == canon::eval_canonical", label, k); check(same_bits(y0.data(), y3.data(), ek::NO), msg); }
+        snprintf(msg, sizeof msg, "%s input %d: cx kernel == canon::eval_canonical", label, k); check(same_bits(y0.data(), y3.data(), ek::NO), msg);
     }
     return nontrivial;
 }
 
 static int count_diff(const u8* a, const u8* b, const float* x, Pools& P, float* ya, float* yb) {
-    if (!g_kern) {                  // no compact-record kernel: the outputs through the scalar evaluator
-        cx::eval_canonical(a, x, ya);
-        cx::eval_canonical(b, x, yb);
-        return !same_bits(ya, yb, ek::NO);
-    }
     const u8* ra[1] = {a}; float* oa[1] = {ya}; P.cxp->evaluate_each(x, ra, 1, oa);
     const u8* rb[1] = {b}; float* ob[1] = {yb}; P.cxp->evaluate_each(x, rb, 1, ob);
     return !same_bits(ya, yb, ek::NO);
 }
 
-// --bench: time of evaluate_each on compact records of the version-1 file that are not in the caches (48 records in turn),
-// with the time-only switches of the pool. Random inputs: about half of the hidden units are active.
+// --bench: time of evaluate_each on records that are not in the caches (48 in turn), compact ones with the time-only switches
+// of the pool and raw ones, with 1, 2, 3 and all threads; then the conversions of a record on one thread. Random inputs: about
+// half of the hidden units are active. Synthetic records (no file): 3 % of the units dead, palettes of 2 and 4 scales.
+static double ms_now() { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return 1e3 * (double)c.QuadPart / (double)f.QuadPart; }
+static double median(std::vector<double>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
+static void bench_record(u64 seed, u8* raw) {
+    Rng r(seed);
+    Canon C;
+    for (auto* a : {&C.w1n, &C.w2n}) for (u8& b : *a) b = (u8)r.next();
+    for (int R = 0; R < ek::NH; R++) for (int b = 0; b < ek::NB1; b++) C.w1s[(size_t)R * ek::NB1 + b] = (u8)(118 + r.below(R & 16 ? 2 : 4));
+    for (size_t i = 0; i < C.w2s.size(); i++) C.w2s[i] = (u8)(118 + r.below(4));
+    for (int j = 0; j < ek::NH; j++) if (r.below(100) < 3) for (int o = 0; o < ek::NO; o++) set_nib(C.w2n, (size_t)o * ek::NH + j, 0);
+    ek::convert_expert(C.c(), raw);
+}
 static void run_bench(const std::string& real) {
     HANDLE f = CreateFileA(real.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
-    if (f == INVALID_HANDLE_VALUE || !g_kern) { printf("bench: %s not found or no AVX-512\n", real.c_str()); return; }
+    const bool file = f != INVALID_HANDLE_VALUE;
     const int R = 48;
-    u8* raw = valloc(ek::RECORD_BYTES);
+    u8* raw = valloc((size_t)R * ek::RECORD_BYTES);
     u8* rec = valloc((size_t)R * cx::MAX_BYTES);
+    double bytes = 0;
     for (int i = 0; i < R; i++) {
-        LARGE_INTEGER off; off.QuadPart = 1048576 + (long long)(i * 293 % 14336) * (long long)ek::RECORD_BYTES;
-        SetFilePointerEx(f, off, nullptr, FILE_BEGIN);
-        DWORD got = 0;
-        if (!ReadFile(f, raw, (DWORD)ek::RECORD_BYTES, &got, nullptr) || got != ek::RECORD_BYTES) { printf("bench: read failed\n"); CloseHandle(f); return; }
-        cx::encode(raw, rec + (size_t)i * cx::MAX_BYTES);
+        u8* r = raw + (size_t)i * ek::RECORD_BYTES;
+        if (file) {
+            LARGE_INTEGER off; off.QuadPart = 1048576 + (long long)(i * 293 % 14336) * (long long)ek::RECORD_BYTES;
+            SetFilePointerEx(f, off, nullptr, FILE_BEGIN);
+            DWORD got = 0;
+            if (!ReadFile(f, r, (DWORD)ek::RECORD_BYTES, &got, nullptr) || got != ek::RECORD_BYTES) { printf("bench: read failed\n"); CloseHandle(f); return; }
+        } else bench_record((u64)i + 1, r);
+        bytes += (double)cx::encode(r, rec + (size_t)i * cx::MAX_BYTES);
     }
-    CloseHandle(f);
-    ek::Pool::Options po;
-    po.leave_first_core = true;
-    ek::Pool P(po);
+    if (file) CloseHandle(f);
+    printf("bench: %s kernel, %s records, compact form %.2f %% of raw\n", nc::cpu_kernel_name(), file ? "real" : "synthetic", 100.0 * bytes / R / ek::RECORD_BYTES);
     std::vector<float> x(ek::NI), y(10 * ek::NO);
-    std::vector<u8> alt(10, 1);
-    LARGE_INTEGER fq, a, b;
-    QueryPerformanceFrequency(&fq);
-    struct Cfg { const char* name; bool quant, tail; } cf[4] = {{"none", false, false}, {"quant", true, false}, {"tail", false, true}, {"both", true, true}};
-    for (int n : {1, 3, 5}) {
-        std::vector<std::vector<double>> t(4);
-        int r = 0;
-        for (int it = 0; it < 1200; it++) {
-            const int c = it % 8 < 4 ? it % 8 : 7 - it % 8;
-            P.tuning.vec_quant = cf[c].quant; P.tuning.tail = cf[c].tail;
-            Rng rng(it / 8);
-            for (float& v : x) v = (float)((double)(rng.next() % 20001) / 10000.0 - 1.0);
-            const u8* rr[10]; float* oo[10];
-            for (int i = 0; i < n; i++) { rr[i] = rec + (size_t)(r++ % R) * cx::MAX_BYTES; oo[i] = y.data() + i * ek::NO; }
-            QueryPerformanceCounter(&a);
-            P.evaluate_each(x.data(), rr, alt.data(), cx::alt_kernel(), n, oo);
-            QueryPerformanceCounter(&b);
-            t[(size_t)c].push_back(1e6 * (double)(b.QuadPart - a.QuadPart) / (double)fq.QuadPart);
+    const std::vector<u8> alt(10, 1);
+    struct Cfg { const char* name; bool compact, quant, tail; } cf[6] = {{"none", true, false, false}, {"quant", true, true, false}, {"tail", true, false, true},
+                                                                         {"both", true, true, true}, {"| raw: none", false, false, false}, {"both", false, true, true}};
+    for (int threads : {1, 2, 3, 0}) {
+        ek::Pool::Options po;
+        po.threads = threads;
+        po.leave_first_core = true;
+        ek::Pool P(po);
+        for (int n : {1, 3, 5}) {
+            std::vector<std::vector<double>> t(6);
+            int r = 0;
+            for (int it = 0; it < 1200; it++) {
+                const int c = it % 12 < 6 ? it % 12 : 11 - it % 12;
+                P.tuning.vec_quant = cf[c].quant; P.tuning.tail = cf[c].tail;
+                Rng rng(it / 12);
+                for (float& v : x) v = (float)((double)(rng.next() % 20001) / 10000.0 - 1.0);
+                const u8* rr[10]; float* oo[10];
+                for (int i = 0; i < n; i++, r++) { rr[i] = cf[c].compact ? rec + (size_t)(r % R) * cx::MAX_BYTES : raw + (size_t)(r % R) * ek::RECORD_BYTES; oo[i] = y.data() + i * ek::NO; }
+                const double t0 = ms_now();
+                if (cf[c].compact) P.evaluate_each(x.data(), rr, alt.data(), cx::alt_kernel(), n, oo);
+                else P.evaluate_each(x.data(), rr, n, oo);
+                t[(size_t)c].push_back(1e3 * (ms_now() - t0));
+            }
+            printf("bench: %d expert(s) per call, %d thread(s), median us per call:", n, P.threads());
+            for (int c = 0; c < 6; c++) printf("  %s %.1f", cf[c].name, median(t[(size_t)c]));
+            printf("\n");
         }
-        printf("bench: %d expert(s) per call, %d threads, median us per call:", n, P.threads());
-        for (int c = 0; c < 4; c++) { std::sort(t[(size_t)c].begin(), t[(size_t)c].end()); printf("  %s %.1f", cf[c].name, t[(size_t)c][t[(size_t)c].size() / 2]); }
-        printf("\n");
     }
+    std::vector<double> te, tc;
+    u8* one = valloc(ek::RECORD_BYTES);
+    for (int i = 0; i < 2 * R; i++) {                      // records far apart, so that none is still in the caches
+        double t0 = ms_now();
+        cx::encode(raw + (size_t)(i % R) * ek::RECORD_BYTES, rec + (size_t)(i % R) * cx::MAX_BYTES);
+        te.push_back(ms_now() - t0);
+        t0 = ms_now();
+        cx::to_canonical(rec + (size_t)((i + R / 2) % R) * cx::MAX_BYTES, one);
+        tc.push_back(ms_now() - t0);
+    }
+    VirtualFree(one, 0, MEM_RELEASE);
+    printf("bench: one record, one thread, median ms: encode %.2f, to_canonical %.2f\n", median(te), median(tc));
     VirtualFree(raw, 0, MEM_RELEASE);
     VirtualFree(rec, 0, MEM_RELEASE);
 }
 
-int main(int argc, char** argv) {
-    std::string real;
-    bool no_real = false, bench = false;
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--real") && i + 1 < argc) real = argv[++i];
-        else if (!strcmp(argv[i], "--no-real")) no_real = true;
-        else if (!strcmp(argv[i], "--bench")) bench = true;
-    }
-    if (real.empty() && getenv("NC_ROOT")) real = std::string(getenv("NC_ROOT")) + "\\data\\experts.ncx";
-    g_kern = nc::cpu_use_avx512();
-    printf("raw kernel %s; compact-record kernel: %s\n", nc::cpu_kernel_name(),
-           g_kern ? "AVX-512" : "SKIPPED (it needs AVX-512; only the checks that do not use it run)");
-    if (bench) { run_bench(real); return 0; }
+static void run_checks(const std::string& real, bool no_real) {
+    printf("---- kernel: %s\n", nc::cpu_kernel_name());
     u8* raw = valloc(ek::RECORD_BYTES);
     int nontrivial = 0, evals = 0;
     int widths1[9] = {}, widths2[9] = {};
@@ -290,8 +316,7 @@ int main(int argc, char** argv) {
            widths1[8], widths2[0], widths2[1], widths2[2], widths2[3], widths2[4], widths2[8]);
     for (int k : {0, 1, 2, 3, 4, 8}) check(widths1[k] > 0 && widths2[k] > 0, "every scale width occurs in the synthetic records");
     // ---------------------------------------------------------------- 2. batches: several experts in one call, duplicates
-    if (!g_kern) printf("batches and mixed raw / compact calls: SKIPPED (no compact-record kernel)\n");
-    else {
+    {
         Pools P(7);
         std::vector<u8*> raws, cxs;
         for (int v = 0; v < 6; v++) {
@@ -489,6 +514,24 @@ int main(int argc, char** argv) {
     printf("evaluations in which a dead unit had a non-zero activation: %d of %d\n", nontrivial, evals);
     check(nontrivial > 0, "the comparisons are not trivial (dead units with non-zero activations occur)");
     VirtualFree(raw, 0, MEM_RELEASE);
+}
+
+int main(int argc, char** argv) {
+    std::string real;
+    bool no_real = false, bench = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--real") && i + 1 < argc) real = argv[++i];
+        else if (!strcmp(argv[i], "--no-real")) no_real = true;
+        else if (!strcmp(argv[i], "--bench")) bench = true;
+    }
+    if (real.empty() && getenv("NC_ROOT")) real = std::string(getenv("NC_ROOT")) + "\\data\\experts.ncx";
+    if (bench) { run_bench(real); return 0; }
+    run_checks(real, no_real);
+    if (cpu_use_avx512()) {
+        _putenv_s("NC_CPU_KERNEL", "avx2");
+        cpu_refresh_dispatch();
+        run_checks(real, no_real);
+    }
     printf("%d checks passed, %d failed\n", g_pass, g_fail);
     puts(g_fail ? "ALL: FAIL" : "ALL: PASS");
     return g_fail ? 1 : 0;

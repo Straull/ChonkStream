@@ -1,6 +1,6 @@
 // compact.h — the COMPACT expert record (layout version 1): an exact, smaller form of the CPU kernel's record
 // (src/cpu/expert_kernel.h, "IN-RAM EXPERT RECORD", called the RAW record below), its encoder, its expander, a scalar
-// evaluator in the canonical arithmetic and the AVX-512 kernel that evaluates it directly. Nano dimensions only
+// evaluator in the canonical arithmetic and the AVX-512 and AVX2 kernels that evaluate it directly. Nano dimensions only
 // (latent 768, hidden 4096), like the raw record. The tier manager keeps its RAM arena in this form when the compact
 // file is in use (src/tier/tier.h "COMPACT ARENA"; the kernel runs on ek::Pool through alt_kernel()).
 //
@@ -131,7 +131,7 @@ bool validate(const u8* cx, size_t len, std::string* why);
 // (dead units: 0). Bit-identical to canon::eval_canonical on the original record (see the header comment).
 void eval_canonical(const u8* cx, const float* x, float* y, float* h = nullptr);
 
-// ---- AVX-512 kernel --------------------------------------------------------------------------------------------------
+// ---- fast kernels ----------------------------------------------------------------------------------------------------
 // outs[k][768] = W2_k act(W1_k x) for k < n, unweighted, in the canonical arithmetic, on compact records: the same
 // tasks (expert, units 64u .. 64u+63), each writing its own partial, and the partials of an expert added in task order,
 // as ek::Pool::evaluate_each on the raw records, whose results it reproduces bit for bit. Persistent pinned pool.
@@ -150,8 +150,8 @@ class Pool {
     void evaluate_each(const float* x, const u8* const* records, int n, float* const* outs);
     bool touch_w2 = true;         // dense pre-load of the task's active W2 lines (as ek::Tuning::touch_w2)
     int next_w1_prefetch = 8192;  // bytes of the next task's code stream prefetched (as ek::Tuning::next_w1_prefetch)
-    bool prefetch_scales = true;  // prefetch the scale units of the current and of the next task
-    bool pair_w1 = true;          // the two groups of a W1 pair in one loop (same results; off: one after the other)
+    bool prefetch_scales = true;  // prefetch the scale units of the current and of the next task (AVX2 kernel: of the current one always)
+    bool pair_w1 = true;          // the two groups of a W1 pair in one loop (same results; off: one after the other; AVX-512 kernel only)
 
   private:
     struct Impl;
@@ -161,6 +161,10 @@ class Pool {
 // The compact record as the second layout of ek::Pool::evaluate_each (expert_kernel.h, AltKernel): the same canonical
 // task as cx::Pool (prefetch_scales and pair_w1 on, touch_w2 as the calling pool's tuning), on the raw kernel's pool,
 // so that one pinned pool serves both layouts. Rows bit-identical to cx::Pool::evaluate_each (tests/t_compact).
+// Never null: the AVX-512 kernel when cpu_use_avx512() (common/cpudispatch.h), else the AVX2 one.
 const ek::AltKernel* alt_kernel();
+
+// memcpy with streaming stores: the copy of a record into the RAM arena leaves nothing in the caches.
+void copy_nt(u8* dst, const u8* src, size_t n);
 
 } // namespace nc::cx

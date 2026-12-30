@@ -17,7 +17,6 @@
 #include <type_traits>
 
 #include "../cpu/compact.h"
-#include "../cpu/compact_avx512.h"
 #include "../expfile/expfile.h"
 #include "../expfile/expfile2.h"
 #include "../load/json.h"      // widen_path
@@ -463,7 +462,7 @@ struct Tiers::Impl {
         if (n_ > slot_bytes(g))
             die("tier: expert %d: its compact form (%zu bytes) does not fit the compact arena's slot (%zu bytes): the checkpoint is not the one "
                 "the compact file was built for; run with --expfile2 off", g, n_, slot_bytes(g));
-        cx::avx512::copy_nt(slot_mem, s.enc, n_);            // (a compact arena exists only with the AVX-512 kernel)
+        cx::copy_nt(slot_mem, s.enc, n_);
         a_cx_encodes.fetch_add(1, std::memory_order_relaxed);
         a_cx_encode_ticks.fetch_add(qpc() - t0, std::memory_order_relaxed);
         return 0;
@@ -1699,8 +1698,7 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
         std::string why;
         Timer xt;
         size_t slot2 = 0;
-        if (!cpu.fast()) why = "compact records need the fast CPU kernel (Nano dimensions, AVX-512 VBMI / VNNI)";
-        else if (!cpu.avx512()) why = strf("compact records need the AVX-512 CPU kernel (VBMI / VNNI); this run uses the %s kernel", cpu.kernel_name());
+        if (!cpu.fast()) why = "compact records need the fast CPU kernel (Nano dimensions)";
         else if (I.rec != cx::RAW_BYTES) why = "the checkpoint's expert records are not of the compact layout's size";
         else if (opt.expfile2_spot < 0 || opt.expfile2_spot > 1000) die("Tiers: expfile2_spot = %d out of range [0, 1000]", opt.expfile2_spot);
         else {

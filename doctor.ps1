@@ -138,8 +138,8 @@ try {
     $avx512 = [NcDoctor.Cpu]::IsProcessorFeaturePresent(41)      # PF_AVX512F_INSTRUCTIONS_AVAILABLE
 } catch { $avx2 = $null; $avx512 = $null }
 $cores = if ($cpu) { "$($cpu.NumberOfCores) cores" } else { '' }
-# Does the engine run the AVX-512 CPU kernel here (AVX-512 F, BW, VL, VBMI and VNNI)? Only then does it use the compact
-# records of the second expert file. $true / $false / $null (unknown). Windows reports AVX-512 F only; when an engine
+# Does the engine run the AVX-512 CPU kernel here (AVX-512 F, BW, VL, VBMI and VNNI)? Only then is the second expert
+# file (compact records) built by default. $true / $false / $null (unknown). Windows reports AVX-512 F only; when an engine
 # binary is present (full check only), its own start-up CPU check names the kernel it selects (`nc help` with
 # NC_CPUCHECK_TEST=report, set for that child process only).
 $compactKernel = $null
@@ -301,7 +301,7 @@ $exp2Ok = $false
 $exp2PresentBytes = [double]0
 if (-not (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf)) {
     if ($compactKernel -eq $false) {
-        if (-not $Quick) { Add-Check 'OK' 'Second expert file' "not needed on this processor: the engine uses its compact records only with the AVX-512 CPU kernel ($ExpertFile2 not built)" }
+        if (-not $Quick) { Add-Check 'OK' 'Second expert file' "not built by default on this processor: its gain was measured only with the AVX-512 CPU kernel ($ExpertFile2; install.ps1 -ExpertFile2 PATH builds it)" }
     } elseif ($exp2Skipped) {
         if (-not $Quick) { Add-Check 'OK' 'Second expert file' "not built (skipped at installation: $ExpertFile2)" }
     } elseif (-not $Quick) {
@@ -327,13 +327,12 @@ if (-not (Test-Path -LiteralPath $ExpertFile2 -PathType Leaf)) {
         } finally { $fs.Dispose() }
     } catch { $why = "cannot be read ($($_.Exception.Message))" }
     if ($why -and $compactKernel -eq $false) {
-        if (-not $Quick) { Add-Check 'WARNING' 'Second expert file' "$ExpertFile2 : $why" 'The engine never uses this file on this processor (no AVX-512 CPU kernel): you may delete it to free its space.' }
+        if (-not $Quick) { Add-Check 'WARNING' 'Second expert file' "$ExpertFile2 : $why" 'The engine runs without it. Finish it with install.ps1 -ExpertFile2 PATH, or delete it to free its space (its gain was measured only with the AVX-512 CPU kernel).' }
     }
     elseif ($exp2Unfinished) { Add-Check 'WARNING' 'Second expert file' "$ExpertFile2 : $why; the engine runs without it, slower" 'powershell -ExecutionPolicy Bypass -File .\install.ps1 -FastFiles goes on where it stopped. To give it up, delete the file: its space is free again.' 5 }
     elseif ($why) { Add-Check 'MISSING' 'Second expert file' "$ExpertFile2 : $why" 'The engine runs without it (slower). Delete the file, then build it again with .\install.ps1 -FastFiles.' 5 }
     else {
         $note = if ([math]::Abs($len - $Exp2Bytes) -gt 0.01 * $Exp2Bytes) { (', {0} expected' -f (Format-GB $Exp2Bytes)) } else { '' }
-        if ($compactKernel -eq $false) { $note += '; not used on this processor: the engine uses compact records only with the AVX-512 CPU kernel' }
         if (-not $Quick) { Add-Check 'OK' 'Second expert file' "$ExpertFile2 (complete, $(Format-GB $len)$note; the engine checks its identity and a few records at start-up)" }
         $exp2Ok = $true
     }
