@@ -14,6 +14,7 @@
 #include "../gpu/mix11.h"
 #include "../model/engine.h"     // nc::route_topk: the engine's own routing function
 #include "pf_io.h"
+#include "pf_pool.h"
 
 namespace nc::prefill {
 
@@ -370,6 +371,7 @@ struct Prefill::Impl {
     // different slots at any time: a slot is staged only once job_ready says its last run is queued, and run only once the
     // pass has seen, under rmu, that every record of its job was staged.
     std::thread iot;
+    RoutePool route_pool;              // the host routing of P1, both schedules
     std::mutex rmu;
     std::condition_variable rcv;       // records were handed over
     HANDLE kick = nullptr;             // auto-reset: something was queued, or became ready, or quit
@@ -953,16 +955,13 @@ void Prefill::Impl::run(const Request& rq) {
                     const f32* lgk = lgp[kk & 1];
                     const int r0 = kk * m;
                     const int nt = std::max(1, std::min(o.route_threads, mr / 64));
-                    std::vector<std::thread> th;
-                    for (int t = 0; t < nt; t++)
-                        th.emplace_back([&, t] {
-                            for (int i = r0 + t; i < r0 + mr; i += nt) {
-                                memcpy(lg_host.data() + (size_t)i * E, lgk + (size_t)(i - r0) * E, (size_t)E * 4);
-                                route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
-                                           w_host.data() + (size_t)i * K);
-                            }
-                        });
-                    for (auto& x : th) x.join();
+                    route_pool.run(nt, [&](int t, int step) {
+                        for (int i = r0 + t; i < r0 + mr; i += step) {
+                            memcpy(lg_host.data() + (size_t)i * E, lgk + (size_t)(i - r0) * E, (size_t)E * 4);
+                            route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                                       w_host.data() + (size_t)i * K);
+                        }
+                    });
                     if (o.fault == 15 && fb)
                         for (size_t i = (size_t)r0 * K; i < (size_t)(r0 + mr) * K; i++) w_host[i] = w_host[i] / c.routed_scale;
                     if (rq.route_hook)
@@ -1043,14 +1042,11 @@ void Prefill::Impl::run(const Request& rq) {
                 Timer tr;
                 const f32* bias = k.rbias && !k.rbias->empty() ? k.rbias->data() : nullptr;
                 const int nt = std::max(1, std::min(o.route_threads, Ts / 64));
-                std::vector<std::thread> th;
-                for (int t = 0; t < nt; t++)
-                    th.emplace_back([&, t] {
-                        for (int i = t; i < Ts; i += nt)
-                            route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
-                                       w_host.data() + (size_t)i * K);
-                    });
-                for (auto& x : th) x.join();
+                route_pool.run(nt, [&](int t, int step) {
+                    for (int i = t; i < Ts; i += step)
+                        route_topk(lg_host.data() + (size_t)i * E, bias, E, K, c.routed_scale, c.bias_in_score_space, ids_host.data() + (size_t)i * K,
+                                   w_host.data() + (size_t)i * K);
+                });
                 if (o.fault == 15 && fb)
                     for (size_t i = 0; i < (size_t)Ts * K; i++) w_host[i] = w_host[i] / c.routed_scale;
                 if (rq.route_hook)

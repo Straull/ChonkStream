@@ -1,5 +1,12 @@
 # Changes
 
+## Not released yet
+
+- **A program that writes the arguments of a tool call back in another way no longer makes the engine read the last answer again**: other white
+  space, another order of the keys, `1.0` for `1`. The prompt cache on the disk compares them in the same way.
+- The threads that route the rows of a long prompt live as long as the reading of it. They were started again for every micro-batch and
+  MoE block. The tokens are the same. The gain on a real prompt was not measured.
+
 ## 1.6.0 (25 December 2026)
 
 Programs for calculation in the chat page, answers without a length limit, and the repairs found by a review of 1.5.0. The same request

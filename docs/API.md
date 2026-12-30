@@ -197,7 +197,8 @@ stopped, or ended at a stop string, the next request goes back to that state and
 the same question reads one token.
 
 For the second case the client must send back `reasoning_content` and `tool_calls` unchanged, with the same `tools` and
-`reasoning_effort`. Call ids are not compared, nor is white space at the ends of the answer. A client that drops the reasoning, or
+`reasoning_effort`. Call ids are not compared, nor is white space at the ends of the answer. The `arguments` of a call are compared as
+JSON: other white space, another order of the keys or `1.0` for `1` makes no difference. A client that drops the reasoning, or
 edits an earlier message, gets a correct answer but pays for the whole prompt again, unless the [prompt
 cache](#the-prompt-cache-on-the-disk) holds a state that fits. An unrelated request in between, such as a title, does not cost a
 long conversation: it is [put aside](#a-conversation-put-aside). `/v1/tokenize` tells beforehand how many tokens can be reused.

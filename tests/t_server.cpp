@@ -3113,6 +3113,43 @@ static void test_night_recipe() {
     }
 }
 
+static void test_same_calls() {
+    printf("[1.6] tool calls that a program wrote back in another way\n");
+    const auto same = [](const char* a, const char* b) {
+        const std::vector<ToolCall> x = {{"f", a}}, y = {{"f", b}};
+        const bool r = same_calls(x, y);
+        // the index of the prompt cache must agree with the comparison
+        ChatMessage p{"assistant", "", "", {}}, q = p;
+        p.tool_calls = x;
+        q.tool_calls = y;
+        CHECK(same_calls(y, x) == r && (conv_hashes("high", "", {p}) == conv_hashes("high", "", {q})) == r, "the comparison and the hash differ: %s | %s", a, b);
+        return r;
+    };
+    const char* equal[][2] = {
+        {"{\"a\": 1, \"b\": [1, 2]}", "{\"b\":[1,2],\"a\":1}"},                                  // order of the keys, white space
+        {"{\"o\":{\"y\":null,\"x\":true}}", " {\"o\": {\"x\": true, \"y\": null}}\n"},          // also inside
+        {"{\"s\":\"\\u00e9\\/\"}", "{\"s\":\"\xC3\xA9/\"}"},                                    // escapes
+        {"{\"n\":1.0}", "{\"n\":1}"}, {"{\"n\":1e2}", "{\"n\":100}"}, {"{\"n\":0.50}", "{\"n\":0.5}"},
+        {"", "{}"}, {" ", "{ }"},                                                                 // no arguments
+        {"{\"a\":", " {\"a\": "},                                                               // no valid JSON: the text, trimmed
+        {"{\"n\":12345678901234567890123}", "{\"n\":12345678901234567890123}"},
+    };
+    for (auto& e : equal) CHECK(same(e[0], e[1]), "must be the same: %s | %s", e[0], e[1]);
+    const char* other[][2] = {
+        {"{\"a\":1}", "{\"a\":2}"}, {"{\"a\":1}", "{\"b\":1}"}, {"{\"a\":1}", "{\"a\":1,\"b\":null}"}, {"{\"a\":1}", "{\"a\":\"1\"}"},
+        {"{\"l\":[1,2]}", "{\"l\":[2,1]}"},                                                     // the order of a list has a meaning
+        {"{\"s\":\"a b\"}", "{\"s\":\"a  b\"}"}, {"{\"s\":\"x\"}", "{\"s\":\"x \"}"},             // white space in a string too
+        {"{\"n\":9007199254740993}", "{\"n\":9007199254740992}"},
+        {"{\"n\":12345678901234567890123}", "{\"n\":12345678901234567890124}"},                 // one double, two numbers
+        {"{\"n\":0.1}", "{\"n\":0.1000001}"}, {"{\"a\":1", "{\"a\":1}"}, {"{\"a\":1,\"a\":2}", "{\"a\":2}"}, {"\xEF\xBB\xBF{\"a\":1}", "{\"a\":2}"},
+    };
+    for (auto& e : other) CHECK(!same(e[0], e[1]), "must differ: %s | %s", e[0], e[1]);
+    const std::vector<ToolCall> two = {{"f", "{}"}, {"g", "{}"}}, turned = {{"g", "{}"}, {"f", "{}"}}, one = {{"f", "{}"}}, named = {{" f ", "{}"}};
+    CHECK(!same_calls(two, turned) && !same_calls(two, one) && same_calls(one, named) && same_calls({}, {}), "names, number and order of the calls");
+    const std::string deep = std::string(100, '[') + std::string(100, ']');
+    CHECK(canonical_args(deep) == deep && same_calls({{"f", deep}}, {{"f", " " + deep}}), "very deep JSON stays a text");
+}
+
 static void test_night_sessions() {
     printf("[1.2] snapshots, prompt cache, ingestion progress (A13, A14, A4)\n");
     // ---- sidecars, stores
@@ -3565,6 +3602,7 @@ int main(int argc, char** argv) {
     test_night_recipe();
     test_clients();
     test_aside_file();
+    test_same_calls();
     test_night_sessions();
     test_night_metrics();
     {

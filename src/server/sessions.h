@@ -43,6 +43,13 @@ struct SavedConv {
     bool hidden = false;              // its reasoning was not sent (include_reasoning:false)
     std::string conv_id;              // the client's conversation (field "conversation"), "" = not given; only for "forget this"
 };
+// The arguments of a tool call as they are compared. Programs often write the JSON they got back in another way: other white space,
+// the keys in another order, 1.0 as 1. Two texts that mean the same give the same text here; nothing else does. A text that is no
+// valid JSON stays as it is, without the white space around it. Empty = "{}", as the chat template writes it.
+std::string canonical_args(const std::string& args);
+// the same calls: names and arguments, compared as above. Ids are not compared.
+bool same_calls(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b);
+
 // h[k] = hash of effort, tools and the first k messages (compared like EngineGenerator::same): the message-level index
 std::vector<u64> conv_hashes(const std::string& effort, const std::string& tools_json, const std::vector<ChatMessage>& msgs);
 

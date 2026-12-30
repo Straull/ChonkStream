@@ -4264,12 +4264,6 @@ struct EngineGenerator : Generator {
         }
         return true;
     }
-    static bool same_calls(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b) {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); i++)
-            if (strip_space(a[i].name) != strip_space(b[i].name) || strip_space(a[i].arguments) != strip_space(b[i].arguments)) return false;
-        return true;
-    }
     static bool same(const ChatMessage& a, const ChatMessage& b) {
         return a.role == b.role && a.content == b.content && a.reasoning == b.reasoning && same_parts(a.parts, b.parts) &&
                same_calls(a.tool_calls, b.tool_calls);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -162,6 +163,67 @@ bool may_replace_parked(const SavedConv& now, long long now_tokens, const SavedC
     return true;
 }
 
+namespace {
+// false: a number that a double cannot hold exactly enough to be compared
+bool canonical_json(std::string& o, const Json& v) {
+    switch (v.type()) {
+        case Json::NUL: o += "null"; return true;
+        case Json::BOOL: o += v.as_bool() ? "true" : "false"; return true;
+        case Json::STR: json_quote(o, v.as_string()); return true;
+        case Json::NUM: {
+            if (v.is_int()) { o += strf("%lld", (long long)v.as_i64()); return true; }
+            const double d = v.as_double();
+            if (!(std::fabs(d) < 9007199254740992.0)) return false;        // 2^53: from here on two different numbers may be one double
+            o += d == std::trunc(d) ? strf("%lld", (long long)d) : strf("%.17g", d);
+            return true;
+        }
+        case Json::ARR:
+            o += '[';
+            for (size_t i = 0; i < v.size(); i++) {
+                if (i) o += ',';
+                if (!canonical_json(o, v.at(i))) return false;
+            }
+            o += ']';
+            return true;
+        case Json::OBJ: {
+            std::vector<size_t> by(v.size());
+            for (size_t i = 0; i < by.size(); i++) by[i] = i;
+            std::sort(by.begin(), by.end(), [&](size_t x, size_t y) { return v.key(x) < v.key(y); });
+            o += '{';
+            for (size_t i = 0; i < by.size(); i++) {
+                if (i) o += ',';
+                json_quote(o, v.key(by[i]));
+                o += ':';
+                if (!canonical_json(o, v.at(by[i]))) return false;
+            }
+            o += '}';
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+std::string canonical_args(const std::string& args) {
+    const std::string s = strip_space(args);
+    if (s.empty()) return "{}";
+    if (!json_validate(s).empty()) return s;
+    try {
+        SoftErrors soft;                   // whatever the validator lets through, a comparison never ends the server
+        std::string o;
+        if (canonical_json(o, Json::parse(s.data(), s.size()))) return o;
+    } catch (const FatalError&) {}
+    return s;
+}
+bool same_calls(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (strip_space(a[i].name) != strip_space(b[i].name)) return false;
+        if (strip_space(a[i].arguments) != strip_space(b[i].arguments) && canonical_args(a[i].arguments) != canonical_args(b[i].arguments)) return false;
+    }
+    return true;
+}
+
 std::vector<u64> conv_hashes(const std::string& effort, const std::string& tools_json, const std::vector<ChatMessage>& msgs) {
     u64 h = FNV64_INIT;
     auto num = [&](u64 v) { h = fnv64(&v, 8, h); };
@@ -174,7 +236,7 @@ std::vector<u64> conv_hashes(const std::string& effort, const std::string& tools
         str(m.content);
         str(m.reasoning);
         num(m.tool_calls.size());
-        for (const ToolCall& c : m.tool_calls) { str(strip_space(c.name)); str(strip_space(c.arguments)); }
+        for (const ToolCall& c : m.tool_calls) { str(strip_space(c.name)); str(canonical_args(c.arguments)); }
         num(m.parts.size());
         for (const ContentPart& p : m.parts) {
             num((u64)p.kind);

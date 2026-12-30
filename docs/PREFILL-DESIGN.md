@@ -127,7 +127,7 @@ m, H)`. No read here (block 0 reads like any block).
 `GATE` / `DOWN` = the row ranges [0,512) / [512,1280) of `gate_down`: for plain BF16 / FP8 a row-range `Mat` view
 (legal for gemm_ex); for a packed-12 matrix (row views die) the views are taken on its decoded `MatF32` (section 5),
 `gemm_f32`. Host, as each mb's event completes: `route_topk` per token (the ENGINE'S OWN function, `nc::route_topk`
-declared in engine.h; thread pool of `route_threads`, thread-safe through its thread_local scratch) -> ids[T][10],
+declared in engine.h; `RoutePool` of `route_threads`, pf_pool.h, thread-safe through its thread_local scratch) -> ids[T][10],
 w[T][10], keys. Newly needed experts go to the SSD reader at once (section 4). After the last mb:
 `pexp_route(512, 10, T_chunk, n, ids, w)` per pexp chunk (host). Device top-k was rejected: the host function IS the
 engine's definition (sigmoid, bias, NaN, ties, sum order); 2 KB per token of download (128 MB per block at 64K, async,
