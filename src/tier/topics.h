@@ -41,7 +41,10 @@ bool save(const std::string& path, const Library& l, std::string* why);
 LibraryPtr load(const std::string& path, int n_ord, int n_exp, u64 ident, std::string* why);      // null: *why
 
 // The use rates f = (byte / 255)^2 of the rows, as tables: score of a text with use counts c against row r =
-// sum c log(0.9 f_r + 0.1 mean f_r + 1e-4) / sum c; weight of the row = softmax(score / 0.2).
+// sum c log(0.9 f_r + 0.1 mean f_r + 1e-4) / sum c; weight of the row = softmax(score / TEMPERATURE).
+// TEMPERATURE: 0.2 up to 1.6.0. Each text of assets/experts-topics.bin predicted from those on other subjects: with 0.12, fewer of
+// its uses fall outside the experts ranked first (35 % of all: 23.2 instead of 26.6 %; 50 %: 9.3, 10.0; 66 %: 2.4 with both).
+inline constexpr double TEMPERATURE = 0.12;
 class Model {
   public:
     explicit Model(LibraryPtr l);

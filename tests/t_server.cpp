@@ -3113,6 +3113,30 @@ static void test_night_recipe() {
     }
 }
 
+static void test_restore_points() {
+    const std::vector<int> one{1000}, twins{1000, 1010, 5000}, long_first{50000, 50500, 51000};
+    CHECK(restore_point_to_drop(one, 2000) == 0 && restore_point_to_drop(std::vector<int>(), 5) == 0, "one point, none");
+    CHECK(restore_point_to_drop(twins, 6000) < 2, "two points side by side: one is enough");
+    CHECK(restore_point_to_drop(long_first, 51001) == 1, "a long first prompt is kept");
+    // 200 turns of 1000 tokens with 4 points kept: the last ones stay close together, the first lie further apart
+    std::vector<int> at;
+    bool sorted = true, recent = true, close_by = true;
+    for (int n = 1000; n <= 200000; n += 1000) {
+        if (!at.empty()) {
+            recent &= at.back() == n - 1000;                       // the turn before the last one is always there
+            for (size_t i = 1; i < at.size(); i++) sorted &= at[i - 1] < at[i];
+        }
+        at.push_back(n);
+        if (at.size() > 4) {
+            const size_t k = restore_point_to_drop(at, n + 1000);
+            CHECK(k < at.size(), "a point that exists");
+            at.erase(at.begin() + (ptrdiff_t)k);
+        }
+        if (n >= 10000) close_by &= n - at[1] <= n / 2;                // an edit in the second half finds a point that is not far
+    }
+    CHECK(sorted && recent && close_by && at.size() == 4, "points %d %d %d %d", at[0], at[1], at[2], at[3]);
+}
+
 static void test_same_calls() {
     printf("[1.6] tool calls that a program wrote back in another way\n");
     const auto same = [](const char* a, const char* b) {
@@ -3603,6 +3627,7 @@ int main(int argc, char** argv) {
     test_clients();
     test_aside_file();
     test_same_calls();
+    test_restore_points();
     test_night_sessions();
     test_night_metrics();
     {

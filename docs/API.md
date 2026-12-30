@@ -196,10 +196,15 @@ The server also keeps the state from before the last answer (about 32 MB of RAM,
 stopped, or ended at a stop string, the next request goes back to that state and reads only what comes after the question. Another try of
 the same question reads one token.
 
+The states before the answers of up to 4 earlier turns stay in RAM too (`--restore-points N`, 0 to 32, about 32 MB each). When a request
+changes, drops or replaces the last turns, the engine goes back to the latest of these states that the request still contains, and reads
+from there. With many turns the kept ones lie close together at the end of the conversation and further apart before. If more than half
+of the conversation and at least 4,096 tokens are given up, it is [put aside](#a-conversation-put-aside) first, in case it goes on.
+
 For the second case the client must send back `reasoning_content` and `tool_calls` unchanged, with the same `tools` and
 `reasoning_effort`. Call ids are not compared, nor is white space at the ends of the answer. The `arguments` of a call are compared as
 JSON: other white space, another order of the keys or `1.0` for `1` makes no difference. A client that drops the reasoning, or
-edits an earlier message, gets a correct answer but pays for the whole prompt again, unless the [prompt
+edits an early message, gets a correct answer but pays for all that follows the last state that fits, or for the whole prompt, unless the [prompt
 cache](#the-prompt-cache-on-the-disk) holds a state that fits. An unrelated request in between, such as a title, does not cost a
 long conversation: it is [put aside](#a-conversation-put-aside). `/v1/tokenize` tells beforehand how many tokens can be reused.
 

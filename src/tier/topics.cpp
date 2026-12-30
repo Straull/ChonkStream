@@ -123,7 +123,7 @@ std::vector<double> Model::weights(const std::vector<u32>& counts) const {
     }
     const double top = *std::max_element(w.begin(), w.end());
     double z = 0;
-    for (double& x : w) z += x = std::exp((x - top) / 0.2);
+    for (double& x : w) z += x = std::exp((x - top) / TEMPERATURE);
     for (double& x : w) x /= z;
     return w;
 }

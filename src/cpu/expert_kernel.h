@@ -222,6 +222,7 @@ public:
     // Active SIMD kernel name: "AVX-512" or "AVX2".
     const char* kernel_name() const;
     // One line describing where the threads were placed (logical CPU numbers of processor group 0), for the load log.
+    bool hybrid() const;                  // the usable cores are of more than one efficiency class (placement on; else false)
     const char* placement() const;
     // Affinity mask the pool gave worker t (0 = the constructing thread), whether or not it was applied (tests).
     uint64_t thread_mask(int t) const;

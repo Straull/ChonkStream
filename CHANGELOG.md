@@ -10,6 +10,17 @@
   file (`data\experts2.ncx`), with the same bits. On a Ryzen 5 5600X it takes 8 to 12 % less time per expert than with full records
   (synthetic records), and the same RAM holds about 6 % more experts. Generation was not measured, so the installer still leaves the file
   out on these processors; `install.ps1 -ExpertFile2 PATH` builds it.
+- **A conversation whose last turns were changed is not read again from the start.** The server now keeps the states of up to 4 earlier turns
+  beside that of the last one (`--restore-points N`, about 32 MB of RAM each). A request that edits an earlier question, drops turns or
+  rewrites them, as some agents do, goes on from the latest kept state before the change. When that gives up more than half of a long
+  conversation, the conversation is put aside first. Not yet tried with the model.
+- The library of routings decides more clearly which recorded texts a conversation resembles. Estimated from the library itself, each text
+  predicted from those on other subjects: with room for half of the experts, 9.3 instead of 10.0 % of the uses fall outside them; with
+  room for a third, 23.2 instead of 26.6 %; with room for two thirds there is no difference. Speed was not measured. No token changes.
+- On a processor with fast and slow cores the last tasks of a CPU expert call no longer wait for a slow core that is busy (`--pool-tail
+  auto`), and a smaller `--threads` uses the fast cores first. Not tried on such a processor; nothing changes on the others.
+- `bench/api_check.py` measures the speed of a running server and tests its endurance: streams, clients that hang up, requests side by
+  side, edited conversations.
 
 ## 1.6.0 (25 December 2026)
 

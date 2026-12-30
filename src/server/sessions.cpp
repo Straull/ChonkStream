@@ -148,6 +148,16 @@ u64 fnv64(const void* p, size_t n, u64 h) {
     return h;
 }
 
+size_t restore_point_to_drop(const std::vector<int>& at, int now) {
+    size_t drop = 0;
+    double least = INFINITY;
+    for (size_t i = 0; i + 1 < at.size(); i++) {
+        const double cost = (double)(at[i] - (i ? at[i - 1] : 0)) * std::log((double)(now - at[i]) / (double)std::max(1, now - at[i + 1]));
+        if (cost < least) { least = cost; drop = i; }
+    }
+    return drop;
+}
+
 bool may_replace_parked(const SavedConv& now, long long now_tokens, const SavedConv* saved, long long saved_tokens) {
     if (!saved) return true;
     if (now_tokens < kParkMin) return false;

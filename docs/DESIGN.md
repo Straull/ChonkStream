@@ -1023,7 +1023,8 @@ default):
   topology (`GetLogicalProcessorInformationEx`, processor group 0): a core is usable when one of its logical CPUs is in
   the mask, and it is represented by the lowest such logical CPU; no CPU number is hard-coded;
 - with 3 or more usable cores the first one is left to the system, the engine thread goes to the last one (on a hybrid
-  processor the last one of the most performant efficiency class) and the helpers to the cores between, so `--threads`
+  processor the last one of the most performant efficiency class) and the helpers to the cores between (on a hybrid
+  processor the more performant ones first), so `--threads`
   defaults to usable cores - 1; with 1 or 2 usable cores no core is left out;
 - an explicit `--threads N` larger than the cores between is placed on the first core next, then on the second logical
   CPUs of the cores, then on the engine core's sibling, and wraps around beyond that;

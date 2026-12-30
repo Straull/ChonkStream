@@ -991,6 +991,7 @@ the usage file is saved on a clean stop. `start.ps1` runs it with `--page web\ch
 | `--sessions-gb N` | 64 | limit of the [snapshots](API.md#snapshots); 0 = off |
 | `--prompt-cache-gb N`, `--prompt-cache-min T` | 0 (off), 4096 | the [prompt cache on the disk](API.md#the-prompt-cache-on-the-disk): its limit, and the shortest state worth keeping, in tokens |
 | `--put-aside on\|off` | on | one long conversation [waits in a file](API.md#a-conversation-put-aside), in clear text, when an unrelated request or a job needs the engine |
+| `--restore-points N` | 4 | states of earlier turns kept in RAM, about 32 MB each, 0 to 32: a request that changes the last turns is [read from there on](API.md#reuse-of-a-conversation). 0 = only the state of the last turn |
 | `--put-aside-minutes N` | 15 | the file is deleted N minutes after it was written, if the conversation has not gone on; it is then read again. 0 = no limit: the file can stay for hours |
 | `--request-log FILE\|off`, `--log-content` | `<data>\logs\requests.jsonl`, off | one line per request without its text; `--log-content` adds the text |
 | `--tools on\|off` | on | [tools](#tools); each still has to be enabled in the settings |
@@ -1202,7 +1203,7 @@ earlier behaviour.
 | `--fuse-db on\|off` | `on` | one matrix product instead of two in the attention. With `--pack12 on` it changes the last bits of the results |
 | `--rank-sum on\|off` | `on` | [one arithmetic for every expert](HOW-IT-WORKS.md#results-that-do-not-depend-on-where-an-expert-is). `off` makes the results depend on the placement |
 | `--gpu-sample on\|off` | `on` | the candidates of the sampler are selected on the GPU |
-| `--expert-geo auto\|LIST`, `--ffn1-w2pre on\|off`, `--l2-entry on\|off`, `--pool-tail on\|off` | fixed, `off`, `off`, `off` | variants of the GPU experts, the shared expert (`--ffn1-w2pre`: only with `--ffn-cols off`), the matrix products and the end of a CPU expert call. No measured gain |
+| `--expert-geo auto\|LIST`, `--ffn1-w2pre on\|off`, `--l2-entry on\|off`, `--pool-tail auto\|on\|off` | fixed, `off`, `off`, `auto` | variants of the GPU experts, the shared expert (`--ffn1-w2pre`: only with `--ffn-cols off`), the matrix products and the end of a CPU expert call (`auto`: on where the processor has fast and slow cores). No measured gain |
 | `--slab-cols on\|off` | `on` | the experts in VRAM keep their second matrix by columns, and only the columns of non-zero activations are read. Same tokens |
 | `--expert-tail on\|single\|gdp\|off` | `on` | [the experts beside the mixer](HOW-IT-WORKS.md#experts-beside-the-mixer); `single`: not in steps of two tokens (`--mtp-spec on`; these need `--graphs on`); `gdp`: only in the blocks without attention. Needs `--bell on` and `--slab-cols on`. Same tokens |
 | `--graphs on\|off` | `on` | [one CUDA graph per block](HOW-IT-WORKS.md#one-graph-per-block) instead of single kernel launches. Same tokens |

@@ -61,6 +61,7 @@ struct CpuExperts {
     void   reset_pool(int threads, bool leave_first_core);
     // ek::Tuning::vec_quant / tail of the pool, between calls; kept by reset_pool. Same rows, bit for bit; time only.
     void   set_pool_tuning(bool vec_quant, bool tail);
+    bool   hybrid() const;       // ek::Pool::hybrid(): fast and slow cores (P and E) among the usable ones
     size_t record_bytes() const { return rec_bytes_; }    // == expert_bytes(cfg) on both paths
 
     // canonical -> record. Returns the number of scale bytes equal to 255 (see above; always counted).

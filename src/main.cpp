@@ -99,6 +99,8 @@ static const char* const USAGE =
     "            --put-aside on|off (one long conversation waits in data\\runs, in clear text, while an unrelated request or a\n"
     "                          job runs, and is deleted when it goes on and when the server stops; default on)\n"
     "            --put-aside-minutes N (and at the latest N minutes after it was written; default 15, 0 = no limit)\n"
+    "            --restore-points N (states of earlier turns kept in RAM, about 32 MB each: a request that changes the last turns\n"
+    "                          reads the conversation from there on; 0 to 32, 0 = only that of the last turn; default 4)\n"
     "            --request-log FILE|off (one JSON line per request, default data\\logs\\requests.jsonl; off = none)\n"
     "            --log-content (the request log also keeps the messages and answers; default: sizes and timings only)\n"
     "            --tools on|off (the server's tools; default on, every tool still needs to be enabled in data\\tools.json)\n"
@@ -231,7 +233,7 @@ static const char* const USAGE =
     "                          texts used stay in RAM; auto, the default = experts-topics.bin beside nc.exe, else in assets\\ or data\\\n"
     "                          beside the directory of nc.exe, when it exists; without effect after a prompt of 1,024 tokens or more)\n"
     "                          --renew-prior on|off (without a library: every conversation starts from the placement of the start)\n"
-    "                          --host-trim, --pool-tail, --warm, --l2-entry on|off (time only, for comparisons: engine-thread\n"
+    "                          --host-trim, --pool-tail (also auto), --warm, --l2-entry on|off (time only, for comparisons: engine-thread\n"
     "                          work, end of a CPU expert call, L2 prefetch in the GPU mat-vecs)\n"
     "                          --ram-classes N (slots of N sizes, 1..16, in a compact RAM arena: a few more records in the same\n"
     "                          bytes; the sizes follow the usage file, without one there is a single size; default 16)\n"
@@ -438,7 +440,7 @@ static Args parse_args() {
                                                  "rounds", "warm-tokens", "max-foreign", "lead-tokens", "kernel-cache",
                                                  "early-cpu", "ingest-budget", "ingest-heat", "ingest-heat-alpha", "heat-snapshot", "workspace-dir",
                                                  // 1.2 (every lane; options of features absent from a build are accepted and unused)
-                                                 "data-dir", "sessions-gb", "internals-gb", "prompt-cache-gb", "prompt-cache-min", "put-aside", "put-aside-minutes", "request-log",
+                                                 "data-dir", "sessions-gb", "internals-gb", "prompt-cache-gb", "prompt-cache-min", "put-aside", "put-aside-minutes", "restore-points", "request-log",
                                                  "mcp", "tools", "url", "allow-dir", "config", "profile", "game-mode", "game-vram-gb",
                                                  "vram-test", "record", "record-gb",
                                                  // 1.2, speed of the generation
@@ -645,7 +647,7 @@ static const char* const kDefaultTopics = "auto";    // TierOptions::topics_path
 static const bool kDefaultRenewPrior = false;
 // time on the processor and the GPU, same values bit for bit
 static const bool kDefaultHostTrim = true;
-static const bool kDefaultPoolTail = false;
+static const char* const kDefaultPoolTail = "auto";         // on where fast and slow cores (P and E) work together: there the last tasks of a call must not wait for a slow core
 static const bool kDefaultWarm = true;               // with --mtp-spec on, --ram-gb 17, paired: -0.26, -0.17, -0.23, 0.00 ms per token (code, French, mathematics, story)
 static const bool kDefaultL2Entry = false;
 // GPU chain (EngineOptions::gpu_ahead, linear_tune.ffn1_w2pre, gpu::experty_tune): time only, docs/HOW-IT-WORKS.md
@@ -684,6 +686,11 @@ static bool on_off(const Args& a, const char* k, bool def) {
     const std::string v = a.str(k, def ? "on" : "off");
     if (v != "on" && v != "off") die("--%s must be on or off", k);
     return v == "on";
+}
+// --pool-tail: auto = CpuExperts::hybrid()
+static bool pool_tail(const std::string& v, const CpuExperts& cpu) {
+    if (v != "auto" && v != "on" && v != "off") die("--pool-tail must be auto, on or off");
+    return v == "auto" ? cpu.hybrid() : v == "on";
 }
 static void set_ffn_cols(bool on) { gpu::linear_tune.ffn_cols = gpu::early_tune.pair_pipe = on; }
 static const double kIngestHeatSmallArenaGib = 19.0;
@@ -1160,7 +1167,7 @@ static void open_session(const Args& a, Session& s, bool trace, int max_blocks, 
             s.thread_placement = tp == "on";
             s.n_experts = n_exp;
             s.cpu.reset(new CpuExperts(c, a.integer("threads", 0), s.thread_placement));
-            s.cpu->set_pool_tuning(eo.host_trim, on_off(a, "pool-tail", kDefaultPoolTail));
+            s.cpu->set_pool_tuning(eo.host_trim, pool_tail(a.str("pool-tail", kDefaultPoolTail), *s.cpu));
             if (eo.verbose && s.cpu->fast())
                 fprintf(stderr, "cpu experts (%s): %s\n", s.cpu->kernel_name(), s.cpu->placement().c_str());
         }
@@ -3386,7 +3393,7 @@ static int cmd_abbench(const Args& a_in) {
             g_lookup.probe = v == "right" ? 1 : v == "wrong" ? 2 : 0;
         }
         E.set_host_trim(onoff("host-trim", eo0.host_trim));
-        s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), onoff("pool-tail", on_off(a, "pool-tail", kDefaultPoolTail)));
+        s.cpu->set_pool_tuning(onoff("host-trim", eo0.host_trim), pool_tail(c.str("pool-tail", a.str("pool-tail", kDefaultPoolTail)), *s.cpu));
         gpu::linear_tune.p12_l2pre = onoff("l2-entry", on_off(a, "l2-entry", kDefaultL2Entry));
         E.set_gpu_ahead(c.integer("gpu-ahead", eo0.gpu_ahead), c.integer("gpu-ahead-mix-mb", eo0.gpu_ahead_mix_mb), c.integer("gpu-ahead-min-cpu", eo0.gpu_ahead_min_cpu));
         E.set_gpu_reader(c.integer("gpu-reader", eo0.gpu_reader_mb));
@@ -4218,6 +4225,27 @@ struct EngineGenerator : Generator {
     static constexpr size_t kMarkMin = 256;       // a shorter prompt is read again as quickly
     std::shared_ptr<const Mark> mark;
     std::vector<f32> mark_state;                  // Engine::state_save (engine thread)
+    // The marks of earlier turns, by rising position, all below `mark` (--restore-points): a request that changes or drops the last
+    // turns (an agent that rewrites its history, an edited question, a branch) goes back to the latest one it still contains. They
+    // stay good as long as the engine's sequence begins with them: a way back drops the later ones, drop_state() all of them.
+    struct Point { std::shared_ptr<const Mark> mark; std::vector<f32> state; };
+    std::vector<Point> points;
+    int max_points = 4;
+    // before a mark at `n` replaces the one in use
+    void keep_mark(int n) {
+        if (max_points > 0 && mark && mark->n < n) {
+            points.push_back({std::move(mark), std::move(mark_state)});
+            mark_state.clear();
+            if (points.size() > (size_t)max_points) {
+                std::vector<int> at;
+                for (const Point& p : points) at.push_back(p.mark->n);
+                const size_t k = restore_point_to_drop(at, n);
+                mark_state.swap(points[k].state);          // its memory is used again
+                points.erase(points.begin() + (ptrdiff_t)k);
+            }
+        }
+        mark.reset();
+    }
     // the marked conversation again, alone (another try) or followed by its answer and any further messages
     static bool mark_matches(const ChatRequest& r, const Mark& m) { return asks_again(r, m.msgs, m.effort, m.tools_json); }
     static bool asks_again(const ChatRequest& r, const std::vector<ChatMessage>& msgs, const std::string& effort, const std::string& tools_json) {
@@ -4330,6 +4358,12 @@ struct EngineGenerator : Generator {
     }
     static std::string hex16(u64 v) { return strf("%016llx", (unsigned long long)v); }
     std::string build_now() const { std::lock_guard<std::mutex> g(pub_mu); return build; }
+    void rewind_to_point(size_t k) {              // points[k] is the mark then; the later ones are gone
+        mark = std::move(points[k].mark);
+        mark_state.swap(points[k].state);
+        points.resize(k);
+        rewind_to_mark();
+    }
     // After a rewind to the mark: what is known of the state ends there too.
     void rewind_to_mark() {
         const size_t n = (size_t)mark->n;
@@ -4377,7 +4411,7 @@ struct EngineGenerator : Generator {
         }
         return h;
     }
-    void drop_state() { held.clear(); held_sig.clear(); held_feed.clear(); last = SavedConv(); cut.reset(); mark.reset(); saved_len = 0; incog = false; }
+    void drop_state() { held.clear(); held_sig.clear(); held_feed.clear(); last = SavedConv(); cut.reset(); mark.reset(); points.clear(); saved_len = 0; incog = false; }
     // Saves the state the engine holds as path + path.json (engine thread) and fills in si. "" or an error.
     std::string save_state(const std::string& path, SideInfo& si) {
         Timer t;
@@ -4710,6 +4744,7 @@ struct EngineGenerator : Generator {
     SavedConv pub_last;
     std::shared_ptr<const Cut> pub_cut;
     std::shared_ptr<const Mark> pub_mark;
+    std::vector<std::shared_ptr<const Mark>> pub_points;
     bool pub_incog = false;
     void publish_state() {
         std::lock_guard<std::mutex> g(pub_mu);
@@ -4718,6 +4753,8 @@ struct EngineGenerator : Generator {
         pub_last = last;
         pub_cut = cut;
         pub_mark = mark;
+        pub_points.clear();
+        for (const Point& p : points) pub_points.push_back(p.mark);
         pub_incog = incog;
     }
     bool state_matches(const StateMatch& match) const override {
@@ -4791,6 +4828,8 @@ struct EngineGenerator : Generator {
                  std::equal(pub_held.begin(), pub_held.end(), out.ids.begin()) && std::equal(pub_sig.begin(), pub_sig.end(), sig.begin()))
             out.reusable_tokens = (int)pub_held.size();
         else if (pub_mark && !pub_held.empty() && mark_matches(r, *pub_mark)) out.reusable_tokens = pub_mark->n;
+        else if (!pub_held.empty())
+            for (size_t k = pub_points.size(); k-- > 0;) if (mark_matches(r, *pub_points[k])) { out.reusable_tokens = pub_points[k]->n; break; }
         return "";
     }
     // A8: log-softmax of the raw row (temperature 1, no filter, no penalty) in double, for token t and the `top` most
@@ -4989,7 +5028,13 @@ struct EngineGenerator : Generator {
             return !held.empty() && held.size() < ids.size() && std::equal(held.begin(), held.end(), ids.begin()) &&
                    held_sig.size() == held.size() && std::equal(held_sig.begin(), held_sig.end(), cur_sig.begin());
         };
-        bool back = false;         // the engine goes back to `mark` first
+        bool back = false;         // the engine goes back to `at` first: `mark` or points[older]
+        std::shared_ptr<const Mark> at;
+        size_t older = SIZE_MAX;
+        if (!r.forced && !cont_state && !extends) {
+            if (mark && mark_matches(r, *mark)) at = mark;
+            for (size_t k = points.size(); k-- > 0 && !at;) if (mark_matches(r, *points[k].mark)) { at = points[k].mark; older = k; }
+        }
         if (r.forced) {            // replay: the recorded ids, on the state in use only when that was fed in the same way
             ids = r.forced->prompt;
             cur_sig.assign(ids.size(), 0);
@@ -5006,14 +5051,14 @@ struct EngineGenerator : Generator {
             render_after(last.msgs.size());
             from = held.size();
             how = "message-level";
-        } else if (mark && mark_matches(r, *mark)) {
-            ids.assign(held.begin(), held.begin() + mark->n);
-            cur_sig.assign(held_sig.begin(), held_sig.begin() + mark->n);
-            ids.push_back(mark->next);
-            render_rest(mark->msgs.size());
+        } else if (at) {
+            ids.assign(held.begin(), held.begin() + at->n);
+            cur_sig.assign(held_sig.begin(), held_sig.begin() + at->n);
+            ids.push_back(at->next);
+            render_rest(at->msgs.size());
             back = !held_is_prefix();
-            from = back ? (size_t)mark->n : held.size();
-            how = back ? "back to the end of the last prompt" : "token-level";
+            from = back ? (size_t)at->n : held.size();
+            how = !back ? "token-level" : older == SIZE_MAX ? "back to the end of the last prompt" : "back to the end of an earlier prompt";
         } else {
             render_all();
             if (held_is_prefix()) { from = held.size(); how = "token-level"; }
@@ -5108,7 +5153,7 @@ struct EngineGenerator : Generator {
                 }
             }
         }
-        back = back && mark && from == (size_t)mark->n;      // (not when a saved state was read instead)
+        back = back && mark && from == (size_t)at->n;        // (not when a saved state was read instead)
         std::vector<const f32*> overrides;
         if (!embed_refs.empty()) {
             overrides.assign(ids.size(), nullptr);
@@ -5139,9 +5184,12 @@ struct EngineGenerator : Generator {
             if (cont_state) cut = prev_cut;
             return no_room(sink, no_vram);
         }
-        if (back) {
-            rewind_to_mark();
-        }
+        if (back && older != SIZE_MAX) {
+            // the larger part of a long conversation would be lost, and it may go on (this is another branch of it): it waits in the file
+            const size_t lost = held.size() - (size_t)at->n;
+            if (lost >= (size_t)kParkMin && lost >= held.size() / 2) put_aside();
+            rewind_to_point(older);
+        } else if (back) rewind_to_mark();
         // from here on the state belongs to this request (last.eos comes back when its answer is complete)
         last = SavedConv();
         if (cont_state) last.msgs = prev_cut->msgs;
@@ -5282,6 +5330,7 @@ struct EngineGenerator : Generator {
                 m->n = (int)i;
                 m->next = ids[i];
                 m->feed = held_feed;
+                keep_mark((int)i);
                 eng.state_save(mark_state);
                 mark = std::move(m);
             }
@@ -5794,6 +5843,8 @@ static int cmd_serve(const Args& a) {
     if (a.has("put-aside") && a.str("put-aside") != "on" && a.str("put-aside") != "off") die("serve: --put-aside must be on or off");
     const double pam = a.num("put-aside-minutes", 15);
     if (!(pam >= 0 && pam <= 1e6)) die("serve: --put-aside-minutes must be >= 0 (0 = no limit)");
+    gen.max_points = a.integer("restore-points", gen.max_points);
+    if (gen.max_points < 0 || gen.max_points > 32) die("serve: --restore-points must be in [0, 32]");
     ApiServer srv(gen, o);
     privacy::start(&gen.snaps, &gen.cache, &reqlog);       // "forget this" works while the model loads
     if (std::string e = srv.start(); !e.empty()) die("serve: %s", e.c_str());

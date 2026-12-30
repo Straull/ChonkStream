@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
             for (size_t g = 0; g < n; g++) s[(size_t)r] += c[g] * std::log(0.9 * std::pow(m->q[(size_t)r * n + g] / 255.0, 2) + 0.1 * mean + 1e-4) / sum;
             top = std::max(top, s[(size_t)r]);
         }
-        for (double& x : s) z += x = std::exp((x - top) / 0.2);
+        for (double& x : s) z += x = std::exp((x - top) / TEMPERATURE);
         const std::vector<f32> p = M.predict(w);
         for (int r = 0; r < R; r++) err = std::max(err, std::fabs(s[(size_t)r] / z - w[(size_t)r]));
         for (size_t g = 0; g < n; g++) {

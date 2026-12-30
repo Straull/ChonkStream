@@ -60,6 +60,12 @@ std::vector<u64> conv_hashes(const std::string& effort, const std::string& tools
 constexpr long long kParkMin = 4096;
 bool may_replace_parked(const SavedConv& now, long long now_tokens, const SavedConv* saved, long long saved_tokens);
 
+// The server keeps the states before the answers of some earlier turns (EngineGenerator::points). at: their positions, rising, all
+// below `now`; the index of the one to give up when there are too many. Without point i a request that needs it reads from the one
+// before: at[i] - at[i - 1] tokens more. How likely that is falls with the distance d of the edit from the end, as 1 / d: between
+// at[i] and at[i + 1] it is log((now - at[i]) / (now - at[i + 1])). The smallest product goes, never the latest point.
+size_t restore_point_to_drop(const std::vector<int>& at, int now);
+
 struct SideInfo {
     std::string name, title, effort, ids_hash, key, build;     // build: JSON object text (version.h build_json)
     long long created = 0, tokens = 0;

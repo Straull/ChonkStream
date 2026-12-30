@@ -107,6 +107,7 @@ void CpuExperts::set_pool_tuning(bool vec_quant, bool tail) {
     if (impl_->pool) { impl_->pool->tuning.vec_quant = vec_quant; impl_->pool->tuning.tail = tail; }
 }
 
+bool CpuExperts::hybrid() const { return fast_ && impl_->pool->hybrid(); }
 int CpuExperts::threads() const { return fast_ ? impl_->pool->threads() : 1; }
 std::string CpuExperts::placement() const { return fast_ ? std::string(impl_->pool->placement()) : std::string(); }
 
